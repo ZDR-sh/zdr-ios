@@ -15,6 +15,8 @@ struct DeviceLoginSheetView: View {
     @State private var showManualAPIKey = false
     @State private var errorMessage: String?
     @State private var authSessionPresenter = WebAuthSessionPresenter()
+    @State private var signInTask: Task<Void, Never>?
+    @State private var autoDismissTask: Task<Void, Never>?
 
     init(
         coordinator: HarnessCoordinator,
@@ -107,7 +109,8 @@ struct DeviceLoginSheetView: View {
                 VStack(spacing: ZDRSpacing.xs) {
                     if case .signedOut = coordinator.cloudAuthState {
                         Button {
-                            Task { await beginSignIn() }
+                            signInTask?.cancel()
+                            signInTask = Task { await beginSignIn() }
                         } label: {
                             HStack(spacing: ZDRSpacing.xs) {
                                 if isStarting {
@@ -150,8 +153,10 @@ struct DeviceLoginSheetView: View {
             .onChange(of: coordinator.cloudAuthState) { _, state in
                 if case .signedIn = state {
                     authSessionPresenter.close()
-                    Task {
+                    autoDismissTask?.cancel()
+                    autoDismissTask = Task {
                         try? await Task.sleep(for: .milliseconds(500))
+                        guard !Task.isCancelled else { return }
                         dismiss()
                     }
                 }
@@ -160,6 +165,10 @@ struct DeviceLoginSheetView: View {
                 ManualAPIKeySheetView(coordinator: coordinator)
             }
             .onDisappear {
+                signInTask?.cancel()
+                signInTask = nil
+                autoDismissTask?.cancel()
+                autoDismissTask = nil
                 authSessionPresenter.close()
             }
         }
@@ -182,9 +191,11 @@ struct DeviceLoginSheetView: View {
         switch await Self.startSignIn(with: coordinator) {
         case .success(let verifyURL):
             isStarting = false
+            guard !Task.isCancelled else { return }
             authSessionPresenter.open(url: verifyURL)
         case .failure(let error):
             isStarting = false
+            guard !Task.isCancelled else { return }
             errorMessage = error.localizedDescription
         }
     }
@@ -195,9 +206,11 @@ struct ManualAPIKeySheetView: View {
     @Bindable var coordinator: HarnessCoordinator
 
     @Environment(\.dismiss) private var dismiss
+    @FocusState private var isKeyFieldFocused: Bool
     @State private var apiKey: String
     @State private var isSaving: Bool
     @State private var errorMessage: String?
+    @State private var saveTask: Task<Void, Never>?
 
     init(
         coordinator: HarnessCoordinator,
@@ -229,9 +242,15 @@ struct ManualAPIKeySheetView: View {
                     .keyboardType(.asciiCapable)
                     .autocorrectionDisabled(true)
                     .textInputAutocapitalization(.never)
+                    .focused($isKeyFieldFocused)
                     .padding(ZDRSpacing.sm)
                     .background(ZDRColor.codeWell, in: fieldShape)
                     .zdrHairlineBorder(in: fieldShape, color: ZDRColor.hairlineStrong, strongColor: ZDRColor.hairlineStrong)
+                    .onChange(of: apiKey) { _, _ in
+                        if errorMessage != nil {
+                            errorMessage = nil
+                        }
+                    }
 
                 if let errorMessage, !errorMessage.isEmpty {
                     ZDRSectionNotice(
@@ -260,7 +279,9 @@ struct ManualAPIKeySheetView: View {
             }
             .safeAreaBar(edge: .bottom, spacing: 0) {
                 Button {
-                    Task { await saveKey() }
+                    isKeyFieldFocused = false
+                    saveTask?.cancel()
+                    saveTask = Task { await saveKey() }
                 } label: {
                     Text(isSaving ? "Verifying key" : "Save key")
                         .font(ZDRTypography.control)
@@ -270,6 +291,11 @@ struct ManualAPIKeySheetView: View {
                 .disabled(isSaving || apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 .padding(.horizontal, ZDRSpacing.screenMargin)
                 .padding(.vertical, ZDRSpacing.sm)
+            }
+            .onDisappear {
+                saveTask?.cancel()
+                saveTask = nil
+                apiKey = ""
             }
         }
         .presentationDetents([.medium])
@@ -289,12 +315,15 @@ struct ManualAPIKeySheetView: View {
     private func saveKey() async {
         isSaving = true
         errorMessage = nil
-        if let error = await Self.submitAPIKey(apiKey, to: coordinator) {
+        let submittedKey = apiKey
+        if let error = await Self.submitAPIKey(submittedKey, to: coordinator) {
             isSaving = false
+            guard !Task.isCancelled else { return }
             errorMessage = error
         } else {
             apiKey = ""
             isSaving = false
+            guard !Task.isCancelled else { return }
             dismiss()
         }
     }

@@ -102,6 +102,7 @@ public struct ZDRImageGeneratingCanvas: View {
     public let createdAt: Date
     public let prompt: String
     public let styleLabel: String?
+    public let isGenerating: Bool
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
@@ -111,22 +112,25 @@ public struct ZDRImageGeneratingCanvas: View {
     public init(
         createdAt: Date = Date(),
         prompt: String = "",
-        styleLabel: String? = nil
+        styleLabel: String? = nil,
+        isGenerating: Bool = true
     ) {
         self.createdAt = createdAt
         self.prompt = prompt
         self.styleLabel = styleLabel
+        self.isGenerating = isGenerating
     }
 
     public var body: some View {
         let shape = RoundedRectangle(cornerRadius: ZDRRadius.sheetCard, style: .continuous)
+        let shouldAnimate = isGenerating && !reduceMotion
 
         VStack(alignment: .leading, spacing: ZDRSpacing.xs) {
             ZStack {
                 ZDRColor.codeWell
 
-                TimelineView(.animation(minimumInterval: nil, paused: reduceMotion)) { timeline in
-                    let time = reduceMotion ? 0.0 : timeline.date.timeIntervalSince(createdAt)
+                TimelineView(.animation(minimumInterval: nil, paused: !shouldAnimate)) { timeline in
+                    let time = shouldAnimate ? timeline.date.timeIntervalSince(createdAt) : 0.0
                     Canvas { context, size in
                         drawLiquidLattice(in: &context, size: size, time: time)
                     }
@@ -134,25 +138,13 @@ public struct ZDRImageGeneratingCanvas: View {
                 }
 
                 // Centered frosted Liquid Glass status pill (Layer 2 overlay control)
-                TimelineView(.periodic(from: createdAt, by: 1.0)) { tick in
-                    let elapsed = max(0, Int(tick.date.timeIntervalSince(createdAt)))
-                    HStack(spacing: ZDRSpacing.xs) {
-                        Circle()
-                            .fill(ZDRColor.positive.opacity(0.9))
-                            .frame(width: 6, height: 6)
-                            .opacity(reduceMotion ? 0.85 : (isDotBright ? 1.0 : 0.32))
-                            .accessibilityHidden(true)
-
-                        Text(elapsed > 0 ? "Creating image · \(elapsed)s" : "Creating image")
-                            .font(ZDRTypography.metadata.weight(.medium).monospacedDigit())
-                            .foregroundStyle(ZDRColor.inkPrimary)
-                            .lineLimit(1)
+                if isGenerating {
+                    TimelineView(.periodic(from: createdAt, by: 1.0)) { tick in
+                        let elapsed = max(0, Int(tick.date.timeIntervalSince(createdAt)))
+                        statusPill(elapsed: elapsed)
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 9)
-                    .zdrGlassChrome(in: Capsule(), interactive: false)
-                    .accessibilityElement(children: .combine)
-                    .accessibilityLabel(Text(elapsed > 0 ? "Creating image, \(elapsed) seconds elapsed" : "Creating image"))
+                } else {
+                    statusPill(elapsed: 0)
                 }
             }
             .aspectRatio(1, contentMode: .fit)
@@ -181,9 +173,46 @@ public struct ZDRImageGeneratingCanvas: View {
             }
         }
         .onAppear {
-            guard !reduceMotion else { return }
+            syncBreathingDot(shouldAnimate: shouldAnimate)
+        }
+        .onChange(of: shouldAnimate) { _, active in
+            syncBreathingDot(shouldAnimate: active)
+        }
+        .onDisappear {
+            syncBreathingDot(shouldAnimate: false)
+        }
+    }
+
+    private func statusPill(elapsed: Int) -> some View {
+        HStack(spacing: ZDRSpacing.xs) {
+            Circle()
+                .fill(ZDRColor.positive.opacity(0.9))
+                .frame(width: 6, height: 6)
+                .opacity((!isGenerating || reduceMotion) ? 0.85 : (isDotBright ? 1.0 : 0.32))
+                .accessibilityHidden(true)
+
+            Text(elapsed > 0 ? "Creating image · \(elapsed)s" : "Creating image")
+                .font(ZDRTypography.metadata.weight(.medium).monospacedDigit())
+                .foregroundStyle(ZDRColor.inkPrimary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .zdrGlassChrome(in: Capsule(), interactive: false)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(Text(elapsed > 0 ? "Creating image, \(elapsed) seconds elapsed" : "Creating image"))
+    }
+
+    private func syncBreathingDot(shouldAnimate: Bool) {
+        if shouldAnimate {
             withAnimation(ZDRMotion.breathe) {
                 isDotBright = true
+            }
+        } else {
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                isDotBright = false
             }
         }
     }
@@ -221,7 +250,7 @@ public struct ZDRGeneratedImageCard: View {
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
 
     @State private var isRevealed: Bool
-    @State private var saveFeedback = ZDRTransientFeedbackState()
+    @State private var saveFeedback: ZDRTransientFeedbackState
     @State private var revealSuccessTick = 0
 
     public init(
@@ -235,12 +264,39 @@ public struct ZDRGeneratedImageCard: View {
         onSave: (() -> Void)? = nil,
         onRegenerate: (() -> Void)? = nil
     ) {
+        self.init(
+            prompt: prompt,
+            styleLabel: styleLabel,
+            pngData: pngData,
+            isGenerating: isGenerating,
+            errorMessage: errorMessage,
+            createdAt: createdAt,
+            saveFeedback: ZDRTransientFeedbackState(),
+            onTapImage: onTapImage,
+            onSave: onSave,
+            onRegenerate: onRegenerate
+        )
+    }
+
+    internal init(
+        prompt: String,
+        styleLabel: String,
+        pngData: Data?,
+        isGenerating: Bool,
+        errorMessage: String? = nil,
+        createdAt: Date = Date(),
+        saveFeedback: ZDRTransientFeedbackState,
+        onTapImage: (() -> Void)? = nil,
+        onSave: (() -> Void)? = nil,
+        onRegenerate: (() -> Void)? = nil
+    ) {
         self.prompt = prompt
         self.styleLabel = styleLabel
         self.pngData = pngData
         self.isGenerating = isGenerating
         self.errorMessage = errorMessage
         self.createdAt = createdAt
+        self._saveFeedback = State(initialValue: saveFeedback)
         self.onTapImage = onTapImage
         self.onSave = onSave
         self.onRegenerate = onRegenerate

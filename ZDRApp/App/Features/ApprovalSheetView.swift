@@ -21,6 +21,10 @@ struct ApprovalSheetView: View {
     @State private var allowHapticTick = 0
 
     private var isPendingInteraction: Bool {
+        if let challenge = coordinator.pendingApproval,
+           remainingSeconds(for: challenge, at: Date()) <= 0 {
+            return false
+        }
         switch coordinator.approvalState {
         case .pending, .authenticating, .submitting:
             return true
@@ -111,7 +115,7 @@ struct ApprovalSheetView: View {
             || sanitizedCommand.detectedHiddenCharacters
             || sanitizedCwd.detectedHiddenCharacters
 
-        return TimelineView(.periodic(from: .now, by: 1.0)) { context in
+        return TimelineView(.animation(minimumInterval: 1.0, paused: !isPendingInteraction)) { context in
             let remaining = remainingSeconds(for: challenge, at: context.date)
             let isExpiredNow = remaining <= 0 || coordinator.approvalState == .expired
 

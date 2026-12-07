@@ -48,16 +48,27 @@ public struct EditorialMarkdownView: View {
             }
         }
         .environment(\.openURL, OpenURLAction { url in
-            guard Self.isSafeExternalURL(url) else {
-                return .discarded
-            }
-            if let onOpenSafeURL {
-                onOpenSafeURL(url)
-                return .handled
-            }
-            return .discarded
+            Self.handleOpenURL(url, onOpenSafeURL: onOpenSafeURL)
         })
     }
+
+    internal nonisolated static func handleOpenURL(
+        _ url: URL,
+        onOpenSafeURL: ((URL) -> Void)?
+    ) -> OpenURLAction.Result {
+        guard Self.isSafeExternalURL(url) else {
+            return .discarded
+        }
+        if let onOpenSafeURL {
+            onOpenSafeURL(url)
+            return .handled
+        }
+        return .discarded
+    }
+
+    /// Maximum inline segment size parsed for rich Markdown/math spans before falling back
+    /// to plain `AttributedString` so huge adversarial lines never stall the main thread.
+    public nonisolated static let maxInlineParsedBytes: Int = 16_384
 
     /// Returns the sole block ID eligible for live 120 Hz streaming reveal (always the
     /// trailing block), ensuring all settled preceding blocks render as static plain `Text`
@@ -80,6 +91,10 @@ public struct EditorialMarkdownView: View {
     }
 
     public nonisolated static func parseInlineAttributed(_ raw: String, baseFont: Font = ZDRTypography.prose) -> AttributedString {
+        guard !raw.isEmpty else { return AttributedString() }
+        guard raw.utf8.count <= maxInlineParsedBytes else {
+            return AttributedString(raw)
+        }
         let segments = ZDRMathFormatter.splitInlineMath(raw)
         if segments.count == 1, case let .prose(onlyProse) = segments[0] {
             return parseMarkdownInlineSegment(onlyProse, baseFont: baseFont)
@@ -425,6 +440,9 @@ public final class ZDRMarkdownCache: @unchecked Sendable {
     }
 
     public func blocks(for markdown: String) -> [MarkdownBlock] {
+        guard markdown.utf8.count <= EditorialMarkdownParser.maxParsedBytes else {
+            return EditorialMarkdownParser.parse(markdown)
+        }
         let key = blockCacheKey(for: markdown)
         if let cached = blockCache.object(forKey: key) {
             return cached.value
@@ -435,7 +453,10 @@ public final class ZDRMarkdownCache: @unchecked Sendable {
     }
 
     public func cachedBlocks(for markdown: String) -> [MarkdownBlock]? {
-        blockCache.object(forKey: blockCacheKey(for: markdown))?.value
+        guard markdown.utf8.count <= EditorialMarkdownParser.maxParsedBytes else {
+            return nil
+        }
+        return blockCache.object(forKey: blockCacheKey(for: markdown))?.value
     }
 
     public func inlineAttributed(
@@ -522,6 +543,21 @@ public final class ZDRMarkdownCache: @unchecked Sendable {
         return lines
     }
 
+    public func cachedHighlightedLines(
+        _ code: String,
+        language: String?,
+        colorScheme: ColorScheme = .dark,
+        isHighContrast: Bool = false
+    ) -> [AttributedString]? {
+        let key = syntaxCacheKey(
+            code: code,
+            language: language,
+            colorScheme: colorScheme,
+            isHighContrast: isHighContrast
+        )
+        return linesCache.object(forKey: key)?.value
+    }
+
     public func clearAll() {
         blockCache.removeAllObjects()
         inlineCache.removeAllObjects()
@@ -567,10 +603,15 @@ public struct MathFormulaCard: View {
     public let onCopy: ((String) -> Void)?
 
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
-    @State private var copyFeedback = ZDRTransientFeedbackState()
+    @State private var copyFeedback: ZDRTransientFeedbackState
 
     public init(tex: String, onCopy: ((String) -> Void)? = nil) {
+        self.init(tex: tex, copyFeedback: ZDRTransientFeedbackState(), onCopy: onCopy)
+    }
+
+    internal init(tex: String, copyFeedback: ZDRTransientFeedbackState, onCopy: ((String) -> Void)? = nil) {
         self.tex = tex
+        self._copyFeedback = State(initialValue: copyFeedback)
         self.onCopy = onCopy
     }
 
@@ -775,7 +816,7 @@ public enum ZDRMathFormatter: Sendable {
         while idx < end {
             let ch = input[idx]
 
-            // Preserve inline code spans verbatim
+            // Preserve inline code spans verbatim (including nested backticks like ``a `b` c``)
             if ch == "`" {
                 let start = idx
                 var tickCount = 0
@@ -786,16 +827,11 @@ public enum ZDRMathFormatter: Sendable {
                 while idx < end {
                     if input[idx] == "`" {
                         var closeCount = 0
-                        let closeStart = idx
                         while idx < end && input[idx] == "`" {
                             closeCount += 1
                             idx = input.index(after: idx)
                         }
                         if closeCount == tickCount {
-                            break
-                        }
-                        if idx == end {
-                            idx = input.index(after: closeStart)
                             break
                         }
                     } else {
@@ -827,8 +863,16 @@ public enum ZDRMathFormatter: Sendable {
                     idx = input.index(after: afterOpen)
                     continue
                 }
-                // Ignore trailing `$` or `$ ` (space after open)
-                if afterOpen < end && !input[afterOpen].isWhitespace {
+                // Reject mid-identifier `$` (e.g. `foo$bar$`)
+                let precededByIdentifier: Bool
+                if idx > input.startIndex {
+                    let before = input[input.index(before: idx)]
+                    precededByIdentifier = before.isLetter || before.isNumber || before == "_"
+                } else {
+                    precededByIdentifier = false
+                }
+                // Ignore trailing `$`, mid-word `$`, or `$ ` (space after open)
+                if !precededByIdentifier && afterOpen < end && !input[afterOpen].isWhitespace {
                     if let (mathContent, nextAfterClose) = matchInlineMath(in: input, from: afterOpen) {
                         flushProse()
                         segments.append(.math(mathContent))
@@ -861,11 +905,14 @@ public enum ZDRMathFormatter: Sendable {
             if ch == "$" {
                 guard cursor > contentStart else { return nil }
                 let prev = input[input.index(before: cursor)]
-                guard !prev.isWhitespace else { return nil }
+                guard !prev.isWhitespace && prev != "(" && prev != "[" else { return nil }
                 let afterClose = input.index(after: cursor)
-                // Reject currency ranges like `$50-$100` where closing `$` is followed by a digit
-                if afterClose < end && input[afterClose].isNumber {
-                    return nil
+                // Reject currency ranges (`$50-$100`) and shell variable pairs (`$HOME/$PATH`, `${HOME}/${PATH}`)
+                if afterClose < end {
+                    let next = input[afterClose]
+                    if next.isNumber || next.isLetter || next == "_" || next == "{" {
+                        return nil
+                    }
                 }
                 let candidate = String(input[contentStart..<cursor])
                 guard isLikelyMathExpression(candidate) else {
@@ -885,6 +932,17 @@ public enum ZDRMathFormatter: Sendable {
         // Pure numeric / currency amounts like `$100` or `$1,200.50` are not math
         let isPureNumeric = trimmed.allSatisfy { $0.isNumber || $0 == "," || $0 == "." }
         if isPureNumeric { return false }
+
+        // Currency shorthand like `$50k`, `$100M`, `$2.5B`
+        if let first = trimmed.first, first.isNumber,
+           let last = trimmed.last, "kKmMbB".contains(last),
+           trimmed.count >= 2
+        {
+            let prefix = trimmed.dropLast()
+            if prefix.allSatisfy({ $0.isNumber || $0 == "," || $0 == "." }) {
+                return false
+            }
+        }
 
         // Currency sentence fragment starting with digits followed by space and words (`50 and `, `10 per `)
         if let first = trimmed.first, first.isNumber {
@@ -1219,9 +1277,9 @@ public struct CodeBlockWell: View {
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
     @ScaledMetric(relativeTo: .caption2) private var gutterDigitWidth: CGFloat = 8
 
-    @State private var copyFeedback = ZDRTransientFeedbackState()
+    @State private var copyFeedback: ZDRTransientFeedbackState
     @State private var userWrapOverride: Bool?
-    @State private var isShowingFullScreen = false
+    @State private var isShowingFullScreen: Bool
 
     private var effectiveIsWrapped: Bool {
         userWrapOverride ?? dynamicTypeSize.isAccessibilitySize
@@ -1233,9 +1291,29 @@ public struct CodeBlockWell: View {
         isFullScreen: Bool = false,
         onCopy: ((String) -> Void)? = nil
     ) {
+        self.init(
+            language: language,
+            code: code,
+            isFullScreen: isFullScreen,
+            copyFeedback: ZDRTransientFeedbackState(),
+            initiallyShowingFullScreen: false,
+            onCopy: onCopy
+        )
+    }
+
+    internal init(
+        language: String? = nil,
+        code: String,
+        isFullScreen: Bool = false,
+        copyFeedback: ZDRTransientFeedbackState,
+        initiallyShowingFullScreen: Bool = false,
+        onCopy: ((String) -> Void)? = nil
+    ) {
         self.language = language
         self.code = code
         self.isFullScreen = isFullScreen
+        self._copyFeedback = State(initialValue: copyFeedback)
+        self._isShowingFullScreen = State(initialValue: initiallyShowingFullScreen)
         self.onCopy = onCopy
     }
 
@@ -1437,7 +1515,7 @@ public struct CodeBlockWell: View {
                     }
 
                     if wrap {
-                        Text(line.characters.isEmpty ? AttributedString(" ") : line)
+                        Text(Self.wrapPreservingIndentation(line))
                             .font(ZDRTypography.codeBlock)
                             .lineSpacing(3)
                             .multilineTextAlignment(.leading)
@@ -1454,6 +1532,41 @@ public struct CodeBlockWell: View {
                 }
             }
         }
+    }
+
+    /// Converts leading ASCII spaces/tabs on wrapped code lines into non-breaking spaces
+    /// (`\u{00A0}`) strictly for display so CoreText never breaks right after leading
+    /// indentation and leaves an orphan blank visual line beside the gutter number.
+    /// Interior spaces remain breakable and the raw copied `code` string is never altered.
+    public nonisolated static func wrapPreservingIndentation(_ line: AttributedString) -> AttributedString {
+        let chars = line.characters
+        guard !chars.isEmpty else {
+            return AttributedString(" ")
+        }
+        var firstNonIndent = chars.startIndex
+        var replacement = ""
+        while firstNonIndent < chars.endIndex {
+            let ch = chars[firstNonIndent]
+            if ch == " " {
+                replacement.append("\u{00A0}")
+                firstNonIndent = chars.index(after: firstNonIndent)
+            } else if ch == "\t" {
+                replacement.append("\u{00A0}\u{00A0}\u{00A0}\u{00A0}")
+                firstNonIndent = chars.index(after: firstNonIndent)
+            } else {
+                break
+            }
+        }
+        guard firstNonIndent > chars.startIndex else {
+            return line
+        }
+        var result = line
+        let prefixAttributes = line[chars.startIndex..<firstNonIndent].runs.first?.attributes ?? AttributeContainer()
+        result.replaceSubrange(
+            chars.startIndex..<firstNonIndent,
+            with: AttributedString(replacement, attributes: prefixAttributes)
+        )
+        return result
     }
 }
 
@@ -1496,7 +1609,7 @@ public struct FullScreenCodeViewerSheet: View {
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
 
     @State private var isWrapped: Bool
-    @State private var copyFeedback = ZDRTransientFeedbackState()
+    @State private var copyFeedback: ZDRTransientFeedbackState
 
     public init(
         language: String?,
@@ -1504,10 +1617,27 @@ public struct FullScreenCodeViewerSheet: View {
         initialWrapped: Bool,
         onCopy: ((String) -> Void)? = nil
     ) {
+        self.init(
+            language: language,
+            code: code,
+            initialWrapped: initialWrapped,
+            copyFeedback: ZDRTransientFeedbackState(),
+            onCopy: onCopy
+        )
+    }
+
+    internal init(
+        language: String?,
+        code: String,
+        initialWrapped: Bool,
+        copyFeedback: ZDRTransientFeedbackState,
+        onCopy: ((String) -> Void)? = nil
+    ) {
         self.language = language
         self.code = code
         self.onCopy = onCopy
         self._isWrapped = State(initialValue: initialWrapped)
+        self._copyFeedback = State(initialValue: copyFeedback)
     }
 
     private var meta: CodeLanguageMetadata {
@@ -1595,7 +1725,10 @@ public struct FullScreenCodeViewerSheet: View {
                         .frame(width: gutterWidth, alignment: .trailing)
                         .accessibilityHidden(true)
 
-                    Text(line.characters.isEmpty ? AttributedString(" ") : line)
+                    let displayLine = wrap
+                        ? CodeBlockWell.wrapPreservingIndentation(line)
+                        : (line.characters.isEmpty ? AttributedString(" ") : line)
+                    Text(displayLine)
                         .font(ZDRTypography.codeBlock)
                         .lineSpacing(3)
                         .fixedSize(horizontal: !wrap, vertical: true)
@@ -2325,7 +2458,19 @@ public struct MarkdownBlock: Identifiable, Equatable, Sendable {
 }
 
 public enum EditorialMarkdownParser: Sendable {
+    /// Maximum UTF-8 byte length eligible for full Markdown structural parsing before
+    /// switching to the linear O(n) bounded paragraph fallback so huge inputs never stall UI.
+    public static let maxParsedBytes: Int = 100_000
+    public static let maxFallbackChunkBytes: Int = 4_096
+    public static let maxFallbackBlocks: Int = 256
+    public static let maxTableColumns: Int = 32
+
     public static func parse(_ source: String) -> [MarkdownBlock] {
+        guard !source.isEmpty else { return [] }
+        if source.utf8.count > maxParsedBytes {
+            return parseBoundedFallback(source)
+        }
+
         let normalized = source
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
@@ -2349,27 +2494,28 @@ public enum EditorialMarkdownParser: Sendable {
                 continue
             }
 
-            // Fenced code block (gracefully closes on EOF while streaming)
-            if trimmed.hasPrefix("```") {
-                let lang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+            // Fenced code block (supports ``` / ~~~ of any length >= 3; gracefully closes on EOF while streaming)
+            if let fence = parseFenceOpening(trimmed) {
                 index += 1
                 var codeLines: [String] = []
                 while index < lines.count {
                     let current = lines[index]
-                    if current.trimmingCharacters(in: .whitespaces).hasPrefix("```") {
+                    if isFenceClosing(current.trimmingCharacters(in: .whitespaces), char: fence.char, minLength: fence.length) {
                         index += 1
                         break
                     }
                     codeLines.append(current)
                     index += 1
                 }
-                append(.codeBlock(language: lang.isEmpty ? nil : lang, code: codeLines.joined(separator: "\n")))
+                append(.codeBlock(language: fence.language, code: codeLines.joined(separator: "\n")))
                 continue
             }
 
             // Display math block: $$ ... $$ or \[ ... \]
             if let (tex, nextIndex) = parseDisplayMathBlock(lines: lines, startingAt: index) {
-                append(.mathBlock(tex))
+                if !tex.isEmpty {
+                    append(.mathBlock(tex))
+                }
                 index = nextIndex
                 continue
             }
@@ -2400,9 +2546,13 @@ public enum EditorialMarkdownParser: Sendable {
                 while index < lines.count {
                     let rowTrimmed = lines[index].trimmingCharacters(in: .whitespaces)
                     guard !rowTrimmed.isEmpty, rowTrimmed.contains("|") else { break }
-                    let cells = splitPipeRow(rowTrimmed)
-                    guard !cells.isEmpty else { break }
-                    rows.append(cells)
+                    let rawCells = splitPipeRow(rowTrimmed)
+                    guard !rawCells.isEmpty else { break }
+                    var normalizedRow = Array(rawCells.prefix(headers.count))
+                    if normalizedRow.count < headers.count {
+                        normalizedRow.append(contentsOf: repeatElement("", count: headers.count - normalizedRow.count))
+                    }
+                    rows.append(normalizedRow)
                     index += 1
                 }
                 append(.table(MarkdownTable(headers: headers, alignments: alignments, rows: rows)))
@@ -2419,7 +2569,10 @@ public enum EditorialMarkdownParser: Sendable {
                     quoteLines.append(stripped)
                     index += 1
                 }
-                append(.blockquote(quoteLines.joined(separator: "\n")))
+                let quoteText = quoteLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !quoteText.isEmpty {
+                    append(.blockquote(quoteText))
+                }
                 continue
             }
 
@@ -2474,7 +2627,7 @@ public enum EditorialMarkdownParser: Sendable {
                 let current = lines[index]
                 let t = current.trimmingCharacters(in: .whitespaces)
                 if t.isEmpty
-                    || t.hasPrefix("```")
+                    || parseFenceOpening(t) != nil
                     || startsDisplayMath(t)
                     || parseHeading(t) != nil
                     || isHorizontalRule(t)
@@ -2491,10 +2644,83 @@ public enum EditorialMarkdownParser: Sendable {
             }
             if !paragraphLines.isEmpty {
                 append(.paragraph(paragraphLines.joined(separator: "\n")))
+            } else {
+                // Defense-in-depth: guarantee forward progress on any unrecognized construct
+                index += 1
             }
         }
 
         return blocks
+    }
+
+    private static func parseBoundedFallback(_ source: String) -> [MarkdownBlock] {
+        var blocks: [MarkdownBlock] = []
+        var nextID = 0
+        var chunkStart = source.startIndex
+        var chunkBytes = 0
+        var lastNewline: String.Index?
+        let end = source.endIndex
+        var cursor = source.startIndex
+
+        while cursor < end && blocks.count < maxFallbackBlocks {
+            let ch = source[cursor]
+            let charBytes = ch.utf8.count
+            if ch == "\n" {
+                lastNewline = cursor
+            }
+            if chunkBytes + charBytes > maxFallbackChunkBytes && cursor > chunkStart {
+                let splitPoint = lastNewline.map { source.index(after: $0) } ?? cursor
+                let text = String(source[chunkStart..<splitPoint]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty {
+                    blocks.append(MarkdownBlock(id: nextID, kind: .paragraph(text)))
+                    nextID += 1
+                }
+                chunkStart = splitPoint
+                cursor = splitPoint
+                chunkBytes = 0
+                lastNewline = nil
+                continue
+            }
+            chunkBytes += charBytes
+            cursor = source.index(after: cursor)
+        }
+
+        if chunkStart < end && blocks.count < maxFallbackBlocks {
+            let tail = String(source[chunkStart..<end]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !tail.isEmpty {
+                blocks.append(MarkdownBlock(id: nextID, kind: .paragraph(tail)))
+            }
+        }
+        return blocks
+    }
+
+    private static func parseFenceOpening(_ trimmed: String) -> (char: Character, length: Int, language: String?)? {
+        guard let first = trimmed.first, first == "`" || first == "~" else { return nil }
+        var count = 0
+        var cursor = trimmed.startIndex
+        while cursor < trimmed.endIndex && trimmed[cursor] == first {
+            count += 1
+            cursor = trimmed.index(after: cursor)
+        }
+        guard count >= 3 else { return nil }
+        let info = String(trimmed[cursor...]).trimmingCharacters(in: .whitespaces)
+        // CommonMark: backtick fence info strings cannot contain backticks (prevents inline ```code``` false match)
+        if first == "`" && info.contains("`") {
+            return nil
+        }
+        let languageToken = info.split(whereSeparator: \.isWhitespace).first.map(String.init)
+        return (first, count, (languageToken?.isEmpty == false) ? languageToken : nil)
+    }
+
+    private static func isFenceClosing(_ trimmed: String, char: Character, minLength: Int) -> Bool {
+        var count = 0
+        var cursor = trimmed.startIndex
+        while cursor < trimmed.endIndex && trimmed[cursor] == char {
+            count += 1
+            cursor = trimmed.index(after: cursor)
+        }
+        guard count >= minLength else { return false }
+        return trimmed[cursor...].allSatisfy(\.isWhitespace)
     }
 
     private static func startsDisplayMath(_ trimmed: String) -> Bool {
@@ -2584,6 +2810,12 @@ public enum EditorialMarkdownParser: Sendable {
         let depth = indentationDepth(rawLine)
         let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
         guard let stripped = stripUnorderedListPrefix(trimmed) else { return nil }
+        if stripped == "[x]" || stripped == "[X]" {
+            return MarkdownChecklistItem(depth: depth, isChecked: true, text: "")
+        }
+        if stripped == "[ ]" {
+            return MarkdownChecklistItem(depth: depth, isChecked: false, text: "")
+        }
         if stripped.hasPrefix("[x] ") || stripped.hasPrefix("[X] ") {
             return MarkdownChecklistItem(
                 depth: depth,
@@ -2638,18 +2870,25 @@ public enum EditorialMarkdownParser: Sendable {
         guard headerLine.contains("|"), separatorLine.contains("|") else { return nil }
         let headers = splitPipeRow(headerLine)
         let separators = splitPipeRow(separatorLine)
-        guard !headers.isEmpty, headers.count == separators.count else { return nil }
+        guard !headers.isEmpty,
+              headers.count <= maxTableColumns,
+              headers.count == separators.count,
+              headers.contains(where: { !$0.isEmpty }) else {
+            return nil
+        }
 
         var alignments: [MarkdownColumnAlignment] = []
         alignments.reserveCapacity(separators.count)
 
         for cell in separators {
             let trimmed = cell.trimmingCharacters(in: .whitespaces)
-            guard !trimmed.isEmpty, trimmed.contains("-") else { return nil }
-            let validChars = trimmed.allSatisfy { $0 == "-" || $0 == ":" }
-            guard validChars else { return nil }
+            guard !trimmed.isEmpty else { return nil }
             let startsColon = trimmed.hasPrefix(":")
             let endsColon = trimmed.hasSuffix(":")
+            var middle = trimmed[...]
+            if startsColon { middle = middle.dropFirst() }
+            if endsColon && !middle.isEmpty { middle = middle.dropLast() }
+            guard !middle.isEmpty, middle.allSatisfy({ $0 == "-" }) else { return nil }
             if startsColon && endsColon {
                 alignments.append(.center)
             } else if endsColon {
@@ -2669,8 +2908,29 @@ public enum EditorialMarkdownParser: Sendable {
         if working.hasSuffix("|") && !working.hasSuffix("\\|") {
             working = String(working.dropLast())
         }
-        return working
-            .components(separatedBy: "|")
-            .map { $0.trimmingCharacters(in: .whitespaces) }
+        var cells: [String] = []
+        var current = ""
+        let end = working.endIndex
+        var cursor = working.startIndex
+        while cursor < end {
+            let ch = working[cursor]
+            if ch == "\\" {
+                let next = working.index(after: cursor)
+                if next < end && working[next] == "|" {
+                    current.append("|")
+                    cursor = working.index(after: next)
+                    continue
+                }
+            }
+            if ch == "|" {
+                cells.append(current.trimmingCharacters(in: .whitespaces))
+                current = ""
+            } else {
+                current.append(ch)
+            }
+            cursor = working.index(after: cursor)
+        }
+        cells.append(current.trimmingCharacters(in: .whitespaces))
+        return cells
     }
 }

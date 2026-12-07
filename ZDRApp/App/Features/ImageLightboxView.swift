@@ -67,11 +67,13 @@ struct LightboxTransformState: Equatable, Sendable {
     }
 
     mutating func handleMagnifyChanged(_ magnification: CGFloat) {
+        guard magnification.isFinite, magnification > 0 else { return }
         liveMagnification = magnification
     }
 
     mutating func handleMagnifyEnded(_ magnification: CGFloat, containerSize: CGSize) {
-        let target = max(1.0, min(4.0, settledScale * magnification))
+        let safeMagnification = (magnification.isFinite && magnification > 0) ? magnification : 1.0
+        let target = max(1.0, min(4.0, settledScale * safeMagnification))
         settledScale = target
         liveMagnification = 1.0
         if target <= 1.01 {
@@ -83,25 +85,28 @@ struct LightboxTransformState: Equatable, Sendable {
     }
 
     mutating func handleDragChanged(_ translation: CGSize) {
-        if settledScale > 1.02 {
+        if effectiveScale > 1.02 {
             liveDragOffset = translation
         } else if translation.height > 0 {
             liveDragOffset = CGSize(width: 0, height: translation.height)
+        } else {
+            liveDragOffset = .zero
         }
     }
 
     /// Returns `true` when the gesture crossed the swipe-down dismiss threshold.
+    /// Swipe-down dismiss is ONLY allowed when zoom is at 1.0x (`effectiveScale <= 1.02`).
     mutating func handleDragEnded(
         translation: CGSize,
         predictedEndTranslation: CGSize,
         containerSize: CGSize
     ) -> Bool {
-        if settledScale > 1.02 {
+        if effectiveScale > 1.02 {
             let combined = CGSize(
                 width: settledOffset.width + translation.width,
                 height: settledOffset.height + translation.height
             )
-            settledOffset = Self.clampedOffset(combined, scale: settledScale, size: containerSize)
+            settledOffset = Self.clampedOffset(combined, scale: effectiveScale, size: containerSize)
             liveDragOffset = .zero
             return false
         }
@@ -148,6 +153,7 @@ final class LightboxViewModel {
     private let photoSaver: @Sendable (Data) async -> ZDRPhotoSaveResult
     private let feedbackResetDelay: Duration
     private var feedbackResetTask: Task<Void, Never>?
+    private var saveTask: Task<Void, Never>?
 
     init(
         photoSaver: @escaping @Sendable (Data) async -> ZDRPhotoSaveResult = ZDRPhotoLibrarySaver.saveImageData,
@@ -179,8 +185,15 @@ final class LightboxViewModel {
     }
 
     func saveToPhotos(imageData: Data) async {
+        guard saveState != .saving else { return }
         saveState = .saving
         let result = await photoSaver(imageData)
+        guard !Task.isCancelled else {
+            if saveState == .saving {
+                saveState = .idle
+            }
+            return
+        }
         let nextState = ImageLightboxView.saveStateAfterResult(result)
         if nextState == .saved {
             successHapticTick += 1
@@ -189,6 +202,50 @@ final class LightboxViewModel {
         } else {
             saveState = nextState
         }
+    }
+
+    func startSaveToPhotos(imageData: Data) {
+        guard saveState != .saving else { return }
+        saveTask?.cancel()
+        saveTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.saveToPhotos(imageData: imageData)
+        }
+    }
+
+    func handleMagnifyChanged(_ magnification: CGFloat) {
+        transform.handleMagnifyChanged(magnification)
+    }
+
+    func handleMagnifyEnded(_ magnification: CGFloat, containerSize: CGSize) {
+        transform.handleMagnifyEnded(magnification, containerSize: containerSize)
+    }
+
+    func handleDragChanged(_ translation: CGSize) {
+        transform.handleDragChanged(translation)
+    }
+
+    func handleDragEnded(
+        translation: CGSize,
+        predictedEndTranslation: CGSize,
+        containerSize: CGSize
+    ) -> Bool {
+        transform.handleDragEnded(
+            translation: translation,
+            predictedEndTranslation: predictedEndTranslation,
+            containerSize: containerSize
+        )
+    }
+
+    func triggerClose(dismiss: () -> Void) {
+        selectionHapticTick += 1
+        dismiss()
+    }
+
+    func triggerRegenerate(dismiss: () -> Void, onRegenerate: () -> Void) {
+        selectionHapticTick += 1
+        dismiss()
+        onRegenerate()
     }
 
     func copyImageToPasteboard(uiImage: UIImage?, fallbackData: Data) {
@@ -216,6 +273,8 @@ final class LightboxViewModel {
     func cancelFeedbackReset() {
         feedbackResetTask?.cancel()
         feedbackResetTask = nil
+        saveTask?.cancel()
+        saveTask = nil
     }
 }
 
@@ -227,6 +286,7 @@ final class LightboxViewModel {
 struct ImageLightboxView: View {
     let payload: LightboxImagePayload
     let onRegenerate: (() -> Void)?
+    private let decodedImage: UIImage?
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -252,6 +312,7 @@ struct ImageLightboxView: View {
     ) {
         self.payload = payload
         self.onRegenerate = onRegenerate
+        self.decodedImage = UIImage(data: payload.imageData)
         _model = State(
             initialValue: LightboxViewModel(
                 photoSaver: photoSaver,
@@ -264,7 +325,7 @@ struct ImageLightboxView: View {
     }
 
     var body: some View {
-        let uiImage = UIImage(data: payload.imageData)
+        let uiImage = decodedImage
 
         ZStack {
             ZDRColor.privacyObsidian
@@ -279,6 +340,8 @@ struct ImageLightboxView: View {
                         .scaleEffect(model.transform.effectiveScale)
                         .offset(model.transform.effectiveOffset)
                         .contentShape(Rectangle())
+                        .accessibilityLabel(Text(payload.prompt.isEmpty ? "Picture" : payload.prompt))
+                        .accessibilityHint(Text("Double tap to zoom."))
                         .gesture(zoomAndPanGestures(containerSize: proxy.size))
                         .onTapGesture(count: 2) {
                             withAnimation(ZDRMotion.smooth(reduceMotion: reduceMotion)) {
@@ -292,6 +355,17 @@ struct ImageLightboxView: View {
                         }
                 }
                 .ignoresSafeArea()
+            } else {
+                VStack(spacing: ZDRSpacing.xs) {
+                    Image(systemName: "photo")
+                        .font(.title2.weight(.light))
+                        .foregroundStyle(ZDRColor.inkTertiary)
+                        .accessibilityHidden(true)
+                    Text("Unable to display picture.")
+                        .font(ZDRTypography.metadata)
+                        .foregroundStyle(ZDRColor.inkSecondary)
+                }
+                .padding(.horizontal, ZDRSpacing.xl)
             }
 
             if model.chromeVisible {
@@ -355,8 +429,7 @@ struct ImageLightboxView: View {
                 Spacer(minLength: ZDRSpacing.xs)
 
                 Button {
-                    model.selectionHapticTick += 1
-                    dismiss()
+                    model.triggerClose { dismiss() }
                 } label: {
                     Image(systemName: "xmark")
                         .font(.body.weight(.medium))
@@ -378,14 +451,15 @@ struct ImageLightboxView: View {
         GlassEffectContainer(spacing: ZDRSpacing.sm) {
             HStack(spacing: ZDRSpacing.sm) {
                 Button {
-                    Task { await model.saveToPhotos(imageData: payload.imageData) }
+                    model.startSaveToPhotos(imageData: payload.imageData)
                 } label: {
                     VStack(spacing: 3) {
                         Image(systemName: model.saveState == .saved ? "checkmark" : "square.and.arrow.down")
                             .font(.subheadline.weight(.medium))
                             .contentTransition(.symbolEffect(.replace))
-                        Text(model.saveState == .saved ? "Saved" : "Save")
+                        Text(model.saveState == .saved ? "Saved" : (model.saveState == .saving ? "Saving" : "Save"))
                             .font(ZDRTypography.micro.weight(.medium))
+                            .lineLimit(1)
                     }
                     .foregroundStyle(model.saveState == .saved ? ZDRColor.positive : ZDRColor.inkPrimary)
                     .frame(minWidth: 56, minHeight: ZDRSpacing.minTouchTarget)
@@ -439,9 +513,7 @@ struct ImageLightboxView: View {
 
                 if payload.canRegenerate, let onRegenerate {
                     Button {
-                        model.selectionHapticTick += 1
-                        dismiss()
-                        onRegenerate()
+                        model.triggerRegenerate(dismiss: { dismiss() }, onRegenerate: onRegenerate)
                     } label: {
                         VStack(spacing: 3) {
                             Image(systemName: "arrow.clockwise")
@@ -468,32 +540,24 @@ struct ImageLightboxView: View {
 
     private func zoomAndPanGestures(containerSize: CGSize) -> some Gesture {
         let magnify = MagnifyGesture()
-            .onChanged { value in
-                model.transform.handleMagnifyChanged(value.magnification)
-            }
+            .onChanged { model.handleMagnifyChanged($0.magnification) }
             .onEnded { value in
                 withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
-                    model.transform.handleMagnifyEnded(value.magnification, containerSize: containerSize)
+                    model.handleMagnifyEnded(value.magnification, containerSize: containerSize)
                 }
             }
 
         let drag = DragGesture(minimumDistance: 8)
-            .onChanged { value in
-                model.transform.handleDragChanged(value.translation)
-            }
+            .onChanged { model.handleDragChanged($0.translation) }
             .onEnded { value in
-                var next = model.transform
-                if next.handleDragEnded(
-                    translation: value.translation,
-                    predictedEndTranslation: value.predictedEndTranslation,
-                    containerSize: containerSize
-                ) {
-                    dismiss()
-                } else {
-                    withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
-                        model.transform = next
-                    }
+                let shouldDismiss = withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+                    model.handleDragEnded(
+                        translation: value.translation,
+                        predictedEndTranslation: value.predictedEndTranslation,
+                        containerSize: containerSize
+                    )
                 }
+                if shouldDismiss { dismiss() }
             }
 
         return magnify.simultaneously(with: drag)

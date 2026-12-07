@@ -219,11 +219,11 @@ private final class SlowAuthVoiceBackend: VoiceDictationBackend, @unchecked Send
         if delayAtMic { try? await Task.sleep(nanoseconds: 40_000_000) }
         return true
     }
-    func startCapture(locale: Locale, callbacks: VoiceDictationCallbacks) throws {
+    func startCapture(locale: Locale, callbacks: VoiceDictationCallbacks) async throws {
         _ = locale; callbacks.onStarted()
     }
-    func finishAudioInput() {}
-    func tearDownCapture() {}
+    func finishAudioInput() async {}
+    func tearDownCapture() async {}
 }
 
 private final class PrecisionVoiceEngine: ZDRVoiceDictationEngine, @unchecked Sendable {

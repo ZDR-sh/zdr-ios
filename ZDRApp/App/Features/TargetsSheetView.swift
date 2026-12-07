@@ -231,6 +231,7 @@ struct TargetsSheetView: View {
             if supportsReasoning {
                 Text("·")
                     .foregroundStyle(ZDRColor.inkTertiary)
+                    .accessibilityHidden(true)
                 Text("Reasoning")
                     .foregroundStyle(ZDRColor.inkSecondary)
             }
@@ -352,6 +353,7 @@ struct TargetsSheetView: View {
                 if let secondary = secondaryLabel {
                     Text("·")
                         .foregroundStyle(ZDRColor.inkTertiary)
+                        .accessibilityHidden(true)
                     Text(secondary.text)
                         .foregroundStyle(secondary.color)
                         .lineLimit(1)

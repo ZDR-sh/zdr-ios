@@ -1,40 +1,74 @@
+import Darwin
 import Foundation
 
 // MARK: - SSE Frame Parser & Line Accumulator
 
 /// Pure, chunk-boundary-safe SSE parser for ZDR Cloud OpenAI-compatible chat streams.
+/// Enforces a strict single-line byte ceiling (`maxLineBytes`, default 2 MiB) so hostile
+/// streams cannot exhaust device memory, while preserving arbitrary multi-byte UTF-8 splits.
 public struct ZDRSSEParser: Sendable {
-    private var buffer = Data()
+    public static let maxLineBytes = 2 * 1024 * 1024 // 2 MiB
 
-    public init() {}
+    public let maxLineBytes: Int
+    public private(set) var droppedOversizedLineCount: Int = 0
+
+    private var buffer = Data()
+    private var discardingOversizedLine = false
+
+    public init(maxLineBytes: Int = ZDRSSEParser.maxLineBytes) {
+        self.maxLineBytes = max(64, maxLineBytes)
+    }
 
     /// Appends raw UTF-8 bytes and returns parsed `StreamChunk`s plus whether `[DONE]` was reached.
     public mutating func ingest(_ data: Data) -> (chunks: [StreamChunk], reachedDone: Bool) {
-        buffer.append(data)
         var emitted: [StreamChunk] = []
         var done = false
+        var cursor = data.startIndex
 
-        while let newlineIndex = buffer.firstIndex(of: 0x0A) {
-            let lineData = buffer[buffer.startIndex..<newlineIndex]
-            buffer.removeSubrange(buffer.startIndex...newlineIndex)
+        while cursor < data.endIndex {
+            if discardingOversizedLine {
+                if let nl = data[cursor...].firstIndex(of: 0x0A) {
+                    discardingOversizedLine = false
+                    cursor = data.index(after: nl)
+                    continue
+                } else {
+                    return (emitted, done)
+                }
+            }
 
-            guard var line = String(data: lineData, encoding: .utf8) else {
-                continue
-            }
-            if line.hasSuffix("\r") {
-                line.removeLast()
-            }
-            line = line.trimmingCharacters(in: .whitespaces)
-            guard line.hasPrefix("data:") else {
-                continue
-            }
-            let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-            if payload.isEmpty { continue }
-            if payload == "[DONE]" {
-                done = true
+            if let nl = data[cursor...].firstIndex(of: 0x0A) {
+                let segmentLength = data.distance(from: cursor, to: nl)
+                if buffer.count + segmentLength > maxLineBytes {
+                    buffer.removeAll(keepingCapacity: false)
+                    droppedOversizedLineCount += 1
+                    cursor = data.index(after: nl)
+                    continue
+                }
+                let lineData: Data
+                if buffer.isEmpty {
+                    lineData = Data(data[cursor..<nl])
+                } else {
+                    buffer.append(contentsOf: data[cursor..<nl])
+                    lineData = buffer
+                    buffer = Data()
+                }
+                cursor = data.index(after: nl)
+
+                if processLine(lineData, into: &emitted) {
+                    done = true
+                    break
+                }
+            } else {
+                let remaining = data.distance(from: cursor, to: data.endIndex)
+                if buffer.count + remaining > maxLineBytes {
+                    buffer.removeAll(keepingCapacity: false)
+                    discardingOversizedLine = true
+                    droppedOversizedLineCount += 1
+                    return (emitted, done)
+                }
+                buffer.append(contentsOf: data[cursor..<data.endIndex])
                 break
             }
-            emitted.append(contentsOf: Self.parsePayload(payload))
         }
 
         return (emitted, done)
@@ -42,9 +76,42 @@ public struct ZDRSSEParser: Sendable {
 
     /// Flushes any trailing line without a terminating newline at EOF.
     public mutating func flush() -> (chunks: [StreamChunk], reachedDone: Bool) {
+        if discardingOversizedLine {
+            discardingOversizedLine = false
+            buffer.removeAll(keepingCapacity: false)
+            return ([], false)
+        }
         guard !buffer.isEmpty else { return ([], false) }
-        buffer.append(0x0A)
-        return ingest(Data())
+        let lineData = buffer
+        buffer = Data()
+        guard lineData.count <= maxLineBytes else {
+            droppedOversizedLineCount += 1
+            return ([], false)
+        }
+        var emitted: [StreamChunk] = []
+        let done = processLine(lineData, into: &emitted)
+        return (emitted, done)
+    }
+
+    private func processLine(_ rawLine: Data, into emitted: inout [StreamChunk]) -> Bool {
+        // Foundation's `String(data:encoding:.utf8)` automatically strips a leading UTF-8 BOM (EF BB BF).
+        guard var line = String(data: rawLine, encoding: .utf8) else {
+            return false
+        }
+        if line.hasSuffix("\r") {
+            line.removeLast()
+        }
+        line = line.trimmingCharacters(in: .whitespaces)
+        guard line.hasPrefix("data:") else {
+            return false
+        }
+        let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+        if payload.isEmpty { return false }
+        if payload == "[DONE]" {
+            return true
+        }
+        emitted.append(contentsOf: Self.parsePayload(payload))
+        return false
     }
 
     /// Parses a single JSON `data:` payload into zero or more `StreamChunk` values.
@@ -61,9 +128,16 @@ public struct ZDRSSEParser: Sendable {
                 let choiceIndex = choice["index"] as? Int ?? 0
 
                 if let delta = choice["delta"] as? [String: Any] {
-                    if let reasoning = (delta["reasoning_content"] as? String)
-                        ?? (delta["reasoning"] as? String),
-                       !reasoning.isEmpty {
+                    let reasoningText: String? = {
+                        if let rc = delta["reasoning_content"] as? String, !rc.isEmpty {
+                            return rc
+                        }
+                        if let r = delta["reasoning"] as? String, !r.isEmpty {
+                            return r
+                        }
+                        return nil
+                    }()
+                    if let reasoning = reasoningText {
                         chunks.append(.reasoningDelta(index: choiceIndex, delta: reasoning))
                     }
 
@@ -727,12 +801,19 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         }
 
         if let b64 = first.b64JSON?.trimmingCharacters(in: .whitespacesAndNewlines), !b64.isEmpty {
+            let maxBase64Bytes = ((Self.maxCloudImageDownloadBytes + 2) / 3) * 4 + 4096
+            guard b64.utf8.count <= maxBase64Bytes else {
+                throw ZDRTransportError.frameTooLarge
+            }
             guard let decodedBytes = Data(base64Encoded: b64, options: .ignoreUnknownCharacters),
                   !decodedBytes.isEmpty else {
                 throw ZDRImageGenerationError.encodingFailed
             }
             guard decodedBytes.count <= Self.maxCloudImageDownloadBytes else {
                 throw ZDRTransportError.frameTooLarge
+            }
+            guard Self.hasValidImageMagicBytes(decodedBytes) else {
+                throw ZDRImageGenerationError.encodingFailed
             }
             return decodedBytes
         }
@@ -933,6 +1014,17 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
             var chunkBuffer = Data()
             chunkBuffer.reserveCapacity(4096)
 
+            func emit(_ chunk: StreamChunk) {
+                if ttftMs == nil {
+                    let elapsed = ContinuousClock.now - startedAt
+                    ttftMs = UInt64(max(0, elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000))
+                }
+                if case .usage(let u) = chunk {
+                    totalOutputTokens = u.outputTokens
+                }
+                continuation.yield(.chunk(chunk))
+            }
+
             for try await byte in asyncBytes {
                 try Task.checkCancellation()
                 chunkBuffer.append(byte)
@@ -943,14 +1035,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
                     chunkBuffer.removeAll(keepingCapacity: true)
 
                     for chunk in chunks {
-                        if ttftMs == nil {
-                            let elapsed = ContinuousClock.now - startedAt
-                            ttftMs = UInt64(max(0, elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000))
-                        }
-                        if case .usage(let u) = chunk {
-                            totalOutputTokens = u.outputTokens
-                        }
-                        continuation.yield(.chunk(chunk))
+                        emit(chunk)
                     }
                     if reachedDone {
                         break
@@ -961,12 +1046,12 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
             if !chunkBuffer.isEmpty {
                 let (tailChunks, _) = parser.ingest(chunkBuffer)
                 for chunk in tailChunks {
-                    continuation.yield(.chunk(chunk))
+                    emit(chunk)
                 }
             }
             let (flushedChunks, _) = parser.flush()
             for chunk in flushedChunks {
-                continuation.yield(.chunk(chunk))
+                emit(chunk)
             }
 
             let elapsedDuration = ContinuousClock.now - startedAt
@@ -1020,23 +1105,227 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         return parsedMeta
     }
 
-    /// Strict HTTPS validator for remote image download URLs returned by `/v1/images/generations`.
+    /// Strict HTTPS + anti-SSRF validator for remote image download URLs returned by `/v1/images/generations`.
+    /// Rejects non-HTTPS schemes, embedded credentials/userinfo, localhost/loopback (`127.0.0.0/8`, `::1`),
+    /// RFC 1918 private IPs (`10/8`, `172.16/12`, `192.168/16`), link-local (`169.254/16`, `fe80::/10`),
+    /// IPv6 ULA (`fc00::/7`), CGNAT (`100.64/10`), unspecified/multicast, IPv4-mapped IPv6, and obfuscated numeric hosts.
     public static func validateImageDownloadURL(_ url: URL, allowLoopback: Bool = false) throws {
+        let rawString = url.absoluteString
+        guard !rawString.isEmpty, rawString.utf8.count <= 2048 else {
+            throw ZDRTransportError.insecureTransportBlocked
+        }
+        let decodedForScalarCheck = rawString.removingPercentEncoding ?? rawString
+        for candidateString in [rawString, decodedForScalarCheck] {
+            for scalar in candidateString.unicodeScalars {
+                let v = scalar.value
+                if v <= 0x20 || (v >= 0x7F && v <= 0x9F) {
+                    throw ZDRTransportError.insecureTransportBlocked
+                }
+                if (0x202A...0x202E).contains(v) || (0x2066...0x2069).contains(v)
+                    || v == 0x200E || v == 0x200F || v == 0x061C
+                    || (0x200B...0x200D).contains(v) || v == 0xFEFF || v == 0x00AD || v == 0x2060
+                    || (0xE0000...0xE007F).contains(v) {
+                    throw ZDRTransportError.insecureTransportBlocked
+                }
+            }
+        }
+
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               components.user == nil,
               components.password == nil,
               let scheme = components.scheme?.lowercased(),
-              let host = components.host?.lowercased(),
-              !host.isEmpty else {
+              let rawHost = components.host?.lowercased(),
+              !rawHost.isEmpty else {
             throw ZDRTransportError.insecureTransportBlocked
         }
+
+        // Normalize trailing dot and optional brackets around IPv6 literals.
+        var host = rawHost
+        if host.hasPrefix("[") && host.hasSuffix("]") && host.count >= 2 {
+            host = String(host.dropFirst().dropLast())
+        }
+        while host.hasSuffix(".") {
+            host.removeLast()
+        }
+        guard !host.isEmpty, !host.contains("%") else {
+            throw ZDRTransportError.insecureTransportBlocked
+        }
+
+        let isExactAllowedLoopback = allowLoopback
+            && (host == "127.0.0.1" || host == "localhost" || host == "::1")
+
+        // Block loopback & local/internal hostnames unless explicitly permitted for local testing.
+        if host == "localhost"
+            || host.hasSuffix(".localhost")
+            || host.hasSuffix(".local")
+            || host.hasSuffix(".internal")
+            || host == "ip6-localhost"
+            || host == "ip6-loopback" {
+            guard isExactAllowedLoopback else {
+                throw ZDRTransportError.insecureTransportBlocked
+            }
+        }
+
+        // Reject octal-prefixed IPv4 ambiguity (e.g. `0177.0.0.1`) BEFORE Darwin `inet_pton`,
+        // which otherwise parses leading-zero octets as decimal rather than failing closed.
+        if hasOctalAmbiguousIPv4Label(host) {
+            throw ZDRTransportError.insecureTransportBlocked
+        }
+
+        // Check IPv4 address literals.
+        var v4 = in_addr()
+        if host.withCString({ inet_pton(AF_INET, $0, &v4) }) == 1 {
+            let ip = UInt32(bigEndian: v4.s_addr)
+            if isBlockedIPv4Address(ip, allowExactLoopback: allowLoopback) {
+                throw ZDRTransportError.insecureTransportBlocked
+            }
+        } else {
+            // Check IPv6 address literals (including IPv4-mapped ::ffff:a.b.c.d and NAT64 64:ff9b::/96).
+            var v6 = in6_addr()
+            if host.withCString({ inet_pton(AF_INET6, $0, &v6) }) == 1 {
+                let blocked = withUnsafeBytes(of: &v6) { raw -> Bool in
+                    isBlockedIPv6Bytes(raw.bindMemory(to: UInt8.self), allowLoopback: allowLoopback)
+                }
+                if blocked {
+                    throw ZDRTransportError.insecureTransportBlocked
+                }
+            } else if isObfuscatedNumericIPv4Host(host) {
+                // Reject decimal/hex/octal shorthand IPv4 encodings (e.g. 2130706433, 0x7f000001, 0177.0.0.1, 127.1).
+                throw ZDRTransportError.insecureTransportBlocked
+            }
+        }
+
         if scheme == "https" {
             return
         }
-        if scheme == "http" && allowLoopback && isLoopbackHost(host) {
+        if scheme == "http" && isExactAllowedLoopback {
             return
         }
         throw ZDRTransportError.insecureTransportBlocked
+    }
+
+    private static func isBlockedIPv4Address(_ ip: UInt32, allowExactLoopback: Bool) -> Bool {
+        let b0 = UInt8((ip >> 24) & 0xFF)
+        let b1 = UInt8((ip >> 16) & 0xFF)
+        let b2 = UInt8((ip >> 8) & 0xFF)
+        let b3 = UInt8(ip & 0xFF)
+
+        if b0 == 127 {
+            if allowExactLoopback && b1 == 0 && b2 == 0 && b3 == 1 {
+                return false
+            }
+            return true // 127.0.0.0/8 loopback
+        }
+        if b0 == 0 { return true }                             // 0.0.0.0/8 unspecified
+        if b0 == 10 { return true }                            // 10.0.0.0/8 RFC 1918
+        if b0 == 100 && (64...127).contains(b1) { return true } // 100.64.0.0/10 CGNAT / Tailscale
+        if b0 == 169 && b1 == 254 { return true }              // 169.254.0.0/16 link-local / cloud metadata
+        if b0 == 172 && (16...31).contains(b1) { return true } // 172.16.0.0/12 RFC 1918
+        if b0 == 192 && b1 == 168 { return true }              // 192.168.0.0/16 RFC 1918
+        if b0 >= 224 { return true }                           // multicast & reserved (224.0.0.0/4+)
+        return false
+    }
+
+    private static func isBlockedIPv6Bytes(
+        _ bytes: UnsafeBufferPointer<UInt8>,
+        allowLoopback: Bool
+    ) -> Bool {
+        guard bytes.count == 16 else { return true }
+        let isAllZero = (0..<16).allSatisfy { bytes[$0] == 0 }
+        if isAllZero { return true } // :: unspecified
+
+        let isLoopback = bytes[15] == 1 && (0..<15).allSatisfy { bytes[$0] == 0 }
+        if isLoopback {
+            return !allowLoopback
+        }
+
+        // fe80::/10 link-local
+        if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80 { return true }
+        // fc00::/7 Unique Local Address (ULA)
+        if (bytes[0] & 0xFE) == 0xFC { return true }
+        // ff00::/8 multicast
+        if bytes[0] == 0xFF { return true }
+
+        // IPv4-mapped (::ffff:a.b.c.d) or IPv4-compatible (::a.b.c.d) or NAT64 (64:ff9b::a.b.c.d)
+        let isIPv4Mapped = (0..<10).allSatisfy { bytes[$0] == 0 }
+            && bytes[10] == 0xFF && bytes[11] == 0xFF
+        let isIPv4Compatible = (0..<12).allSatisfy { bytes[$0] == 0 }
+        let isNAT64 = bytes[0] == 0x00 && bytes[1] == 0x64
+            && bytes[2] == 0xFF && bytes[3] == 0x9B
+            && (4..<12).allSatisfy { bytes[$0] == 0 }
+        if isIPv4Mapped || isIPv4Compatible || isNAT64 {
+            let embeddedIPv4 = (UInt32(bytes[12]) << 24)
+                | (UInt32(bytes[13]) << 16)
+                | (UInt32(bytes[14]) << 8)
+                | UInt32(bytes[15])
+            return isBlockedIPv4Address(embeddedIPv4, allowExactLoopback: allowLoopback)
+        }
+        return false
+    }
+
+    private static func hasOctalAmbiguousIPv4Label(_ host: String) -> Bool {
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard labels.count == 4,
+              labels.allSatisfy({ !$0.isEmpty && $0.utf8.allSatisfy { $0 >= 0x30 && $0 <= 0x39 } }) else {
+            return false
+        }
+        return labels.contains { $0.count > 1 && $0.first == "0" }
+    }
+
+    private static func isObfuscatedNumericIPv4Host(_ host: String) -> Bool {
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard !labels.isEmpty, labels.count <= 4 else { return false }
+        return labels.allSatisfy { label in
+            guard !label.isEmpty else { return false }
+            if label.hasPrefix("0x") {
+                let hex = label.dropFirst(2)
+                return !hex.isEmpty && hex.utf8.allSatisfy { b in
+                    (b >= 0x30 && b <= 0x39) || (b >= 0x61 && b <= 0x66)
+                }
+            }
+            return label.utf8.allSatisfy { $0 >= 0x30 && $0 <= 0x39 }
+        }
+    }
+
+    /// Verifies decoded/downloaded image bytes start with a known raster image magic header
+    /// (PNG, JPEG, WebP, or GIF) before accepting untrusted cloud payloads.
+    public static func hasValidImageMagicBytes(_ data: Data) -> Bool {
+        let count = data.count
+        // PNG: 89 50 4E 47 0D 0A 1A 0A
+        if count >= 8 {
+            let pngSig: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+            if data.prefix(8).elementsEqual(pngSig) {
+                return true
+            }
+        }
+        // JPEG: FF D8 FF
+        if count >= 3 {
+            let jpegSig: [UInt8] = [0xFF, 0xD8, 0xFF]
+            if data.prefix(3).elementsEqual(jpegSig) {
+                return true
+            }
+        }
+        // GIF: GIF87a or GIF89a
+        if count >= 6 {
+            let gif87: [UInt8] = [0x47, 0x49, 0x46, 0x38, 0x37, 0x61]
+            let gif89: [UInt8] = [0x47, 0x49, 0x46, 0x38, 0x39, 0x61]
+            let prefix6 = data.prefix(6)
+            if prefix6.elementsEqual(gif87) || prefix6.elementsEqual(gif89) {
+                return true
+            }
+        }
+        // WebP: RIFF....WEBP
+        if count >= 12 {
+            let riff: [UInt8] = [0x52, 0x49, 0x46, 0x46]
+            let webp: [UInt8] = [0x57, 0x45, 0x42, 0x50]
+            let start = data.startIndex
+            let webpStart = data.index(start, offsetBy: 8)
+            let webpEnd = data.index(start, offsetBy: 12)
+            if data.prefix(4).elementsEqual(riff) && data[webpStart..<webpEnd].elementsEqual(webp) {
+                return true
+            }
+        }
+        return false
     }
 
     /// Enhances a user picture prompt with subtle art direction matching the selected `ZDRImageStyle`.
@@ -1343,10 +1632,11 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         req.httpMethod = "GET"
         req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
 
+        let redirectBlocker = ZDRRedirectBlockingDelegate()
         let asyncBytes: URLSession.AsyncBytes
         let response: URLResponse
         do {
-            (asyncBytes, response) = try await session.bytes(for: req)
+            (asyncBytes, response) = try await session.bytes(for: req, delegate: redirectBlocker)
         } catch is CancellationError {
             throw CancellationError()
         } catch let urlErr as URLError where urlErr.code == .cancelled {
@@ -1357,6 +1647,13 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
 
         guard let http = response as? HTTPURLResponse else {
             throw ZDRTransportError.protocolViolation
+        }
+        // Strictly block all HTTP redirects (preventing redirect-to-HTTP or redirect-to-private-IP SSRF).
+        if (300..<400).contains(http.statusCode) {
+            throw ZDRTransportError.insecureTransportBlocked
+        }
+        if let finalURL = http.url {
+            try Self.validateImageDownloadURL(finalURL, allowLoopback: allowLoopbackForTesting)
         }
         guard (200..<300).contains(http.statusCode) else {
             throw mapImageHTTPStatus(http.statusCode, headers: http, allowUnserved404: false)
@@ -1378,6 +1675,9 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         }
         guard !buffer.isEmpty else {
             throw ZDRImageGenerationError.creationFailed
+        }
+        guard Self.hasValidImageMagicBytes(buffer) else {
+            throw ZDRImageGenerationError.encodingFailed
         }
         return buffer
     }
@@ -1441,5 +1741,19 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
             delayMs = min(250 &<< shift, 4_000)
         }
         try await Task.sleep(nanoseconds: delayMs * 1_000_000)
+    }
+}
+
+/// Strict `URLSessionTaskDelegate` that refuses all HTTP redirections on untrusted cloud image
+/// downloads so a public HTTPS URL can never redirect to `http://` or a private/loopback IP.
+internal final class ZDRRedirectBlockingDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
     }
 }

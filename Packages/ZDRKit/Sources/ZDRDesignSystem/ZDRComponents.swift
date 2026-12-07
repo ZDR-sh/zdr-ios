@@ -453,7 +453,7 @@ public struct UnifiedDiffWell: View {
     public let onExpand: (() -> Void)?
 
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
-    @State private var copyFeedback = ZDRTransientFeedbackState()
+    @State private var copyFeedback: ZDRTransientFeedbackState
     @State private var wellWidth: CGFloat = 0
 
     public init(
@@ -466,12 +466,37 @@ public struct UnifiedDiffWell: View {
         onCopy: ((String) -> Void)? = nil,
         onExpand: (() -> Void)? = nil
     ) {
+        self.init(
+            filePath: filePath,
+            unifiedDiff: unifiedDiff,
+            addedLines: addedLines,
+            removedLines: removedLines,
+            maxHeight: maxHeight,
+            embedded: embedded,
+            copyFeedback: ZDRTransientFeedbackState(),
+            onCopy: onCopy,
+            onExpand: onExpand
+        )
+    }
+
+    internal init(
+        filePath: String,
+        unifiedDiff: String,
+        addedLines: Int? = nil,
+        removedLines: Int? = nil,
+        maxHeight: CGFloat? = 260,
+        embedded: Bool = false,
+        copyFeedback: ZDRTransientFeedbackState,
+        onCopy: ((String) -> Void)? = nil,
+        onExpand: (() -> Void)? = nil
+    ) {
         self.filePath = filePath
         self.unifiedDiff = unifiedDiff
         self.addedLines = addedLines
         self.removedLines = removedLines
         self.maxHeight = maxHeight
         self.embedded = embedded
+        self._copyFeedback = State(initialValue: copyFeedback)
         self.onCopy = onCopy
         self.onExpand = onExpand
     }
@@ -739,7 +764,7 @@ public struct CollapsibleToolRow: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
     @State private var isExpanded: Bool
-    @State private var copyFeedback = ZDRTransientFeedbackState()
+    @State private var copyFeedback: ZDRTransientFeedbackState
 
     public init(
         systemImage: String = "terminal",
@@ -752,6 +777,32 @@ public struct CollapsibleToolRow: View {
         onCopy: ((String) -> Void)? = nil,
         onExpandDiff: (() -> Void)? = nil
     ) {
+        self.init(
+            systemImage: systemImage,
+            title: title,
+            status: status,
+            output: output,
+            diffFilePath: diffFilePath,
+            unifiedDiff: unifiedDiff,
+            initiallyExpanded: initiallyExpanded,
+            copyFeedback: ZDRTransientFeedbackState(),
+            onCopy: onCopy,
+            onExpandDiff: onExpandDiff
+        )
+    }
+
+    internal init(
+        systemImage: String = "terminal",
+        title: String,
+        status: ZDRToolRowStatus = .completed(summary: nil),
+        output: String? = nil,
+        diffFilePath: String? = nil,
+        unifiedDiff: String? = nil,
+        initiallyExpanded: Bool = false,
+        copyFeedback: ZDRTransientFeedbackState,
+        onCopy: ((String) -> Void)? = nil,
+        onExpandDiff: (() -> Void)? = nil
+    ) {
         self.systemImage = systemImage
         self.title = title
         self.status = status
@@ -759,6 +810,7 @@ public struct CollapsibleToolRow: View {
         self.diffFilePath = diffFilePath
         self.unifiedDiff = unifiedDiff
         self._isExpanded = State(initialValue: initiallyExpanded)
+        self._copyFeedback = State(initialValue: copyFeedback)
         self.onCopy = onCopy
         self.onExpandDiff = onExpandDiff
     }
@@ -1081,7 +1133,7 @@ public struct ZDRReasoningDisclosure: View {
 
     @State private var isExpanded: Bool
     @State private var lastAutoScrollAt: TimeInterval = 0
-    @State private var copyFeedback = ZDRTransientFeedbackState()
+    @State private var copyFeedback: ZDRTransientFeedbackState
 
     public init(
         durationSeconds: Int? = nil,
@@ -1090,10 +1142,29 @@ public struct ZDRReasoningDisclosure: View {
         initiallyExpanded: Bool = false,
         onCopy: ((String) -> Void)? = nil
     ) {
+        self.init(
+            durationSeconds: durationSeconds,
+            reasoningText: reasoningText,
+            isStreaming: isStreaming,
+            initiallyExpanded: initiallyExpanded,
+            copyFeedback: ZDRTransientFeedbackState(),
+            onCopy: onCopy
+        )
+    }
+
+    internal init(
+        durationSeconds: Int? = nil,
+        reasoningText: String,
+        isStreaming: Bool = false,
+        initiallyExpanded: Bool = false,
+        copyFeedback: ZDRTransientFeedbackState,
+        onCopy: ((String) -> Void)? = nil
+    ) {
         self.durationSeconds = durationSeconds
         self.reasoningText = reasoningText
         self.isStreaming = isStreaming
         self._isExpanded = State(initialValue: initiallyExpanded)
+        self._copyFeedback = State(initialValue: copyFeedback)
         self.onCopy = onCopy
     }
 
@@ -1775,11 +1846,20 @@ public struct ZDRVoiceWaveformView: View {
                     isDotBright = true
                 }
             } else {
-                isDotBright = false
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) {
+                    isDotBright = false
+                }
             }
         }
         .onDisappear {
             displayDriver.stop()
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                isDotBright = false
+            }
         }
         .sensoryFeedback(trigger: stopTick) {
             hapticsEnabled ? .selection : nil

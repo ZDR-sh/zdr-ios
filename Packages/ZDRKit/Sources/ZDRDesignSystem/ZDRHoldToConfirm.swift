@@ -46,6 +46,7 @@ public final class ZDRHoldToConfirmController {
     public private(set) var pressTickCount = 0
     public private(set) var milestoneTickCount = 0
     public private(set) var successTickCount = 0
+    public private(set) var didCancelCurrentDrag = false
 
     private var holdTask: Task<Void, Never>?
     private var hintTask: Task<Void, Never>?
@@ -72,6 +73,20 @@ public final class ZDRHoldToConfirmController {
         }
     }
 
+    public func handleAccessibleAction(
+        isDisabled: Bool,
+        holdDurationMs: Int,
+        reduceMotion: Bool,
+        onComplete: @escaping @MainActor () -> Void
+    ) {
+        guard !isDisabled, !isCompleted else { return }
+        if holdDurationMs <= 0 {
+            commitImmediately(reduceMotion: reduceMotion, onComplete: onComplete)
+        } else {
+            showAccessibleConfirm = true
+        }
+    }
+
     public func handleDragChanged(
         translation: CGSize,
         isDisabled: Bool,
@@ -80,9 +95,12 @@ public final class ZDRHoldToConfirmController {
         reduceMotion: Bool,
         onComplete: @escaping @MainActor () -> Void
     ) {
-        guard !isDisabled, !isCompleted else { return }
+        guard !isDisabled, !isCompleted, !didCancelCurrentDrag else { return }
         if ZDRHoldToConfirmMath.isDragCancelled(translation: translation) {
-            cancelHold(showHint: false, reduceMotion: reduceMotion)
+            didCancelCurrentDrag = true
+            if isHolding {
+                cancelHold(showHint: false, reduceMotion: reduceMotion)
+            }
             return
         }
         if !isHolding {
@@ -96,7 +114,9 @@ public final class ZDRHoldToConfirmController {
     }
 
     public func handleDragEnded(reduceMotion: Bool, hintDurationSeconds: TimeInterval = 1.8) {
-        guard !isCompleted else { return }
+        let wasCancelled = didCancelCurrentDrag
+        didCancelCurrentDrag = false
+        guard !isCompleted, !wasCancelled else { return }
         if isHolding {
             cancelHold(
                 showHint: ZDRHoldToConfirmMath.shouldShowEarlyReleaseHint(progress: progress),
@@ -114,6 +134,7 @@ public final class ZDRHoldToConfirmController {
         onComplete: @escaping @MainActor () -> Void
     ) {
         guard !isHolding, !isCompleted else { return }
+        didCancelCurrentDrag = false
         if holdDurationMs <= 0 {
             commitImmediately(reduceMotion: reduceMotion, onComplete: onComplete)
             return
@@ -122,6 +143,7 @@ public final class ZDRHoldToConfirmController {
         isHolding = true
         showEarlyReleaseHint = false
         hintTask?.cancel()
+        hintTask = nil
         pressTickCount += 1
 
         let targetSeconds = ZDRHoldToConfirmMath.effectiveDurationSeconds(
@@ -194,8 +216,14 @@ public final class ZDRHoldToConfirmController {
     }
 
     public func finishHold(reduceMotion: Bool, onComplete: @escaping @MainActor () -> Void) {
+        holdTask?.cancel()
         holdTask = nil
+        hintTask?.cancel()
+        hintTask = nil
         isHolding = false
+        didCancelCurrentDrag = false
+        showEarlyReleaseHint = false
+        showAccessibleConfirm = false
         withAnimation(ZDRMotion.morph(reduceMotion: reduceMotion)) {
             progress = 1.0
             isCompleted = true
@@ -205,6 +233,14 @@ public final class ZDRHoldToConfirmController {
     }
 
     public func commitImmediately(reduceMotion: Bool, onComplete: @escaping @MainActor () -> Void) {
+        holdTask?.cancel()
+        holdTask = nil
+        hintTask?.cancel()
+        hintTask = nil
+        isHolding = false
+        didCancelCurrentDrag = false
+        showEarlyReleaseHint = false
+        showAccessibleConfirm = false
         withAnimation(ZDRMotion.morph(reduceMotion: reduceMotion)) {
             progress = 1.0
             isCompleted = true
@@ -254,15 +290,26 @@ public final class ZDRHoldToConfirmController {
     public func reset() {
         holdTask?.cancel()
         holdTask = nil
+        hintTask?.cancel()
+        hintTask = nil
         isHolding = false
         isCompleted = false
         progress = 0
         showEarlyReleaseHint = false
+        showAccessibleConfirm = false
+        didCancelCurrentDrag = false
     }
 
     public func cancelTasks() {
         holdTask?.cancel()
+        holdTask = nil
         hintTask?.cancel()
+        hintTask = nil
+        didCancelCurrentDrag = false
+        if isHolding && !isCompleted {
+            isHolding = false
+            progress = 0
+        }
     }
 }
 
@@ -379,13 +426,7 @@ public struct HoldToConfirmCapsule: View {
                 .animation(ZDRMotion.snappy(reduceMotion: reduceMotion), value: controller.isHolding)
                 .gesture(holdGesture, isEnabled: !isDisabled && !controller.isCompleted && !voiceOverEnabled)
                 .onTapGesture {
-                    controller.handleTap(
-                        isDisabled: isDisabled,
-                        voiceOverEnabled: voiceOverEnabled,
-                        holdDurationMs: holdDurationMs,
-                        reduceMotion: reduceMotion,
-                        onComplete: onComplete
-                    )
+                    performTap()
                 }
                 .accessibilityElement(children: .ignore)
                 .accessibilityAddTraits(.isButton)
@@ -398,8 +439,7 @@ public struct HoldToConfirmCapsule: View {
                     )
                 )
                 .accessibilityAction(named: Text("Confirm action")) {
-                    guard !isDisabled, !controller.isCompleted else { return }
-                    controller.showAccessibleConfirm = true
+                    performAccessibleConfirmAction()
                 }
                 .confirmationDialog(
                     title,
@@ -410,12 +450,7 @@ public struct HoldToConfirmCapsule: View {
                         isDestructive ? "Confirm destructive action" : "Confirm",
                         role: isDestructive ? .destructive : nil
                     ) {
-                        controller.runAccessibleDelayedCommit(
-                            holdDurationMs: holdDurationMs,
-                            clockHeadroomMs: clockHeadroomMs,
-                            reduceMotion: reduceMotion,
-                            onComplete: onComplete
-                        )
+                        performAccessibleDelayedCommit()
                     }
                     Button("Cancel", role: .cancel) {}
                 } message: {
@@ -495,20 +530,52 @@ public struct HoldToConfirmCapsule: View {
         )
     }
 
+    internal func performTap(voiceOverOverride: Bool? = nil, reduceMotionOverride: Bool? = nil) {
+        controller.handleTap(
+            isDisabled: isDisabled,
+            voiceOverEnabled: voiceOverOverride ?? voiceOverEnabled,
+            holdDurationMs: holdDurationMs,
+            reduceMotion: reduceMotionOverride ?? reduceMotion,
+            onComplete: onComplete
+        )
+    }
+
+    internal func performAccessibleConfirmAction(reduceMotionOverride: Bool? = nil) {
+        controller.handleAccessibleAction(
+            isDisabled: isDisabled,
+            holdDurationMs: holdDurationMs,
+            reduceMotion: reduceMotionOverride ?? reduceMotion,
+            onComplete: onComplete
+        )
+    }
+
+    internal func performAccessibleDelayedCommit(reduceMotionOverride: Bool? = nil) {
+        controller.runAccessibleDelayedCommit(
+            holdDurationMs: holdDurationMs,
+            clockHeadroomMs: clockHeadroomMs,
+            reduceMotion: reduceMotionOverride ?? reduceMotion,
+            onComplete: onComplete
+        )
+    }
+
+    internal func performDragChanged(translation: CGSize, reduceMotionOverride: Bool? = nil) {
+        controller.handleDragChanged(
+            translation: translation,
+            isDisabled: isDisabled,
+            holdDurationMs: holdDurationMs,
+            clockHeadroomMs: clockHeadroomMs,
+            reduceMotion: reduceMotionOverride ?? reduceMotion,
+            onComplete: onComplete
+        )
+    }
+
+    internal func performDragEnded(reduceMotionOverride: Bool? = nil) {
+        controller.handleDragEnded(reduceMotion: reduceMotionOverride ?? reduceMotion)
+    }
+
     private var holdGesture: some Gesture {
         DragGesture(minimumDistance: 0)
-            .onChanged { value in
-                controller.handleDragChanged(
-                    translation: value.translation,
-                    isDisabled: isDisabled,
-                    holdDurationMs: holdDurationMs,
-                    clockHeadroomMs: clockHeadroomMs,
-                    reduceMotion: reduceMotion,
-                    onComplete: onComplete
-                )
-            }
-            .onEnded { _ in
-                controller.handleDragEnded(reduceMotion: reduceMotion)
-            }
+            .onChanged { value in performDragChanged(translation: value.translation) }
+            .onEnded { _ in performDragEnded() }
     }
 }

@@ -2,6 +2,7 @@ import AppIntents
 import Foundation
 import Observation
 import ZDRCrypto
+import ZDRDesignSystem
 import ZDRProtocol
 
 // MARK: - App Intent Routing
@@ -80,7 +81,13 @@ final class ZDRIntentRouter {
         case .burnVault:
             coordinator.activeSheet = nil
             await coordinator.burnAllSessions()
+            Self.wipeVolatileCaches()
         }
+    }
+
+    static func wipeVolatileCaches() {
+        ZDRMarkdownCache.shared.clearAll()
+        URLCache.shared.removeAllCachedResponses()
     }
 
     func performVaultBurn(
@@ -89,11 +96,13 @@ final class ZDRIntentRouter {
     ) async throws {
         if let customBurnHandler {
             try await customBurnHandler()
+            Self.wipeVolatileCaches()
             return
         }
         if let coordinator = attachedCoordinator {
             coordinator.activeSheet = nil
             await coordinator.burnAllSessions()
+            Self.wipeVolatileCaches()
             return
         }
         let vault = EphemeralLocalVault(
@@ -103,6 +112,7 @@ final class ZDRIntentRouter {
         )
         let burnService = VaultBurnService(vault: vault, keychain: keychain)
         try await burnService.burnLocalSessions()
+        Self.wipeVolatileCaches()
     }
 }
 

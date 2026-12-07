@@ -757,6 +757,123 @@ public struct ZDRFluidRevealRenderer: TextRenderer, Equatable, Sendable {
         self.isFullyRevealed = isFullyRevealed
     }
 
+    public struct MappedFrontier: Equatable, Sendable {
+        public let isFullyRevealed: Bool
+        public let settledCount: Int
+        public let cursor: Double
+        public let tailBoundary: Int
+        public let tailHead: Double
+        public let maxReachableHead: Double
+
+        public init(
+            isFullyRevealed: Bool,
+            settledCount: Int,
+            cursor: Double,
+            tailBoundary: Int,
+            tailHead: Double,
+            maxReachableHead: Double
+        ) {
+            self.isFullyRevealed = isFullyRevealed
+            self.settledCount = settledCount
+            self.cursor = cursor
+            self.tailBoundary = tailBoundary
+            self.tailHead = tailHead
+            self.maxReachableHead = maxReachableHead
+        }
+    }
+
+    /// Proportionally maps character-space cursor state onto CoreText's actual rendered
+    /// `RunSlice` count so emoji ZWJ sequences, decomposed Italian accents, and ligatures
+    /// always sweep cleanly to `opacity = 1.0` on the final slice without clipping or stalling.
+    public func mappedFrontier(layoutSliceCount: Int) -> MappedFrontier {
+        let safeSlices = max(0, layoutSliceCount)
+        guard safeSlices > 0 else {
+            return MappedFrontier(
+                isFullyRevealed: true,
+                settledCount: 0,
+                cursor: 0,
+                tailBoundary: 0,
+                tailHead: 0,
+                maxReachableHead: 0
+            )
+        }
+
+        let logicallySettled = isFullyRevealed
+            || (expectedGlyphCount > 0
+                && settledGlyphCount >= expectedGlyphCount
+                && revealedGlyphCursor >= Double(expectedGlyphCount)
+                && tailBoundary == 0)
+
+        if logicallySettled {
+            let full = Double(safeSlices)
+            return MappedFrontier(
+                isFullyRevealed: true,
+                settledCount: safeSlices,
+                cursor: full,
+                tailBoundary: 0,
+                tailHead: full,
+                maxReachableHead: full
+            )
+        }
+
+        let scaledSettled: Int
+        let scaledCursor: Double
+        let scaledTailBoundary: Int
+        let scaledTailHead: Double
+
+        if expectedGlyphCount > 0 && expectedGlyphCount != safeSlices {
+            let expected = Double(expectedGlyphCount)
+            let slices = Double(safeSlices)
+
+            if settledGlyphCount >= expectedGlyphCount {
+                scaledSettled = safeSlices
+            } else {
+                // Multiply before dividing and add a 1e-9 epsilon so exact rational endpoints
+                // never truncate down by 1 slice due to IEEE-754 rounding.
+                scaledSettled = min(
+                    safeSlices,
+                    Int(((Double(settledGlyphCount) * slices) / expected + 1e-9).rounded(.down))
+                )
+            }
+
+            let clampedCursor = max(0.0, revealedGlyphCursor)
+            let baseProgress = min(clampedCursor, expected)
+            let overshoot = max(0.0, clampedCursor - expected)
+            scaledCursor = (baseProgress * slices) / expected + overshoot
+
+            if tailBoundary >= expectedGlyphCount {
+                scaledTailBoundary = safeSlices
+            } else {
+                scaledTailBoundary = min(
+                    safeSlices,
+                    Int(((Double(tailBoundary) * slices) / expected + 1e-9).rounded(.down))
+                )
+            }
+
+            let tailAdvance = max(0.0, tailHead - Double(tailBoundary))
+            scaledTailHead = tailBoundary > 0
+                ? (Double(scaledTailBoundary) + tailAdvance)
+                : scaledCursor
+        } else {
+            scaledSettled = min(safeSlices, settledGlyphCount)
+            scaledCursor = max(0.0, revealedGlyphCursor)
+            scaledTailBoundary = min(safeSlices, tailBoundary)
+            scaledTailHead = tailBoundary > 0
+                ? max(Double(scaledTailBoundary), tailHead)
+                : scaledCursor
+        }
+
+        let maxReachableHead = max(Double(scaledSettled), max(scaledCursor, scaledTailHead))
+        return MappedFrontier(
+            isFullyRevealed: false,
+            settledCount: scaledSettled,
+            cursor: scaledCursor,
+            tailBoundary: scaledTailBoundary,
+            tailHead: scaledTailHead,
+            maxReachableHead: maxReachableHead
+        )
+    }
+
     public func draw(layout: Text.Layout, in ctx: inout GraphicsContext) {
         if isFullyRevealed {
             for line in layout {
@@ -775,21 +892,17 @@ public struct ZDRFluidRevealRenderer: TextRenderer, Equatable, Sendable {
         }
         guard layoutSliceCount > 0 else { return }
 
-        let scale: Double
-        if expectedGlyphCount > 0 && expectedGlyphCount != layoutSliceCount {
-            scale = Double(layoutSliceCount) / Double(expectedGlyphCount)
-        } else {
-            scale = 1.0
+        let frontier = mappedFrontier(layoutSliceCount: layoutSliceCount)
+        if frontier.isFullyRevealed {
+            for line in layout {
+                for run in line {
+                    ctx.draw(run)
+                }
+            }
+            return
         }
 
         let safeFeather = max(1.0, featherWidth)
-        let scaledSettled = Int((Double(settledGlyphCount) * scale).rounded(.down))
-        let scaledCursor = revealedGlyphCursor * scale
-        let scaledTailBoundary = Int((Double(tailBoundary) * scale).rounded(.down))
-        let tailAdvance = max(0.0, tailHead - Double(tailBoundary))
-        let scaledTailHead = tailBoundary > 0 ? (Double(scaledTailBoundary) + tailAdvance) : scaledCursor
-
-        let maxReachableHead = max(scaledCursor, scaledTailHead)
         var glyphIndex = 0
 
         for line in layout {
@@ -799,14 +912,14 @@ public struct ZDRFluidRevealRenderer: TextRenderer, Equatable, Sendable {
                 let runEnd = glyphIndex + runCount
 
                 // Fast path 1: entire run is fully settled at opacity 1.0
-                if runEnd <= scaledSettled || Double(runEnd - 1) <= scaledCursor - safeFeather {
+                if runEnd <= frontier.settledCount || Double(runEnd - 1) <= frontier.cursor - safeFeather {
                     ctx.draw(run)
                     glyphIndex = runEnd
                     continue
                 }
 
                 // Fast path 2: entire run is ahead of the active liquid-ink frontier
-                if Double(glyphIndex) >= maxReachableHead {
+                if Double(glyphIndex) >= frontier.maxReachableHead {
                     glyphIndex = runEnd
                     continue
                 }
@@ -815,10 +928,10 @@ public struct ZDRFluidRevealRenderer: TextRenderer, Equatable, Sendable {
                 for slice in run {
                     let opacity = StreamingRevealTimeline.featherOpacity(
                         glyphIndex: glyphIndex,
-                        settledCount: scaledSettled,
-                        cursor: scaledCursor,
-                        tailBoundary: scaledTailBoundary,
-                        tailHead: scaledTailHead,
+                        settledCount: frontier.settledCount,
+                        cursor: frontier.cursor,
+                        tailBoundary: frontier.tailBoundary,
+                        tailHead: frontier.tailHead,
                         featherWidth: safeFeather
                     )
                     if opacity >= 0.999 {

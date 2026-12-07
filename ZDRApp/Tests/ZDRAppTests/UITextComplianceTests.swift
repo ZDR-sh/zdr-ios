@@ -339,11 +339,11 @@ struct UITextComplianceTests {
         #expect(byType["NSPrivacyAccessedAPICategoryUserDefaults"]?.contains("CA92.1") == true)
         #expect(byType["NSPrivacyAccessedAPICategoryFileTimestamp"]?.contains("C617.1") == true)
 
-        // 3. Build 8 version verification in project.pbxproj
+        // 3. Build 9 version verification in project.pbxproj
         let pbxprojURL = repoRoot.appendingPathComponent("ZDRApp.xcodeproj/project.pbxproj")
         let pbxproj = try String(contentsOf: pbxprojURL, encoding: .utf8)
-        #expect(pbxproj.contains("CURRENT_PROJECT_VERSION = 8;"))
-        #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 7;"))
+        #expect(pbxproj.contains("CURRENT_PROJECT_VERSION = 9;"))
+        #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 8;"))
 
         // 4. AppIntents metadata copy hygiene + App Store ITMS-90626 Siri compliance
         let intentTexts: [String] = [
@@ -431,6 +431,17 @@ struct UITextComplianceTests {
                 )
             }
         }
+
+        // 8. Zero-RAM-Residue Cache Wipe on Burn verification
+        let appURL = repoRoot.appendingPathComponent("ZDRApp/App/ZDRApp.swift")
+        let appBurnSrc = try String(contentsOf: appURL, encoding: .utf8)
+        #expect(appBurnSrc.contains("coordinator.onVaultBurned"))
+        let intentsBurnSrc = try String(contentsOf: intentsURL, encoding: .utf8)
+        #expect(intentsBurnSrc.contains("ZDRMarkdownCache.shared.clearAll()"))
+        #expect(settingsSrc.contains("ZDRIntentRouter.wipeVolatileCaches()"))
+        let sidebarURL = repoRoot.appendingPathComponent("ZDRApp/App/Features/SessionDrawerSheetView.swift")
+        let sidebarBurnSrc = try String(contentsOf: sidebarURL, encoding: .utf8)
+        #expect(sidebarBurnSrc.contains("ZDRIntentRouter.wipeVolatileCaches()"))
     }
 
     // MARK: - Helpers

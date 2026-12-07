@@ -552,6 +552,12 @@ public final class HarnessCoordinator {
     public var dictationAudioLevel: Double = 0.0
     public var dictationError: String?
 
+    /// Optional main-actor hook invoked whenever local conversation data is burned
+    /// (single-session or full vault burn) so host apps can wipe in-memory render caches
+    /// such as `ZDRMarkdownCache.shared.clearAll()` with zero RAM residue.
+    @ObservationIgnored
+    public var onVaultBurned: (@MainActor () -> Void)?
+
     public var isCloudSignedIn: Bool {
         if case .signedIn = cloudAuthState { return true }
         return false
@@ -911,10 +917,10 @@ public final class HarnessCoordinator {
     private func startNetworkPathMonitoring() {
         networkPathTask?.cancel()
         networkPathMonitor.start()
+        let pathStream = networkPathMonitor.pathStream
         networkPathTask = Task { [weak self] in
-            guard let self else { return }
-            for await snapshot in self.networkPathMonitor.pathStream {
-                guard !Task.isCancelled else { return }
+            for await snapshot in pathStream {
+                guard !Task.isCancelled, let self else { return }
                 if let remote = self.activeHarnessTransport as? RemotePQCHarnessTransport {
                     await remote.handleNetworkPathChange(snapshot)
                 }
@@ -929,14 +935,14 @@ public final class HarnessCoordinator {
             return
         }
 
-        if isDictating {
-            cancelVoiceDictation()
-        }
-        if isGenerating {
+        cancelVoiceDictation()
+        flushStreamingBuffersNow()
+        if isGenerating || streamingMessageID != nil {
             cancelActiveGeneration()
         } else {
             saveCurrentSessionSnapshot()
         }
+        activeStreamGeneration &+= 1
         await disconnectCurrentHarness()
 
         activeTarget = target
@@ -1045,9 +1051,9 @@ public final class HarnessCoordinator {
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
                     guard let self else { return }
-                    self.connectionState = state
                     switch state {
                     case .connected:
+                        self.connectionState = state
                         let mode = transport.mode
                         self.activeTransportMode = mode
                         self.bannerError = nil
@@ -1064,23 +1070,30 @@ public final class HarnessCoordinator {
                         hasConnectedOnce = true
 
                     case .reconnecting:
+                        self.connectionState = state
                         if let hid = pairedHarnessID {
                             self.updatePairedReconnectingStatus(id: hid)
                         }
 
                     case .failed(let err):
+                        self.connectionState = state
                         if let hid = pairedHarnessID {
                             self.updatePairedStatus(id: hid, isOnline: false, mode: nil)
                         }
                         self.handleTransportError(err)
 
                     case .disconnected:
+                        self.connectionState = state
                         if let hid = pairedHarnessID {
                             self.updatePairedStatus(id: hid, isOnline: false, mode: nil)
                         }
 
                     case .connecting, .handshaking:
-                        break
+                        // Never allow stale startup `.connecting`/`.handshaking` events queued in
+                        // `stateStream` to regress an already-established `.connected` state.
+                        if !self.isHarnessConnected {
+                            self.connectionState = state
+                        }
                     }
                 }
             }
@@ -1187,12 +1200,11 @@ public final class HarnessCoordinator {
 
         let engine = voiceDictationEngine
         dictationTask = Task { [weak self] in
-            guard let self else { return }
             do {
                 let stream = engine.startDictation(locale: .current)
                 for try await event in stream {
                     try Task.checkCancellation()
-                    guard self.dictationGeneration == generation else { return }
+                    guard let self, self.dictationGeneration == generation else { return }
                     switch event {
                     case .started:
                         self.isDictating = true
@@ -1215,17 +1227,17 @@ public final class HarnessCoordinator {
                         self.dictationAudioLevel = 0.0
                     }
                 }
-                if self.dictationGeneration == generation {
+                if let self, self.dictationGeneration == generation {
                     self.isDictating = false
                     self.dictationAudioLevel = 0.0
                 }
             } catch is CancellationError {
-                if self.dictationGeneration == generation {
+                if let self, self.dictationGeneration == generation {
                     self.isDictating = false
                     self.dictationAudioLevel = 0.0
                 }
             } catch {
-                guard self.dictationGeneration == generation else { return }
+                guard let self, self.dictationGeneration == generation else { return }
                 let mapped = ZDRVoiceDictationHelpers.mapRecognitionError(error)
                 self.isDictating = false
                 self.dictationAudioLevel = 0.0
@@ -1247,7 +1259,7 @@ public final class HarnessCoordinator {
         dictationBaseDraft = ""
         guard wasActive else { return }
         let engine = voiceDictationEngine
-        Task {
+        Task.detached(priority: .utility) {
             await engine.stopDictation()
         }
     }
@@ -1263,7 +1275,7 @@ public final class HarnessCoordinator {
         dictationBaseDraft = ""
         guard wasActive else { return }
         let engine = voiceDictationEngine
-        Task {
+        Task.detached(priority: .utility) {
             await engine.cancelDictation()
         }
     }
@@ -1870,14 +1882,15 @@ public final class HarnessCoordinator {
             effort: effectiveCloudReasoningEffort(for: selectedModelID)
         )
 
+        let transport = cloudTransport
         streamingTask?.cancel()
         streamingTask = Task { [weak self] in
-            guard let self else { return }
             do {
-                let stream = self.cloudTransport.streamChatCompletion(request)
+                let stream = transport.streamChatCompletion(request)
                 for try await event in stream {
                     try Task.checkCancellation()
-                    guard self.activeSessionID == targetSessionID,
+                    guard let self,
+                          self.activeSessionID == targetSessionID,
                           self.activeStreamGeneration == streamGeneration else {
                         return
                     }
@@ -1893,20 +1906,23 @@ public final class HarnessCoordinator {
                         break
                     }
                 }
-                guard self.activeSessionID == targetSessionID,
+                guard let self,
+                      self.activeSessionID == targetSessionID,
                       self.activeStreamGeneration == streamGeneration else {
                     return
                 }
                 self.finishStreamingMessage(assistantMsg.id)
                 await self.persistCurrentSessionIfPermitted()
             } catch is CancellationError {
-                guard self.activeSessionID == targetSessionID,
+                guard let self,
+                      self.activeSessionID == targetSessionID,
                       self.activeStreamGeneration == streamGeneration else {
                     return
                 }
                 self.finishStreamingMessage(assistantMsg.id)
             } catch {
-                guard self.activeSessionID == targetSessionID,
+                guard let self,
+                      self.activeSessionID == targetSessionID,
                       self.activeStreamGeneration == streamGeneration else {
                     return
                 }
@@ -2225,7 +2241,9 @@ public final class HarnessCoordinator {
                 isGenerating = false
                 activeStatusVerb = nil
             }
-            Task { try? await self.refreshWorkbenchState(sessionID: sessionID) }
+            Task { [weak self] in
+                try? await self?.refreshWorkbenchState(sessionID: sessionID)
+            }
 
         case .toolCallStarted(let callID, let name, let args, let sandbox):
             flushStreamingBuffersNow()
@@ -2276,16 +2294,17 @@ public final class HarnessCoordinator {
         case .approvalResolved(let challengeID, let approved, _):
             if pendingApproval?.challengeID == challengeID {
                 approvalState = approved ? .approved(label: "Allowed") : .denied
-                Task {
+                Task { [weak self] in
                     try? await Task.sleep(nanoseconds: 650_000_000)
-                    await MainActor.run {
-                        if self.pendingApproval?.challengeID == challengeID {
-                            self.clearApprovalState()
-                        }
+                    guard let self else { return }
+                    if self.pendingApproval?.challengeID == challengeID {
+                        self.clearApprovalState()
                     }
                 }
             }
-            Task { try? await self.refreshWorkbenchState(sessionID: sessionID) }
+            Task { [weak self] in
+                try? await self?.refreshWorkbenchState(sessionID: sessionID)
+            }
 
         case .sessionTitleChanged(let title):
             if let idx = sessions.firstIndex(where: { $0.id == sessionID }) {
@@ -2303,8 +2322,11 @@ public final class HarnessCoordinator {
         }
         if let active = snapshot.activeSession {
             let switchedSession = active.id != activeSessionID
-            if switchedSession && !messages.isEmpty {
-                saveCurrentSessionSnapshot()
+            if switchedSession {
+                flushStreamingBuffersNow()
+                if !messages.isEmpty {
+                    saveCurrentSessionSnapshot()
+                }
             }
             activeHarnessSessionID = active.id
             activeSessionID = active.id
@@ -2489,12 +2511,11 @@ public final class HarnessCoordinator {
             )
         )
 
-        Task {
+        Task { [weak self] in
             try? await Task.sleep(nanoseconds: 650_000_000)
-            await MainActor.run {
-                if self.pendingApproval?.challengeID == challenge.challengeID {
-                    self.clearApprovalState()
-                }
+            guard let self else { return }
+            if self.pendingApproval?.challengeID == challenge.challengeID {
+                self.clearApprovalState()
             }
         }
     }
@@ -2615,14 +2636,16 @@ public final class HarnessCoordinator {
             expiresAt: expiresAt
         )
 
+        let transport = cloudTransport
+        let minPollInterval = deviceLoginMinPollIntervalSeconds
         deviceLoginTask = Task { [weak self] in
-            guard let self else { return }
-            var interval = max(Double(start.interval), self.deviceLoginMinPollIntervalSeconds)
+            var interval = max(Double(start.interval), minPollInterval)
             while !Task.isCancelled && Date() < expiresAt {
                 try? await Task.sleep(nanoseconds: UInt64(max(0.01, interval) * 1_000_000_000))
-                if Task.isCancelled { return }
+                guard !Task.isCancelled, let self else { return }
                 do {
-                    let poll = try await self.cloudTransport.pollDeviceLogin(deviceCode: start.deviceCode)
+                    let poll = try await transport.pollDeviceLogin(deviceCode: start.deviceCode)
+                    guard !Task.isCancelled else { return }
                     switch poll {
                     case .pending:
                         continue
@@ -2662,7 +2685,7 @@ public final class HarnessCoordinator {
                     return
                 }
             }
-            if !Task.isCancelled {
+            if !Task.isCancelled, let self {
                 self.cloudAuthState = .signedOut
             }
         }
@@ -2821,14 +2844,14 @@ public final class HarnessCoordinator {
     }
 
     public func startNewSession() {
-        if isDictating {
-            cancelVoiceDictation()
-        }
-        if isGenerating {
+        cancelVoiceDictation()
+        flushStreamingBuffersNow()
+        if isGenerating || streamingMessageID != nil {
             cancelActiveGeneration()
         } else {
             saveCurrentSessionSnapshot()
         }
+        activeStreamGeneration &+= 1
         let newID = ZDRBrandedID.makeSessionID()
         activeSessionID = newID
         messages = []
@@ -2853,14 +2876,14 @@ public final class HarnessCoordinator {
             return
         }
 
-        if isDictating {
-            cancelVoiceDictation()
-        }
-        if isGenerating {
+        cancelVoiceDictation()
+        flushStreamingBuffersNow()
+        if isGenerating || streamingMessageID != nil {
             cancelActiveGeneration()
         } else {
             saveCurrentSessionSnapshot()
         }
+        activeStreamGeneration &+= 1
 
         // Always read the authoritative latest copy from `sessions` rather than a potentially stale SwiftUI row value.
         let latest = sessions.first(where: { $0.id == session.id }) ?? session
@@ -3054,9 +3077,9 @@ public final class HarnessCoordinator {
         draftsBySessionID.removeValue(forKey: sessionID)
         try? await localVault.delete(id: sessionID)
         if activeSessionID == sessionID {
-            if isDictating {
-                cancelVoiceDictation()
-            }
+            cancelVoiceDictation()
+            let shouldCancelHarnessTurn = isGenerating
+            let harnessSessionToCancel = activeHarnessSessionID
             activeStreamGeneration &+= 1
             streamingTask?.cancel()
             streamingTask = nil
@@ -3081,13 +3104,26 @@ public final class HarnessCoordinator {
             lastResponseMeta = nil
             if activeTarget.isHarness {
                 activeHarnessSessionID = nil
+                if shouldCancelHarnessTurn,
+                   let transport = activeHarnessTransport,
+                   let sid = harnessSessionToCancel {
+                    Task.detached(priority: .utility) {
+                        _ = try? await transport.send(
+                            .cancelTurn(sessionID: sid),
+                            requestID: ZDRBrandedID.makeRequestID()
+                        )
+                    }
+                }
             }
         }
+        onVaultBurned?()
     }
 
     /// One-tap cryptographic Burn of all local conversations, buffers, and caches.
     public func burnAllSessions() async {
         cancelVoiceDictation()
+        let shouldCancelHarnessTurn = isGenerating
+        let harnessSessionToCancel = activeHarnessSessionID
         activeStreamGeneration &+= 1
         streamingTask?.cancel()
         streamingTask = nil
@@ -3112,11 +3148,24 @@ public final class HarnessCoordinator {
         lastResponseMeta = nil
         bannerError = nil
         dictationError = nil
+        activeHarnessSessionID = nil
         clearApprovalState()
+
+        if shouldCancelHarnessTurn,
+           let transport = activeHarnessTransport,
+           let sid = harnessSessionToCancel {
+            Task.detached(priority: .utility) {
+                _ = try? await transport.send(
+                    .cancelTurn(sessionID: sid),
+                    requestID: ZDRBrandedID.makeRequestID()
+                )
+            }
+        }
 
         try? await burnService.burnLocalSessions()
         isVaultHardwareProtected = await localVault.isHardwareProtected
         activeSessionID = ZDRBrandedID.makeSessionID()
+        onVaultBurned?()
     }
 
     /// Destructive full Burn: revokes paired devices, logs out Cloud, and erases Keychain + local vault.
@@ -3285,14 +3334,13 @@ public final class HarnessCoordinator {
 
     private func startBonjourDiscovery() {
         bonjourTask?.cancel()
+        let discovery = bonjourDiscovery
         bonjourTask = Task { [weak self] in
-            guard let self else { return }
-            await self.bonjourDiscovery.start()
-            for await peers in self.bonjourDiscovery.peersStream {
-                await MainActor.run {
-                    self.discoveredPeers = peers
-                    self.reconcileDiscoveredPeers(peers)
-                }
+            await discovery.start()
+            for await peers in discovery.peersStream {
+                guard !Task.isCancelled, let self else { return }
+                self.discoveredPeers = peers
+                self.reconcileDiscoveredPeers(peers)
             }
         }
     }

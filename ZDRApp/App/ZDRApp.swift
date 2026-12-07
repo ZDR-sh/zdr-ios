@@ -39,6 +39,9 @@ final class ZDRAppSessionController {
         let isQAScene = Self.isQASceneActive(arguments: processArgumentsProvider())
         self.isAppLocked = coordinator.lockWithFaceID && !isQAScene
         intentRouter.attachedCoordinator = coordinator
+        coordinator.onVaultBurned = {
+            ZDRIntentRouter.wipeVolatileCaches()
+        }
     }
 
     static func isQASceneActive(arguments: [String] = ProcessInfo.processInfo.arguments) -> Bool {
@@ -147,7 +150,11 @@ final class ZDRAppSessionController {
     func unlockApp(scenePhase: ScenePhase = .active) async {
         guard isAppLocked, !isUnlockInProgress else { return }
         isUnlockInProgress = true
+        let hadPriorError = lockErrorMessage != nil
         lockErrorMessage = nil
+        if hadPriorError {
+            syncPrivacyOverlay(scenePhase: scenePhase)
+        }
         defer { isUnlockInProgress = false }
 
         do {
@@ -160,6 +167,8 @@ final class ZDRAppSessionController {
                     handleIncomingURL(deferredURL)
                 }
                 await drainPendingIntentIfUnlocked()
+            } else {
+                syncPrivacyOverlay(scenePhase: scenePhase)
             }
         } catch {
             lockErrorMessage = error.localizedDescription

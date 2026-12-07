@@ -254,15 +254,30 @@ struct RootAgentView: View {
             ImageLightboxView(
                 payload: payload,
                 onRegenerate: (payload.messageID != nil && payload.imageItemID != nil) ? {
-                    guard let messageID = payload.messageID, let imageID = payload.imageItemID else { return }
+                    guard !coordinator.isGenerating,
+                          let messageID = payload.messageID,
+                          let imageID = payload.imageItemID else { return }
                     canvasState.requestScrollToBottom()
                     Task { await coordinator.regenerateImage(messageID: messageID, imageID: imageID) }
                 } : nil
             )
         }
         .onChange(of: coordinator.activeSessionID) { _, _ in
-            canvasState.copiedMessageID = nil
+            canvasState.resetTransientOverlays()
             isComposerFocused = false
+        }
+        .onChange(of: coordinator.activeSheet) { oldSheet, newSheet in
+            if newSheet != nil {
+                isComposerFocused = false
+            }
+            if oldSheet == .pairing && newSheet != .pairing {
+                switch coordinator.pairingState {
+                case .connecting, .verifying:
+                    Task { await coordinator.cancelPendingPairing() }
+                default:
+                    break
+                }
+            }
         }
         .alert(
             "Open external link?",
@@ -744,6 +759,7 @@ struct IsolatedComposerBarView: View {
         .onChange(of: selectedPhotoItems) { _, items in
             guard !items.isEmpty else { return }
             let picked = items
+            let originSessionID = coordinator.activeSessionID
             selectedPhotoItems = []
             Task { @MainActor in
                 var loaded: [Data] = []
@@ -752,6 +768,7 @@ struct IsolatedComposerBarView: View {
                         loaded.append(rawData)
                     }
                 }
+                guard coordinator.activeSessionID == originSessionID else { return }
                 RootAgentView.addPickedPhotos(rawDataItems: loaded, into: coordinator)
             }
         }
@@ -782,6 +799,7 @@ struct IsolatedComposerBarView: View {
                     HStack(spacing: 6) {
                         Image(systemName: "paperclip")
                             .font(.caption2)
+                            .accessibilityHidden(true)
                         Text(filename)
                             .font(ZDRTypography.micro.monospaced())
                             .lineLimit(1)
@@ -915,6 +933,7 @@ struct IsolatedComposerBarView: View {
                     Image(systemName: "chevron.down")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(ZDRColor.inkTertiary)
+                        .accessibilityHidden(true)
                 }
                 .frame(minHeight: 34)
                 .contentShape(Rectangle())
@@ -1230,13 +1249,7 @@ struct IsolatedConversationStreamView: View {
 
     @State private var scrollPosition = ScrollPosition(edge: .bottom)
     @State private var autoFollow: StreamAutoFollowState
-    @State private var latestMetrics = StreamScrollMetrics(
-        contentHeight: 0,
-        contentOffsetY: 0,
-        containerHeight: 0,
-        topInset: 0,
-        bottomInset: 0
-    )
+    @State private var latestMetrics = StreamScrollMetrics.zero
     @State private var baselineMessageIDs: Set<String> = []
     @State private var hapticTracker = StreamHapticMilestoneTracker()
     @State private var sendHapticTick = 0
@@ -1299,7 +1312,8 @@ struct IsolatedConversationStreamView: View {
             canvasState.updateHasMessages(!nowEmpty)
         }
         .onChange(of: coordinator.activeSessionID) { _, _ in
-            autoFollow.pinToBottom()
+            autoFollow.resetForSessionSwitch()
+            latestMetrics = .zero
             hapticTracker.reset()
             baselineMessageIDs = Set(coordinator.messages.map(\.id))
             scrollPosition.scrollTo(edge: .bottom)
@@ -1588,6 +1602,7 @@ struct IsolatedConversationStreamView: View {
                            RootAgentView.hasPrecedingUserPrompt(for: message.id, in: coordinator.messages) {
                             Button {
                                 sendHapticTick += 1
+                                canvasState.requestScrollToBottom()
                                 Task { await coordinator.regenerateAssistantMessage(id: message.id) }
                             } label: {
                                 Label("Regenerate", systemImage: "arrow.clockwise")
@@ -1680,6 +1695,7 @@ struct IsolatedConversationStreamView: View {
             if canRegenerate {
                 Button {
                     sendHapticTick += 1
+                    canvasState.requestScrollToBottom()
                     Task { await coordinator.regenerateAssistantMessage(id: message.id) }
                 } label: {
                     HStack(spacing: 4) {
@@ -1821,6 +1837,8 @@ private struct StreamFloatingOverlayView: View {
                         )
                         .zdrGlassTransition(.materialize, reduceMotion: reduceMotion)
                         .accessibilityIdentifier("canvas.minimizedApprovalPill")
+                        .accessibilityLabel(Text("Approval waiting. Review."))
+                        .accessibilityHint(Text("Double tap to review pending approval."))
                     }
 
                     Spacer(minLength: ZDRSpacing.xs)
@@ -1857,6 +1875,9 @@ private struct StreamFloatingOverlayView: View {
                             withAnimation(ZDRMotion.breathe) {
                                 isScrollOrbPulseBright = true
                             }
+                        }
+                        .onDisappear {
+                            isScrollOrbPulseBright = false
                         }
                         .accessibilityIdentifier("canvas.scrollToBottomOrb")
                         .accessibilityLabel(
@@ -2198,6 +2219,14 @@ private struct IsolatedEmptyCanvasView: View {
 // MARK: - Smooth Native Stream Scroll Geometry & Auto-Follow State Machine
 
 struct StreamScrollMetrics: Equatable, Sendable {
+    static let zero = StreamScrollMetrics(
+        contentHeight: 0,
+        contentOffsetY: 0,
+        containerHeight: 0,
+        topInset: 0,
+        bottomInset: 0
+    )
+
     let contentHeight: CGFloat
     let distanceFromBottom: CGFloat
     let isScrollable: Bool
@@ -2325,6 +2354,11 @@ struct StreamAutoFollowState: Equatable, Sendable {
         showScrollToBottomOrb = false
         isUserScrolling = false
         isAnimatingScroll = false
+    }
+
+    nonisolated mutating func resetForSessionSwitch() {
+        pinToBottom()
+        lastContentHeight = 0
     }
 
     private nonisolated mutating func updateAttachmentForUserScroll(
@@ -2552,6 +2586,14 @@ final class RootCanvasUIState {
     func cancelCopyReset() {
         copyFeedbackResetTask?.cancel()
         copyFeedbackResetTask = nil
+    }
+
+    func resetTransientOverlays() {
+        cancelCopyReset()
+        copiedMessageID = nil
+        expandedDiff = nil
+        lightboxImage = nil
+        pendingExternalURL = nil
     }
 }
 

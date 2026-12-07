@@ -28,6 +28,7 @@ struct SettingsSheetView: View {
     @State private var activeAuthModal: SettingsAuthModal?
     @State private var securityAuthError: String?
     @State private var isAuthenticatingToggle = false
+    @State private var biometricAuthTask: Task<Void, Never>?
     @State private var burnHapticTick = 0
     @State private var selectionHapticTick = 0
 
@@ -92,7 +93,10 @@ struct SettingsSheetView: View {
             ) {
                 Button("Burn all local data", role: .destructive) {
                     burnHapticTick += 1
-                    Task { await coordinator.burnAllSessions() }
+                    Task {
+                        await coordinator.burnAllSessions()
+                        ZDRIntentRouter.wipeVolatileCaches()
+                    }
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
@@ -120,6 +124,10 @@ struct SettingsSheetView: View {
         }
         .sensoryFeedback(trigger: selectionHapticTick) {
             hapticsEnabled ? .selection : nil
+        }
+        .onDisappear {
+            biometricAuthTask?.cancel()
+            biometricAuthTask = nil
         }
     }
 
@@ -741,7 +749,8 @@ struct SettingsSheetView: View {
                     securityAuthError = nil
                     set(true)
                 } else {
-                    Task {
+                    biometricAuthTask?.cancel()
+                    biometricAuthTask = Task {
                         await confirmDisableBiometricSetting(reason: disableReason) {
                             set(false)
                         }
@@ -775,10 +784,12 @@ struct SettingsSheetView: View {
 
         switch await Self.authenticateBiometricDisable(using: biometricGate, reason: reason) {
         case .success(let confirmed):
+            guard !Task.isCancelled else { return }
             if confirmed {
                 applyDisable()
             }
         case .failure(let error):
+            guard !Task.isCancelled else { return }
             securityAuthError = error.localizedDescription
         }
     }
@@ -900,6 +911,13 @@ struct PairedDeviceDetailView: View {
                 }
                 .listRowBackground(groupedRowBackground)
                 .listRowSeparatorTint(ZDRColor.hairline)
+            } else {
+                ContentUnavailableView(
+                    "Device removed",
+                    systemImage: "desktopcomputer.trianglebadge.exclamationmark",
+                    description: Text("This paired computer is no longer available.")
+                )
+                .listRowBackground(Color.clear)
             }
         }
         .listStyle(.insetGrouped)
@@ -1080,6 +1098,7 @@ struct CloudModelPickerView: View {
             if supportsReasoning {
                 Text("·")
                     .foregroundStyle(ZDRColor.inkTertiary)
+                    .accessibilityHidden(true)
                 Text("Reasoning")
                     .foregroundStyle(ZDRColor.inkSecondary)
             }

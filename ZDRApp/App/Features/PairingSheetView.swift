@@ -16,6 +16,7 @@ struct PairingSheetView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
 
+    @FocusState private var isManualFieldFocused: Bool
     @State private var manualCode = ""
     @State private var cameraAuthStatus = AVCaptureDevice.authorizationStatus(for: .video)
     @State private var successHapticTick = 0
@@ -85,6 +86,9 @@ struct PairingSheetView: View {
         }
         .sensoryFeedback(trigger: errorHapticTick) {
             hapticsEnabled ? .error : nil
+        }
+        .onDisappear {
+            manualCode = ""
         }
     }
 
@@ -204,7 +208,7 @@ struct PairingSheetView: View {
 
     var cameraDeniedPlaceholder: some View {
         VStack(spacing: ZDRSpacing.sm) {
-            Image(systemName: "camera.slash")
+            Image(systemName: "video.slash")
                 .font(.title2)
                 .foregroundStyle(ZDRColor.inkSecondary)
             Text("Camera access is off")
@@ -250,6 +254,7 @@ struct PairingSheetView: View {
                     .keyboardType(.asciiCapable)
                     .autocorrectionDisabled(true)
                     .textInputAutocapitalization(.never)
+                    .focused($isManualFieldFocused)
                     .padding(ZDRSpacing.sm)
                     .background(ZDRColor.codeWell, in: fieldShape)
                     .zdrHairlineBorder(in: fieldShape, color: ZDRColor.hairlineStrong, strongColor: ZDRColor.hairlineStrong)
@@ -257,6 +262,7 @@ struct PairingSheetView: View {
 
                 VStack(spacing: ZDRSpacing.xs) {
                     Button {
+                        isManualFieldFocused = false
                         let value = manualCode
                         manualCode = ""
                         Task {
@@ -271,6 +277,7 @@ struct PairingSheetView: View {
                     .disabled(manualCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
                     Button {
+                        isManualFieldFocused = false
                         coordinator.pairingState = .scanning
                     } label: {
                         Text("Scan QR code instead")

@@ -43,7 +43,7 @@ private final class MockVoiceDictationBackend: VoiceDictationBackend, @unchecked
         lock.withLock { micGranted }
     }
 
-    func startCapture(locale: Locale, callbacks: VoiceDictationCallbacks) throws {
+    func startCapture(locale: Locale, callbacks: VoiceDictationCallbacks) async throws {
         _ = locale
         let err = lock.withLock { () -> Error? in
             startCaptureCalls += 1
@@ -56,11 +56,11 @@ private final class MockVoiceDictationBackend: VoiceDictationBackend, @unchecked
         callbacks.onStarted()
     }
 
-    func finishAudioInput() {
+    func finishAudioInput() async {
         lock.withLock { finishAudioCalls += 1 }
     }
 
-    func tearDownCapture() {
+    func tearDownCapture() async {
         lock.withLock {
             tearDownCalls += 1
             callbacks = nil

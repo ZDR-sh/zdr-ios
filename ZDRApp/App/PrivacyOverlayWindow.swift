@@ -161,6 +161,7 @@ struct PrivacyOverlayContainerView: View {
                             .padding(.horizontal, ZDRSpacing.lg)
                     }
                     .zdrPrimaryGlassButton()
+                    .accessibilityIdentifier("privacy.unlockButton")
                     .padding(.bottom, ZDRSpacing.xxl)
                 }
             }

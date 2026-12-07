@@ -141,11 +141,24 @@ struct ZDRAppIntentsTests {
         await router.consumePendingAction(with: coord)
         #expect(coord.isImageCreationMode == true)
 
-        // 7. Direct execute(.burnVault)
+        // 7. Direct execute(.burnVault) wipes ZDRMarkdownCache with zero RAM residue
+        let secretMarkdown = "# Secret Note\n\n```swift\nlet token = \"burn-me\"\n```"
+        _ = ZDRMarkdownCache.shared.blocks(for: secretMarkdown)
+        _ = ZDRMarkdownCache.shared.inlineAttributed("Sensitive **inline** text", baseFontKey: "prose")
+        _ = ZDRMarkdownCache.shared.highlightedLines("let token = \"burn-me\"", language: "swift")
+        #expect(ZDRMarkdownCache.shared.cachedBlocks(for: secretMarkdown) != nil)
+        #expect(ZDRMarkdownCache.shared.cachedInlineAttributed("Sensitive **inline** text", baseFontKey: "prose") != nil)
+        #expect(ZDRMarkdownCache.shared.cachedHighlightedCode("let token = \"burn-me\"", language: "swift") != nil)
+        #expect(ZDRMarkdownCache.shared.cachedHighlightedLines("let token = \"burn-me\"", language: "swift") != nil)
+
         coord.activeSheet = .sessionDrawer
         await router.execute(.burnVault, with: coord)
         #expect(coord.activeSheet == nil)
         #expect(coord.sessions.isEmpty)
+        #expect(ZDRMarkdownCache.shared.cachedBlocks(for: secretMarkdown) == nil)
+        #expect(ZDRMarkdownCache.shared.cachedInlineAttributed("Sensitive **inline** text", baseFontKey: "prose") == nil)
+        #expect(ZDRMarkdownCache.shared.cachedHighlightedCode("let token = \"burn-me\"", language: "swift") == nil)
+        #expect(ZDRMarkdownCache.shared.cachedHighlightedLines("let token = \"burn-me\"", language: "swift") == nil)
 
         #expect(collector.actions.count >= 5)
     }
@@ -180,23 +193,35 @@ struct ZDRAppIntentsTests {
             #expect(!burned)
         }
 
-        // Path C: Confirmation accepted runs customBurnHandler
+        // Path C: Confirmation accepted runs customBurnHandler and wipes markdown cache
+        let pathCMarkdown = "Custom burn path **residue** test"
+        _ = ZDRMarkdownCache.shared.blocks(for: pathCMarkdown)
+        _ = ZDRMarkdownCache.shared.inlineAttributed(pathCMarkdown, baseFontKey: "prose")
         router.burnConfirmationOverride = {}
         _ = try await BurnZDRVaultIntent().perform()
         #expect(burned)
+        #expect(ZDRMarkdownCache.shared.cachedBlocks(for: pathCMarkdown) == nil)
+        #expect(ZDRMarkdownCache.shared.cachedInlineAttributed(pathCMarkdown, baseFontKey: "prose") == nil)
 
-        // Path D: Attached coordinator burn path
+        // Path D: Attached coordinator burn path wipes sessions & markdown cache
         router.customBurnHandler = nil
         let coord = makeCoordinator()
         coord.applyQAScene(.sessionDrawer)
         #expect(!coord.sessions.isEmpty)
+        let pathDMarkdown = "Attached coordinator burn **residue** test"
+        _ = ZDRMarkdownCache.shared.blocks(for: pathDMarkdown)
+        _ = ZDRMarkdownCache.shared.highlightedCode("let key = 42", language: "swift")
         router.attachedCoordinator = coord
         _ = try await BurnZDRVaultIntent().perform()
         #expect(coord.sessions.isEmpty)
         #expect(coord.activeSheet == nil)
+        #expect(ZDRMarkdownCache.shared.cachedBlocks(for: pathDMarkdown) == nil)
+        #expect(ZDRMarkdownCache.shared.cachedHighlightedCode("let key = 42", language: "swift") == nil)
 
-        // Path E: Standalone VaultBurnService path (cold background Siri burn)
+        // Path E: Standalone VaultBurnService path (cold background Siri burn) wipes vault & markdown cache
         router.attachedCoordinator = nil
+        let pathEMarkdown = "Standalone cold Siri burn **residue** test"
+        _ = ZDRMarkdownCache.shared.blocks(for: pathEMarkdown)
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("zdr-intent-burn-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
@@ -204,6 +229,7 @@ struct ZDRAppIntentsTests {
             keychain: InMemoryKeychainStorage(),
             vaultDirectoryURL: tempDir
         )
+        #expect(ZDRMarkdownCache.shared.cachedBlocks(for: pathEMarkdown) == nil)
     }
 
     @Test @MainActor func appSessionControllerLifecycleLockingURLsAndIntents() async {
@@ -256,6 +282,23 @@ struct ZDRAppIntentsTests {
         // Trigger overlay unlock closure
         capturedUnlockCallback?()
 
+        // Declined biometric result (false without throwing) clears prior error and stays locked
+        let coordDeclined = makeCoordinator()
+        coordDeclined.lockWithFaceID = true
+        var declinedModes: [PrivacyOverlayMode] = []
+        let declinedController = ZDRAppSessionController(
+            coordinator: coordDeclined,
+            intentRouter: ZDRIntentRouter(),
+            appLockGate: MockBiometricGate(result: .success(false)),
+            overlayPresenter: { mode, _ in declinedModes.append(mode) },
+            processArgumentsProvider: { ["ZDRApp"] }
+        )
+        declinedController.lockErrorMessage = "Stale error"
+        await declinedController.unlockApp(scenePhase: .active)
+        #expect(declinedController.isAppLocked == true)
+        #expect(declinedController.lockErrorMessage == nil)
+        #expect(declinedModes.last == .locked(errorMessage: nil))
+
         // Now test successful unlock draining deferred URL and deferred intent
         let successRouter = ZDRIntentRouter()
         let coord2 = makeCoordinator()
@@ -292,6 +335,38 @@ struct ZDRAppIntentsTests {
         controller2.handleScenePhaseChange(.active)
         try? await Task.sleep(for: .milliseconds(30))
         #expect(successRouter.pendingAction == nil)
+
+        // ZDRAppSessionController wires coordinator.onVaultBurned -> wipes ZDRMarkdownCache with zero RAM residue
+        let hookMarkdown = "## Burn Hook Verification\n\n```swift\nlet secret = \"wipe-ram\"\n```"
+        _ = ZDRMarkdownCache.shared.blocks(for: hookMarkdown)
+        _ = ZDRMarkdownCache.shared.inlineAttributed("Burn hook **inline** verification", baseFontKey: "prose")
+        _ = ZDRMarkdownCache.shared.highlightedLines("let secret = \"wipe-ram\"", language: "swift")
+        #expect(ZDRMarkdownCache.shared.cachedBlocks(for: hookMarkdown) != nil)
+        #expect(ZDRMarkdownCache.shared.cachedInlineAttributed("Burn hook **inline** verification", baseFontKey: "prose") != nil)
+        #expect(ZDRMarkdownCache.shared.cachedHighlightedCode("let secret = \"wipe-ram\"", language: "swift") != nil)
+        #expect(ZDRMarkdownCache.shared.cachedHighlightedLines("let secret = \"wipe-ram\"", language: "swift") != nil)
+
+        await coord2.burnAllSessions()
+        #expect(ZDRMarkdownCache.shared.cachedBlocks(for: hookMarkdown) == nil)
+        #expect(ZDRMarkdownCache.shared.cachedInlineAttributed("Burn hook **inline** verification", baseFontKey: "prose") == nil)
+        #expect(ZDRMarkdownCache.shared.cachedHighlightedCode("let secret = \"wipe-ram\"", language: "swift") == nil)
+        #expect(ZDRMarkdownCache.shared.cachedHighlightedLines("let secret = \"wipe-ram\"", language: "swift") == nil)
+
+        // Single-session burn also invokes onVaultBurned and wipes ZDRMarkdownCache completely
+        let singleBurnMarkdown = "Single session burn **secret**"
+        _ = ZDRMarkdownCache.shared.blocks(for: singleBurnMarkdown)
+        _ = ZDRMarkdownCache.shared.inlineAttributed(singleBurnMarkdown, baseFontKey: "prose")
+        #expect(ZDRMarkdownCache.shared.cachedBlocks(for: singleBurnMarkdown) != nil)
+        let sessionToBurn = ConversationSession(
+            id: "s-burn-single",
+            title: "Sensitive",
+            targetName: "ZDR Cloud",
+            messages: [ChatMessage(role: .assistant, text: singleBurnMarkdown)]
+        )
+        coord2.sessions = [sessionToBurn]
+        await coord2.burnSession(id: sessionToBurn.id)
+        #expect(ZDRMarkdownCache.shared.cachedBlocks(for: singleBurnMarkdown) == nil)
+        #expect(ZDRMarkdownCache.shared.cachedInlineAttributed(singleBurnMarkdown, baseFontKey: "prose") == nil)
 
         // Color scheme resolution across arguments & appearances
         let lightArgController = ZDRAppSessionController(

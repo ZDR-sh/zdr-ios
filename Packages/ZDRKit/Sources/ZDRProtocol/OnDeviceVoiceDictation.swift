@@ -152,26 +152,184 @@ internal struct VoiceDictationCallbacks: Sendable {
     let onFinished: @Sendable () -> Void
 }
 
+internal protocol VoiceAudioSessionControlling: Sendable {
+    func activateForDictation() throws
+    func deactivateAfterDictation()
+}
+
+internal struct SystemVoiceAudioSessionController: VoiceAudioSessionControlling {
+    func activateForDictation() throws {
+        let audioSession = AVAudioSession.sharedInstance()
+        try audioSession.setCategory(.record, mode: .measurement, options: [.duckOthers])
+        try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
+    }
+
+    func deactivateAfterDictation() {
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+}
+
 internal protocol VoiceDictationBackend: Sendable {
     func isOnDeviceAvailable(locale: Locale) -> Bool
     func requestSpeechAuthorization() async -> Bool
     func requestMicrophoneAuthorization() async -> Bool
-    func startCapture(locale: Locale, callbacks: VoiceDictationCallbacks) throws
-    func finishAudioInput()
-    func tearDownCapture()
+    func startCapture(locale: Locale, callbacks: VoiceDictationCallbacks) async throws
+    func finishAudioInput() async
+    func tearDownCapture() async
+    func tearDownCaptureDetached()
+}
+
+internal extension VoiceDictationBackend {
+    func tearDownCaptureDetached() {
+        Task.detached(priority: .utility) {
+            await self.tearDownCapture()
+        }
+    }
+}
+
+internal protocol VoiceActiveCaptureHandle: AnyObject, Sendable {
+    func stopAudioAndEndInput()
+    func cancelRecognitionTask()
+}
+
+internal protocol VoiceSpeechCaptureDriver: Sendable {
+    func isOnDeviceAvailable(locale: Locale) -> Bool
+    func startHardwareCapture(
+        locale: Locale,
+        onBuffer: @escaping @Sendable (AVAudioPCMBuffer, SFSpeechAudioBufferRecognitionRequest) -> Void,
+        onUpdate: @escaping @Sendable (_ transcript: String?, _ isFinal: Bool, _ error: Error?) -> Void
+    ) throws -> any VoiceActiveCaptureHandle
+}
+
+internal final class AppleSpeechActiveCaptureHandle: VoiceActiveCaptureHandle, @unchecked Sendable {
+    private let lock = NSLock()
+    private var engine: AVAudioEngine?
+    private var request: SFSpeechAudioBufferRecognitionRequest?
+    private var task: SFSpeechRecognitionTask?
+    private var hasTap: Bool
+
+    init(
+        engine: AVAudioEngine,
+        request: SFSpeechAudioBufferRecognitionRequest,
+        task: SFSpeechRecognitionTask?,
+        hasTap: Bool = true
+    ) {
+        self.engine = engine
+        self.request = request
+        self.task = task
+        self.hasTap = hasTap
+    }
+
+    func stopAudioAndEndInput() {
+        let (eng, req, tap) = lock.withLock {
+            () -> (AVAudioEngine?, SFSpeechAudioBufferRecognitionRequest?, Bool) in
+            let e = engine
+            let r = request
+            let t = hasTap
+            engine = nil
+            request = nil
+            hasTap = false
+            return (e, r, t)
+        }
+        if tap {
+            eng?.inputNode.removeTap(onBus: 0)
+        }
+        eng?.stop()
+        req?.endAudio()
+    }
+
+    func cancelRecognitionTask() {
+        let currentTask = lock.withLock { () -> SFSpeechRecognitionTask? in
+            let t = task
+            task = nil
+            return t
+        }
+        currentTask?.cancel()
+    }
+}
+
+internal struct AppleSpeechCaptureDriver: VoiceSpeechCaptureDriver {
+    func isOnDeviceAvailable(locale: Locale) -> Bool {
+        guard let recognizer = SFSpeechRecognizer(locale: locale) else { return false }
+        return recognizer.isAvailable && recognizer.supportsOnDeviceRecognition
+    }
+
+    func startHardwareCapture(
+        locale: Locale,
+        onBuffer: @escaping @Sendable (AVAudioPCMBuffer, SFSpeechAudioBufferRecognitionRequest) -> Void,
+        onUpdate: @escaping @Sendable (_ transcript: String?, _ isFinal: Bool, _ error: Error?) -> Void
+    ) throws -> any VoiceActiveCaptureHandle {
+        guard let recognizer = SFSpeechRecognizer(locale: locale),
+              recognizer.isAvailable,
+              recognizer.supportsOnDeviceRecognition else {
+            throw ZDRVoiceDictationError.onDeviceRecognitionUnavailable
+        }
+
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        ZDRVoiceDictationHelpers.configureOnDeviceRequest(request)
+        guard request.requiresOnDeviceRecognition else {
+            throw ZDRVoiceDictationError.onDeviceRecognitionUnavailable
+        }
+
+        let engine = AVAudioEngine()
+        let inputNode = engine.inputNode
+        let format = inputNode.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else {
+            throw ZDRVoiceDictationError.audioSessionFailed
+        }
+
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+            onBuffer(buffer, request)
+        }
+
+        let task = recognizer.recognitionTask(with: request) { result, error in
+            onUpdate(
+                result?.bestTranscription.formattedString,
+                result?.isFinal ?? false,
+                error
+            )
+        }
+
+        engine.prepare()
+        do {
+            try engine.start()
+        } catch {
+            inputNode.removeTap(onBus: 0)
+            engine.stop()
+            request.endAudio()
+            task.cancel()
+            throw ZDRVoiceDictationError.audioSessionFailed
+        }
+
+        return AppleSpeechActiveCaptureHandle(engine: engine, request: request, task: task)
+    }
 }
 
 internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @unchecked Sendable {
     private let lock = NSLock()
-    private var audioEngine: AVAudioEngine?
-    private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
-    private var recognitionTask: SFSpeechRecognitionTask?
-    private var hasTapInstalled = false
+    /// Dedicated serial background utility queue for all `AVAudioSession` and `AVAudioEngine`
+    /// lifecycle operations so starting/stopping dictation NEVER blocks `@MainActor`.
+    private let audioSessionQueue = DispatchQueue(
+        label: "sh.zdr.ios.voice-dictation.audio-session",
+        qos: .utility
+    )
+    private let audioSessionController: any VoiceAudioSessionControlling
+    private let captureDriver: any VoiceSpeechCaptureDriver
+    private var activeHandle: (any VoiceActiveCaptureHandle)?
+    private var isAudioSessionActive = false
+    private var captureGeneration: UInt64 = 0
     private var lastLevelEmitTime: TimeInterval = 0
 
+    init(
+        audioSessionController: any VoiceAudioSessionControlling = SystemVoiceAudioSessionController(),
+        captureDriver: any VoiceSpeechCaptureDriver = AppleSpeechCaptureDriver()
+    ) {
+        self.audioSessionController = audioSessionController
+        self.captureDriver = captureDriver
+    }
+
     func isOnDeviceAvailable(locale: Locale) -> Bool {
-        guard let recognizer = SFSpeechRecognizer(locale: locale) else { return false }
-        return recognizer.isAvailable && recognizer.supportsOnDeviceRecognition
+        captureDriver.isOnDeviceAvailable(locale: locale)
     }
 
     func requestSpeechAuthorization() async -> Bool {
@@ -186,77 +344,120 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
         await AVAudioApplication.requestRecordPermission()
     }
 
-    func startCapture(locale: Locale, callbacks: VoiceDictationCallbacks) throws {
-        guard let recognizer = SFSpeechRecognizer(locale: locale),
-              recognizer.isAvailable,
-              recognizer.supportsOnDeviceRecognition else {
+    func startCapture(locale: Locale, callbacks: VoiceDictationCallbacks) async throws {
+        guard isOnDeviceAvailable(locale: locale) else {
             throw ZDRVoiceDictationError.onDeviceRecognitionUnavailable
         }
 
-        let audioSession = AVAudioSession.sharedInstance()
-        do {
-            try audioSession.setCategory(.record, mode: .measurement, options: [.duckOthers])
-            try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
-        } catch {
-            throw ZDRVoiceDictationError.audioSessionFailed
+        let generation = lock.withLock { () -> UInt64 in
+            captureGeneration &+= 1
+            return captureGeneration
         }
 
-        let request = SFSpeechAudioBufferRecognitionRequest()
-        ZDRVoiceDictationHelpers.configureOnDeviceRequest(request)
-        guard request.requiresOnDeviceRecognition else {
-            throw ZDRVoiceDictationError.onDeviceRecognitionUnavailable
-        }
+        try await runOnAudioQueueThrowing { [self] in
+            guard self.isCurrentGeneration(generation) else {
+                throw CancellationError()
+            }
 
-        let engine = AVAudioEngine()
-        let inputNode = engine.inputNode
-        let format = inputNode.outputFormat(forBus: 0)
-        guard format.sampleRate > 0, format.channelCount > 0 else {
-            try? audioSession.setActive(false, options: .notifyOthersOnDeactivation)
-            throw ZDRVoiceDictationError.audioSessionFailed
-        }
+            try self.activateAudioSessionOffMain(generation: generation)
 
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
-            self?.handleAudioBuffer(buffer, request: request, callbacks: callbacks)
-        }
+            let handle: any VoiceActiveCaptureHandle
+            do {
+                handle = try self.captureDriver.startHardwareCapture(
+                    locale: locale,
+                    onBuffer: { [weak self] buffer, request in
+                        self?.handleAudioBuffer(
+                            buffer,
+                            request: request,
+                            callbacks: callbacks,
+                            generation: generation
+                        )
+                    },
+                    onUpdate: { [weak self] transcript, isFinal, error in
+                        self?.handleRecognitionUpdate(
+                            transcript: transcript,
+                            isFinal: isFinal,
+                            error: error,
+                            callbacks: callbacks,
+                            generation: generation
+                        )
+                    }
+                )
+            } catch {
+                self.deactivateAudioSessionIfOwnedOffMain()
+                throw error
+            }
 
-        let task = recognizer.recognitionTask(with: request) { [weak self] result, error in
-            self?.handleRecognitionUpdate(
-                transcript: result?.bestTranscription.formattedString,
-                isFinal: result?.isFinal ?? false,
-                error: error,
-                callbacks: callbacks
-            )
-        }
+            let committed = self.lock.withLock { () -> Bool in
+                guard self.captureGeneration == generation else { return false }
+                self.activeHandle = handle
+                self.lastLevelEmitTime = 0
+                return true
+            }
 
-        engine.prepare()
-        do {
-            try engine.start()
-        } catch {
-            inputNode.removeTap(onBus: 0)
-            task.cancel()
-            try? audioSession.setActive(false, options: .notifyOthersOnDeactivation)
-            throw ZDRVoiceDictationError.audioSessionFailed
-        }
-
-        lock.withLock {
-            self.audioEngine = engine
-            self.recognitionRequest = request
-            self.recognitionTask = task
-            self.hasTapInstalled = true
-            self.lastLevelEmitTime = 0
+            guard committed else {
+                handle.stopAudioAndEndInput()
+                handle.cancelRecognitionTask()
+                self.deactivateAudioSessionIfOwnedOffMain()
+                throw CancellationError()
+            }
         }
 
         callbacks.onStarted()
+    }
+
+    internal func activateAudioSessionOffMain(generation: UInt64? = nil) throws {
+        do {
+            try audioSessionController.activateForDictation()
+        } catch {
+            throw ZDRVoiceDictationError.audioSessionFailed
+        }
+        let stillValid = lock.withLock { () -> Bool in
+            if let generation, captureGeneration != generation {
+                return false
+            }
+            isAudioSessionActive = true
+            return true
+        }
+        if !stillValid {
+            audioSessionController.deactivateAfterDictation()
+            throw CancellationError()
+        }
+    }
+
+    internal func deactivateAudioSessionIfOwnedOffMain() {
+        let shouldDeactivate = lock.withLock { () -> Bool in
+            guard isAudioSessionActive else { return false }
+            isAudioSessionActive = false
+            return true
+        }
+        if shouldDeactivate {
+            audioSessionController.deactivateAfterDictation()
+        }
+    }
+
+    /// Runs an `AVAudioSession` activation/deactivation probe strictly on the background utility queue.
+    internal func activateSessionForTesting() async throws {
+        try await runOnAudioQueueThrowing { [self] in
+            try self.activateAudioSessionOffMain()
+        }
     }
 
     internal func handleAudioBuffer(
         _ buffer: AVAudioPCMBuffer,
         request: SFSpeechAudioBufferRecognitionRequest,
         callbacks: VoiceDictationCallbacks,
-        now: TimeInterval = ProcessInfo.processInfo.systemUptime
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime,
+        generation: UInt64? = nil
     ) {
+        if let generation, !isCurrentGeneration(generation) {
+            return
+        }
         request.append(buffer)
         let shouldEmit: Bool = lock.withLock {
+            if let generation, captureGeneration != generation {
+                return false
+            }
             if now - lastLevelEmitTime >= 0.025 {
                 lastLevelEmitTime = now
                 return true
@@ -273,12 +474,16 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
         transcript: String?,
         isFinal: Bool,
         error: Error?,
-        callbacks: VoiceDictationCallbacks
+        callbacks: VoiceDictationCallbacks,
+        generation: UInt64? = nil
     ) {
+        if let generation, !isCurrentGeneration(generation) {
+            return
+        }
         if let transcript {
             if isFinal {
                 callbacks.onFinal(transcript)
-                tearDownCapture()
+                tearDownCaptureDetached()
                 callbacks.onFinished()
                 return
             } else {
@@ -287,7 +492,7 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
         }
         if let error {
             let mapped = ZDRVoiceDictationHelpers.mapRecognitionError(error)
-            tearDownCapture()
+            tearDownCaptureDetached()
             if mapped == .cancelled {
                 callbacks.onFinished()
             } else {
@@ -296,36 +501,95 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
         }
     }
 
-    func finishAudioInput() {
-        stopAudioCapture(cancelTask: false)
+    func finishAudioInput() async {
+        await stopAudioCapture(cancelTask: false)
     }
 
-    func tearDownCapture() {
-        stopAudioCapture(cancelTask: true)
+    func tearDownCapture() async {
+        await stopAudioCapture(cancelTask: true)
     }
 
-    private func stopAudioCapture(cancelTask: Bool) {
-        let (engine, request, task, hadTap) = lock.withLock {
-            () -> (AVAudioEngine?, SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?, Bool) in
-            let currentEngine = audioEngine
-            let currentRequest = recognitionRequest
-            let currentTask = cancelTask ? recognitionTask : nil
-            let tap = hasTapInstalled
-            hasTapInstalled = false
+    func tearDownCaptureDetached() {
+        guard let snapshot = takeCaptureSnapshot(cancelTask: true) else {
+            return
+        }
+        let controller = audioSessionController
+        audioSessionQueue.async {
+            Self.executeCleanup(snapshot: snapshot, controller: controller)
+        }
+    }
+
+    private struct CaptureCleanupSnapshot: @unchecked Sendable {
+        let handle: (any VoiceActiveCaptureHandle)?
+        let cancelTask: Bool
+        let shouldDeactivateSession: Bool
+    }
+
+    private func isCurrentGeneration(_ generation: UInt64) -> Bool {
+        lock.withLock { captureGeneration == generation }
+    }
+
+    private func takeCaptureSnapshot(cancelTask: Bool) -> CaptureCleanupSnapshot? {
+        lock.withLock { () -> CaptureCleanupSnapshot? in
             if cancelTask {
-                audioEngine = nil
-                recognitionRequest = nil
-                recognitionTask = nil
+                captureGeneration &+= 1
             }
-            return (currentEngine, currentRequest, currentTask, tap)
+            let currentHandle = activeHandle
+            let deactivate = isAudioSessionActive
+            isAudioSessionActive = false
+            if cancelTask {
+                activeHandle = nil
+            }
+            guard currentHandle != nil || deactivate else {
+                return nil
+            }
+            return CaptureCleanupSnapshot(
+                handle: currentHandle,
+                cancelTask: cancelTask,
+                shouldDeactivateSession: deactivate
+            )
         }
-        if hadTap {
-            engine?.inputNode.removeTap(onBus: 0)
+    }
+
+    private static func executeCleanup(
+        snapshot: CaptureCleanupSnapshot,
+        controller: any VoiceAudioSessionControlling
+    ) {
+        snapshot.handle?.stopAudioAndEndInput()
+        if snapshot.cancelTask {
+            snapshot.handle?.cancelRecognitionTask()
         }
-        engine?.stop()
-        request?.endAudio()
-        task?.cancel()
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        if snapshot.shouldDeactivateSession {
+            controller.deactivateAfterDictation()
+        }
+    }
+
+    private func stopAudioCapture(cancelTask: Bool) async {
+        guard let snapshot = takeCaptureSnapshot(cancelTask: cancelTask) else {
+            return
+        }
+        let controller = audioSessionController
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            audioSessionQueue.async {
+                Self.executeCleanup(snapshot: snapshot, controller: controller)
+                continuation.resume()
+            }
+        }
+    }
+
+    private func runOnAudioQueueThrowing(
+        _ work: @escaping @Sendable () throws -> Void
+    ) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            audioSessionQueue.async {
+                do {
+                    try work()
+                    continuation.resume()
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
     }
 }
 
@@ -339,6 +603,7 @@ public final class OnDeviceVoiceDictationEngine: ZDRVoiceDictationEngine, @unche
     private var activeContinuation: AsyncThrowingStream<ZDRVoiceDictationEvent, Error>.Continuation?
     private var activeStartTask: Task<Void, Never>?
     private var isActiveSession = false
+    private var sessionToken: UInt64 = 0
 
     public convenience init() {
         self.init(backend: AppleSpeechVoiceDictationBackend())
@@ -350,7 +615,7 @@ public final class OnDeviceVoiceDictationEngine: ZDRVoiceDictationEngine, @unche
 
     deinit {
         activeStartTask?.cancel()
-        backend.tearDownCapture()
+        backend.tearDownCaptureDetached()
     }
 
     public var isOnDeviceRecognitionAvailable: Bool {
@@ -358,124 +623,186 @@ public final class OnDeviceVoiceDictationEngine: ZDRVoiceDictationEngine, @unche
     }
 
     public func startDictation(locale: Locale = .current) -> AsyncThrowingStream<ZDRVoiceDictationEvent, Error> {
-        // Cancel any previously active dictation before starting a new session.
-        cancelInternal(emitStopped: false)
-
         return AsyncThrowingStream { continuation in
-            self.lock.withLock {
+            let (token, previousTask, previousContinuation, hadPreviousSession) = self.lock.withLock {
+                () -> (UInt64, Task<Void, Never>?, AsyncThrowingStream<ZDRVoiceDictationEvent, Error>.Continuation?, Bool) in
+                let prevTask = self.activeStartTask
+                let prevCont = self.activeContinuation
+                let prevActive = self.isActiveSession || prevTask != nil || prevCont != nil
+                self.sessionToken &+= 1
+                let nextToken = self.sessionToken
+                self.activeStartTask = nil
                 self.activeContinuation = continuation
                 self.isActiveSession = true
+                return (nextToken, prevTask, prevCont, prevActive)
             }
 
-            let startTask = Task { [weak self] in
+            // Tear down any superseded session cleanly without affecting the newly registered token.
+            previousTask?.cancel()
+            previousContinuation?.finish()
+
+            // Detached at `.utility` priority so permission checks and AVAudioSession activation
+            // never inherit `@MainActor` even when `startDictation` is invoked from UI code.
+            let startTask = Task.detached(priority: .utility) { [weak self] in
                 guard let self else {
                     continuation.finish()
                     return
                 }
-                await self.runStartSequence(locale: locale, continuation: continuation)
+                if hadPreviousSession {
+                    await self.backend.tearDownCapture()
+                }
+                await self.runStartSequence(token: token, locale: locale)
             }
 
-            self.lock.withLock {
+            let shouldCancelImmediately = self.lock.withLock { () -> Bool in
+                guard self.sessionToken == token else { return true }
                 self.activeStartTask = startTask
+                return false
+            }
+            if shouldCancelImmediately {
+                startTask.cancel()
             }
 
             continuation.onTermination = { [weak self] _ in
-                self?.cancelInternal(emitStopped: false)
+                self?.cancelIfCurrentDetached(token: token, emitStopped: false)
             }
         }
     }
 
     public func stopDictation() async {
-        let shouldFinish = lock.withLock { () -> Bool in
-            activeStartTask?.cancel()
+        let (taskToCancel, continuationToFinish, wasActive) = lock.withLock {
+            () -> (Task<Void, Never>?, AsyncThrowingStream<ZDRVoiceDictationEvent, Error>.Continuation?, Bool) in
+            let active = isActiveSession
+            let task = activeStartTask
+            let cont = activeContinuation
             activeStartTask = nil
-            return isActiveSession
+            activeContinuation = nil
+            isActiveSession = false
+            if active || task != nil || cont != nil {
+                sessionToken &+= 1
+            }
+            return (task, cont, active)
         }
-        guard shouldFinish else { return }
+        taskToCancel?.cancel()
+        guard wasActive else { return }
 
-        backend.finishAudioInput()
-        finishStream(with: nil, emitStopped: true)
-        backend.tearDownCapture()
+        await backend.finishAudioInput()
+        if let continuationToFinish {
+            continuationToFinish.yield(.stopped)
+            continuationToFinish.finish()
+        }
+        await backend.tearDownCapture()
     }
 
     public func cancelDictation() async {
-        cancelInternal(emitStopped: true)
+        let (taskToCancel, continuationToFinish) = lock.withLock {
+            () -> (Task<Void, Never>?, AsyncThrowingStream<ZDRVoiceDictationEvent, Error>.Continuation?) in
+            let task = activeStartTask
+            let cont = activeContinuation
+            activeStartTask = nil
+            activeContinuation = nil
+            isActiveSession = false
+            if task != nil || cont != nil {
+                sessionToken &+= 1
+            }
+            return (task, cont)
+        }
+        taskToCancel?.cancel()
+        await backend.tearDownCapture()
+        if let continuationToFinish {
+            continuationToFinish.yield(.stopped)
+            continuationToFinish.finish()
+        }
     }
 
     // MARK: - Internal Session Lifecycle
 
+    private func isCurrentSession(_ token: UInt64) -> Bool {
+        lock.withLock { isActiveSession && sessionToken == token }
+    }
+
     private func runStartSequence(
-        locale: Locale,
-        continuation: AsyncThrowingStream<ZDRVoiceDictationEvent, Error>.Continuation
+        token: UInt64,
+        locale: Locale
     ) async {
+        guard isCurrentSession(token), !Task.isCancelled else {
+            finishStream(token: token, with: nil, emitStopped: true)
+            return
+        }
+
         let speechAllowed = await backend.requestSpeechAuthorization()
-        guard !Task.isCancelled else {
-            finishStream(with: nil, emitStopped: true)
+        guard isCurrentSession(token), !Task.isCancelled else {
+            finishStream(token: token, with: nil, emitStopped: true)
             return
         }
         guard speechAllowed else {
-            finishStream(with: ZDRVoiceDictationError.speechPermissionDenied, emitStopped: false)
+            finishStream(token: token, with: ZDRVoiceDictationError.speechPermissionDenied, emitStopped: false)
             return
         }
 
         let micAllowed = await backend.requestMicrophoneAuthorization()
-        guard !Task.isCancelled else {
-            finishStream(with: nil, emitStopped: true)
+        guard isCurrentSession(token), !Task.isCancelled else {
+            finishStream(token: token, with: nil, emitStopped: true)
             return
         }
         guard micAllowed else {
-            finishStream(with: ZDRVoiceDictationError.microphonePermissionDenied, emitStopped: false)
+            finishStream(token: token, with: ZDRVoiceDictationError.microphonePermissionDenied, emitStopped: false)
             return
         }
 
         // Fail closed BEFORE touching the microphone if on-device recognition is unavailable.
         guard backend.isOnDeviceAvailable(locale: locale) else {
-            finishStream(with: ZDRVoiceDictationError.onDeviceRecognitionUnavailable, emitStopped: false)
+            finishStream(token: token, with: ZDRVoiceDictationError.onDeviceRecognitionUnavailable, emitStopped: false)
             return
         }
 
         let callbacks = VoiceDictationCallbacks(
             onStarted: { [weak self] in
-                self?.yieldIfActive(.started)
+                self?.yieldIfActive(token: token, .started)
             },
             onAudioLevel: { [weak self] level in
                 let clamped = min(max(level, 0.0), 1.0)
-                self?.yieldIfActive(.audioLevel(clamped))
+                self?.yieldIfActive(token: token, .audioLevel(clamped))
             },
             onPartial: { [weak self] text in
-                self?.yieldIfActive(.partialTranscript(text))
+                self?.yieldIfActive(token: token, .partialTranscript(text))
             },
             onFinal: { [weak self] text in
-                self?.yieldIfActive(.finalTranscript(text))
+                self?.yieldIfActive(token: token, .finalTranscript(text))
             },
             onError: { [weak self] err in
-                self?.finishStream(with: err, emitStopped: false)
+                self?.finishStream(token: token, with: err, emitStopped: false)
             },
             onFinished: { [weak self] in
-                self?.finishStream(with: nil, emitStopped: true)
+                self?.finishStream(token: token, with: nil, emitStopped: true)
             }
         )
 
         do {
-            try backend.startCapture(locale: locale, callbacks: callbacks)
+            try await backend.startCapture(locale: locale, callbacks: callbacks)
         } catch {
+            guard isCurrentSession(token) else { return }
             let mapped = ZDRVoiceDictationHelpers.mapRecognitionError(error)
-            backend.tearDownCapture()
-            finishStream(with: mapped, emitStopped: false)
+            await backend.tearDownCapture()
+            if mapped == .cancelled {
+                finishStream(token: token, with: nil, emitStopped: true)
+            } else {
+                finishStream(token: token, with: mapped, emitStopped: false)
+            }
         }
     }
 
-    private func yieldIfActive(_ event: ZDRVoiceDictationEvent) {
+    private func yieldIfActive(token: UInt64, _ event: ZDRVoiceDictationEvent) {
         let continuation = lock.withLock { () -> AsyncThrowingStream<ZDRVoiceDictationEvent, Error>.Continuation? in
-            guard isActiveSession else { return nil }
+            guard isActiveSession, sessionToken == token else { return nil }
             return activeContinuation
         }
         continuation?.yield(event)
     }
 
-    private func finishStream(with error: Error?, emitStopped: Bool) {
+    private func finishStream(token: UInt64, with error: Error?, emitStopped: Bool) {
         let continuation = lock.withLock { () -> AsyncThrowingStream<ZDRVoiceDictationEvent, Error>.Continuation? in
-            guard isActiveSession else { return nil }
+            guard isActiveSession, sessionToken == token else { return nil }
             isActiveSession = false
             activeStartTask = nil
             let cont = activeContinuation
@@ -493,15 +820,27 @@ public final class OnDeviceVoiceDictationEngine: ZDRVoiceDictationEngine, @unche
         }
     }
 
-    private func cancelInternal(emitStopped: Bool) {
-        let taskToCancel = lock.withLock { () -> Task<Void, Never>? in
+    private func cancelIfCurrentDetached(token: UInt64, emitStopped: Bool) {
+        let (taskToCancel, continuationToFinish, matched) = lock.withLock {
+            () -> (Task<Void, Never>?, AsyncThrowingStream<ZDRVoiceDictationEvent, Error>.Continuation?, Bool) in
+            guard sessionToken == token else { return (nil, nil, false) }
+            sessionToken &+= 1
             let task = activeStartTask
+            let cont = activeContinuation
             activeStartTask = nil
-            return task
+            activeContinuation = nil
+            isActiveSession = false
+            return (task, cont, true)
         }
+        guard matched else { return }
         taskToCancel?.cancel()
-        backend.tearDownCapture()
-        finishStream(with: nil, emitStopped: emitStopped)
+        backend.tearDownCaptureDetached()
+        if let continuationToFinish {
+            if emitStopped {
+                continuationToFinish.yield(.stopped)
+            }
+            continuationToFinish.finish()
+        }
     }
 }
 

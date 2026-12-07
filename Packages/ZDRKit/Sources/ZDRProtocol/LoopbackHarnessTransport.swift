@@ -80,9 +80,16 @@ public actor LoopbackHarnessTransport: HarnessTransport {
         if ownsSession {
             session.invalidateAndCancel()
         }
+        eventContinuation.finish()
+        stateContinuation.finish()
     }
 
     public func connect() async throws {
+        receiveTask?.cancel()
+        receiveTask = nil
+        webSocketTask?.cancel(with: .goingAway, reason: nil)
+        webSocketTask = nil
+
         guard Self.isAllowedLoopbackHost(host) else {
             let err = ZDRTransportError.nonLoopbackHostRejected
             transition(to: .failed(err))
@@ -154,10 +161,21 @@ public actor LoopbackHarnessTransport: HarnessTransport {
         transition(to: .connected(serverVersion: serverVersion, zdrEnforced: true))
         eventContinuation.yield(firstEvent)
 
-        // 3. Start background receive loop.
+        // 3. Start background receive loop (suspends outside actor so deinit is never blocked by a retain cycle).
         receiveTask?.cancel()
         receiveTask = Task { [weak self] in
-            await self?.runReceiveLoop(wsTask: wsTask)
+            while !Task.isCancelled {
+                do {
+                    let message = try await wsTask.receive()
+                    guard !Task.isCancelled, let self else { return }
+                    let shouldContinue = await self.processReceivedWebSocketMessage(message)
+                    if !shouldContinue { return }
+                } catch {
+                    guard !Task.isCancelled, let self else { return }
+                    await self.handleReceiveLoopFailure(error)
+                    return
+                }
+            }
         }
     }
 
@@ -382,24 +400,24 @@ public actor LoopbackHarnessTransport: HarnessTransport {
         }
     }
 
-    private func runReceiveLoop(wsTask: URLSessionWebSocketTask) async {
-        while !Task.isCancelled {
-            do {
-                let message = try await wsTask.receive()
-                let event = try decodeServerEvent(from: message)
-                if shouldForwardEvent(event) {
-                    eventContinuation.yield(event)
-                }
-            } catch {
-                if !Task.isCancelled {
-                    let transportError = (error as? ZDRTransportError)
-                        ?? .networkFailure(error.localizedDescription)
-                    transition(to: .failed(transportError))
-                    eventContinuation.finish(throwing: transportError)
-                }
-                return
+    private func processReceivedWebSocketMessage(_ message: URLSessionWebSocketTask.Message) -> Bool {
+        do {
+            let event = try decodeServerEvent(from: message)
+            if shouldForwardEvent(event) {
+                eventContinuation.yield(event)
             }
+            return true
+        } catch {
+            handleReceiveLoopFailure(error)
+            return false
         }
+    }
+
+    private func handleReceiveLoopFailure(_ error: Error) {
+        let transportError = (error as? ZDRTransportError)
+            ?? .networkFailure(error.localizedDescription)
+        transition(to: .failed(transportError))
+        eventContinuation.finish(throwing: transportError)
     }
 
     private func transition(to next: TransportConnectionState) {

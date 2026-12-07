@@ -22,6 +22,7 @@ struct SessionSidebarView: View {
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
 
+    @FocusState private var isSearchFocused: Bool
     @State private var searchQuery: String
     @State private var showBurnAllConfirmation = false
     @State private var renamingSession: ConversationSession?
@@ -149,9 +150,11 @@ struct SessionSidebarView: View {
             titleVisibility: .visible
         ) {
             Button("Burn all sessions", role: .destructive) {
+                isSearchFocused = false
                 burnHapticTick += 1
                 Task {
                     await coordinator.burnAllSessions()
+                    ZDRIntentRouter.wipeVolatileCaches()
                     onClose()
                 }
             }
@@ -163,7 +166,12 @@ struct SessionSidebarView: View {
             "Rename conversation",
             isPresented: Binding(
                 get: { renamingSession != nil },
-                set: { if !$0 { renamingSession = nil } }
+                set: {
+                    if !$0 {
+                        renamingSession = nil
+                        renameDraft = ""
+                    }
+                }
             ),
             presenting: renamingSession
         ) { session in
@@ -171,12 +179,14 @@ struct SessionSidebarView: View {
             Button("Save") {
                 let updated = renameDraft
                 renamingSession = nil
+                renameDraft = ""
                 Task {
                     await coordinator.renameSession(id: session.id, title: updated)
                 }
             }
             Button("Cancel", role: .cancel) {
                 renamingSession = nil
+                renameDraft = ""
             }
         }
         .sensoryFeedback(trigger: burnHapticTick) {
@@ -196,6 +206,7 @@ struct SessionSidebarView: View {
             Spacer(minLength: ZDRSpacing.xs)
 
             Button {
+                isSearchFocused = false
                 selectionHapticTick += 1
                 onNewSession()
             } label: {
@@ -230,6 +241,7 @@ struct SessionSidebarView: View {
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled(coordinator.disableKeyboardLearning)
                 .submitLabel(.search)
+                .focused($isSearchFocused)
                 .accessibilityIdentifier("sessions.searchField")
 
             if !searchQuery.isEmpty {
@@ -306,6 +318,7 @@ struct SessionSidebarView: View {
         let activeFill: Color = colorScheme == .dark ? ZDRColor.surfaceElevated : ZDRColor.surface
 
         return Button {
+            isSearchFocused = false
             selectionHapticTick += 1
             onSelectSession(session)
         } label: {
@@ -372,7 +385,10 @@ struct SessionSidebarView: View {
         .swipeActions(edge: .trailing, allowsFullSwipe: true) {
             Button(role: .destructive) {
                 burnHapticTick += 1
-                Task { await coordinator.burnSession(id: session.id) }
+                Task {
+                    await coordinator.burnSession(id: session.id)
+                    ZDRIntentRouter.wipeVolatileCaches()
+                }
             } label: {
                 Label("Delete", systemImage: "trash")
             }
@@ -401,7 +417,10 @@ struct SessionSidebarView: View {
 
             Button(role: .destructive) {
                 burnHapticTick += 1
-                Task { await coordinator.burnSession(id: session.id) }
+                Task {
+                    await coordinator.burnSession(id: session.id)
+                    ZDRIntentRouter.wipeVolatileCaches()
+                }
             } label: {
                 Label("Delete", systemImage: "trash")
             }
@@ -428,6 +447,7 @@ struct SessionSidebarView: View {
                       abs(value.translation.width) > abs(value.translation.height) * 1.4 else {
                     return
                 }
+                isSearchFocused = false
                 onCloseDragChanged(value.translation.width)
             }
             .onEnded { value in
@@ -510,6 +530,7 @@ struct SessionSidebarView: View {
 
             HStack(spacing: 6) {
                 Button {
+                    isSearchFocused = false
                     selectionHapticTick += 1
                     if coordinator.isCloudSignedIn {
                         onOpenSettings()
@@ -542,9 +563,13 @@ struct SessionSidebarView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("sessions.accountRow")
+                .accessibilityHint(
+                    Text(coordinator.isCloudSignedIn ? "Double tap to open Settings." : "Double tap to sign in.")
+                )
 
                 if !coordinator.sessions.isEmpty {
                     Button {
+                        isSearchFocused = false
                         selectionHapticTick += 1
                         showBurnAllConfirmation = true
                     } label: {
@@ -563,6 +588,7 @@ struct SessionSidebarView: View {
                 }
 
                 Button {
+                    isSearchFocused = false
                     selectionHapticTick += 1
                     onOpenSettings()
                 } label: {

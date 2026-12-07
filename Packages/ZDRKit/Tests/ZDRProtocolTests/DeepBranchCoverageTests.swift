@@ -1071,8 +1071,8 @@ struct DeepBranchCoverageTests {
         let liveBackend = AppleSpeechVoiceDictationBackend()
         let avail = liveBackend.isOnDeviceAvailable(locale: Locale(identifier: "en_US"))
         if !avail {
-            #expect(throws: ZDRVoiceDictationError.onDeviceRecognitionUnavailable) {
-                try liveBackend.startCapture(
+            await #expect(throws: ZDRVoiceDictationError.onDeviceRecognitionUnavailable) {
+                try await liveBackend.startCapture(
                     locale: Locale(identifier: "en_US"),
                     callbacks: VoiceDictationCallbacks(
                         onStarted: {}, onAudioLevel: { _ in }, onPartial: { _ in },
@@ -1130,8 +1130,8 @@ struct DeepBranchCoverageTests {
         }
         #expect(gotStarted)
 
-        liveBackend.finishAudioInput()
-        liveBackend.tearDownCapture()
+        await liveBackend.finishAudioInput()
+        await liveBackend.tearDownCapture()
     }
 
     @Test("Final surgical coverage: Bonjour service parsing, URLSessionRemoteWebSocketLink live echo, Cloud retry/cancel, and Coordinator edge branches")

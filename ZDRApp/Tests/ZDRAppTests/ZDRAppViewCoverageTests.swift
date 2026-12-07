@@ -905,6 +905,16 @@ struct ZDRAppViewCoverageTests {
             ImageLightboxView(
                 payload: payloadWithRegen,
                 onRegenerate: {},
+                photoSaver: { _ in .saved },
+                initialChromeVisible: true,
+                initialSaveState: .saving
+            ),
+            colorScheme: .dark
+        )
+        renderInLiveWindow(
+            ImageLightboxView(
+                payload: payloadWithRegen,
+                onRegenerate: {},
                 photoSaver: { _ in .permissionDenied },
                 initialChromeVisible: true,
                 initialSaveState: .error("Allow photo library access in Settings to save pictures.")
@@ -975,6 +985,39 @@ struct ZDRAppViewCoverageTests {
         #expect(tf.settledScale == 2.0)
         tf.toggleDoubleTapZoom()
         #expect(tf.settledScale == 1.0)
+
+        // Degenerate magnification values guarded cleanly & zoom clamping 1.0...4.0
+        tf.handleMagnifyChanged(.nan)
+        tf.handleMagnifyChanged(-2.0)
+        tf.handleMagnifyChanged(0)
+        #expect(tf.effectiveScale == 1.0)
+        tf.handleMagnifyEnded(10.0, containerSize: boxSize)
+        #expect(tf.settledScale == 4.0)
+        tf.handleMagnifyEnded(.infinity, containerSize: boxSize)
+        #expect(tf.settledScale == 4.0)
+        tf.handleMagnifyEnded(0.1, containerSize: boxSize)
+        #expect(tf.settledScale == 1.0)
+
+        // Unzoomed drag down then back up past origin must reset liveDragOffset to zero (no stuck offset)
+        tf.handleDragChanged(CGSize(width: 0, height: 60))
+        #expect(tf.liveDragOffset == CGSize(width: 0, height: 60))
+        tf.handleDragChanged(CGSize(width: 0, height: -20))
+        #expect(tf.liveDragOffset == .zero)
+
+        // Simultaneous pinch + drag while magnifying past 1.02x must pan and NEVER swipe-dismiss
+        tf.handleMagnifyChanged(1.8)
+        tf.handleDragChanged(CGSize(width: 25, height: 180))
+        #expect(tf.liveDragOffset == CGSize(width: 25, height: 180))
+        #expect(
+            tf.handleDragEnded(
+                translation: CGSize(width: 25, height: 180),
+                predictedEndTranslation: CGSize(width: 25, height: 300),
+                containerSize: boxSize
+            ) == false
+        )
+        tf.handleMagnifyEnded(0.5, containerSize: boxSize)
+        #expect(tf.settledScale == 1.0)
+        #expect(tf.settledOffset == .zero)
 
         let clamped = ImageLightboxView.clampedOffset(
             CGSize(width: 500, height: -500),
@@ -1061,6 +1104,61 @@ struct ZDRAppViewCoverageTests {
         let failedVM = LightboxViewModel(photoSaver: { _ in .failed })
         await failedVM.saveToPhotos(imageData: png)
         #expect(failedVM.saveState == .error("Could not save picture to Photos."))
+
+        // 4. LightboxViewModel transform delegation, close, regenerate, startSaveToPhotos & concurrent guard
+        let boxSize = CGSize(width: 200, height: 300)
+        let actionVM = LightboxViewModel(
+            photoSaver: { _ in
+                try? await Task.sleep(for: .milliseconds(30))
+                return .saved
+            },
+            feedbackResetDelay: .seconds(5)
+        )
+        actionVM.handleMagnifyChanged(2.0)
+        #expect(actionVM.transform.effectiveScale == 2.0)
+        actionVM.handleMagnifyEnded(2.0, containerSize: boxSize)
+        #expect(actionVM.transform.settledScale == 2.0)
+        actionVM.handleDragChanged(CGSize(width: 30, height: 15))
+        #expect(actionVM.handleDragEnded(
+            translation: CGSize(width: 30, height: 15),
+            predictedEndTranslation: .zero,
+            containerSize: boxSize
+        ) == false)
+        actionVM.handleMagnifyEnded(0.5, containerSize: boxSize)
+        #expect(actionVM.handleDragEnded(
+            translation: CGSize(width: 0, height: 150),
+            predictedEndTranslation: CGSize(width: 0, height: 220),
+            containerSize: boxSize
+        ) == true)
+
+        var closed = false
+        var regenerated = false
+        actionVM.triggerClose { closed = true }
+        #expect(closed)
+        actionVM.triggerRegenerate(dismiss: { closed = false }, onRegenerate: { regenerated = true })
+        #expect(!closed)
+        #expect(regenerated)
+
+        // Concurrent save guard + cancellation on disappear
+        actionVM.startSaveToPhotos(imageData: png)
+        try? await Task.sleep(for: .milliseconds(5))
+        // Second call while saving is ignored cleanly
+        actionVM.startSaveToPhotos(imageData: png)
+        await actionVM.saveToPhotos(imageData: png)
+        try? await Task.sleep(for: .milliseconds(45))
+        #expect(actionVM.saveState == .saved)
+
+        let cancelVM = LightboxViewModel(
+            photoSaver: { _ in
+                try? await Task.sleep(for: .milliseconds(200))
+                return .saved
+            }
+        )
+        cancelVM.startSaveToPhotos(imageData: png)
+        try? await Task.sleep(for: .milliseconds(5))
+        cancelVM.cancelFeedbackReset()
+        try? await Task.sleep(for: .milliseconds(15))
+        #expect(cancelVM.saveState != .saved)
     }
 
     @Test @MainActor func rootCanvasUIStateFullLifecycle() async {
@@ -1135,6 +1233,17 @@ struct ZDRAppViewCoverageTests {
         try? await Task.sleep(for: .milliseconds(60))
         #expect(ui.copiedMessageID == nil)
         ui.cancelCopyReset()
+
+        // resetTransientOverlays clears every modal/copied state on session switch or burn
+        ui.expandDiff(diff)
+        _ = ui.presentAttachedPhoto(at: 0, in: [photo])
+        ui.presentExternalURL(URL(string: "https://zdr.sh/docs")!)
+        ui.copyMessageText(msg, resetDelay: .seconds(5))
+        ui.resetTransientOverlays()
+        #expect(ui.copiedMessageID == nil)
+        #expect(ui.expandedDiff == nil)
+        #expect(ui.lightboxImage == nil)
+        #expect(ui.pendingExternalURL == nil)
 
         // Latched isolation flags & scroll-to-bottom token
         #expect(ui.hasMessages == false)
@@ -1307,14 +1416,29 @@ struct ZDRAppViewCoverageTests {
         state.handleScrollPhaseChange(to: .idle, distanceFromBottom: 0, isScrollable: false)
         #expect(state.handleGeometryChange(metrics: shortMetrics, isStreaming: false) == false)
 
-        // Explicit pinToBottom resets detached state
+        // Explicit pinToBottom and resetForSessionSwitch clear detached & stale content height state
         var detached = StreamAutoFollowState(isAutoFollowing: false)
         #expect(detached.showScrollToBottomOrb)
         #expect(detached.handleGeometryChange(metrics: shortMetrics, isStreaming: false) == false)
         #expect(detached.showScrollToBottomOrb)
+        detached.lastContentHeight = 2400
+        #expect(detached.handleGeometryChange(metrics: shortMetrics, isStreaming: false) == false)
+        #expect(detached.isAutoFollowing)
+        #expect(!detached.showScrollToBottomOrb)
+        detached.isAutoFollowing = false
+        detached.showScrollToBottomOrb = true
         detached.pinToBottom()
         #expect(detached.isAutoFollowing)
         #expect(!detached.showScrollToBottomOrb)
+        detached.lastContentHeight = 1800
+        detached.isAutoFollowing = false
+        detached.showScrollToBottomOrb = true
+        detached.resetForSessionSwitch()
+        #expect(detached.isAutoFollowing)
+        #expect(!detached.showScrollToBottomOrb)
+        #expect(detached.lastContentHeight == 0)
+        #expect(StreamScrollMetrics.zero.contentHeight == 0)
+        #expect(!StreamScrollMetrics.zero.isScrollable)
 
         // 3. Direct rendering of IsolatedTopBarView, IsolatedComposerBarView, and IsolatedConversationStreamView
         #if canImport(UIKit)
@@ -1430,9 +1554,54 @@ struct ZDRAppViewCoverageTests {
             streamCoord.startNewSession()
             pump()
 
+            // Dismissing .pairing sheet while .verifying cancels orphaned pairing cleanly
+            streamCoord.pairingState = .verifying(
+                PendingPairingVerification(
+                    harnessID: "h-cancel",
+                    displayName: "Mac Studio",
+                    verificationCode: "123 456",
+                    connectionLabel: "Direct Wi-Fi",
+                    expiresAt: Date().addingTimeInterval(300)
+                )
+            )
+            streamCoord.activeSheet = .pairing
+            pump()
+            streamCoord.activeSheet = nil
+            pump()
+
             window.isHidden = true
             window.rootViewController = nil
         }
+
+        // 5. Rapid New Chat during streaming & dictation, dictation error dismiss, photo/attachment edge cases
+        let rapidCoord = makeCoordinator(scene: .canvasStreamingTools)
+        rapidCoord.isGenerating = true
+        rapidCoord.isDictating = true
+        rapidCoord.dictationError = "Microphone unavailable."
+        rapidCoord.addPhoto(filename: "p1.jpg", jpegData: makeSamplePNGData())
+        rapidCoord.addAttachment(name: "notes.md", textContent: "# Notes")
+        #expect(rapidCoord.pendingPhotos.count == 1)
+        #expect(rapidCoord.pendingAttachments.count == 1)
+
+        // Remove individual photo & attachment, dismiss dictation error
+        if let firstPhoto = rapidCoord.pendingPhotos.first {
+            rapidCoord.removePhoto(id: firstPhoto.id)
+        }
+        rapidCoord.removeAttachment("notes.md")
+        rapidCoord.dictationError = nil
+        #expect(rapidCoord.pendingPhotos.isEmpty)
+        #expect(rapidCoord.pendingAttachments.isEmpty)
+        #expect(rapidCoord.dictationError == nil)
+
+        // Rapid New Chat cancels active generation & dictation cleanly and starts fresh session
+        rapidCoord.addPhoto(filename: "p2.jpg", jpegData: makeSamplePNGData())
+        let previousSessionID = rapidCoord.activeSessionID
+        rapidCoord.startNewSession()
+        #expect(rapidCoord.activeSessionID != previousSessionID)
+        #expect(!rapidCoord.isGenerating)
+        #expect(!rapidCoord.isDictating)
+        #expect(rapidCoord.messages.isEmpty)
+        #expect(rapidCoord.pendingPhotos.isEmpty)
         #endif
     }
 
@@ -1495,6 +1664,61 @@ struct ZDRAppViewCoverageTests {
             if case .success = loginResult {
                 Issue.record("Expected offline device login start to fail")
             }
+        }
+
+        // DeviceLoginSheetView.startSignIn & ManualAPIKeySheetView.submitAPIKey success branches
+        final class SuccessAuthURLProtocol: URLProtocol {
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                guard let url = request.url else { return }
+                let body: String
+                if url.path.contains("/device/token") || url.path.contains("/device/poll") {
+                    body = """
+                    {"error":"authorization_pending"}
+                    """
+                } else if url.path.contains("/device") {
+                    body = """
+                    {"device_code":"dc-123","user_code":"ZDR-7777","verification_uri":"https://zdr.sh/app/device","verification_uri_complete":"https://zdr.sh/app/device?code=ZDR-7777","expires_in":300,"interval":60}
+                    """
+                } else if url.path.contains("/models") {
+                    body = """
+                    {"data":[{"id":"zdr/claude-sonnet-4","name":"Claude Sonnet 4"}]}
+                    """
+                } else {
+                    body = """
+                    {"email":"tester@zdr.sh","account_name":"Tester","balance_eur":12.0}
+                    """
+                }
+                let response = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Type": "application/json"]
+                )!
+                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: Data(body.utf8))
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            override func stopLoading() {}
+        }
+        let okCfg = URLSessionConfiguration.ephemeral
+        okCfg.protocolClasses = [SuccessAuthURLProtocol.self]
+        if let okTransport = try? ZDRCloudTransport(session: URLSession(configuration: okCfg)) {
+            let okCoord = HarnessCoordinator(
+                keychain: InMemoryKeychainStorage(),
+                userDefaults: UserDefaults(suiteName: "zdr.test.okauth.\(UUID().uuidString)") ?? .standard,
+                cloudTransport: okTransport,
+                allowLoopbackForTesting: true
+            )
+            let startResult = await DeviceLoginSheetView.startSignIn(with: okCoord)
+            if case .failure(let error) = startResult {
+                Issue.record("Expected mock device login start to succeed: \(error)")
+            }
+            okCoord.cancelCloudDeviceLogin()
+
+            let saveErr = await ManualAPIKeySheetView.submitAPIKey("zdr-valid-mock-key-1234", to: okCoord)
+            #expect(saveErr == nil)
         }
 
         // WebAuthSessionPresenter anchor lookup

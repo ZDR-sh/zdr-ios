@@ -36,6 +36,15 @@ final class ZDRAppUITests: XCTestCase {
         XCTAssertTrue(app.buttons["pairing.enterManualButton"].waitForExistence(timeout: 5))
         app.buttons["Close"].firstMatch.tap()
 
+        // Leading-edge drag opens sidebar, tapping dimmed scrim closes it cleanly
+        let edgeStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.02, dy: 0.50))
+        let edgeEnd = app.coordinate(withNormalizedOffset: CGVector(dx: 0.68, dy: 0.50))
+        edgeStart.press(forDuration: 0.05, thenDragTo: edgeEnd)
+        if app.otherElements["sessions.sidebar"].waitForExistence(timeout: 3) {
+            let scrimTap = app.coordinate(withNormalizedOffset: CGVector(dx: 0.94, dy: 0.50))
+            scrimTap.tap()
+        }
+
         // Open Interactive Slide-Over Sessions Sidebar and navigate to Curated Settings
         XCTAssertTrue(sessionsButton.waitForExistence(timeout: 5))
         sessionsButton.tap()
@@ -85,20 +94,73 @@ final class ZDRAppUITests: XCTestCase {
 
         XCTAssertTrue(app.navigationBars["Models"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["ZDR Cloud models"].waitForExistence(timeout: 5))
-        app.navigationBars.buttons.firstMatch.tap()
+        let effortSegment = app.segmentedControls.firstMatch.buttons["High"]
+        if effortSegment.waitForExistence(timeout: 2) {
+            effortSegment.tap()
+        }
+        let secondModel = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'settings.model.'")).element(boundBy: 1)
+        if secondModel.waitForExistence(timeout: 3) {
+            secondModel.tap()
+        } else {
+            app.navigationBars.buttons.firstMatch.tap()
+        }
 
         XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5))
 
-        // Scroll to verify Appearance, About, and Burn action
+        // Scroll to verify Lock with Face ID, Private keyboard, Haptics, Appearance, Burn, and Sign out
         let settingsList = app.collectionViews.firstMatch
         if settingsList.exists {
             settingsList.swipeUp()
         } else {
             app.swipeUp()
         }
-        XCTAssertTrue(app.buttons["settings.burnAllDataButton"].waitForExistence(timeout: 5))
+        let faceIDToggle = app.switches["settings.lockWithFaceIDToggle"].firstMatch
+        if faceIDToggle.waitForExistence(timeout: 3), (faceIDToggle.value as? String) == "0" {
+            faceIDToggle.tap()
+        }
+        let privateKeyboardToggle = app.switches["Private keyboard"].firstMatch
+        if privateKeyboardToggle.waitForExistence(timeout: 3) {
+            privateKeyboardToggle.tap()
+            privateKeyboardToggle.tap()
+        }
+        let hapticsToggle = app.switches["Haptic feedback"].firstMatch
+        if hapticsToggle.waitForExistence(timeout: 3) {
+            hapticsToggle.tap()
+            hapticsToggle.tap()
+        }
+        let lightSegment = app.segmentedControls["settings.appearancePicker"].buttons["Light"]
+        if lightSegment.waitForExistence(timeout: 3) {
+            lightSegment.tap()
+            let systemSegment = app.segmentedControls["settings.appearancePicker"].buttons["System"]
+            if systemSegment.waitForExistence(timeout: 2) {
+                systemSegment.tap()
+            }
+        }
+        let burnAllBtn = app.buttons["settings.burnAllDataButton"]
+        XCTAssertTrue(burnAllBtn.waitForExistence(timeout: 5))
+        burnAllBtn.tap()
+        let burnQuery = app.buttons.matching(NSPredicate(format: "label == 'Burn all local data'"))
+        if burnQuery.count >= 2 {
+            let confirmBurn = burnQuery.element(boundBy: burnQuery.count - 1)
+            if confirmBurn.waitForExistence(timeout: 3) {
+                confirmBurn.tap()
+            }
+        } else if app.sheets.buttons["Burn all local data"].waitForExistence(timeout: 2) {
+            app.sheets.buttons["Burn all local data"].tap()
+        }
         XCTAssertTrue(app.staticTexts["Appearance"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["About"].waitForExistence(timeout: 5))
+        if settingsList.exists {
+            settingsList.swipeUp()
+        }
+        let signOutBtn = app.buttons["settings.signOutButton"]
+        if signOutBtn.waitForExistence(timeout: 3) {
+            signOutBtn.tap()
+        }
+        let closeSettings = app.buttons["Close"].firstMatch
+        if closeSettings.waitForExistence(timeout: 3) {
+            closeSettings.tap()
+        }
     }
 
     @MainActor
@@ -193,6 +255,17 @@ final class ZDRAppUITests: XCTestCase {
             XCTAssertTrue(app.staticTexts["Show fewer models"].waitForExistence(timeout: 5))
             toggleAll.tap()
         }
+        // Switch to a paired computer, then reopen Targets and switch back to ZDR Cloud
+        let pairedHarnessRow = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'targets.harness.'")).firstMatch
+        if pairedHarnessRow.waitForExistence(timeout: 5) {
+            pairedHarnessRow.tap()
+            XCTAssertTrue(app.navigationBars["Targets"].waitForNonExistence(timeout: 5))
+            let targetPill = app.buttons["topBar.targetPill"]
+            XCTAssertTrue(targetPill.waitForExistence(timeout: 5))
+            targetPill.tap()
+            XCTAssertTrue(app.navigationBars["Targets"].waitForExistence(timeout: 5))
+        }
+
         let firstModel = app.buttons["targets.zdrCloudRow"]
         XCTAssertTrue(firstModel.waitForExistence(timeout: 5))
         firstModel.tap()
@@ -210,16 +283,21 @@ final class ZDRAppUITests: XCTestCase {
         copyButton.tap()
         XCTAssertTrue(app.buttons["message.shareButton"].firstMatch.waitForExistence(timeout: 5))
 
-        // Open composer attach menu to verify Reasoning submenu and Create image actions
+        // Open composer attach menu on harness target to exercise Switch to Plan mode and Create image
         let attachMenu = app.buttons["composer.attachMenu"]
         if attachMenu.waitForExistence(timeout: 5) {
             attachMenu.tap()
-            let reasoningMenu = app.buttons["Reasoning"].firstMatch
-            if reasoningMenu.waitForExistence(timeout: 3) {
-                reasoningMenu.tap()
-                let mediumOption = app.buttons["Medium"].firstMatch
-                if mediumOption.waitForExistence(timeout: 3) {
-                    mediumOption.tap()
+            let planModeOption = app.buttons["Switch to Plan mode"].firstMatch
+            if planModeOption.waitForExistence(timeout: 3) {
+                planModeOption.tap()
+            } else {
+                let reasoningMenu = app.buttons["Reasoning"].firstMatch
+                if reasoningMenu.waitForExistence(timeout: 2) {
+                    reasoningMenu.tap()
+                    let mediumOption = app.buttons["Medium"].firstMatch
+                    if mediumOption.waitForExistence(timeout: 2) {
+                        mediumOption.tap()
+                    }
                 }
             }
             attachMenu.tap()
@@ -251,10 +329,31 @@ final class ZDRAppUITests: XCTestCase {
                     lightboxCopy.tap()
                 }
                 let center = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.45))
+                // Single tap hides chrome, second single tap restores chrome
+                center.tap()
+                _ = lightboxClose.waitForNonExistence(timeout: 2)
+                center.tap()
+                _ = lightboxClose.waitForExistence(timeout: 3)
+                // Double tap zooms in, pan while zoomed, double tap resets to 1x
                 center.doubleTap()
+                let panEnd = app.coordinate(withNormalizedOffset: CGVector(dx: 0.38, dy: 0.52))
+                center.press(forDuration: 0.05, thenDragTo: panEnd)
                 center.doubleTap()
+                // Small drag below dismiss threshold snaps back
+                let smallDragEnd = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.51))
+                center.press(forDuration: 0.05, thenDragTo: smallDragEnd)
                 if lightboxClose.waitForExistence(timeout: 3) {
                     lightboxClose.tap()
+                }
+                // Re-open lightbox and tap Regenerate
+                if generatedImageBtn.waitForExistence(timeout: 4) {
+                    generatedImageBtn.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.65)).tap()
+                    let regenBtn = app.buttons["lightbox.regenerateButton"]
+                    if regenBtn.waitForExistence(timeout: 4) {
+                        regenBtn.tap()
+                    } else if lightboxClose.waitForExistence(timeout: 2) {
+                        lightboxClose.tap()
+                    }
                 }
             }
         }
@@ -348,6 +447,17 @@ final class ZDRAppUITests: XCTestCase {
             XCTAssertTrue(renameAlert.waitForNonExistence(timeout: 5))
         }
 
+        // Tap a conversation row to switch active session (before opening search keyboard)
+        let selectableRow = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'sessions.row.'")).firstMatch
+        if selectableRow.waitForExistence(timeout: 4) {
+            selectableRow.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        }
+        let sessionsButton = app.buttons["topBar.sessionsButton"]
+        if sessionsButton.waitForExistence(timeout: 5) {
+            sessionsButton.tap()
+            XCTAssertTrue(app.otherElements["sessions.sidebar"].waitForExistence(timeout: 5))
+        }
+
         // Inline search filtering + clear
         let searchField = app.textFields["sessions.searchField"]
         XCTAssertTrue(searchField.waitForExistence(timeout: 5))
@@ -359,6 +469,19 @@ final class ZDRAppUITests: XCTestCase {
         XCTAssertTrue(clearButton.waitForExistence(timeout: 5))
         clearButton.tap()
         XCTAssertTrue(app.staticTexts["No matching conversations"].waitForNonExistence(timeout: 5))
+
+        // Delete a conversation via context menu
+        let rowCountBeforeDelete = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'sessions.row.'")).count
+        if rowCountBeforeDelete >= 2 {
+            let lastRow = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'sessions.row.'")).element(boundBy: rowCountBeforeDelete - 1)
+            if lastRow.waitForExistence(timeout: 3) {
+                lastRow.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).press(forDuration: 1.0)
+                let deleteAction = app.buttons["Delete"].firstMatch
+                if deleteAction.waitForExistence(timeout: 3) {
+                    deleteAction.tap()
+                }
+            }
+        }
 
         // Open Burn all confirmation dialog and cancel cleanly
         let burnAllButton = app.buttons["sessions.burnAllButton"]
@@ -375,8 +498,7 @@ final class ZDRAppUITests: XCTestCase {
         let endDrag = app.coordinate(withNormalizedOffset: CGVector(dx: 0.10, dy: 0.12))
         startDrag.press(forDuration: 0.05, thenDragTo: endDrag)
 
-        // Reopen sidebar via top bar button, test scrim drag close, then reopen and tap account row
-        let sessionsButton = app.buttons["topBar.sessionsButton"]
+        // Reopen sidebar via top bar button, test scrim drag close, then reopen for New Chat + Burn All confirm
         if sessionsButton.waitForExistence(timeout: 4) {
             sessionsButton.tap()
             XCTAssertTrue(app.otherElements["sessions.sidebar"].waitForExistence(timeout: 4))
@@ -384,6 +506,25 @@ final class ZDRAppUITests: XCTestCase {
             let scrimStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.94, dy: 0.50))
             let scrimEnd = app.coordinate(withNormalizedOffset: CGVector(dx: 0.20, dy: 0.50))
             scrimStart.press(forDuration: 0.05, thenDragTo: scrimEnd)
+        }
+        if sessionsButton.waitForExistence(timeout: 4) {
+            sessionsButton.tap()
+            XCTAssertTrue(app.otherElements["sessions.sidebar"].waitForExistence(timeout: 4))
+            let newChatInSidebar = app.buttons["sessions.newChatButton"]
+            if newChatInSidebar.waitForExistence(timeout: 3) {
+                newChatInSidebar.tap()
+            }
+        }
+        if sessionsButton.waitForExistence(timeout: 4) {
+            sessionsButton.tap()
+            XCTAssertTrue(app.otherElements["sessions.sidebar"].waitForExistence(timeout: 4))
+            if burnAllButton.waitForExistence(timeout: 3) {
+                burnAllButton.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+                let confirmBurnAll = app.buttons["Burn all sessions"].firstMatch
+                if confirmBurnAll.waitForExistence(timeout: 3) {
+                    confirmBurnAll.tap()
+                }
+            }
         }
         if sessionsButton.waitForExistence(timeout: 4) {
             sessionsButton.tap()
@@ -425,6 +566,14 @@ final class ZDRAppUITests: XCTestCase {
                 closeLogin.tap()
             }
         }
+        // Exercise "Pair a local computer" button on signed-out empty canvas
+        let pairLocalBtn = app.buttons["canvas.pairLocalButton"]
+        if pairLocalBtn.waitForExistence(timeout: 4) {
+            pairLocalBtn.tap()
+            if app.navigationBars["Pair device"].waitForExistence(timeout: 4) {
+                app.buttons["Close"].firstMatch.tap()
+            }
+        }
     }
 
     @MainActor
@@ -450,6 +599,10 @@ final class ZDRAppUITests: XCTestCase {
             deviceRow.tap()
             XCTAssertTrue(app.staticTexts["Device"].waitForExistence(timeout: 5))
             XCTAssertTrue(app.staticTexts["Connection"].waitForExistence(timeout: 5))
+            let connSegment = app.segmentedControls.firstMatch.buttons.element(boundBy: 1)
+            if connSegment.waitForExistence(timeout: 2) {
+                connSegment.tap()
+            }
             let revokeBtn = app.buttons["Revoke device"].firstMatch
             if revokeBtn.waitForExistence(timeout: 3) {
                 revokeBtn.tap()
@@ -460,10 +613,25 @@ final class ZDRAppUITests: XCTestCase {
                     // iOS 26/27 confirmationDialog popover dismisses on outside tap
                     app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.15)).tap()
                 }
+                // Confirm revoke to exercise full device revocation path
+                if revokeBtn.waitForExistence(timeout: 3) {
+                    revokeBtn.tap()
+                    let revokeQuery = app.buttons.matching(NSPredicate(format: "label == 'Revoke device'"))
+                    if revokeQuery.count >= 2 {
+                        let confirmRevoke = revokeQuery.element(boundBy: revokeQuery.count - 1)
+                        if confirmRevoke.waitForExistence(timeout: 3) {
+                            confirmRevoke.tap()
+                        }
+                    } else if app.sheets.buttons["Revoke device"].waitForExistence(timeout: 2) {
+                        app.sheets.buttons["Revoke device"].tap()
+                    }
+                }
             }
-            let backBtn = app.navigationBars.buttons.firstMatch
-            if backBtn.waitForExistence(timeout: 3) {
-                backBtn.tap()
+            if !app.navigationBars["Settings"].waitForExistence(timeout: 3) {
+                let backBtn = app.navigationBars.buttons.firstMatch
+                if backBtn.waitForExistence(timeout: 3) {
+                    backBtn.tap()
+                }
             }
             XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5))
         }
@@ -489,6 +657,84 @@ final class ZDRAppUITests: XCTestCase {
         let cancelBtn = app.buttons["Cancel"].firstMatch
         if cancelBtn.waitForExistence(timeout: 5) {
             cancelBtn.tap()
+        }
+    }
+
+    @MainActor
+    func testAX2DynamicTypeSanityAndComposerDraftReset() throws {
+        // 1. AX2 streaming tools scene sanity
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "--qa-scene", "canvas-streaming-tools",
+            "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityM"
+        ]
+        app.launch()
+        XCTAssertTrue(app.buttons["topBar.sessionsButton"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["topBar.targetPill"].exists)
+        XCTAssertTrue(app.buttons["message.copyButton"].firstMatch.waitForExistence(timeout: 5))
+
+        // 2. AX2 Settings scene sanity
+        app.terminate()
+        app.launchArguments = [
+            "--qa-scene", "settings",
+            "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityM"
+        ]
+        app.launch()
+        XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["alessandro@zdr.sh"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Model"].waitForExistence(timeout: 5))
+
+        // 3. Composer draft enables Send action, New Chat resets draft, model capsule, Cloud Reasoning & starter send/stop
+        app.terminate()
+        app.launchArguments = ["--qa-scene", "canvas-empty"]
+        app.launch()
+        let textField = app.textViews["composer.textField"].exists
+            ? app.textViews["composer.textField"]
+            : app.textFields["composer.textField"]
+        XCTAssertTrue(textField.waitForExistence(timeout: 8))
+        textField.tap()
+        textField.typeText("Audit draft reset")
+        XCTAssertTrue(app.buttons["composer.actionButton"].waitForExistence(timeout: 5))
+        let newChatButton = app.buttons["topBar.newChatButton"]
+        XCTAssertTrue(newChatButton.waitForExistence(timeout: 5))
+        newChatButton.tap()
+        XCTAssertTrue(app.buttons["composer.micButton"].waitForExistence(timeout: 5))
+
+        let modelCapsule = app.buttons["canvas.modelCapsule"]
+        if modelCapsule.waitForExistence(timeout: 5) {
+            modelCapsule.tap()
+            XCTAssertTrue(app.navigationBars["Targets"].waitForExistence(timeout: 5))
+            app.buttons["Close"].firstMatch.tap()
+        }
+
+        // Exercise Cloud Reasoning submenu inside composer attach menu
+        let cloudAttachMenu = app.buttons["composer.attachMenu"]
+        if cloudAttachMenu.waitForExistence(timeout: 4) {
+            cloudAttachMenu.tap()
+            let reasoningSubmenu = app.buttons["Reasoning"].firstMatch
+            if reasoningSubmenu.waitForExistence(timeout: 3) {
+                reasoningSubmenu.tap()
+                let mediumChoice = app.buttons["Medium"].firstMatch
+                if mediumChoice.waitForExistence(timeout: 3) {
+                    mediumChoice.tap()
+                }
+            } else {
+                app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25)).tap()
+            }
+        }
+
+        // Tap a non-image starter card to exercise send + stop generation flow
+        let pictureCard = app.buttons["canvas.starter.cloud-picture"]
+        if pictureCard.waitForExistence(timeout: 3), pictureCard.isHittable {
+            pictureCard.swipeLeft()
+        }
+        let reviewStarter = app.buttons["canvas.starter.cloud-review"]
+        if reviewStarter.waitForExistence(timeout: 4), reviewStarter.isHittable {
+            reviewStarter.tap()
+            let stopBtn = app.buttons["composer.actionButton"]
+            if stopBtn.waitForExistence(timeout: 3) {
+                stopBtn.tap()
+            }
         }
     }
 }

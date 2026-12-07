@@ -148,11 +148,17 @@ internal final class URLSessionRemoteWebSocketLink: RemoteWebSocketLink, @unchec
     private let task: URLSessionWebSocketTask
     private let session: URLSession
     private let ownsSession: Bool
+    private let closeLock = NSLock()
+    private var isClosed = false
 
     init(task: URLSessionWebSocketTask, session: URLSession, ownsSession: Bool) {
         self.task = task
         self.session = session
         self.ownsSession = ownsSession
+    }
+
+    deinit {
+        closeSyncIfNeeded()
     }
 
     func send(_ message: RemoteSocketMessage) async throws {
@@ -189,6 +195,16 @@ internal final class URLSessionRemoteWebSocketLink: RemoteWebSocketLink, @unchec
     }
 
     func close() async {
+        closeSyncIfNeeded()
+    }
+
+    private func closeSyncIfNeeded() {
+        let shouldClose = closeLock.withLock { () -> Bool in
+            guard !isClosed else { return false }
+            isClosed = true
+            return true
+        }
+        guard shouldClose else { return }
         task.cancel(with: .normalClosure, reason: nil)
         if ownsSession {
             session.invalidateAndCancel()
@@ -300,6 +316,7 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
     private var receiveTask: Task<Void, Never>?
     private var keepaliveTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
+    private var probeTask: Task<Void, Never>?
     private var reconnectWakeupContinuation: CheckedContinuation<Bool, Never>?
     private var pendingPongContinuation: CheckedContinuation<Bool, Never>?
     private var pongCount: UInt64 = 0
@@ -365,6 +382,22 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
         receiveTask?.cancel()
         keepaliveTask?.cancel()
         reconnectTask?.cancel()
+        probeTask?.cancel()
+        pendingPongContinuation?.resume(returning: false)
+        reconnectWakeupContinuation?.resume(returning: false)
+        for (_, cont) in pendingReplies {
+            cont.resume(throwing: ZDRTransportError.notConnected)
+        }
+        var oldSession = session
+        session = nil
+        oldSession?.zeroizeKeys()
+        if let link = activeLink {
+            Task.detached(priority: .utility) {
+                await link.close()
+            }
+        }
+        eventContinuation.finish()
+        stateContinuation.finish()
     }
 
     /// Computes ordered failover candidates:
@@ -429,6 +462,8 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
         isPermanentlyStopped = false
         reconnectTask?.cancel()
         reconnectTask = nil
+        probeTask?.cancel()
+        probeTask = nil
         cancelReconnectWaiter()
 
         transition(to: .connecting)
@@ -483,6 +518,8 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
 
         reconnectTask?.cancel()
         reconnectTask = nil
+        probeTask?.cancel()
+        probeTask = nil
         cancelReconnectWaiter()
         resolvePendingPong(received: false)
 
@@ -596,6 +633,8 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
 
         reconnectTask?.cancel()
         reconnectTask = nil
+        probeTask?.cancel()
+        probeTask = nil
         cancelReconnectWaiter()
         resolvePendingPong(received: false)
 
@@ -671,7 +710,8 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
 
         // Otherwise send an immediate short-timeout keepalive probe to verify the active socket.
         let probeTimeout = min(keepalivePongTimeoutSeconds, 4.0)
-        Task { [weak self] in
+        probeTask?.cancel()
+        probeTask = Task { [weak self] in
             _ = await self?.performKeepaliveProbe(
                 link: link,
                 generation: generation,
@@ -787,6 +827,10 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
                 serverHelloData = data
             }
 
+            guard serverHelloData.count <= ZDRRemoteConstants.maxFrameBytes else {
+                throw ZDRTransportError.frameTooLarge
+            }
+
             let serverHello: ServerHelloMessage
             do {
                 serverHello = try decoder.decode(ServerHelloMessage.self, from: serverHelloData)
@@ -797,28 +841,36 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
             let (establishedSession, clientFinishedFrame) = try handshake.complete(serverHello: serverHello)
             var liveSession = establishedSession
 
-            try await withTimeout(seconds: handshakeTimeoutSeconds) {
-                try await link.send(.binary(clientFinishedFrame))
-            }
+            do {
+                try await withTimeout(seconds: handshakeTimeoutSeconds) {
+                    try await link.send(.binary(clientFinishedFrame))
+                }
 
-            // Expect first encrypted ServerEvent.ready (`0x03`, epoch 0, seq 0).
-            let readyMsg = try await receiveWithTimeout(
-                link: link,
-                timeoutSeconds: handshakeTimeoutSeconds
-            )
-            guard case .binary(let readyFrameData) = readyMsg else {
+                // Expect first encrypted ServerEvent.ready (`0x03`, epoch 0, seq 0).
+                let readyMsg = try await receiveWithTimeout(
+                    link: link,
+                    timeoutSeconds: handshakeTimeoutSeconds
+                )
+                guard case .binary(let readyFrameData) = readyMsg else {
+                    throw ZDRTransportError.protocolViolation
+                }
+
+                let (header, plaintext) = try liveSession.open(readyFrameData)
+                guard header.frameType == .serverEvent else {
+                    throw ZDRTransportError.protocolViolation
+                }
+
+                let envelope: RemoteEventEnvelope
+                do {
+                    envelope = try decoder.decode(RemoteEventEnvelope.self, from: plaintext)
+                } catch {
+                    throw ZDRTransportError.protocolViolation
+                }
+                return (link, liveSession, envelope.event)
+            } catch {
                 liveSession.zeroizeKeys()
-                throw ZDRTransportError.protocolViolation
+                throw error
             }
-
-            let (header, plaintext) = try liveSession.open(readyFrameData)
-            guard header.frameType == .serverEvent else {
-                liveSession.zeroizeKeys()
-                throw ZDRTransportError.protocolViolation
-            }
-
-            let envelope = try decoder.decode(RemoteEventEnvelope.self, from: plaintext)
-            return (link, liveSession, envelope.event)
         } catch let err as ZDRCryptoError {
             await link.close()
             throw mapCryptoError(err)
@@ -841,11 +893,11 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 pendingReplies[requestID] = continuation
-                Task {
+                Task { [weak self] in
                     do {
                         try await link.send(.binary(frame))
                     } catch {
-                        self.failSinglePendingReply(
+                        await self?.failSinglePendingReply(
                             requestID: requestID,
                             error: (error as? ZDRTransportError) ?? .networkFailure(error.localizedDescription)
                         )
@@ -853,8 +905,8 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
                 }
             }
         } onCancel: {
-            Task {
-                await self.failSinglePendingReply(
+            Task { [weak self] in
+                await self?.failSinglePendingReply(
                     requestID: requestID,
                     error: CancellationError()
                 )
@@ -879,46 +931,82 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
     private func startBackgroundTasks(link: any RemoteWebSocketLink, generation: UInt64) {
         receiveTask?.cancel()
         receiveTask = Task { [weak self] in
-            await self?.runReceiveLoop(link: link, generation: generation)
+            while !Task.isCancelled {
+                do {
+                    let message = try await link.receive()
+                    guard !Task.isCancelled, let self else { return }
+                    let shouldContinue = await self.processReceivedMessage(
+                        message,
+                        link: link,
+                        generation: generation
+                    )
+                    if !shouldContinue { return }
+                } catch {
+                    guard !Task.isCancelled, let self else { return }
+                    await self.handleReceiveLoopError(error, generation: generation)
+                    return
+                }
+            }
         }
 
+        let intervalNs = UInt64(max(0.01, keepaliveIntervalSeconds) * 1_000_000_000)
+        let pongTimeout = keepalivePongTimeoutSeconds
         keepaliveTask?.cancel()
         keepaliveTask = Task { [weak self] in
-            await self?.runKeepaliveLoop(link: link, generation: generation)
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(nanoseconds: intervalNs)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, let self else { return }
+                let alive = await self.performKeepaliveProbe(
+                    link: link,
+                    generation: generation,
+                    pongTimeoutSeconds: pongTimeout
+                )
+                if !alive { return }
+            }
         }
     }
 
-    private func runReceiveLoop(link: any RemoteWebSocketLink, generation: UInt64) async {
-        while !Task.isCancelled && generation == linkGeneration {
-            do {
-                let message = try await link.receive()
-                guard generation == linkGeneration else { return }
-                guard case .binary(let frameData) = message else {
-                    continue
-                }
-                guard frameData.count <= ZDRRemoteConstants.maxFrameBytes else {
-                    throw ZDRTransportError.frameTooLarge
-                }
-                guard var currentSession = session else {
-                    throw ZDRTransportError.notConnected
-                }
-                let (header, plaintext) = try currentSession.open(frameData)
-                session = currentSession
-                try await handleDecryptedFrame(header: header, plaintext: plaintext, link: link)
-            } catch {
-                guard !Task.isCancelled, generation == linkGeneration else { return }
-                let mapped: ZDRTransportError
-                if let tErr = error as? ZDRTransportError {
-                    mapped = tErr
-                } else if let cErr = error as? ZDRCryptoError {
-                    mapped = mapCryptoError(cErr)
-                } else {
-                    mapped = .networkFailure(error.localizedDescription)
-                }
-                await handleLinkLoss(error: mapped, generation: generation)
-                return
-            }
+    private func processReceivedMessage(
+        _ message: RemoteSocketMessage,
+        link: any RemoteWebSocketLink,
+        generation: UInt64
+    ) async -> Bool {
+        guard generation == linkGeneration else { return false }
+        guard case .binary(let frameData) = message else {
+            return true
         }
+        do {
+            guard frameData.count <= ZDRRemoteConstants.maxFrameBytes else {
+                throw ZDRTransportError.frameTooLarge
+            }
+            guard var currentSession = session else {
+                throw ZDRTransportError.notConnected
+            }
+            let (header, plaintext) = try currentSession.open(frameData)
+            session = currentSession
+            try await handleDecryptedFrame(header: header, plaintext: plaintext, link: link)
+            return generation == linkGeneration
+        } catch {
+            await handleReceiveLoopError(error, generation: generation)
+            return false
+        }
+    }
+
+    private func handleReceiveLoopError(_ error: Error, generation: UInt64) async {
+        guard !Task.isCancelled, generation == linkGeneration else { return }
+        let mapped: ZDRTransportError
+        if let tErr = error as? ZDRTransportError {
+            mapped = tErr
+        } else if let cErr = error as? ZDRCryptoError {
+            mapped = mapCryptoError(cErr)
+        } else {
+            mapped = .networkFailure(error.localizedDescription)
+        }
+        await handleLinkLoss(error: mapped, generation: generation)
     }
 
     private func handleDecryptedFrame(
@@ -928,7 +1016,12 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
     ) async throws {
         switch header.frameType {
         case .serverEvent:
-            let envelope = try decoder.decode(RemoteEventEnvelope.self, from: plaintext)
+            let envelope: RemoteEventEnvelope
+            do {
+                envelope = try decoder.decode(RemoteEventEnvelope.self, from: plaintext)
+            } catch {
+                throw ZDRTransportError.protocolViolation
+            }
             if let replyTo = envelope.replyTo,
                let cont = pendingReplies.removeValue(forKey: replyTo) {
                 if case .commandRejected(_, let code, let message) = envelope.event {
@@ -967,7 +1060,12 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
             throw ZDRTransportError.notConnected
 
         case .revokePairing:
-            let revoke = try decoder.decode(RevokePairingMessage.self, from: plaintext)
+            let revoke: RevokePairingMessage
+            do {
+                revoke = try decoder.decode(RevokePairingMessage.self, from: plaintext)
+            } catch {
+                throw ZDRTransportError.protocolViolation
+            }
             let harnessPubKey = try MLDSA65.PublicKey(rawRepresentation: pairedHarness.harnessSigPK)
             guard revoke.harnessID == pairedHarness.harnessID,
                   let myDeviceID = activeDeviceID,
@@ -979,26 +1077,6 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
 
         case .clientFinished, .commandEnvelope:
             throw ZDRTransportError.protocolViolation
-        }
-    }
-
-    private func runKeepaliveLoop(link: any RemoteWebSocketLink, generation: UInt64) async {
-        let intervalNs = UInt64(max(0.01, keepaliveIntervalSeconds) * 1_000_000_000)
-        while !Task.isCancelled && generation == linkGeneration {
-            do {
-                try await Task.sleep(nanoseconds: intervalNs)
-            } catch {
-                return
-            }
-            guard !Task.isCancelled, generation == linkGeneration else { return }
-            let alive = await performKeepaliveProbe(
-                link: link,
-                generation: generation,
-                pongTimeoutSeconds: keepalivePongTimeoutSeconds
-            )
-            if !alive {
-                return
-            }
         }
     }
 
@@ -1118,6 +1196,8 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
         receiveTask = nil
         keepaliveTask?.cancel()
         keepaliveTask = nil
+        probeTask?.cancel()
+        probeTask = nil
 
         var oldSession = session
         session = nil
@@ -1450,6 +1530,15 @@ public actor RemotePairingClient {
         self.lanConnectBudgetSeconds = max(0.05, lanConnectBudgetSeconds)
     }
 
+    deinit {
+        activeSession?.cancel()
+        if let link = activeLink {
+            Task.detached(priority: .utility) {
+                await link.close()
+            }
+        }
+    }
+
     /// Derives the domain-separated 64-hex Blind Relay room identifier for off-LAN pairing:
     /// `hex(SHA3_256("zdr-pair-room-v1\0" || relay_16))`.
     public static func derivePairingRelayRoomID(relaySecret16: Data) -> String {
@@ -1544,6 +1633,9 @@ public actor RemotePairingClient {
                 case .text(let t): replyData = Data(t.utf8)
                 case .binary(let d): replyData = d
                 }
+                guard replyData.count <= ZDRRemoteConstants.maxFrameBytes else {
+                    throw ZDRTransportError.frameTooLarge
+                }
 
                 let pairResponse = try decoder.decode(PairResponseMessage.self, from: replyData)
                 var mutableSession = clientSession
@@ -1624,6 +1716,9 @@ public actor RemotePairingClient {
             switch completeRaw {
             case .text(let t): completeData = Data(t.utf8)
             case .binary(let d): completeData = d
+            }
+            guard completeData.count <= ZDRRemoteConstants.maxFrameBytes else {
+                throw ZDRTransportError.frameTooLarge
             }
 
             let completeMsg = try decoder.decode(PairCompleteMessage.self, from: completeData)
