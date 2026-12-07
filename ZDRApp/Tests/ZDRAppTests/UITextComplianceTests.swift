@@ -310,13 +310,13 @@ struct UITextComplianceTests {
         #expect(byType["NSPrivacyAccessedAPICategoryUserDefaults"]?.contains("CA92.1") == true)
         #expect(byType["NSPrivacyAccessedAPICategoryFileTimestamp"]?.contains("C617.1") == true)
 
-        // 3. Build 6 version verification in project.pbxproj
+        // 3. Build 7 version verification in project.pbxproj
         let pbxprojURL = repoRoot.appendingPathComponent("ZDRApp.xcodeproj/project.pbxproj")
         let pbxproj = try String(contentsOf: pbxprojURL, encoding: .utf8)
-        #expect(pbxproj.contains("CURRENT_PROJECT_VERSION = 6;"))
-        #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 5;"))
+        #expect(pbxproj.contains("CURRENT_PROJECT_VERSION = 7;"))
+        #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 6;"))
 
-        // 4. AppIntents metadata copy hygiene verification
+        // 4. AppIntents metadata copy hygiene + App Store ITMS-90626 Siri compliance
         let intentTexts: [String] = [
             String(localized: NewPrivateChatIntent.title),
             String(localized: AskZDRIntent.title),
@@ -326,6 +326,19 @@ struct UITextComplianceTests {
         var intentViolations: [String] = []
         for text in intentTexts {
             intentViolations.append(contentsOf: auditUserText(text, context: "AppIntents"))
+        }
+        let intentsURL = repoRoot.appendingPathComponent("ZDRApp/App/Features/ZDRAppIntents.swift")
+        let intentsSrc = try String(contentsOf: intentsURL, encoding: .utf8)
+        let bannedIntentWords = ["iphone", "ipad", "ipod", "apple", "siri"]
+        for literal in extractStringLiterals(from: intentsSrc) {
+            let lowered = literal.lowercased()
+            for banned in bannedIntentWords {
+                let pattern = "\\b\(NSRegularExpression.escapedPattern(for: banned))\\b"
+                if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+                   regex.firstMatch(in: lowered, range: NSRange(lowered.startIndex..., in: lowered)) != nil {
+                    intentViolations.append("ITMS-90626: ZDRAppIntents literal \"\(literal)\" contains forbidden word '\(banned)'")
+                }
+            }
         }
         #expect(intentViolations.isEmpty, "AppIntents copy violations:\n\(intentViolations.joined(separator: "\n"))")
     }

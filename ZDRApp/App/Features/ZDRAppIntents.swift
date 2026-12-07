@@ -177,7 +177,7 @@ struct CreateZDRPictureIntent: AppIntent {
         let normalized = (trimmed?.isEmpty == false) ? trimmed : nil
         ZDRIntentRouter.shared.enqueue(.createPicture(prompt: normalized))
         if normalized != nil {
-            return .result(dialog: "Creating your picture on this iPhone.")
+            return .result(dialog: "Creating your picture on this device.")
         }
         return .result(dialog: "Opening private picture creation.")
     }
@@ -186,7 +186,7 @@ struct CreateZDRPictureIntent: AppIntent {
 struct BurnZDRVaultIntent: AppIntent {
     static let title: LocalizedStringResource = "Burn Local History"
     static let description = IntentDescription(
-        "Permanently erase all locally stored conversations on this iPhone."
+        "Permanently erase all locally stored conversations on this device."
     )
     static let openAppWhenRun: Bool = false
 
@@ -205,11 +205,11 @@ struct BurnZDRVaultIntent: AppIntent {
                     denyAlternatives: ["Keep"],
                     destructive: true
                 ),
-                dialog: "Erase all local conversations on this iPhone? This cannot be undone."
+                dialog: "Erase all local conversations on this device? This cannot be undone."
             )
         }
         try await ZDRIntentRouter.shared.performVaultBurn()
-        return .result(dialog: "Erased all local conversations on this iPhone.")
+        return .result(dialog: "Erased all local conversations on this device.")
     }
 }
 
