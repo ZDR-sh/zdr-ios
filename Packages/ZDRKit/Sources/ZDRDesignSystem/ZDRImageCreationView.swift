@@ -22,6 +22,77 @@ public struct ZDRTransferableImage: Transferable, Sendable {
     }
 }
 
+// MARK: - Pure Monochrome Liquid-Lattice Geometry Math
+
+/// Deterministic dot specification for `ZDRImageGeneratingCanvas`.
+public struct ZDRImageLatticeDot: Equatable, Sendable {
+    public let x: CGFloat
+    public let y: CGFloat
+    public let radius: CGFloat
+    public let opacity: Double
+
+    public init(x: CGFloat, y: CGFloat, radius: CGFloat, opacity: Double) {
+        self.x = x
+        self.y = y
+        self.radius = radius
+        self.opacity = opacity
+    }
+
+    public var boundingRect: CGRect {
+        CGRect(x: x - radius, y: y - radius, width: radius * 2, height: radius * 2)
+    }
+}
+
+/// Pure harmonic lattice evaluator for `ZDRImageGeneratingCanvas`.
+public enum ZDRImageLatticeMath: Sendable {
+    public static func computeDots(
+        size: CGSize,
+        time: TimeInterval,
+        isDark: Bool,
+        reduceMotion: Bool,
+        columns: Int = 15,
+        rows: Int = 15,
+        inset: CGFloat = 18
+    ) -> [ZDRImageLatticeDot] {
+        let safeCols = max(2, columns)
+        let safeRows = max(2, rows)
+        let usableWidth = max(1, size.width - inset * 2)
+        let usableHeight = max(1, size.height - inset * 2)
+        let stepX = usableWidth / CGFloat(safeCols - 1)
+        let stepY = usableHeight / CGFloat(safeRows - 1)
+
+        let baseOpacity: Double = isDark ? 0.11 : 0.13
+        let peakOpacity: Double = isDark ? 0.44 : 0.40
+
+        var dots: [ZDRImageLatticeDot] = []
+        dots.reserveCapacity(safeCols * safeRows)
+
+        for row in 0..<safeRows {
+            let ny = (Double(row) / Double(safeRows - 1)) * 2.0 - 1.0
+            for col in 0..<safeCols {
+                let nx = (Double(col) / Double(safeCols - 1)) * 2.0 - 1.0
+                let radiusFromCenter = hypot(nx, ny)
+
+                let radialWave = sin(radiusFromCenter * 4.35 - time * 1.85)
+                let diagonalWave = cos((nx * 2.15 - ny * 1.95) + time * 1.25)
+                let energy = (radialWave * 0.62 + diagonalWave * 0.38 + 1.0) * 0.5
+
+                let vignette = max(0.16, 1.0 - pow(min(1.0, radiusFromCenter / 1.32), 2.1) * 0.72)
+                let dotRadius = CGFloat(1.15 + energy * 2.35) * CGFloat(0.75 + 0.25 * vignette)
+                let driftX = reduceMotion ? 0 : CGFloat(cos(time * 1.05 + ny * 2.8) * 1.35 * vignette)
+                let driftY = reduceMotion ? 0 : CGFloat(sin(time * 1.05 + nx * 2.8) * 1.35 * vignette)
+
+                let cx = inset + CGFloat(col) * stepX + driftX
+                let cy = inset + CGFloat(row) * stepY + driftY
+                let alpha = (baseOpacity + energy * peakOpacity) * vignette
+
+                dots.append(ZDRImageLatticeDot(x: cx, y: cy, radius: dotRadius, opacity: alpha))
+            }
+        }
+        return dots
+    }
+}
+
 // MARK: - Hypnotic Monochrome Liquid-Lattice Generating Canvas
 
 /// Exact 1:1 square image generation stage featuring a calm monochrome
@@ -118,45 +189,15 @@ public struct ZDRImageGeneratingCanvas: View {
     }
 
     private func drawLiquidLattice(in context: inout GraphicsContext, size: CGSize, time: TimeInterval) {
-        let columns = 15
-        let rows = 15
-        let inset: CGFloat = 18
-        let usableWidth = max(1, size.width - inset * 2)
-        let usableHeight = max(1, size.height - inset * 2)
-        let stepX = usableWidth / CGFloat(columns - 1)
-        let stepY = usableHeight / CGFloat(rows - 1)
-
-        let baseOpacity: Double = colorScheme == .dark ? 0.11 : 0.13
-        let peakOpacity: Double = colorScheme == .dark ? 0.44 : 0.40
         let ink = ZDRColor.inkPrimary
-
-        for row in 0..<rows {
-            let ny = (Double(row) / Double(rows - 1)) * 2.0 - 1.0
-            for col in 0..<columns {
-                let nx = (Double(col) / Double(columns - 1)) * 2.0 - 1.0
-                let radiusFromCenter = hypot(nx, ny)
-
-                let radialWave = sin(radiusFromCenter * 4.35 - time * 1.85)
-                let diagonalWave = cos((nx * 2.15 - ny * 1.95) + time * 1.25)
-                let energy = (radialWave * 0.62 + diagonalWave * 0.38 + 1.0) * 0.5
-
-                let vignette = max(0.16, 1.0 - pow(min(1.0, radiusFromCenter / 1.32), 2.1) * 0.72)
-                let dotRadius = CGFloat(1.15 + energy * 2.35) * CGFloat(0.75 + 0.25 * vignette)
-                let driftX = reduceMotion ? 0 : CGFloat(cos(time * 1.05 + ny * 2.8) * 1.35 * vignette)
-                let driftY = reduceMotion ? 0 : CGFloat(sin(time * 1.05 + nx * 2.8) * 1.35 * vignette)
-
-                let cx = inset + CGFloat(col) * stepX + driftX
-                let cy = inset + CGFloat(row) * stepY + driftY
-                let alpha = (baseOpacity + energy * peakOpacity) * vignette
-
-                let rect = CGRect(
-                    x: cx - dotRadius,
-                    y: cy - dotRadius,
-                    width: dotRadius * 2,
-                    height: dotRadius * 2
-                )
-                context.fill(Path(ellipseIn: rect), with: .color(ink.opacity(alpha)))
-            }
+        let dots = ZDRImageLatticeMath.computeDots(
+            size: size,
+            time: time,
+            isDark: colorScheme == .dark,
+            reduceMotion: reduceMotion
+        )
+        for dot in dots {
+            context.fill(Path(ellipseIn: dot.boundingRect), with: .color(ink.opacity(dot.opacity)))
         }
     }
 }
@@ -180,8 +221,7 @@ public struct ZDRGeneratedImageCard: View {
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
 
     @State private var isRevealed: Bool
-    @State private var saved = false
-    @State private var saveResetTask: Task<Void, Never>?
+    @State private var saveFeedback = ZDRTransientFeedbackState()
     @State private var revealSuccessTick = 0
 
     public init(
@@ -253,11 +293,11 @@ public struct ZDRGeneratedImageCard: View {
         .sensoryFeedback(trigger: revealSuccessTick) {
             hapticsEnabled ? .success : nil
         }
-        .sensoryFeedback(trigger: saved) {
-            (hapticsEnabled && saved) ? .selection : nil
+        .sensoryFeedback(trigger: saveFeedback.isActive) {
+            (hapticsEnabled && saveFeedback.isActive) ? .selection : nil
         }
         .onDisappear {
-            saveResetTask?.cancel()
+            saveFeedback.cancel()
         }
     }
 
@@ -303,21 +343,21 @@ public struct ZDRGeneratedImageCard: View {
                 HStack(spacing: ZDRSpacing.md) {
                     if onSave != nil {
                         Button {
-                            triggerSave()
+                            saveFeedback.trigger(duration: 1.8) { onSave?() }
                         } label: {
                             HStack(spacing: 4) {
-                                Image(systemName: saved ? "checkmark" : "square.and.arrow.down")
+                                Image(systemName: saveFeedback.isActive ? "checkmark" : "square.and.arrow.down")
                                     .font(.caption.weight(.medium))
                                     .contentTransition(.symbolEffect(.replace))
-                                Text(saved ? "Saved" : "Save")
+                                Text(saveFeedback.isActive ? "Saved" : "Save")
                                     .font(ZDRTypography.micro.weight(.medium))
                             }
-                            .foregroundStyle(saved ? ZDRColor.positive : ZDRColor.inkSecondary)
+                            .foregroundStyle(saveFeedback.isActive ? ZDRColor.positive : ZDRColor.inkSecondary)
                             .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: 28, alignment: .leading)
                             .contentShape(Rectangle().inset(by: -8))
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel(Text(saved ? "Saved image" : "Save image"))
+                        .accessibilityLabel(Text(saveFeedback.isActive ? "Saved image" : "Save image"))
                     }
 
                     ShareLink(
@@ -369,17 +409,6 @@ public struct ZDRGeneratedImageCard: View {
         revealSuccessTick += 1
         withAnimation(animation) {
             isRevealed = true
-        }
-    }
-
-    private func triggerSave() {
-        onSave?()
-        saved = true
-        saveResetTask?.cancel()
-        saveResetTask = Task { @MainActor in
-            try? await Task.sleep(for: .seconds(1.8))
-            guard !Task.isCancelled else { return }
-            saved = false
         }
     }
 

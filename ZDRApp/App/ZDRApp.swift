@@ -1,78 +1,57 @@
+import Observation
 import SwiftUI
 import ZDRCrypto
 import ZDRDesignSystem
 import ZDRProtocol
 
-@main
-struct ZDRApp: App {
-    @Environment(\.scenePhase) private var scenePhase
+/// Encapsulates top-level app lock, scene phase, incoming URL, and AppIntents routing
+/// so both `ZDRApp` and `ZDRAppTests` share identical, deterministic lifecycle behavior.
+@MainActor
+@Observable
+final class ZDRAppSessionController {
+    let coordinator: HarnessCoordinator
+    let intentRouter: ZDRIntentRouter
+    private let appLockGate: any BiometricAuthenticating
+    private let overlayPresenter: @MainActor (PrivacyOverlayMode, @escaping @MainActor () -> Void) -> Void
+    private let processArgumentsProvider: () -> [String]
 
-    @State private var coordinator: HarnessCoordinator
-    @State private var isAppLocked: Bool
-    @State private var lockErrorMessage: String?
-    @State private var isUnlockInProgress = false
-    @State private var pendingIncomingURL: URL?
-    @State private var hasBootstrapped = false
+    var isAppLocked: Bool
+    var lockErrorMessage: String?
+    private(set) var isUnlockInProgress = false
+    private(set) var pendingIncomingURL: URL?
+    private(set) var hasBootstrapped = false
 
-    private let appLockGate = BiometricApprovalGate()
+    init(
+        coordinator: HarnessCoordinator,
+        intentRouter: ZDRIntentRouter = .shared,
+        appLockGate: any BiometricAuthenticating = BiometricApprovalGate(),
+        overlayPresenter: @escaping @MainActor (PrivacyOverlayMode, @escaping @MainActor () -> Void) -> Void = { mode, onUnlock in
+            PrivacyOverlayWindowController.shared.update(mode: mode, onUnlock: onUnlock)
+        },
+        processArgumentsProvider: @escaping () -> [String] = { ProcessInfo.processInfo.arguments }
+    ) {
+        self.coordinator = coordinator
+        self.intentRouter = intentRouter
+        self.appLockGate = appLockGate
+        self.overlayPresenter = overlayPresenter
+        self.processArgumentsProvider = processArgumentsProvider
 
-    init() {
-        URLCache.shared = URLCache(memoryCapacity: 0, diskCapacity: 0)
-        #if targetEnvironment(simulator)
-        let allowLoopback = true
-        #else
-        let allowLoopback = false
-        #endif
-        let coord = HarnessCoordinator(allowLoopbackForTesting: allowLoopback)
-        _coordinator = State(initialValue: coord)
-        // Enforce Face ID lock from cold launch (prevents swipe-kill bypass) while
-        // keeping deterministic DEBUG Simulator QA fixture scenes uncovered when active.
-        #if DEBUG
-        let isQAScene = ZDRQAScene.fromArguments() != nil
-        #else
-        let isQAScene = false
-        #endif
-        _isAppLocked = State(initialValue: coord.lockWithFaceID && !isQAScene)
+        let isQAScene = Self.isQASceneActive(arguments: processArgumentsProvider())
+        self.isAppLocked = coordinator.lockWithFaceID && !isQAScene
+        intentRouter.attachedCoordinator = coordinator
     }
 
-    var body: some Scene {
-        WindowGroup {
-            ZStack {
-                ZDRColor.privacyObsidian
-                    .ignoresSafeArea()
-                RootAgentView(coordinator: coordinator)
-                    .opacity(isAppLocked ? 0 : 1)
-                    .allowsHitTesting(!isAppLocked)
-            }
-            .environment(\.zdrHapticsEnabled, coordinator.hapticsEnabled)
-                .preferredColorScheme(resolvedColorScheme)
-                .task {
-                    syncPrivacyOverlayWindow()
-                    if isAppLocked {
-                        await unlockApp()
-                    }
-                    guard !hasBootstrapped else { return }
-                    hasBootstrapped = true
-                    await coordinator.bootstrap()
-                }
-                .onOpenURL { url in
-                    handleIncomingURL(url)
-                }
-                .onChange(of: scenePhase) { _, newPhase in
-                    handleScenePhaseChange(newPhase)
-                }
-                .onChange(of: isAppLocked) { _, _ in
-                    syncPrivacyOverlayWindow()
-                }
-                .onChange(of: lockErrorMessage) { _, _ in
-                    syncPrivacyOverlayWindow()
-                }
-        }
+    static func isQASceneActive(arguments: [String] = ProcessInfo.processInfo.arguments) -> Bool {
+        #if DEBUG
+        return ZDRQAScene.fromArguments(arguments) != nil
+        #else
+        return false
+        #endif
     }
 
-    private var resolvedColorScheme: ColorScheme? {
+    var resolvedColorScheme: ColorScheme? {
         #if DEBUG
-        let args = ProcessInfo.processInfo.arguments
+        let args = processArgumentsProvider()
         if let idx = args.firstIndex(of: "--appearance"), args.indices.contains(idx + 1) {
             switch args[idx + 1].lowercased() {
             case "light": return .light
@@ -80,8 +59,7 @@ struct ZDRApp: App {
             default: return nil
             }
         }
-        // In QA fixture mode, follow Simulator system appearance (`simctl ui appearance light|dark`).
-        if ZDRQAScene.fromArguments() != nil {
+        if Self.isQASceneActive(arguments: args) {
             return nil
         }
         #endif
@@ -92,7 +70,7 @@ struct ZDRApp: App {
         }
     }
 
-    private var currentOverlayMode: PrivacyOverlayMode {
+    func overlayMode(for scenePhase: ScenePhase) -> PrivacyOverlayMode {
         if scenePhase != .active {
             return .privacyVeil
         }
@@ -102,13 +80,26 @@ struct ZDRApp: App {
         return .hidden
     }
 
-    private func syncPrivacyOverlayWindow() {
-        PrivacyOverlayWindowController.shared.update(mode: currentOverlayMode) {
-            Task { await unlockApp() }
+    func syncPrivacyOverlay(scenePhase: ScenePhase) {
+        overlayPresenter(overlayMode(for: scenePhase)) { [weak self] in
+            guard let self else { return }
+            Task { await self.unlockApp(scenePhase: .active) }
         }
     }
 
-    private func handleIncomingURL(_ url: URL) {
+    func performInitialTask(scenePhase: ScenePhase) async {
+        syncPrivacyOverlay(scenePhase: scenePhase)
+        if isAppLocked {
+            await unlockApp(scenePhase: scenePhase)
+        }
+        if !hasBootstrapped {
+            hasBootstrapped = true
+            await coordinator.bootstrap()
+        }
+        await drainPendingIntentIfUnlocked()
+    }
+
+    func handleIncomingURL(_ url: URL) {
         guard url.scheme?.lowercased() == "zdr",
               url.host()?.lowercased() == "pair" else {
             return
@@ -125,50 +116,105 @@ struct ZDRApp: App {
         }
     }
 
-    private func handleScenePhaseChange(_ newPhase: ScenePhase) {
+    func drainPendingIntentIfUnlocked() async {
+        guard !isAppLocked else { return }
+        await intentRouter.consumePendingAction(with: coordinator)
+    }
+
+    func handleScenePhaseChange(_ newPhase: ScenePhase) {
         switch newPhase {
         case .background:
-            #if DEBUG
-            let isQAScene = ZDRQAScene.fromArguments() != nil
-            #else
-            let isQAScene = false
-            #endif
+            let isQAScene = Self.isQASceneActive(arguments: processArgumentsProvider())
             if coordinator.lockWithFaceID && !isQAScene {
                 isAppLocked = true
                 lockErrorMessage = nil
             }
-            syncPrivacyOverlayWindow()
+            syncPrivacyOverlay(scenePhase: newPhase)
         case .inactive:
-            syncPrivacyOverlayWindow()
+            syncPrivacyOverlay(scenePhase: newPhase)
         case .active:
-            syncPrivacyOverlayWindow()
+            syncPrivacyOverlay(scenePhase: newPhase)
             if isAppLocked {
-                Task { await unlockApp() }
+                Task { await unlockApp(scenePhase: newPhase) }
+            } else {
+                Task { await drainPendingIntentIfUnlocked() }
             }
         @unknown default:
-            syncPrivacyOverlayWindow()
+            syncPrivacyOverlay(scenePhase: newPhase)
         }
     }
 
-    private func unlockApp() async {
+    func unlockApp(scenePhase: ScenePhase = .active) async {
         guard isAppLocked, !isUnlockInProgress else { return }
         isUnlockInProgress = true
         lockErrorMessage = nil
         defer { isUnlockInProgress = false }
 
         do {
-            let unlocked = try await appLockGate.confirmHighRiskApproval(reason: "Unlock zdr.sh")
+            let unlocked = try await appLockGate.confirmHighRiskApproval(reason: "Unlock ZDR.sh")
             if unlocked {
                 isAppLocked = false
-                syncPrivacyOverlayWindow()
+                syncPrivacyOverlay(scenePhase: scenePhase)
                 if let deferredURL = pendingIncomingURL {
                     pendingIncomingURL = nil
                     handleIncomingURL(deferredURL)
                 }
+                await drainPendingIntentIfUnlocked()
             }
         } catch {
             lockErrorMessage = error.localizedDescription
-            syncPrivacyOverlayWindow()
+            syncPrivacyOverlay(scenePhase: scenePhase)
+        }
+    }
+}
+
+@main
+struct ZDRApp: App {
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var sessionController: ZDRAppSessionController
+
+    init() {
+        URLCache.shared = URLCache(memoryCapacity: 0, diskCapacity: 0)
+        #if targetEnvironment(simulator)
+        let allowLoopback = true
+        #else
+        let allowLoopback = false
+        #endif
+        let coord = HarnessCoordinator(allowLoopbackForTesting: allowLoopback)
+        _sessionController = State(
+            initialValue: ZDRAppSessionController(coordinator: coord)
+        )
+    }
+
+    var body: some Scene {
+        WindowGroup {
+            ZStack {
+                ZDRColor.privacyObsidian
+                    .ignoresSafeArea()
+                RootAgentView(coordinator: sessionController.coordinator)
+                    .opacity(sessionController.isAppLocked ? 0 : 1)
+                    .allowsHitTesting(!sessionController.isAppLocked)
+            }
+            .environment(\.zdrHapticsEnabled, sessionController.coordinator.hapticsEnabled)
+            .preferredColorScheme(sessionController.resolvedColorScheme)
+            .task {
+                await sessionController.performInitialTask(scenePhase: scenePhase)
+            }
+            .onOpenURL { url in
+                sessionController.handleIncomingURL(url)
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                sessionController.handleScenePhaseChange(newPhase)
+            }
+            .onChange(of: sessionController.isAppLocked) { _, _ in
+                sessionController.syncPrivacyOverlay(scenePhase: scenePhase)
+            }
+            .onChange(of: sessionController.lockErrorMessage) { _, _ in
+                sessionController.syncPrivacyOverlay(scenePhase: scenePhase)
+            }
+            .onChange(of: sessionController.intentRouter.pendingAction) { _, _ in
+                Task { await sessionController.drainPendingIntentIfUnlocked() }
+            }
         }
     }
 }

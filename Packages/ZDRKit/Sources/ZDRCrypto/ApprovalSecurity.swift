@@ -30,53 +30,73 @@ public struct SanitizedTextResult: Sendable, Equatable {
 /// and ANSI terminal escape sequences without mutating the original command string.
 public enum ApprovalSanitizer: Sendable {
     public static func sanitizeForDisplay(_ raw: String) -> SanitizedTextResult {
-        let scalars = Array(raw.unicodeScalars)
-        var output = ""
-        output.reserveCapacity(raw.count)
-        var findings = 0
-        var i = 0
+        let scalars = raw.unicodeScalars
+        // Zero-allocation fast path for clean inputs (common case).
+        var needsSanitization = false
+        for s in scalars {
+            let v = s.value
+            if v == 0x1B || isHiddenOrSpoofingScalar(v) {
+                needsSanitization = true
+                break
+            }
+        }
+        if !needsSanitization {
+            return SanitizedTextResult(
+                displayText: raw,
+                detectedHiddenCharacters: false,
+                findingsCount: 0,
+                warningMessage: nil
+            )
+        }
 
-        while i < scalars.count {
+        var output = ""
+        output.reserveCapacity(raw.utf8.count)
+        var findings = 0
+        var i = scalars.startIndex
+
+        while i < scalars.endIndex {
             let s = scalars[i]
             let v = s.value
 
             // Detect ANSI CSI escape sequences: ESC '[' <params> <final byte 0x40...0x7E>
-            if v == 0x1B && i + 1 < scalars.count && scalars[i + 1].value == 0x5B {
-                var j = i + 2
-                while j < scalars.count {
-                    let cj = scalars[j].value
-                    if cj >= 0x40 && cj <= 0x7E {
-                        j += 1
-                        break
+            if v == 0x1B {
+                let next = scalars.index(after: i)
+                if next < scalars.endIndex && scalars[next].value == 0x5B {
+                    var j = scalars.index(after: next)
+                    while j < scalars.endIndex {
+                        let cj = scalars[j].value
+                        if cj >= 0x40 && cj <= 0x7E {
+                            j = scalars.index(after: j)
+                            break
+                        }
+                        if !(cj >= 0x20 && cj <= 0x3F) {
+                            break
+                        }
+                        j = scalars.index(after: j)
                     }
-                    if !(cj >= 0x20 && cj <= 0x3F) {
-                        break
-                    }
-                    j += 1
+                    output.append("[ESC]")
+                    findings += 1
+                    i = j
+                    continue
                 }
-                output.append("[ESC]")
-                findings += 1
-                i = j
-                continue
             }
 
             if isHiddenOrSpoofingScalar(v) {
                 output.append(formatScalarMarker(v))
                 findings += 1
-                i += 1
+                i = scalars.index(after: i)
                 continue
             }
 
             output.unicodeScalars.append(s)
-            i += 1
+            i = scalars.index(after: i)
         }
 
-        let detected = findings > 0
         return SanitizedTextResult(
             displayText: output,
-            detectedHiddenCharacters: detected,
+            detectedHiddenCharacters: true,
             findingsCount: findings,
-            warningMessage: detected ? "Hidden formatting characters were detected and revealed." : nil
+            warningMessage: "Hidden formatting characters were detected and revealed."
         )
     }
 
@@ -119,16 +139,37 @@ public protocol BiometricAuthenticating: Sendable {
     func confirmHighRiskApproval(reason: String) async throws -> Bool
 }
 
+internal protocol BiometricAuthContext: AnyObject {
+    var touchIDAuthenticationAllowableReuseDuration: TimeInterval { get set }
+    var localizedCancelTitle: String? { get set }
+    func canEvaluatePolicy(_ policy: LAPolicy, error: NSErrorPointer) -> Bool
+    func evaluatePolicy(_ policy: LAPolicy, localizedReason: String) async throws -> Bool
+}
+
+extension LAContext: BiometricAuthContext {}
+
 /// Evaluates a fresh Face ID / Touch ID / device passcode check with zero unlock reuse duration.
 public actor BiometricApprovalGate: BiometricAuthenticating {
     private let allowSimulatorBypassWhenUnenrolled: Bool
+    private let contextFactory: @Sendable () -> any BiometricAuthContext
 
     public init(allowSimulatorBypassWhenUnenrolled: Bool = true) {
+        self.init(
+            allowSimulatorBypassWhenUnenrolled: allowSimulatorBypassWhenUnenrolled,
+            contextFactory: { LAContext() }
+        )
+    }
+
+    internal init(
+        allowSimulatorBypassWhenUnenrolled: Bool = true,
+        contextFactory: @escaping @Sendable () -> any BiometricAuthContext
+    ) {
         self.allowSimulatorBypassWhenUnenrolled = allowSimulatorBypassWhenUnenrolled
+        self.contextFactory = contextFactory
     }
 
     public func confirmHighRiskApproval(reason: String) async throws -> Bool {
-        let context = LAContext()
+        let context = contextFactory()
         context.touchIDAuthenticationAllowableReuseDuration = 0
         context.localizedCancelTitle = "Cancel"
 
@@ -157,38 +198,41 @@ public actor BiometricApprovalGate: BiometricAuthenticating {
 // MARK: - Secret Scanner (Parity with zdr-policy::SecretScanner)
 
 public enum SecretScanner: Sendable {
-    private struct Rule: Sendable {
+    private struct CompiledRule: @unchecked Sendable {
         let label: String
-        let pattern: String
-        let caseInsensitive: Bool
+        let regex: NSRegularExpression
+        let template: String
+
+        init(label: String, pattern: String, caseInsensitive: Bool) {
+            self.label = label
+            let options: NSRegularExpression.Options = caseInsensitive ? [.caseInsensitive] : []
+            self.regex = try! NSRegularExpression(pattern: pattern, options: options)
+            self.template = "[REDACTED:\(label)]"
+        }
     }
 
-    private static let rules: [Rule] = [
-        Rule(label: "zdr-key", pattern: #"\b(zdr[_-][A-Za-z0-9_\-]{20,}|duck-[A-Za-z0-9_\-]{20,})\b"#, caseInsensitive: false),
-        Rule(label: "openai-or-anthropic", pattern: #"\bsk-[A-Za-z0-9_\-]{20,}\b"#, caseInsensitive: false),
-        Rule(label: "github-token", pattern: #"\b(ghp_[A-Za-z0-9]{24,}|github_pat_[A-Za-z0-9_]{24,})\b"#, caseInsensitive: false),
-        Rule(label: "aws-access-key", pattern: #"\bAKIA[0-9A-Z]{16}\b"#, caseInsensitive: false),
-        Rule(label: "private-key-pem", pattern: #"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"#, caseInsensitive: false),
-        Rule(label: "bearer-header", pattern: #"Authorization:\s*Bearer\s+[A-Za-z0-9._\-]{16,}"#, caseInsensitive: true)
+    private static let compiledRules: [CompiledRule] = [
+        CompiledRule(label: "zdr-key", pattern: #"\b(zdr[_-][A-Za-z0-9_\-]{20,}|duck-[A-Za-z0-9_\-]{20,})\b"#, caseInsensitive: false),
+        CompiledRule(label: "openai-or-anthropic", pattern: #"\bsk-[A-Za-z0-9_\-]{20,}\b"#, caseInsensitive: false),
+        CompiledRule(label: "github-token", pattern: #"\b(ghp_[A-Za-z0-9]{24,}|github_pat_[A-Za-z0-9_]{24,})\b"#, caseInsensitive: false),
+        CompiledRule(label: "aws-access-key", pattern: #"\bAKIA[0-9A-Z]{16}\b"#, caseInsensitive: false),
+        CompiledRule(label: "private-key-pem", pattern: #"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"#, caseInsensitive: false),
+        CompiledRule(label: "bearer-header", pattern: #"Authorization:\s*Bearer\s+[A-Za-z0-9._\-]{16,}"#, caseInsensitive: true)
     ]
 
     public static func redact(_ input: String) -> (redacted: String, matchedKinds: [String]) {
         var current = input
         var matchedKinds: [String] = []
 
-        for rule in rules {
-            let options: NSRegularExpression.Options = rule.caseInsensitive ? [.caseInsensitive] : []
-            guard let regex = try? NSRegularExpression(pattern: rule.pattern, options: options) else {
-                continue
-            }
+        for rule in compiledRules {
             let nsRange = NSRange(current.startIndex..<current.endIndex, in: current)
-            if regex.firstMatch(in: current, options: [], range: nsRange) != nil {
+            if rule.regex.firstMatch(in: current, options: [], range: nsRange) != nil {
                 matchedKinds.append(rule.label)
-                current = regex.stringByReplacingMatches(
+                current = rule.regex.stringByReplacingMatches(
                     in: current,
                     options: [],
                     range: nsRange,
-                    withTemplate: "[REDACTED:\(rule.label)]"
+                    withTemplate: rule.template
                 )
             }
         }

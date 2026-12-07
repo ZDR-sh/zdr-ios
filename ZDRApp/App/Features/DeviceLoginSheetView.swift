@@ -11,10 +11,20 @@ struct DeviceLoginSheetView: View {
     @Bindable var coordinator: HarnessCoordinator
 
     @Environment(\.dismiss) private var dismiss
-    @State private var isStarting = false
+    @State private var isStarting: Bool
     @State private var showManualAPIKey = false
     @State private var errorMessage: String?
     @State private var authSessionPresenter = WebAuthSessionPresenter()
+
+    init(
+        coordinator: HarnessCoordinator,
+        initialIsStarting: Bool = false,
+        initialErrorMessage: String? = nil
+    ) {
+        self.coordinator = coordinator
+        _isStarting = State(initialValue: initialIsStarting)
+        _errorMessage = State(initialValue: initialErrorMessage)
+    }
 
     var body: some View {
         NavigationStack {
@@ -26,7 +36,7 @@ struct DeviceLoginSheetView: View {
                 switch coordinator.cloudAuthState {
                 case .signedOut:
                     VStack(spacing: ZDRSpacing.sm) {
-                        Text("Sign in with your zdr.sh account")
+                        Text("Sign in with your ZDR.sh account")
                             .font(ZDRTypography.sheetTitle)
                             .foregroundStyle(ZDRColor.inkPrimary)
                             .multilineTextAlignment(.center)
@@ -157,14 +167,23 @@ struct DeviceLoginSheetView: View {
         .presentationDragIndicator(.visible)
     }
 
+    @MainActor
+    static func startSignIn(with coordinator: HarnessCoordinator) async -> Result<URL, Error> {
+        do {
+            return .success(try await coordinator.startCloudDeviceLogin())
+        } catch {
+            return .failure(error)
+        }
+    }
+
     private func beginSignIn() async {
         isStarting = true
         errorMessage = nil
-        do {
-            let verifyURL = try await coordinator.startCloudDeviceLogin()
+        switch await Self.startSignIn(with: coordinator) {
+        case .success(let verifyURL):
             isStarting = false
             authSessionPresenter.open(url: verifyURL)
-        } catch {
+        case .failure(let error):
             isStarting = false
             errorMessage = error.localizedDescription
         }
@@ -176,15 +195,27 @@ struct ManualAPIKeySheetView: View {
     @Bindable var coordinator: HarnessCoordinator
 
     @Environment(\.dismiss) private var dismiss
-    @State private var apiKey = ""
-    @State private var isSaving = false
+    @State private var apiKey: String
+    @State private var isSaving: Bool
     @State private var errorMessage: String?
+
+    init(
+        coordinator: HarnessCoordinator,
+        initialAPIKey: String = "",
+        initialIsSaving: Bool = false,
+        initialErrorMessage: String? = nil
+    ) {
+        self.coordinator = coordinator
+        _apiKey = State(initialValue: initialAPIKey)
+        _isSaving = State(initialValue: initialIsSaving)
+        _errorMessage = State(initialValue: initialErrorMessage)
+    }
 
     var body: some View {
         let fieldShape = RoundedRectangle(cornerRadius: ZDRRadius.tool, style: .continuous)
         NavigationStack {
             VStack(alignment: .leading, spacing: ZDRSpacing.md) {
-                Text("Enter your zdr.sh API key")
+                Text("Enter your ZDR.sh API key")
                     .font(ZDRTypography.sheetTitle)
                     .foregroundStyle(ZDRColor.inkPrimary)
 
@@ -245,23 +276,32 @@ struct ManualAPIKeySheetView: View {
         .presentationDragIndicator(.visible)
     }
 
+    @MainActor
+    static func submitAPIKey(_ rawKey: String, to coordinator: HarnessCoordinator) async -> String? {
+        do {
+            try await coordinator.signInWithAPIKey(rawKey)
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
     private func saveKey() async {
         isSaving = true
         errorMessage = nil
-        do {
-            try await coordinator.signInWithAPIKey(apiKey)
+        if let error = await Self.submitAPIKey(apiKey, to: coordinator) {
+            isSaving = false
+            errorMessage = error
+        } else {
             apiKey = ""
             isSaving = false
             dismiss()
-        } catch {
-            isSaving = false
-            errorMessage = error.localizedDescription
         }
     }
 }
 
 @MainActor
-private final class WebAuthSessionPresenter: NSObject, ASWebAuthenticationPresentationContextProviding {
+final class WebAuthSessionPresenter: NSObject, ASWebAuthenticationPresentationContextProviding {
     private var session: ASWebAuthenticationSession?
 
     func open(url: URL) {

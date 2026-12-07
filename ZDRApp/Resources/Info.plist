@@ -2,10 +2,12 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>CADisableMinimumFrameDurationOnPhone</key>
+	<true/>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>zdr.sh</string>
+	<string>ZDR.sh</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -54,8 +56,12 @@
 	<string>Confirm sensitive actions on your paired computer.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Find and connect to your paired ZDR computer on the local network.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>ZDR uses your microphone for private on-device voice dictation.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>Save generated pictures to your photo library.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>ZDR transcribes your voice entirely on this iPhone so audio never leaves your device.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

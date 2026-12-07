@@ -17,16 +17,11 @@ struct SettingsSheetView: View {
 
     @ScaledMetric(relativeTo: .body) private var iconColumnWidth: CGFloat = 24
 
-    private enum SettingsAuthModal: Identifiable {
+    enum SettingsAuthModal: String, Identifiable {
         case deviceLogin
         case apiKey
 
-        var id: String {
-            switch self {
-            case .deviceLogin: return "deviceLogin"
-            case .apiKey: return "apiKey"
-            }
-        }
+        var id: String { rawValue }
     }
 
     @State private var showBurnLocalConfirmation = false
@@ -36,7 +31,17 @@ struct SettingsSheetView: View {
     @State private var burnHapticTick = 0
     @State private var selectionHapticTick = 0
 
-    private let biometricGate = BiometricApprovalGate()
+    private let biometricGate: any BiometricAuthenticating
+
+    init(
+        coordinator: HarnessCoordinator,
+        biometricGate: any BiometricAuthenticating = BiometricApprovalGate(),
+        initialSecurityAuthError: String? = nil
+    ) {
+        self.coordinator = coordinator
+        self.biometricGate = biometricGate
+        _securityAuthError = State(initialValue: initialSecurityAuthError)
+    }
 
     private var appShortVersion: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
@@ -158,7 +163,7 @@ struct SettingsSheetView: View {
                 } label: {
                     HStack(spacing: ZDRSpacing.sm) {
                         rowIcon("person.crop.circle.badge.plus", color: ZDRColor.inkPrimary)
-                        Text("Sign in with zdr.sh")
+                        Text("Sign in with ZDR.sh")
                             .font(.body.weight(.medium))
                             .foregroundStyle(ZDRColor.inkPrimary)
                     }
@@ -371,6 +376,7 @@ struct SettingsSheetView: View {
                     pairedDeviceRowLabel(harness)
                 }
                 .settingsIconSeparatorInset(iconSeparatorInset)
+                .accessibilityIdentifier("settings.pairedDevice.\(harness.id)")
                 .contextMenu {
                     Button(role: .destructive) {
                         Task { await coordinator.revokePairedHarness(id: harness.id) }
@@ -470,22 +476,10 @@ struct SettingsSheetView: View {
 
             // Lock with Face ID (preserves F-07 biometric gate when disabling)
             Toggle(
-                isOn: Binding(
+                isOn: biometricToggleBinding(
                     get: { coordinator.lockWithFaceID },
-                    set: { newValue in
-                        if newValue {
-                            securityAuthError = nil
-                            coordinator.lockWithFaceID = true
-                        } else {
-                            Task {
-                                await confirmDisableBiometricSetting(
-                                    reason: "Confirm disabling Face ID app lock."
-                                ) {
-                                    coordinator.lockWithFaceID = false
-                                }
-                            }
-                        }
-                    }
+                    set: { coordinator.lockWithFaceID = $0 },
+                    disableReason: "Confirm disabling Face ID app lock."
                 )
             ) {
                 HStack(spacing: ZDRSpacing.sm) {
@@ -498,25 +492,14 @@ struct SettingsSheetView: View {
             .tint(ZDRColor.positive)
             .disabled(isAuthenticatingToggle)
             .settingsIconSeparatorInset(iconSeparatorInset)
+            .accessibilityIdentifier("settings.lockWithFaceIDToggle")
 
             // Approve with Face ID (preserves F-07 biometric gate when disabling)
             Toggle(
-                isOn: Binding(
+                isOn: biometricToggleBinding(
                     get: { coordinator.requireBiometricsForHighRisk },
-                    set: { newValue in
-                        if newValue {
-                            securityAuthError = nil
-                            coordinator.requireBiometricsForHighRisk = true
-                        } else {
-                            Task {
-                                await confirmDisableBiometricSetting(
-                                    reason: "Confirm disabling Face ID for high-risk approvals."
-                                ) {
-                                    coordinator.requireBiometricsForHighRisk = false
-                                }
-                            }
-                        }
-                    }
+                    set: { coordinator.requireBiometricsForHighRisk = $0 },
+                    disableReason: "Confirm disabling Face ID for high-risk approvals."
                 )
             ) {
                 HStack(spacing: ZDRSpacing.sm) {
@@ -574,7 +557,7 @@ struct SettingsSheetView: View {
         .listRowSeparatorTint(ZDRColor.hairline)
     }
 
-    private func historyPolicyMenuLabel(_ policy: SessionHistoryPolicy) -> String {
+    func historyPolicyMenuLabel(_ policy: SessionHistoryPolicy) -> String {
         switch policy {
         case .encryptedOnDevice:
             return "On-device encrypted"
@@ -585,7 +568,7 @@ struct SettingsSheetView: View {
         }
     }
 
-    private func historyPolicyCompactValue(_ policy: SessionHistoryPolicy) -> String {
+    func historyPolicyCompactValue(_ policy: SessionHistoryPolicy) -> String {
         switch policy {
         case .encryptedOnDevice:
             return "Encrypted"
@@ -689,7 +672,7 @@ struct SettingsSheetView: View {
         } header: {
             sectionHeader("About")
         } footer: {
-            Text("zdr.sh · Version \(appShortVersion)")
+            Text("ZDR.sh · Version \(appShortVersion)")
                 .font(.footnote.monospacedDigit())
                 .foregroundStyle(ZDRColor.inkTertiary)
                 .frame(maxWidth: .infinity, alignment: .center)
@@ -824,8 +807,42 @@ struct SettingsSheetView: View {
         .settingsIconSeparatorInset(iconSeparatorInset)
     }
 
+    private func biometricToggleBinding(
+        get: @escaping @MainActor @Sendable () -> Bool,
+        set: @escaping @MainActor @Sendable (Bool) -> Void,
+        disableReason: String
+    ) -> Binding<Bool> {
+        Binding(
+            get: { get() },
+            set: { newValue in
+                if newValue {
+                    securityAuthError = nil
+                    set(true)
+                } else {
+                    Task {
+                        await confirmDisableBiometricSetting(reason: disableReason) {
+                            set(false)
+                        }
+                    }
+                }
+            }
+        )
+    }
+
     @MainActor
-    private func confirmDisableBiometricSetting(
+    static func authenticateBiometricDisable(
+        using gate: any BiometricAuthenticating,
+        reason: String
+    ) async -> Result<Bool, Error> {
+        do {
+            return .success(try await gate.confirmHighRiskApproval(reason: reason))
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    @MainActor
+    func confirmDisableBiometricSetting(
         reason: String,
         applyDisable: @MainActor () -> Void
     ) async {
@@ -834,12 +851,12 @@ struct SettingsSheetView: View {
         securityAuthError = nil
         defer { isAuthenticatingToggle = false }
 
-        do {
-            let confirmed = try await biometricGate.confirmHighRiskApproval(reason: reason)
+        switch await Self.authenticateBiometricDisable(using: biometricGate, reason: reason) {
+        case .success(let confirmed):
             if confirmed {
                 applyDisable()
             }
-        } catch {
+        case .failure(let error):
             securityAuthError = error.localizedDescription
         }
     }

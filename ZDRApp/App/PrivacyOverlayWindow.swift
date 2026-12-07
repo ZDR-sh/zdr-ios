@@ -22,9 +22,21 @@ final class PrivacyOverlayWindowController {
     #if canImport(UIKit)
     private var overlayWindow: UIWindow?
     private var hostingController: UIHostingController<PrivacyOverlayContainerView>?
+
+    var isOverlayPresented: Bool {
+        overlayWindow != nil && overlayWindow?.isHidden == false
+    }
+
+    var overlayWindowLevel: UIWindow.Level? {
+        overlayWindow?.windowLevel
+    }
+
+    var isOverlayInteractive: Bool {
+        overlayWindow?.isUserInteractionEnabled ?? false
+    }
     #endif
 
-    private init() {}
+    init() {}
 
     func update(
         mode: PrivacyOverlayMode,
@@ -115,7 +127,7 @@ final class PrivacyOverlayWindowController {
     #endif
 }
 
-private struct PrivacyOverlayContainerView: View {
+struct PrivacyOverlayContainerView: View {
     let mode: PrivacyOverlayMode
     let onUnlock: @MainActor () -> Void
 

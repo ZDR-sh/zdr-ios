@@ -80,43 +80,112 @@ public enum ZDRCryptoError: Error, LocalizedError, Sendable, Equatable {
 
 /// Strict unpadded RFC 4648 Section 5 Base64URL codec.
 public enum ZDRBase64URL: Sendable {
+    private static let encodeTable: [UInt8] = Array(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".utf8
+    )
+
     public static func encode(_ data: Data) -> String {
-        data.base64EncodedString()
-            .replacingOccurrences(of: "+", with: "-")
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: "=", with: "")
+        guard !data.isEmpty else { return "" }
+        let fullGroups = data.count / 3
+        let rem = data.count % 3
+        let outLen = fullGroups * 4 + (rem == 0 ? 0 : rem + 1)
+        var out = [UInt8](repeating: 0, count: outLen)
+
+        data.withUnsafeBytes { raw in
+            let src = raw.bindMemory(to: UInt8.self)
+            var inIdx = 0
+            var outIdx = 0
+            let fullBytes = fullGroups * 3
+            while inIdx < fullBytes {
+                let b0 = src[inIdx]
+                let b1 = src[inIdx + 1]
+                let b2 = src[inIdx + 2]
+                out[outIdx] = encodeTable[Int(b0 >> 2)]
+                out[outIdx + 1] = encodeTable[Int(((b0 & 0x03) << 4) | (b1 >> 4))]
+                out[outIdx + 2] = encodeTable[Int(((b1 & 0x0F) << 2) | (b2 >> 6))]
+                out[outIdx + 3] = encodeTable[Int(b2 & 0x3F)]
+                inIdx += 3
+                outIdx += 4
+            }
+            if rem == 1 {
+                let b0 = src[inIdx]
+                out[outIdx] = encodeTable[Int(b0 >> 2)]
+                out[outIdx + 1] = encodeTable[Int((b0 & 0x03) << 4)]
+            } else if rem == 2 {
+                let b0 = src[inIdx]
+                let b1 = src[inIdx + 1]
+                out[outIdx] = encodeTable[Int(b0 >> 2)]
+                out[outIdx + 1] = encodeTable[Int(((b0 & 0x03) << 4) | (b1 >> 4))]
+                out[outIdx + 2] = encodeTable[Int((b1 & 0x0F) << 2)]
+            }
+        }
+        return String(decoding: out, as: UTF8.self)
     }
 
     public static func decode(_ string: String) -> Data? {
-        guard !string.isEmpty else { return Data() }
-        // Reject padding, whitespace, or non-base64url bytes strictly.
-        for byte in string.utf8 {
-            let isAlphaNum =
-                (byte >= 0x41 && byte <= 0x5A) ||
-                (byte >= 0x61 && byte <= 0x7A) ||
-                (byte >= 0x30 && byte <= 0x39)
-            if !isAlphaNum && byte != 0x2D && byte != 0x5F {
-                return nil
+        let utf8 = string.utf8
+        let count = utf8.count
+        guard count > 0 else { return Data() }
+        let rem = count & 3
+        guard rem != 1 else { return nil }
+
+        let outLen = (count >> 2) * 3 + (rem == 0 ? 0 : rem - 1)
+        var out = Data(count: outLen)
+
+        let ok = out.withUnsafeMutableBytes { dstRaw -> Bool in
+            let dst = dstRaw.bindMemory(to: UInt8.self)
+            var iter = utf8.makeIterator()
+            var outIdx = 0
+            let fullGroups = count >> 2
+
+            for _ in 0..<fullGroups {
+                guard let c0 = iter.next(), let v0 = decodeSextet(c0),
+                      let c1 = iter.next(), let v1 = decodeSextet(c1),
+                      let c2 = iter.next(), let v2 = decodeSextet(c2),
+                      let c3 = iter.next(), let v3 = decodeSextet(c3)
+                else {
+                    return false
+                }
+                dst[outIdx] = (v0 << 2) | (v1 >> 4)
+                dst[outIdx + 1] = ((v1 & 0x0F) << 4) | (v2 >> 2)
+                dst[outIdx + 2] = ((v2 & 0x03) << 6) | v3
+                outIdx += 3
             }
+
+            if rem == 2 {
+                guard let c0 = iter.next(), let v0 = decodeSextet(c0),
+                      let c1 = iter.next(), let v1 = decodeSextet(c1),
+                      (v1 & 0x0F) == 0 // Enforce canonical encoding (zero trailing pad bits).
+                else {
+                    return false
+                }
+                dst[outIdx] = (v0 << 2) | (v1 >> 4)
+            } else if rem == 3 {
+                guard let c0 = iter.next(), let v0 = decodeSextet(c0),
+                      let c1 = iter.next(), let v1 = decodeSextet(c1),
+                      let c2 = iter.next(), let v2 = decodeSextet(c2),
+                      (v2 & 0x03) == 0 // Enforce canonical encoding (zero trailing pad bits).
+                else {
+                    return false
+                }
+                dst[outIdx] = (v0 << 2) | (v1 >> 4)
+                dst[outIdx + 1] = ((v1 & 0x0F) << 4) | (v2 >> 2)
+            }
+            return true
         }
-        let remainder = string.count % 4
-        if remainder == 1 {
-            return nil
+        return ok ? out : nil
+    }
+
+    @inline(__always)
+    private static func decodeSextet(_ byte: UInt8) -> UInt8? {
+        switch byte {
+        case 0x41...0x5A: return byte - 0x41         // A-Z
+        case 0x61...0x7A: return byte - 0x61 + 26    // a-z
+        case 0x30...0x39: return byte - 0x30 + 52    // 0-9
+        case 0x2D: return 62                         // -
+        case 0x5F: return 63                         // _
+        default: return nil
         }
-        var standard = string
-            .replacingOccurrences(of: "-", with: "+")
-            .replacingOccurrences(of: "_", with: "/")
-        if remainder > 0 {
-            standard.append(String(repeating: "=", count: 4 - remainder))
-        }
-        guard let decoded = Data(base64Encoded: standard) else {
-            return nil
-        }
-        // Enforce canonical encoding (no non-zero trailing pad bits).
-        guard encode(decoded) == string else {
-            return nil
-        }
-        return decoded
     }
 }
 
@@ -125,26 +194,30 @@ public enum ZDRHex: Sendable {
     private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
 
     public static func encode(_ data: Data) -> String {
-        var out = [UInt8]()
-        out.reserveCapacity(data.count * 2)
-        for byte in data {
-            out.append(hexDigits[Int(byte >> 4)])
-            out.append(hexDigits[Int(byte & 0x0F)])
+        data.withUnsafeBytes { encode($0) }
+    }
+
+    internal static func encode(_ raw: UnsafeRawBufferPointer) -> String {
+        let bytes = raw.bindMemory(to: UInt8.self)
+        var out = [UInt8](repeating: 0, count: bytes.count * 2)
+        for idx in 0..<bytes.count {
+            let byte = bytes[idx]
+            out[idx * 2] = hexDigits[Int(byte >> 4)]
+            out[idx * 2 + 1] = hexDigits[Int(byte & 0x0F)]
         }
         return String(decoding: out, as: UTF8.self)
     }
 
     public static func decode(_ string: String) -> Data? {
-        let utf8 = Array(string.utf8)
+        let utf8 = string.utf8
         guard utf8.count % 2 == 0 else { return nil }
         var out = Data(capacity: utf8.count / 2)
-        var i = 0
-        while i < utf8.count {
-            guard let hi = nibble(utf8[i]), let lo = nibble(utf8[i + 1]) else {
+        var iter = utf8.makeIterator()
+        while let hiByte = iter.next(), let loByte = iter.next() {
+            guard let hi = nibble(hiByte), let lo = nibble(loByte) else {
                 return nil
             }
             out.append((hi << 4) | lo)
-            i += 2
         }
         return out
     }
@@ -190,8 +263,9 @@ public enum ZDRConstantTime: Sendable {
 public func zeroize(_ data: inout Data) {
     if !data.isEmpty {
         data.withUnsafeMutableBytes { rawBuffer in
-            guard let base = rawBuffer.baseAddress else { return }
-            _ = memset_s(base, rawBuffer.count, 0, rawBuffer.count)
+            if let base = rawBuffer.baseAddress {
+                _ = memset_s(base, rawBuffer.count, 0, rawBuffer.count)
+            }
         }
         data.removeAll(keepingCapacity: false)
     }
@@ -199,12 +273,20 @@ public func zeroize(_ data: inout Data) {
 
 /// Generates cryptographically secure random bytes from the OS CSPRNG.
 public func zdrRandomBytes(count: Int) throws -> Data {
+    try zdrRandomBytes(count: count) { byteCount, base in
+        SecRandomCopyBytes(kSecRandomDefault, byteCount, base)
+    }
+}
+
+internal func zdrRandomBytes(
+    count: Int,
+    generator: (Int, UnsafeMutableRawPointer) -> OSStatus
+) throws -> Data {
     precondition(count >= 0, "count must be non-negative")
     if count == 0 { return Data() }
     var data = Data(count: count)
     let status = data.withUnsafeMutableBytes { rawPtr -> OSStatus in
-        guard let base = rawPtr.baseAddress else { return errSecParam }
-        return SecRandomCopyBytes(kSecRandomDefault, count, base)
+        rawPtr.baseAddress.map { generator(count, $0) } ?? errSecParam
     }
     guard status == errSecSuccess else {
         throw ZDRCryptoError.randomGenerationFailed

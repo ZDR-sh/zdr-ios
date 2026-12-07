@@ -3,8 +3,9 @@ import ZDRDesignSystem
 import ZDRProtocol
 
 /// Screen 5: Curated Full-Height Slide-Over Sessions Sidebar.
-/// Integrates directly over `RootAgentView` with inline live search, time-grouped
-/// handcrafted rows, swipe-to-burn, and a grounded pinned account & settings bar.
+/// Integrates directly over `RootAgentView` with inline live search, Pinned + time-grouped
+/// rows, native swipe actions (Pin/Unpin & Delete), context menu with Rename and Markdown
+/// export, and a grounded pinned account & settings bar.
 struct SessionSidebarView: View {
     @Bindable var coordinator: HarnessCoordinator
     let onClose: () -> Void
@@ -21,43 +22,66 @@ struct SessionSidebarView: View {
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
 
-    @State private var searchQuery = ""
-    @State private var openSwipeSessionID: String?
+    @State private var searchQuery: String
     @State private var showBurnAllConfirmation = false
     @State private var renamingSession: ConversationSession?
     @State private var renameDraft = ""
     @State private var burnHapticTick = 0
     @State private var selectionHapticTick = 0
 
-    private struct SessionGroup: Identifiable {
+    init(
+        coordinator: HarnessCoordinator,
+        onClose: @escaping () -> Void,
+        onSelectSession: @escaping (ConversationSession) -> Void,
+        onNewSession: @escaping () -> Void,
+        onOpenSettings: @escaping () -> Void,
+        onOpenSignIn: @escaping () -> Void,
+        onCloseDragChanged: @escaping (CGFloat) -> Void,
+        onCloseDragEnded: @escaping (CGFloat, CGFloat) -> Void,
+        initialSearchQuery: String = ""
+    ) {
+        self.coordinator = coordinator
+        self.onClose = onClose
+        self.onSelectSession = onSelectSession
+        self.onNewSession = onNewSession
+        self.onOpenSettings = onOpenSettings
+        self.onOpenSignIn = onOpenSignIn
+        self.onCloseDragChanged = onCloseDragChanged
+        self.onCloseDragEnded = onCloseDragEnded
+        _searchQuery = State(initialValue: initialSearchQuery)
+    }
+
+    struct SessionGroup: Identifiable, Equatable {
         let id: String
         let title: String
         let sessions: [ConversationSession]
     }
 
-    private var filteredSessions: [ConversationSession] {
-        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return coordinator.sessions }
-        return coordinator.sessions.filter { session in
+    static func filterSessions(_ sessions: [ConversationSession], query: String) -> [ConversationSession] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return sessions }
+        return sessions.filter { session in
             if session.title.localizedCaseInsensitiveContains(trimmed) { return true }
             if session.targetName.localizedCaseInsensitiveContains(trimmed) { return true }
             return session.messages.contains { $0.text.localizedCaseInsensitiveContains(trimmed) }
         }
     }
 
-    private var groupedSessions: [SessionGroup] {
+    static func groupSessions(_ sessions: [ConversationSession], now: Date = Date()) -> [SessionGroup] {
         let calendar = Calendar.current
-        let now = Date()
         let startOfToday = calendar.startOfDay(for: now)
         let sevenDaysAgo = calendar.date(byAdding: .day, value: -7, to: startOfToday) ?? startOfToday
 
+        var pinned: [ConversationSession] = []
         var today: [ConversationSession] = []
         var yesterday: [ConversationSession] = []
         var previous7Days: [ConversationSession] = []
         var earlier: [ConversationSession] = []
 
-        for session in filteredSessions {
-            if calendar.isDateInToday(session.updatedAt) {
+        for session in sessions {
+            if session.isPinned {
+                pinned.append(session)
+            } else if calendar.isDateInToday(session.updatedAt) {
                 today.append(session)
             } else if calendar.isDateInYesterday(session.updatedAt) {
                 yesterday.append(session)
@@ -69,6 +93,9 @@ struct SessionSidebarView: View {
         }
 
         var groups: [SessionGroup] = []
+        if !pinned.isEmpty {
+            groups.append(SessionGroup(id: "pinned", title: "Pinned", sessions: pinned))
+        }
         if !today.isEmpty {
             groups.append(SessionGroup(id: "today", title: "Today", sessions: today))
         }
@@ -82,6 +109,14 @@ struct SessionSidebarView: View {
             groups.append(SessionGroup(id: "earlier", title: "Earlier", sessions: earlier))
         }
         return groups
+    }
+
+    private var filteredSessions: [ConversationSession] {
+        Self.filterSessions(coordinator.sessions, query: searchQuery)
+    }
+
+    private var groupedSessions: [SessionGroup] {
+        Self.groupSessions(filteredSessions)
     }
 
     var body: some View {
@@ -170,7 +205,6 @@ struct SessionSidebarView: View {
 
             Button {
                 selectionHapticTick += 1
-                openSwipeSessionID = nil
                 onNewSession()
             } label: {
                 Image(systemName: "square.and.pencil")
@@ -229,7 +263,7 @@ struct SessionSidebarView: View {
         .padding(.bottom, ZDRSpacing.sm)
     }
 
-    // MARK: - 3. Curated Grouped Conversation List
+    // MARK: - 3. Native Grouped Conversation List with Swipe & Context Actions
 
     @ViewBuilder
     private var conversationListArea: some View {
@@ -238,124 +272,151 @@ struct SessionSidebarView: View {
         } else if groupedSessions.isEmpty {
             emptySearchView
         } else {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: ZDRSpacing.md) {
-                    ForEach(groupedSessions) { group in
-                        VStack(alignment: .leading, spacing: ZDRSpacing.xxs) {
-                            Text(group.title)
-                                .font(ZDRTypography.micro.weight(.medium))
-                                .foregroundStyle(ZDRColor.inkTertiary)
-                                .padding(.horizontal, ZDRSpacing.xs)
-                                .padding(.bottom, 2)
-                                .accessibilityAddTraits(.isHeader)
-
-                            VStack(spacing: 3) {
-                                ForEach(group.sessions) { session in
-                                    sessionRowContainer(session)
-                                }
-                            }
+            List {
+                ForEach(groupedSessions) { group in
+                    Section {
+                        ForEach(group.sessions) { session in
+                            sessionRow(session)
+                                .listRowInsets(
+                                    EdgeInsets(
+                                        top: 2,
+                                        leading: ZDRSpacing.sm,
+                                        bottom: 2,
+                                        trailing: ZDRSpacing.sm
+                                    )
+                                )
+                                .listRowSeparator(.hidden)
+                                .listRowBackground(Color.clear)
                         }
+                    } header: {
+                        Text(group.title)
+                            .font(ZDRTypography.micro.weight(.medium))
+                            .foregroundStyle(ZDRColor.inkTertiary)
+                            .textCase(nil)
+                            .accessibilityIdentifier("sessions.group.\(group.id)")
+                            .accessibilityAddTraits(.isHeader)
                     }
                 }
-                .padding(.horizontal, ZDRSpacing.sm)
-                .padding(.top, ZDRSpacing.xxs)
-                .padding(.bottom, ZDRSpacing.md)
             }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
             .scrollDismissesKeyboard(.interactively)
+            .background(Color.clear)
+            .environment(\.defaultMinListHeaderHeight, 24)
         }
     }
 
-    private func sessionRowContainer(_ session: ConversationSession) -> some View {
+    private func sessionRow(_ session: ConversationSession) -> some View {
         let isActive = session.id == coordinator.activeSessionID
         let iconName = sessionIconName(for: session)
         let preview = session.previewSnippet.isEmpty ? session.targetName : session.previewSnippet
+        let rowShape = RoundedRectangle(cornerRadius: ZDRRadius.tool, style: .continuous)
+        let activeFill: Color = colorScheme == .dark ? ZDRColor.surfaceElevated : ZDRColor.surface
 
-        return SwipeToBurnSessionRow(
-            sessionID: session.id,
-            openSwipeID: $openSwipeSessionID,
-            reduceMotion: reduceMotion,
-            onBurn: {
-                burnHapticTick += 1
-                Task { await coordinator.burnSession(id: session.id) }
-            }
-        ) {
-            Button {
-                if openSwipeSessionID != nil {
-                    withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
-                        openSwipeSessionID = nil
-                    }
-                    return
-                }
-                selectionHapticTick += 1
-                onSelectSession(session)
-            } label: {
-                let rowShape = RoundedRectangle(cornerRadius: ZDRRadius.tool, style: .continuous)
-                let activeFill: Color = colorScheme == .dark ? ZDRColor.surfaceElevated : ZDRColor.surface
-                HStack(spacing: 10) {
-                    Image(systemName: iconName)
-                        .font(.callout)
-                        .foregroundStyle(isActive ? ZDRColor.inkPrimary : ZDRColor.inkSecondary)
-                        .frame(width: 22, alignment: .center)
-                        .accessibilityHidden(true)
+        return Button {
+            selectionHapticTick += 1
+            onSelectSession(session)
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: iconName)
+                    .font(.callout)
+                    .foregroundStyle(isActive ? ZDRColor.inkPrimary : ZDRColor.inkSecondary)
+                    .frame(width: 22, alignment: .center)
+                    .accessibilityHidden(true)
 
-                    VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 4) {
+                        if session.isPinned {
+                            Image(systemName: "pin.fill")
+                                .font(.caption2)
+                                .foregroundStyle(ZDRColor.brandAccentText)
+                                .accessibilityHidden(true)
+                        }
                         Text(session.title)
                             .font(.subheadline.weight(isActive ? .medium : .regular))
                             .foregroundStyle(ZDRColor.inkPrimary)
                             .lineLimit(1)
-
-                        Text(preview)
-                            .font(.caption)
-                            .foregroundStyle(ZDRColor.inkSecondary)
-                            .lineLimit(1)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
 
-                    Text(Self.compactRelativeTimestamp(session.updatedAt))
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(isActive ? ZDRColor.inkSecondary : ZDRColor.inkTertiary)
+                    Text(preview)
+                        .font(.caption)
+                        .foregroundStyle(ZDRColor.inkSecondary)
                         .lineLimit(1)
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 9)
-                .frame(minHeight: 52)
-                .background(
-                    isActive ? activeFill : Color.clear,
-                    in: rowShape
-                )
-                .overlay {
-                    if isActive && contrast == .increased {
-                        rowShape.strokeBorder(ZDRColor.hairlineStrong, lineWidth: 1.0)
-                    }
-                }
-                .contentShape(rowShape)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                Text(Self.compactRelativeTimestamp(session.updatedAt))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(isActive ? ZDRColor.inkSecondary : ZDRColor.inkTertiary)
+                    .lineLimit(1)
             }
-            .buttonStyle(.plain)
-            .contextMenu {
-                Button {
-                    selectionHapticTick += 1
-                    onSelectSession(session)
-                } label: {
-                    Label("Open", systemImage: "arrow.up.right.square")
-                }
-
-                Button {
-                    renameDraft = session.title
-                    renamingSession = session
-                } label: {
-                    Label("Rename", systemImage: "pencil")
-                }
-
-                Button(role: .destructive) {
-                    burnHapticTick += 1
-                    Task { await coordinator.burnSession(id: session.id) }
-                } label: {
-                    Label("Burn session", systemImage: "flame")
+            .padding(.horizontal, 10)
+            .padding(.vertical, 9)
+            .frame(minHeight: 52)
+            .background(
+                isActive ? activeFill : Color.clear,
+                in: rowShape
+            )
+            .overlay {
+                if isActive && contrast == .increased {
+                    rowShape.strokeBorder(ZDRColor.hairlineStrong, lineWidth: 1.0)
                 }
             }
-            .accessibilityLabel(Text("\(session.title), \(preview)"))
-            .accessibilityAddTraits(isActive ? [.isSelected] : [])
+            .contentShape(rowShape)
         }
+        .buttonStyle(.plain)
+        .swipeActions(edge: .leading, allowsFullSwipe: true) {
+            Button {
+                selectionHapticTick += 1
+                Task { await coordinator.togglePinSession(id: session.id) }
+            } label: {
+                Label(
+                    session.isPinned ? "Unpin" : "Pin",
+                    systemImage: session.isPinned ? "pin.slash" : "pin"
+                )
+            }
+            .tint(ZDRColor.brandAccent)
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+            Button(role: .destructive) {
+                burnHapticTick += 1
+                Task { await coordinator.burnSession(id: session.id) }
+            } label: {
+                Label("Delete", systemImage: "trash")
+            }
+        }
+        .contextMenu {
+            Button {
+                selectionHapticTick += 1
+                Task { await coordinator.togglePinSession(id: session.id) }
+            } label: {
+                Label(
+                    session.isPinned ? "Unpin" : "Pin",
+                    systemImage: session.isPinned ? "pin.slash" : "pin"
+                )
+            }
+
+            Button {
+                renameDraft = session.title
+                renamingSession = session
+            } label: {
+                Label("Rename", systemImage: "pencil")
+            }
+
+            ShareLink(item: coordinator.exportSessionMarkdown(id: session.id)) {
+                Label("Share Markdown", systemImage: "square.and.arrow.up")
+            }
+
+            Button(role: .destructive) {
+                burnHapticTick += 1
+                Task { await coordinator.burnSession(id: session.id) }
+            } label: {
+                Label("Delete", systemImage: "trash")
+            }
+        }
+        .accessibilityIdentifier("sessions.row.\(session.id)")
+        .accessibilityLabel(Text("\(session.isPinned ? "Pinned, " : "")\(session.title), \(preview)"))
+        .accessibilityAddTraits(isActive ? [.isSelected] : [])
     }
 
     private func sessionIconName(for session: ConversationSession) -> String {
@@ -375,7 +436,6 @@ struct SessionSidebarView: View {
                       abs(value.translation.width) > abs(value.translation.height) * 1.4 else {
                     return
                 }
-                openSwipeSessionID = nil
                 onCloseDragChanged(value.translation.width)
             }
             .onEnded { value in
@@ -448,9 +508,9 @@ struct SessionSidebarView: View {
         case .signedIn(let email, _, _):
             return email
         case .authorizing:
-            return "Signing in to zdr.sh"
+            return "Signing in to ZDR.sh"
         case .signedOut:
-            return "Sign in to zdr.sh"
+            return "Sign in to ZDR.sh"
         }
     }
 
@@ -472,7 +532,6 @@ struct SessionSidebarView: View {
             HStack(spacing: 4) {
                 Button {
                     selectionHapticTick += 1
-                    openSwipeSessionID = nil
                     if coordinator.isCloudSignedIn {
                         onOpenSettings()
                     } else {
@@ -513,7 +572,6 @@ struct SessionSidebarView: View {
                 if !coordinator.sessions.isEmpty {
                     Button {
                         selectionHapticTick += 1
-                        openSwipeSessionID = nil
                         showBurnAllConfirmation = true
                     } label: {
                         Image(systemName: "flame")
@@ -532,7 +590,6 @@ struct SessionSidebarView: View {
 
                 Button {
                     selectionHapticTick += 1
-                    openSwipeSessionID = nil
                     onOpenSettings()
                 } label: {
                     Image(systemName: "gearshape")
@@ -557,8 +614,8 @@ struct SessionSidebarView: View {
 
     // MARK: - Compact Timestamp Formatting
 
-    private static func compactRelativeTimestamp(_ date: Date) -> String {
-        let elapsed = max(0, Date().timeIntervalSince(date))
+    static func compactRelativeTimestamp(_ date: Date, now: Date = Date()) -> String {
+        let elapsed = max(0, now.timeIntervalSince(date))
         if elapsed < 60 {
             return "Now"
         }
@@ -580,83 +637,5 @@ struct SessionSidebarView: View {
         }
         let months = max(1, days / 30)
         return "\(months)mo"
-    }
-}
-
-// MARK: - Lightweight Swipe-Left-to-Burn Row Container
-
-private struct SwipeToBurnSessionRow<Content: View>: View {
-    let sessionID: String
-    @Binding var openSwipeID: String?
-    let reduceMotion: Bool
-    let onBurn: () -> Void
-    @ViewBuilder let content: () -> Content
-
-    @State private var dragOffset: CGFloat = 0
-
-    private let revealWidth: CGFloat = 76
-
-    private var isRevealed: Bool {
-        openSwipeID == sessionID
-    }
-
-    private var effectiveOffset: CGFloat {
-        let base: CGFloat = isRevealed ? -revealWidth : 0
-        return min(0, max(-revealWidth * 1.45, base + dragOffset))
-    }
-
-    var body: some View {
-        let shape = RoundedRectangle(cornerRadius: ZDRRadius.tool, style: .continuous)
-        ZStack(alignment: .trailing) {
-            if effectiveOffset < -2 {
-                Button(role: .destructive) {
-                    withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
-                        openSwipeID = nil
-                        dragOffset = 0
-                    }
-                    onBurn()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "flame.fill")
-                            .font(.caption.weight(.semibold))
-                        Text("Burn")
-                            .font(ZDRTypography.micro.weight(.semibold))
-                    }
-                    .foregroundStyle(ZDRColor.primaryActionInk)
-                    .frame(width: max(revealWidth - 6, abs(effectiveOffset) - 6))
-                    .frame(maxHeight: .infinity)
-                    .background(ZDRColor.danger, in: shape)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(Text("Burn session"))
-            }
-
-            content()
-                .offset(x: effectiveOffset)
-                .highPriorityGesture(
-                    DragGesture(minimumDistance: 18)
-                        .onChanged { value in
-                            guard abs(value.translation.width) > abs(value.translation.height) * 1.35 else {
-                                return
-                            }
-                            if !isRevealed && value.translation.width > 0 {
-                                return
-                            }
-                            dragOffset = value.translation.width
-                        }
-                        .onEnded { value in
-                            let finalOffset = (isRevealed ? -revealWidth : 0) + value.translation.width
-                            withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
-                                dragOffset = 0
-                                if finalOffset < -revealWidth * 0.55 {
-                                    openSwipeID = sessionID
-                                } else if isRevealed {
-                                    openSwipeID = nil
-                                }
-                            }
-                        }
-                )
-        }
-        .clipped()
     }
 }

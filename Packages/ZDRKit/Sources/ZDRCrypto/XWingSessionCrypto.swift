@@ -78,18 +78,35 @@ public struct ZDRFrameHeader: Sendable, Equatable {
         self.sequence = sequence
     }
 
+    internal func withEncodedBytes<R>(_ body: (UnsafeRawBufferPointer) throws -> R) rethrows -> R {
+        var buf: (
+            UInt8, UInt8, UInt8, UInt8, UInt8,
+            UInt8, UInt8, UInt8, UInt8,
+            UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8
+        ) = (
+            ZDRRemoteConstants.frameMagic.0,
+            ZDRRemoteConstants.frameMagic.1,
+            ZDRRemoteConstants.wireVersion,
+            direction.rawValue,
+            frameType.rawValue,
+            UInt8(truncatingIfNeeded: epoch >> 24),
+            UInt8(truncatingIfNeeded: epoch >> 16),
+            UInt8(truncatingIfNeeded: epoch >> 8),
+            UInt8(truncatingIfNeeded: epoch),
+            UInt8(truncatingIfNeeded: sequence >> 56),
+            UInt8(truncatingIfNeeded: sequence >> 48),
+            UInt8(truncatingIfNeeded: sequence >> 40),
+            UInt8(truncatingIfNeeded: sequence >> 32),
+            UInt8(truncatingIfNeeded: sequence >> 24),
+            UInt8(truncatingIfNeeded: sequence >> 16),
+            UInt8(truncatingIfNeeded: sequence >> 8),
+            UInt8(truncatingIfNeeded: sequence)
+        )
+        return try withUnsafeBytes(of: &buf) { try body($0) }
+    }
+
     public func encode() -> Data {
-        var out = Data(capacity: ZDRRemoteConstants.headerLength)
-        out.append(ZDRRemoteConstants.frameMagic.0)
-        out.append(ZDRRemoteConstants.frameMagic.1)
-        out.append(ZDRRemoteConstants.wireVersion)
-        out.append(direction.rawValue)
-        out.append(frameType.rawValue)
-        var epochBE = epoch.bigEndian
-        withUnsafeBytes(of: &epochBE) { out.append(contentsOf: $0) }
-        var seqBE = sequence.bigEndian
-        withUnsafeBytes(of: &seqBE) { out.append(contentsOf: $0) }
-        return out
+        withEncodedBytes { Data($0) }
     }
 
     public static func decode(_ data: Data) throws -> ZDRFrameHeader {
@@ -107,15 +124,8 @@ public struct ZDRFrameHeader: Sendable, Equatable {
                 throw ZDRCryptoError.invalidFrameHeader
             }
 
-            let epoch = (UInt32(b[5]) << 24)
-                | (UInt32(b[6]) << 16)
-                | (UInt32(b[7]) << 8)
-                | UInt32(b[8])
-
-            var seq: UInt64 = 0
-            for idx in 0..<8 {
-                seq = (seq << 8) | UInt64(b[9 + idx])
-            }
+            let epoch = raw.loadUnaligned(fromByteOffset: 5, as: UInt32.self).bigEndian
+            let seq = raw.loadUnaligned(fromByteOffset: 9, as: UInt64.self).bigEndian
             return ZDRFrameHeader(direction: dir, frameType: type, epoch: epoch, sequence: seq)
         }
     }
@@ -266,22 +276,34 @@ public enum ZDRRemoteKeySchedule: Sendable {
         return key.withUnsafeBytes { Data($0) }
     }
 
+    private static func expandWithLabel(
+        prk: Data,
+        label: StaticString,
+        epochBE: UInt32,
+        outputByteCount: Int
+    ) -> Data {
+        var info = Data(capacity: label.utf8CodeUnitCount + 4)
+        label.withUTF8Buffer { info.append(contentsOf: $0) }
+        var be = epochBE
+        withUnsafeBytes(of: &be) { info.append(contentsOf: $0) }
+        return expand(prk: prk, info: info, outputByteCount: outputByteCount)
+    }
+
     public static func deriveEpochKeys(
         prk: Data,
         epoch: UInt32,
         includeConfirmKey: Bool
     ) -> EpochKeyMaterial {
-        var epochBE = epoch.bigEndian
-        let epochBytes = withUnsafeBytes(of: &epochBE) { Data($0) }
+        let epochBE = epoch.bigEndian
 
-        let keyC2S = expand(prk: prk, info: Data("zdr-remote-v1-c2s-key\0".utf8) + epochBytes, outputByteCount: 32)
-        let ivC2S = expand(prk: prk, info: Data("zdr-remote-v1-c2s-iv\0".utf8) + epochBytes, outputByteCount: 12)
-        let keyS2C = expand(prk: prk, info: Data("zdr-remote-v1-s2c-key\0".utf8) + epochBytes, outputByteCount: 32)
-        let ivS2C = expand(prk: prk, info: Data("zdr-remote-v1-s2c-iv\0".utf8) + epochBytes, outputByteCount: 12)
-        let rekeySecret = expand(prk: prk, info: Data("zdr-remote-v1-rekey\0".utf8) + epochBytes, outputByteCount: 32)
+        let keyC2S = expandWithLabel(prk: prk, label: "zdr-remote-v1-c2s-key\0", epochBE: epochBE, outputByteCount: 32)
+        let ivC2S = expandWithLabel(prk: prk, label: "zdr-remote-v1-c2s-iv\0", epochBE: epochBE, outputByteCount: 12)
+        let keyS2C = expandWithLabel(prk: prk, label: "zdr-remote-v1-s2c-key\0", epochBE: epochBE, outputByteCount: 32)
+        let ivS2C = expandWithLabel(prk: prk, label: "zdr-remote-v1-s2c-iv\0", epochBE: epochBE, outputByteCount: 12)
+        let rekeySecret = expandWithLabel(prk: prk, label: "zdr-remote-v1-rekey\0", epochBE: epochBE, outputByteCount: 32)
 
         let confirmKey: Data? = if includeConfirmKey {
-            expand(prk: prk, info: Data("zdr-remote-v1-confirm\0".utf8) + epochBytes, outputByteCount: 32)
+            expandWithLabel(prk: prk, label: "zdr-remote-v1-confirm\0", epochBE: epochBE, outputByteCount: 32)
         } else {
             nil
         }
@@ -297,19 +319,35 @@ public enum ZDRRemoteKeySchedule: Sendable {
         )
     }
 
+    internal static func deriveEpoch0WithConfirmKey(prk: Data) -> (epoch: EpochKeyMaterial, confirmKey: Data) {
+        let epochBE = UInt32(0).bigEndian
+        let epoch = deriveEpochKeys(prk: prk, epoch: 0, includeConfirmKey: false)
+        let confirmKey = expandWithLabel(prk: prk, label: "zdr-remote-v1-confirm\0", epochBE: epochBE, outputByteCount: 32)
+        return (epoch, confirmKey)
+    }
+
     public static func deriveNonce(baseIV: Data, sequence: UInt64) throws -> ChaChaPoly.Nonce {
         guard baseIV.count == 12 else {
             throw ZDRCryptoError.invalidKeyLength
         }
-        var nonceBytes = [UInt8](baseIV)
-        var seqBE = sequence.bigEndian
-        withUnsafeBytes(of: &seqBE) { seqPtr in
-            let bytes = seqPtr.bindMemory(to: UInt8.self)
-            for idx in 0..<8 {
-                nonceBytes[4 + idx] ^= bytes[idx]
-            }
+        var nonceTuple: (
+            UInt8, UInt8, UInt8, UInt8,
+            UInt8, UInt8, UInt8, UInt8,
+            UInt8, UInt8, UInt8, UInt8
+        ) = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        return try withUnsafeMutableBytes(of: &nonceTuple) { dst in
+            baseIV.copyBytes(to: dst, count: 12)
+            let b = dst.bindMemory(to: UInt8.self)
+            b[4] ^= UInt8(truncatingIfNeeded: sequence >> 56)
+            b[5] ^= UInt8(truncatingIfNeeded: sequence >> 48)
+            b[6] ^= UInt8(truncatingIfNeeded: sequence >> 40)
+            b[7] ^= UInt8(truncatingIfNeeded: sequence >> 32)
+            b[8] ^= UInt8(truncatingIfNeeded: sequence >> 24)
+            b[9] ^= UInt8(truncatingIfNeeded: sequence >> 16)
+            b[10] ^= UInt8(truncatingIfNeeded: sequence >> 8)
+            b[11] ^= UInt8(truncatingIfNeeded: sequence)
+            return try ChaChaPoly.Nonce(data: UnsafeRawBufferPointer(dst))
         }
-        return try ChaChaPoly.Nonce(data: nonceBytes)
     }
 
     public static func hmacSHA3_256(key: Data, data: Data) -> Data {
@@ -317,8 +355,26 @@ public enum ZDRRemoteKeySchedule: Sendable {
         return mac.withUnsafeBytes { Data($0) }
     }
 
+    internal static func hmacSHA3_256(key: Data, prefix: StaticString, _ chunks: Data...) -> Data {
+        var mac = HMAC<SHA3_256>(key: SymmetricKey(data: key))
+        prefix.withUTF8Buffer { mac.update(data: UnsafeRawBufferPointer($0)) }
+        for chunk in chunks {
+            mac.update(data: chunk)
+        }
+        return mac.finalize().withUnsafeBytes { Data($0) }
+    }
+
     public static func sha3_256(_ data: Data) -> Data {
         Data(SHA3_256.hash(data: data))
+    }
+
+    internal static func sha3_256(prefix: StaticString, _ chunks: Data...) -> Data {
+        var hasher = SHA3_256()
+        prefix.withUTF8Buffer { hasher.update(bufferPointer: UnsafeRawBufferPointer($0)) }
+        for chunk in chunks {
+            hasher.update(data: chunk)
+        }
+        return Data(hasher.finalize())
     }
 }
 
@@ -390,8 +446,12 @@ enum HandshakeCanonical {
         guard devBytes.count <= Int(UInt16.max) else {
             throw ZDRCryptoError.invalidEncoding
         }
-        var out = Data()
-        out.append(Data("zdr-remote/v1\0".utf8))
+        var out = Data(
+            capacity: 14 + 16 + 2 + devBytes.count + 32
+                + ZDRRemoteConstants.xwingPublicKeyLength
+                + ZDRRemoteConstants.xwingCiphertextLength + 8
+        )
+        out.append(contentsOf: "zdr-remote/v1\0".utf8)
         out.append(harnessIDRaw)
         var devLenBE = UInt16(devBytes.count).bigEndian
         withUnsafeBytes(of: &devLenBE) { out.append(contentsOf: $0) }
@@ -415,8 +475,8 @@ enum HandshakeCanonical {
         else {
             throw ZDRCryptoError.invalidKeyLength
         }
-        var out = Data()
-        out.append(Data("zdr-remote/v1\0".utf8))
+        var out = Data(capacity: 14 + 16 + 32 + ZDRRemoteConstants.xwingCiphertextLength)
+        out.append(contentsOf: "zdr-remote/v1\0".utf8)
         out.append(harnessIDRaw)
         out.append(serverNonce)
         out.append(kemCTToClient)
@@ -426,33 +486,36 @@ enum HandshakeCanonical {
     static func transcriptHash(chCore: Data, shCore: Data) -> Data {
         var h = SHA3_256()
         h.update(data: Data("zdr-remote-v1-th\0".utf8))
-        h.update(data: ZDRRemoteKeySchedule.sha3_256(chCore))
-        h.update(data: ZDRRemoteKeySchedule.sha3_256(shCore))
+        SHA3_256.hash(data: chCore).withUnsafeBytes { h.update(bufferPointer: $0) }
+        SHA3_256.hash(data: shCore).withUnsafeBytes { h.update(bufferPointer: $0) }
         return Data(h.finalize())
     }
 
     static func clientHelloAuthTag(pairPSK: Data, chCore: Data) -> Data {
         ZDRRemoteKeySchedule.hmacSHA3_256(
             key: pairPSK,
-            data: Data("zdr-remote-v1-ch-mac\0".utf8) + chCore
+            prefix: "zdr-remote-v1-ch-mac\0",
+            chCore
         )
     }
 
     static func clientHelloSignDigest(chCore: Data) -> Data {
-        ZDRRemoteKeySchedule.sha3_256(Data("zdr-remote-v1-t1\0".utf8) + chCore)
+        ZDRRemoteKeySchedule.sha3_256(prefix: "zdr-remote-v1-t1\0", chCore)
     }
 
     static func serverConfirmMAC(confirmKey: Data, transcriptHash: Data) -> Data {
         ZDRRemoteKeySchedule.hmacSHA3_256(
             key: confirmKey,
-            data: Data("zdr-remote-v1-server-finished\0".utf8) + transcriptHash
+            prefix: "zdr-remote-v1-server-finished\0",
+            transcriptHash
         )
     }
 
     static func clientConfirmMAC(confirmKey: Data, transcriptHash: Data) -> Data {
         ZDRRemoteKeySchedule.hmacSHA3_256(
             key: confirmKey,
-            data: Data("zdr-remote-v1-client-finished\0".utf8) + transcriptHash
+            prefix: "zdr-remote-v1-client-finished\0",
+            transcriptHash
         )
     }
 }
@@ -577,11 +640,7 @@ public struct XWingClientHandshake: Sendable {
         var prk0 = ZDRRemoteKeySchedule.extractPRK(salt: th, ikm: ikm)
         defer { zeroize(&prk0) }
 
-        var epoch0 = ZDRRemoteKeySchedule.deriveEpochKeys(prk: prk0, epoch: 0, includeConfirmKey: true)
-        guard var confirmKey = epoch0.confirmKey else {
-            throw ZDRCryptoError.authenticationFailed
-        }
-        epoch0.confirmKey = nil
+        var (epoch0, confirmKey) = ZDRRemoteKeySchedule.deriveEpoch0WithConfirmKey(prk: prk0)
         defer { zeroize(&confirmKey) }
 
         let expectedConfirmS = HandshakeCanonical.serverConfirmMAC(confirmKey: confirmKey, transcriptHash: th)
@@ -710,11 +769,7 @@ public enum XWingServerHandshake: Sendable {
         var prk0 = ZDRRemoteKeySchedule.extractPRK(salt: th, ikm: ikm)
         defer { zeroize(&prk0) }
 
-        var epoch0 = ZDRRemoteKeySchedule.deriveEpochKeys(prk: prk0, epoch: 0, includeConfirmKey: true)
-        guard var confirmKey = epoch0.confirmKey else {
-            throw ZDRCryptoError.authenticationFailed
-        }
-        epoch0.confirmKey = nil
+        var (epoch0, confirmKey) = ZDRRemoteKeySchedule.deriveEpoch0WithConfirmKey(prk: prk0)
         defer { zeroize(&confirmKey) }
 
         let confirmS = HandshakeCanonical.serverConfirmMAC(confirmKey: confirmKey, transcriptHash: th)
@@ -740,13 +795,13 @@ public enum XWingServerHandshake: Sendable {
 
 private struct PreviousEpochDrain: Sendable {
     let epoch: UInt32
-    var recvKey: Data
+    var recvKey: SymmetricKey?
     var recvIV: Data
     var recvWindow: ReplayWindow
     let expiresAt: Date
 
     mutating func zeroizeAll() {
-        zeroize(&recvKey)
+        recvKey = nil
         zeroize(&recvIV)
     }
 }
@@ -765,9 +820,9 @@ public struct XWingSession: Sendable {
     public private(set) var bytesSentInEpoch: UInt64 = 0
     public private(set) var epochStartedAt: Date
 
-    private var sendKey: Data
+    private var sendSymmetricKey: SymmetricKey?
     private var sendIV: Data
-    private var recvKey: Data
+    private var recvSymmetricKey: SymmetricKey?
     private var recvIV: Data
     private var rekeySecret: Data
     private var recvWindow: ReplayWindow
@@ -788,16 +843,21 @@ public struct XWingSession: Sendable {
 
         switch role {
         case .client:
-            self.sendKey = epochKeys.keyC2S
+            self.sendSymmetricKey = epochKeys.keyC2S.isEmpty ? nil : SymmetricKey(data: epochKeys.keyC2S)
             self.sendIV = epochKeys.ivC2S
-            self.recvKey = epochKeys.keyS2C
+            self.recvSymmetricKey = epochKeys.keyS2C.isEmpty ? nil : SymmetricKey(data: epochKeys.keyS2C)
             self.recvIV = epochKeys.ivS2C
         case .harness:
-            self.sendKey = epochKeys.keyS2C
+            self.sendSymmetricKey = epochKeys.keyS2C.isEmpty ? nil : SymmetricKey(data: epochKeys.keyS2C)
             self.sendIV = epochKeys.ivS2C
-            self.recvKey = epochKeys.keyC2S
+            self.recvSymmetricKey = epochKeys.keyC2S.isEmpty ? nil : SymmetricKey(data: epochKeys.keyC2S)
             self.recvIV = epochKeys.ivC2S
         }
+    }
+
+    internal mutating func setCountersForTesting(sendSequence: UInt64, bytesSentInEpoch: UInt64) {
+        self.sendSequence = sendSequence
+        self.bytesSentInEpoch = bytesSentInEpoch
     }
 
     /// True when soft rekey limits have been reached (`50k` frames, `64 MiB`, or `30 min`).
@@ -827,7 +887,7 @@ public struct XWingSession: Sendable {
         else {
             throw ZDRCryptoError.sessionRekeyRequired
         }
-        guard !sendKey.isEmpty, !sendIV.isEmpty else {
+        guard let sendSymmetricKey, !sendIV.isEmpty else {
             throw ZDRCryptoError.sessionRekeyRequired
         }
 
@@ -838,22 +898,23 @@ public struct XWingSession: Sendable {
             epoch: currentEpoch,
             sequence: seq
         )
-        let aad = header.encode()
         let nonce = try ZDRRemoteKeySchedule.deriveNonce(baseIV: sendIV, sequence: seq)
-        let box = try ChaChaPoly.seal(
-            plaintext,
-            using: SymmetricKey(data: sendKey),
-            nonce: nonce,
-            authenticating: aad
-        )
+        let frame = try header.withEncodedBytes { aadBytes -> Data in
+            let box = try ChaChaPoly.seal(
+                plaintext,
+                using: sendSymmetricKey,
+                nonce: nonce,
+                authenticating: aadBytes
+            )
+            var out = Data(capacity: ZDRRemoteConstants.headerLength + box.ciphertext.count + ZDRRemoteConstants.tagLength)
+            out.append(contentsOf: aadBytes)
+            out.append(box.ciphertext)
+            out.append(box.tag)
+            return out
+        }
 
         sendSequence = seq &+ 1
         bytesSentInEpoch = bytesSentInEpoch &+ UInt64(plaintext.count)
-
-        var frame = Data(capacity: ZDRRemoteConstants.headerLength + box.ciphertext.count + ZDRRemoteConstants.tagLength)
-        frame.append(aad)
-        frame.append(box.ciphertext)
-        frame.append(box.tag)
         return frame
     }
 
@@ -882,7 +943,7 @@ public struct XWingSession: Sendable {
         let tag = frameData[tagStart..<frameData.endIndex]
 
         if header.epoch == currentEpoch {
-            guard !recvKey.isEmpty, !recvIV.isEmpty else {
+            guard let recvSymmetricKey, !recvIV.isEmpty else {
                 throw ZDRCryptoError.sessionRekeyRequired
             }
             guard recvWindow.canAccept(header.sequence) else {
@@ -894,7 +955,7 @@ public struct XWingSession: Sendable {
             do {
                 plaintext = try ChaChaPoly.open(
                     sealedBox,
-                    using: SymmetricKey(data: recvKey),
+                    using: recvSymmetricKey,
                     authenticating: aad
                 )
             } catch {
@@ -905,7 +966,10 @@ public struct XWingSession: Sendable {
             return (header, plaintext)
         }
 
-        if var drain = previousDrain, header.epoch == drain.epoch, now <= drain.expiresAt {
+        if var drain = previousDrain,
+           let drainKey = drain.recvKey,
+           header.epoch == drain.epoch,
+           now <= drain.expiresAt {
             guard drain.recvWindow.canAccept(header.sequence) else {
                 throw ZDRCryptoError.replayDetected
             }
@@ -915,7 +979,7 @@ public struct XWingSession: Sendable {
             do {
                 plaintext = try ChaChaPoly.open(
                     sealedBox,
-                    using: SymmetricKey(data: drain.recvKey),
+                    using: drainKey,
                     authenticating: aad
                 )
             } catch {
@@ -956,8 +1020,7 @@ public struct XWingSession: Sendable {
             throw ZDRCryptoError.invalidEncoding
         }
         let requestedEpoch = payload.withUnsafeBytes { raw -> UInt32 in
-            let b = raw.bindMemory(to: UInt8.self)
-            return (UInt32(b[0]) << 24) | (UInt32(b[1]) << 16) | (UInt32(b[2]) << 8) | UInt32(b[3])
+            raw.loadUnaligned(as: UInt32.self).bigEndian
         }
         guard currentEpoch < UInt32.max, requestedEpoch == currentEpoch + 1 else {
             throw ZDRCryptoError.invalidEpoch
@@ -991,8 +1054,7 @@ public struct XWingSession: Sendable {
             throw ZDRCryptoError.invalidEncoding
         }
         let responseEpoch = payload.withUnsafeBytes { raw -> UInt32 in
-            let b = raw.bindMemory(to: UInt8.self)
-            return (UInt32(b[0]) << 24) | (UInt32(b[1]) << 16) | (UInt32(b[2]) << 8) | UInt32(b[3])
+            raw.loadUnaligned(as: UInt32.self).bigEndian
         }
         guard currentEpoch < UInt32.max,
               responseEpoch == pending.targetEpoch,
@@ -1008,9 +1070,9 @@ public struct XWingSession: Sendable {
     }
 
     public mutating func zeroizeKeys() {
-        zeroize(&sendKey)
+        sendSymmetricKey = nil
         zeroize(&sendIV)
-        zeroize(&recvKey)
+        recvSymmetricKey = nil
         zeroize(&recvIV)
         zeroize(&rekeySecret)
         if var drain = previousDrain {
@@ -1024,7 +1086,7 @@ public struct XWingSession: Sendable {
         var prkNext = ZDRRemoteKeySchedule.extractPRK(salt: rekeySecret, ikm: ssRekey)
         defer { zeroize(&prkNext) }
 
-        let nextKeys = ZDRRemoteKeySchedule.deriveEpochKeys(
+        var nextKeys = ZDRRemoteKeySchedule.deriveEpochKeys(
             prk: prkNext,
             epoch: nextEpoch,
             includeConfirmKey: false
@@ -1037,13 +1099,13 @@ public struct XWingSession: Sendable {
         }
         previousDrain = PreviousEpochDrain(
             epoch: currentEpoch,
-            recvKey: recvKey,
+            recvKey: recvSymmetricKey,
             recvIV: recvIV,
             recvWindow: recvWindow,
             expiresAt: now.addingTimeInterval(ZDRRemoteConstants.rekeyDrainGraceSeconds)
         )
 
-        zeroize(&sendKey)
+        sendSymmetricKey = nil
         zeroize(&sendIV)
         zeroize(&rekeySecret)
 
@@ -1056,16 +1118,18 @@ public struct XWingSession: Sendable {
 
         switch role {
         case .client:
-            sendKey = nextKeys.keyC2S
+            sendSymmetricKey = SymmetricKey(data: nextKeys.keyC2S)
             sendIV = nextKeys.ivC2S
-            recvKey = nextKeys.keyS2C
+            recvSymmetricKey = SymmetricKey(data: nextKeys.keyS2C)
             recvIV = nextKeys.ivS2C
         case .harness:
-            sendKey = nextKeys.keyS2C
+            sendSymmetricKey = SymmetricKey(data: nextKeys.keyS2C)
             sendIV = nextKeys.ivS2C
-            recvKey = nextKeys.keyC2S
+            recvSymmetricKey = SymmetricKey(data: nextKeys.keyC2S)
             recvIV = nextKeys.ivC2S
         }
+        zeroize(&nextKeys.keyC2S)
+        zeroize(&nextKeys.keyS2C)
     }
 
     private mutating func purgeExpiredDrain(now: Date) {

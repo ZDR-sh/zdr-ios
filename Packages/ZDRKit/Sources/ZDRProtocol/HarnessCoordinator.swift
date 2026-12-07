@@ -211,6 +211,8 @@ public struct ChatMessage: Identifiable, Sendable, Equatable, Codable {
     public var zdrVerified: Bool
     public var timestamp: Date
     public var noticeTitle: String?
+    public var responseDurationSeconds: Double?
+    public var approximateOutputTokens: Int?
 
     private enum CodingKeys: String, CodingKey {
         case id
@@ -227,6 +229,8 @@ public struct ChatMessage: Identifiable, Sendable, Equatable, Codable {
         case zdrVerified
         case timestamp
         case noticeTitle
+        case responseDurationSeconds
+        case approximateOutputTokens
     }
 
     public init(
@@ -243,7 +247,9 @@ public struct ChatMessage: Identifiable, Sendable, Equatable, Codable {
         isStreaming: Bool = false,
         zdrVerified: Bool = true,
         timestamp: Date = Date(),
-        noticeTitle: String? = nil
+        noticeTitle: String? = nil,
+        responseDurationSeconds: Double? = nil,
+        approximateOutputTokens: Int? = nil
     ) {
         self.id = id
         self.role = role
@@ -259,6 +265,8 @@ public struct ChatMessage: Identifiable, Sendable, Equatable, Codable {
         self.zdrVerified = zdrVerified
         self.timestamp = timestamp
         self.noticeTitle = noticeTitle
+        self.responseDurationSeconds = responseDurationSeconds
+        self.approximateOutputTokens = approximateOutputTokens
     }
 
     public init(from decoder: Decoder) throws {
@@ -277,6 +285,33 @@ public struct ChatMessage: Identifiable, Sendable, Equatable, Codable {
         self.zdrVerified = try container.decodeIfPresent(Bool.self, forKey: .zdrVerified) ?? true
         self.timestamp = try container.decodeIfPresent(Date.self, forKey: .timestamp) ?? Date()
         self.noticeTitle = try container.decodeIfPresent(String.self, forKey: .noticeTitle)
+        self.responseDurationSeconds = try container.decodeIfPresent(Double.self, forKey: .responseDurationSeconds)
+        self.approximateOutputTokens = try container.decodeIfPresent(Int.self, forKey: .approximateOutputTokens)
+    }
+
+    /// Subtle response duration caption (for example `"1.8s"` or `"1m 4s"`).
+    public var formattedResponseDuration: String? {
+        guard let seconds = responseDurationSeconds, seconds > 0 else { return nil }
+        if seconds < 60 {
+            let clamped = max(0.1, (seconds * 10).rounded() / 10.0)
+            return String(format: "%.1fs", clamped)
+        }
+        let wholeSeconds = Int(seconds.rounded())
+        let mins = wholeSeconds / 60
+        let rem = wholeSeconds % 60
+        return rem == 0 ? "\(mins)m" : "\(mins)m \(rem)s"
+    }
+
+    /// Quiet local character/word estimate for approximate output token count.
+    public static func estimateApproximateTokens(text: String, reasoning: String? = nil) -> Int {
+        let combined = [text, reasoning ?? ""]
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !combined.isEmpty else { return 0 }
+        let charEstimate = Int((Double(combined.count) / 4.0).rounded(.up))
+        let wordCount = combined.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).count
+        let wordEstimate = Int((Double(wordCount) * 1.3).rounded(.up))
+        return max(1, max(charEstimate, wordEstimate))
     }
 }
 
@@ -290,6 +325,20 @@ public struct ConversationSession: Identifiable, Sendable, Equatable, Codable {
     public var createdAt: Date
     public var updatedAt: Date
     public var messages: [ChatMessage]
+    public var isPinned: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case title
+        case targetName
+        case targetIsHarness
+        case harnessID
+        case modelID
+        case createdAt
+        case updatedAt
+        case messages
+        case isPinned
+    }
 
     public init(
         id: String = ZDRBrandedID.makeSessionID(),
@@ -300,7 +349,8 @@ public struct ConversationSession: Identifiable, Sendable, Equatable, Codable {
         modelID: String = ZDRModelCatalog.defaultModelID,
         createdAt: Date = Date(),
         updatedAt: Date = Date(),
-        messages: [ChatMessage] = []
+        messages: [ChatMessage] = [],
+        isPinned: Bool = false
     ) {
         self.id = id
         self.title = title
@@ -311,6 +361,21 @@ public struct ConversationSession: Identifiable, Sendable, Equatable, Codable {
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.messages = messages
+        self.isPinned = isPinned
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(String.self, forKey: .id)
+        self.title = try container.decode(String.self, forKey: .title)
+        self.targetName = try container.decode(String.self, forKey: .targetName)
+        self.targetIsHarness = try container.decode(Bool.self, forKey: .targetIsHarness)
+        self.harnessID = try container.decodeIfPresent(String.self, forKey: .harnessID)
+        self.modelID = try container.decode(String.self, forKey: .modelID)
+        self.createdAt = try container.decode(Date.self, forKey: .createdAt)
+        self.updatedAt = try container.decode(Date.self, forKey: .updatedAt)
+        self.messages = try container.decodeIfPresent([ChatMessage].self, forKey: .messages) ?? []
+        self.isPinned = try container.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
     }
 
     /// Clean single-line preview snippet of the latest conversation message.
@@ -431,7 +496,8 @@ public enum ZDRQAScene: String, Sendable, CaseIterable {
 public final class HarnessCoordinator {
     private static let cloudAPIKeyAccount = "zdr-cloud-api-key"
     private static let autoBurnIntervalSeconds: TimeInterval = 24 * 60 * 60
-    private static let streamCoalesceNanoseconds: UInt64 = 20_000_000 // 50 Hz (30-60 Hz coalescing)
+    /// 120 Hz stream coalescing interval (~8.33 ms) so rapid bursts flush smoothly at up to 120 fps.
+    public static let streamCoalesceIntervalNanoseconds: UInt64 = 8_333_333
 
     // MARK: - Observable App State
 
@@ -463,13 +529,28 @@ public final class HarnessCoordinator {
     public var sessions: [ConversationSession] = []
     public var activeSessionID: String = ZDRBrandedID.makeSessionID()
     public var messages: [ChatMessage] = []
-    public var composerDraft: String = ""
+    public var draftsBySessionID: [String: String] = [:]
+    public var composerDraft: String = "" {
+        didSet {
+            guard !suppressDraftSync else { return }
+            if composerDraft.isEmpty {
+                draftsBySessionID.removeValue(forKey: activeSessionID)
+            } else {
+                draftsBySessionID[activeSessionID] = composerDraft
+            }
+        }
+    }
     public var pendingAttachments: [String] = []
     public var pendingAttachmentContents: [String: String] = [:]
     public var isImageCreationMode: Bool = false
     public var selectedImageStyle: ZDRImageStyle = .illustration
     public var pendingPhotos: [AttachedPhotoItem] = []
     public private(set) var isVaultHardwareProtected: Bool = false
+
+    // On-device private voice dictation state
+    public var isDictating: Bool = false
+    public var dictationAudioLevel: Double = 0.0
+    public var dictationError: String?
 
     public var isCloudSignedIn: Bool {
         if case .signedIn = cloudAuthState { return true }
@@ -691,6 +772,8 @@ public final class HarnessCoordinator {
     private let networkPathMonitor: any RemoteNetworkPathMonitoring
     private let cloudTransport: ZDRCloudTransport
     private let imageGenerator: any OnDeviceImageGenerating
+    private let voiceDictationEngine: any ZDRVoiceDictationEngine
+    private let streamCoalesceNanoseconds: UInt64
     private let pairingClient: RemotePairingClient
     private let wsConnector: any RemoteWebSocketConnector
     private let allowLoopbackForTesting: Bool
@@ -703,13 +786,22 @@ public final class HarnessCoordinator {
     private var streamingTask: Task<Void, Never>?
     private var deviceLoginTask: Task<Void, Never>?
     private var thinkingTimerTask: Task<Void, Never>?
+    private var dictationTask: Task<Void, Never>?
 
-    // Coalesced 50 Hz streaming buffer
+    // Coalesced 120 Hz streaming buffer & response telemetry
     private var activeStreamGeneration: UInt64 = 0
     private var streamingMessageID: String?
     private var pendingTextBuffer: String = ""
     private var pendingReasoningBuffer: String = ""
     private var flushTask: Task<Void, Never>?
+    private var streamStartedAt: ContinuousClock.Instant?
+    private var streamingReportedOutputTokens: Int?
+    internal private(set) var streamFlushCount: Int = 0
+
+    // Voice dictation & draft coordination
+    private var dictationGeneration: UInt64 = 0
+    private var dictationBaseDraft: String = ""
+    private var suppressDraftSync = false
     private var connectionPreferencesByHarness: [String: RemoteConnectionPreference] = [:]
     private var suppressPreferencePersistence = false
 
@@ -727,7 +819,9 @@ public final class HarnessCoordinator {
         networkPathMonitor: any RemoteNetworkPathMonitoring = NWRemoteNetworkPathMonitor(),
         allowLoopbackForTesting: Bool = false,
         vaultDirectoryURL: URL? = nil,
-        imageGenerator: any OnDeviceImageGenerating = OnDeviceImageGenerator()
+        imageGenerator: any OnDeviceImageGenerating = OnDeviceImageGenerator(),
+        voiceDictationEngine: any ZDRVoiceDictationEngine = OnDeviceVoiceDictationEngine(),
+        streamCoalesceNanoseconds: UInt64 = HarnessCoordinator.streamCoalesceIntervalNanoseconds
     ) {
         self.keychain = keychain
         self.userDefaults = userDefaults
@@ -736,6 +830,8 @@ public final class HarnessCoordinator {
         self.networkPathMonitor = networkPathMonitor
         self.allowLoopbackForTesting = allowLoopbackForTesting
         self.imageGenerator = imageGenerator
+        self.voiceDictationEngine = voiceDictationEngine
+        self.streamCoalesceNanoseconds = max(1_000_000, streamCoalesceNanoseconds)
         self.identityStore = DeviceIdentityStore(keychain: keychain)
         self.pairedStore = PairedHarnessStore(keychain: keychain)
         self.localVault = EphemeralLocalVault(
@@ -828,6 +924,9 @@ public final class HarnessCoordinator {
             return
         }
 
+        if isDictating {
+            cancelVoiceDictation()
+        }
         if isGenerating {
             cancelActiveGeneration()
         } else {
@@ -853,7 +952,7 @@ public final class HarnessCoordinator {
                 activeSessionID = recentCloud.id
                 messages = recentCloud.messages
                 selectedModelID = recentCloud.modelID
-                composerDraft = ""
+                setComposerDraftSilently(draftsBySessionID[recentCloud.id] ?? "")
                 pendingAttachments = []
                 pendingAttachmentContents = [:]
                 pendingPhotos = []
@@ -1030,6 +1129,9 @@ public final class HarnessCoordinator {
     // MARK: - Messaging, Picture Creation & Streaming
 
     public func sendDraft() async {
+        if isDictating {
+            stopVoiceDictation()
+        }
         guard !isGenerating else { return }
         let prompt = composerDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         if isImageCreationMode {
@@ -1053,6 +1155,113 @@ public final class HarnessCoordinator {
             attachmentContents: attachmentContents,
             photos: photos
         )
+    }
+
+    // MARK: - 100% On-Device Private Voice Dictation
+
+    /// Toggles private on-device voice dictation, streaming live transcript smoothly into `composerDraft`.
+    public func toggleVoiceDictation() {
+        if isDictating {
+            stopVoiceDictation()
+        } else {
+            startVoiceDictation()
+        }
+    }
+
+    private func startVoiceDictation() {
+        dictationGeneration &+= 1
+        let generation = dictationGeneration
+        dictationTask?.cancel()
+        dictationError = nil
+        dictationAudioLevel = 0.0
+        dictationBaseDraft = composerDraft
+        isDictating = true
+
+        let engine = voiceDictationEngine
+        dictationTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let stream = engine.startDictation(locale: .current)
+                for try await event in stream {
+                    try Task.checkCancellation()
+                    guard self.dictationGeneration == generation else { return }
+                    switch event {
+                    case .started:
+                        self.isDictating = true
+                    case .audioLevel(let level):
+                        self.dictationAudioLevel = min(max(level, 0.0), 1.0)
+                    case .partialTranscript(let partial):
+                        self.composerDraft = ZDRVoiceDictationHelpers.mergeTranscript(
+                            prefix: self.dictationBaseDraft,
+                            liveTranscript: partial
+                        )
+                    case .finalTranscript(let finalText):
+                        let merged = ZDRVoiceDictationHelpers.mergeTranscript(
+                            prefix: self.dictationBaseDraft,
+                            liveTranscript: finalText
+                        )
+                        self.composerDraft = merged
+                        self.dictationBaseDraft = merged
+                    case .stopped:
+                        self.isDictating = false
+                        self.dictationAudioLevel = 0.0
+                    }
+                }
+                if self.dictationGeneration == generation {
+                    self.isDictating = false
+                    self.dictationAudioLevel = 0.0
+                }
+            } catch is CancellationError {
+                if self.dictationGeneration == generation {
+                    self.isDictating = false
+                    self.dictationAudioLevel = 0.0
+                }
+            } catch {
+                guard self.dictationGeneration == generation else { return }
+                let mapped = ZDRVoiceDictationHelpers.mapRecognitionError(error)
+                self.isDictating = false
+                self.dictationAudioLevel = 0.0
+                if mapped != .cancelled {
+                    self.dictationError = mapped.localizedDescription
+                }
+            }
+        }
+    }
+
+    /// Gracefully stops active on-device voice dictation, preserving transcribed text with zero audio retention.
+    public func stopVoiceDictation() {
+        let wasActive = isDictating || dictationTask != nil
+        dictationGeneration &+= 1
+        dictationTask?.cancel()
+        dictationTask = nil
+        isDictating = false
+        dictationAudioLevel = 0.0
+        dictationBaseDraft = ""
+        guard wasActive else { return }
+        let engine = voiceDictationEngine
+        Task {
+            await engine.stopDictation()
+        }
+    }
+
+    /// Immediately cancels active voice dictation and discards audio buffers cleanly.
+    public func cancelVoiceDictation() {
+        let wasActive = isDictating || dictationTask != nil
+        dictationGeneration &+= 1
+        dictationTask?.cancel()
+        dictationTask = nil
+        isDictating = false
+        dictationAudioLevel = 0.0
+        dictationBaseDraft = ""
+        guard wasActive else { return }
+        let engine = voiceDictationEngine
+        Task {
+            await engine.cancelDictation()
+        }
+    }
+
+    internal func waitForDictationIdleForTesting() async {
+        await dictationTask?.value
     }
 
     public func sendPrompt(
@@ -1390,11 +1599,16 @@ public final class HarnessCoordinator {
             }
             if Self.isEmptyGhostAssistantMessage(messages[idx]) {
                 messages.remove(at: idx)
-            } else if messages[idx].reasoning != nil, messages[idx].reasoningDurationSeconds == nil {
-                messages[idx].reasoningDurationSeconds = max(thinkingElapsedSeconds, 1)
+            } else {
+                if messages[idx].reasoning != nil, messages[idx].reasoningDurationSeconds == nil {
+                    messages[idx].reasoningDurationSeconds = max(thinkingElapsedSeconds, 1)
+                }
+                applyFinalResponseTelemetry(to: idx)
             }
         }
         streamingMessageID = nil
+        streamStartedAt = nil
+        streamingReportedOutputTokens = nil
 
         if wasGenerating {
             saveCurrentSessionSnapshot()
@@ -1521,6 +1735,8 @@ public final class HarnessCoordinator {
         let streamGeneration = activeStreamGeneration
         let targetSessionID = activeSessionID
         streamingMessageID = assistantMsg.id
+        streamStartedAt = ContinuousClock.now
+        streamingReportedOutputTokens = nil
         isGenerating = true
         activeStatusVerb = "Thinking"
         startThinkingTimer()
@@ -1617,10 +1833,16 @@ public final class HarnessCoordinator {
                 self.activeStatusVerb = nil
                 self.streamingMessageID = nil
                 // Remove empty assistant placeholder if fail-closed rejected before first byte.
-                if let idx = self.messages.firstIndex(where: { $0.id == assistantMsg.id }),
-                   Self.isEmptyGhostAssistantMessage(self.messages[idx]) {
-                    self.messages.remove(at: idx)
+                if let idx = self.messages.firstIndex(where: { $0.id == assistantMsg.id }) {
+                    if Self.isEmptyGhostAssistantMessage(self.messages[idx]) {
+                        self.messages.remove(at: idx)
+                    } else {
+                        self.messages[idx].isStreaming = false
+                        self.applyFinalResponseTelemetry(to: idx)
+                    }
                 }
+                self.streamStartedAt = nil
+                self.streamingReportedOutputTokens = nil
                 self.saveCurrentSessionSnapshot()
                 self.handleTransportError(error)
             }
@@ -1673,6 +1895,8 @@ public final class HarnessCoordinator {
         let streamGeneration = activeStreamGeneration
         let targetSessionID = activeSessionID
         streamingMessageID = assistantMsg.id
+        streamStartedAt = ContinuousClock.now
+        streamingReportedOutputTokens = nil
         isGenerating = true
         activeStatusVerb = "Thinking"
         startThinkingTimer()
@@ -1709,9 +1933,12 @@ public final class HarnessCoordinator {
         }
     }
 
-    // MARK: - 50 Hz Coalesced Streaming Buffer
+    // MARK: - 120 Hz Coalesced Streaming Buffer & Response Telemetry
 
     private func ingestStreamChunk(_ chunk: StreamChunk) {
+        if streamStartedAt == nil {
+            streamStartedAt = ContinuousClock.now
+        }
         switch chunk {
         case .reasoningDelta(_, let delta):
             pendingReasoningBuffer.append(delta)
@@ -1733,8 +1960,10 @@ public final class HarnessCoordinator {
         case .meta(let meta):
             lastResponseMeta = meta
 
-        case .usage:
-            break
+        case .usage(let usage):
+            if usage.outputTokens > 0 {
+                streamingReportedOutputTokens = Int(usage.outputTokens)
+            }
 
         case .finish:
             flushStreamingBuffersNow()
@@ -1745,8 +1974,9 @@ public final class HarnessCoordinator {
         guard flushTask == nil else { return }
         let targetSessionID = activeSessionID
         let streamGeneration = activeStreamGeneration
+        let delayNs = streamCoalesceNanoseconds
         flushTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: Self.streamCoalesceNanoseconds)
+            try? await Task.sleep(nanoseconds: delayNs)
             await MainActor.run {
                 guard let self,
                       self.activeSessionID == targetSessionID,
@@ -1784,6 +2014,7 @@ public final class HarnessCoordinator {
                 messages[idx].text.append(pendingTextBuffer)
                 pendingTextBuffer.removeAll(keepingCapacity: true)
             }
+            streamFlushCount += 1
         } else {
             pendingTextBuffer.removeAll(keepingCapacity: false)
             pendingReasoningBuffer.removeAll(keepingCapacity: false)
@@ -1799,12 +2030,40 @@ public final class HarnessCoordinator {
             messages[idx].isStreaming = false
             if Self.isEmptyGhostAssistantMessage(messages[idx]) {
                 messages.remove(at: idx)
-            } else if messages[idx].reasoning != nil, messages[idx].reasoningDurationSeconds == nil {
-                messages[idx].reasoningDurationSeconds = max(thinkingElapsedSeconds, 1)
+            } else {
+                if messages[idx].reasoning != nil, messages[idx].reasoningDurationSeconds == nil {
+                    messages[idx].reasoningDurationSeconds = max(thinkingElapsedSeconds, 1)
+                }
+                applyFinalResponseTelemetry(to: idx)
             }
         }
         streamingMessageID = nil
+        streamStartedAt = nil
+        streamingReportedOutputTokens = nil
         saveCurrentSessionSnapshot()
+    }
+
+    private func applyFinalResponseTelemetry(to index: Int) {
+        guard messages.indices.contains(index) else { return }
+        if messages[index].responseDurationSeconds == nil, let startedAt = streamStartedAt {
+            let elapsed = ContinuousClock.now - startedAt
+            let seconds = Double(elapsed.components.seconds)
+                + Double(elapsed.components.attoseconds) / 1e18
+            messages[index].responseDurationSeconds = max(0.01, seconds)
+        }
+        if messages[index].approximateOutputTokens == nil {
+            if let reported = streamingReportedOutputTokens, reported > 0 {
+                messages[index].approximateOutputTokens = reported
+            } else {
+                let estimated = ChatMessage.estimateApproximateTokens(
+                    text: messages[index].text,
+                    reasoning: messages[index].reasoning
+                )
+                if estimated > 0 {
+                    messages[index].approximateOutputTokens = estimated
+                }
+            }
+        }
     }
 
     private func startThinkingTimer() {
@@ -1867,6 +2126,10 @@ public final class HarnessCoordinator {
     private func handleDurableSessionEvent(sessionID: String, event: SessionEvent) {
         switch event.data {
         case .turnStart:
+            if streamStartedAt == nil {
+                streamStartedAt = ContinuousClock.now
+                streamingReportedOutputTokens = nil
+            }
             isGenerating = true
             activeStatusVerb = "Thinking"
             startThinkingTimer()
@@ -1956,11 +2219,15 @@ public final class HarnessCoordinator {
             models = snapshot.models
         }
         if let active = snapshot.activeSession {
-            if active.id != activeSessionID && !messages.isEmpty {
+            let switchedSession = active.id != activeSessionID
+            if switchedSession && !messages.isEmpty {
                 saveCurrentSessionSnapshot()
             }
             activeHarnessSessionID = active.id
             activeSessionID = active.id
+            if switchedSession {
+                setComposerDraftSilently(draftsBySessionID[active.id] ?? "")
+            }
             activeWorkspaceCwd = active.cwd
             activeGitBranch = active.gitBranch
             activeGitDirty = active.gitDirty
@@ -2249,6 +2516,8 @@ public final class HarnessCoordinator {
 
     // MARK: - Cloud Account Auth (RFC 8628 Device Login & API Key)
 
+    internal var deviceLoginMinPollIntervalSeconds: TimeInterval = 2.0
+
     public func startCloudDeviceLogin() async throws -> URL {
         deviceLoginTask?.cancel()
         let start = try await cloudTransport.startDeviceLogin(clientName: "ZDR iOS")
@@ -2265,9 +2534,9 @@ public final class HarnessCoordinator {
 
         deviceLoginTask = Task { [weak self] in
             guard let self else { return }
-            var interval = max(start.interval, 2)
+            var interval = max(Double(start.interval), self.deviceLoginMinPollIntervalSeconds)
             while !Task.isCancelled && Date() < expiresAt {
-                try? await Task.sleep(nanoseconds: interval * 1_000_000_000)
+                try? await Task.sleep(nanoseconds: UInt64(max(0.01, interval) * 1_000_000_000))
                 if Task.isCancelled { return }
                 do {
                     let poll = try await self.cloudTransport.pollDeviceLogin(deviceCode: start.deviceCode)
@@ -2275,7 +2544,7 @@ public final class HarnessCoordinator {
                     case .pending:
                         continue
                     case .slowDown(let newInterval):
-                        interval = max(newInterval, interval)
+                        interval = max(Double(newInterval), interval)
                     case .approved(let apiKey, let accountName, _):
                         try await self.completeCloudSignIn(apiKey: apiKey, fallbackName: accountName)
                         return
@@ -2316,6 +2585,10 @@ public final class HarnessCoordinator {
         }
 
         return verifyURL
+    }
+
+    internal func waitForDeviceLoginIdleForTesting() async {
+        await deviceLoginTask?.value
     }
 
     public func cancelCloudDeviceLogin() {
@@ -2458,7 +2731,16 @@ public final class HarnessCoordinator {
         return textEmpty && reasoningEmpty && msg.toolCalls.isEmpty && msg.generatedImages.isEmpty
     }
 
+    private func setComposerDraftSilently(_ text: String) {
+        suppressDraftSync = true
+        composerDraft = text
+        suppressDraftSync = false
+    }
+
     public func startNewSession() {
+        if isDictating {
+            cancelVoiceDictation()
+        }
         if isGenerating {
             cancelActiveGeneration()
         } else {
@@ -2467,7 +2749,7 @@ public final class HarnessCoordinator {
         let newID = ZDRBrandedID.makeSessionID()
         activeSessionID = newID
         messages = []
-        composerDraft = ""
+        setComposerDraftSilently("")
         pendingAttachments = []
         pendingAttachmentContents = [:]
         pendingPhotos = []
@@ -2488,6 +2770,9 @@ public final class HarnessCoordinator {
             return
         }
 
+        if isDictating {
+            cancelVoiceDictation()
+        }
         if isGenerating {
             cancelActiveGeneration()
         } else {
@@ -2500,7 +2785,7 @@ public final class HarnessCoordinator {
         activeSessionID = latest.id
         messages = latest.messages
         selectedModelID = latest.modelID
-        composerDraft = ""
+        setComposerDraftSilently(draftsBySessionID[latest.id] ?? "")
         pendingAttachments = []
         pendingAttachmentContents = [:]
         pendingPhotos = []
@@ -2564,6 +2849,19 @@ public final class HarnessCoordinator {
         }
     }
 
+    /// Toggles pinned state for a conversation, sorting pinned conversations first while preserving recency.
+    public func togglePinSession(id sessionID: String) async {
+        guard let idx = sessions.firstIndex(where: { $0.id == sessionID }) else {
+            return
+        }
+        sessions[idx].isPinned.toggle()
+        let updated = sessions[idx]
+        sortSessions()
+        if historyPolicy != .ephemeralRAMOnly {
+            await persistSessionRecordIfPermitted(updated)
+        }
+    }
+
     public func renameSession(id sessionID: String, title: String) async {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
@@ -2572,15 +2870,110 @@ public final class HarnessCoordinator {
         }
         sessions[idx].title = String(trimmed.prefix(80))
         sessions[idx].updatedAt = Date()
+        let updated = sessions[idx]
+        sortSessions()
         if historyPolicy != .ephemeralRAMOnly {
-            await persistSessionRecordIfPermitted(sessions[idx])
+            await persistSessionRecordIfPermitted(updated)
         }
+    }
+
+    /// Exports a clean, readable Markdown transcript of user prompts, assistant replies, and code blocks.
+    /// Always redacts secrets and API keys before returning.
+    public func exportSessionMarkdown(id sessionID: String) -> String {
+        let storedSession = sessions.first(where: { $0.id == sessionID })
+        let exportMessages: [ChatMessage]
+        let rawTitle: String
+        let targetLabel: String
+        let fallbackModelID: String
+
+        if sessionID == activeSessionID {
+            flushStreamingBuffersNow()
+            exportMessages = messages.isEmpty ? (storedSession?.messages ?? []) : messages
+            rawTitle = storedSession?.title ?? "Conversation"
+            targetLabel = storedSession?.targetName ?? targetDisplayName
+            fallbackModelID = storedSession?.modelID ?? selectedModelID
+        } else if let session = storedSession {
+            exportMessages = session.messages
+            rawTitle = session.title
+            targetLabel = session.targetName
+            fallbackModelID = session.modelID
+        } else {
+            return ""
+        }
+
+        let activeAPIKey = loadCloudAPIKey()
+        func redactForExport(_ value: String) -> String {
+            var cleaned = SecretScanner.redact(value).redacted
+            if let key = activeAPIKey, !key.isEmpty {
+                cleaned = cleaned.replacingOccurrences(of: key, with: "[REDACTED:zdr-key]")
+            }
+            return cleaned
+        }
+
+        let safeTitle = redactForExport(rawTitle).trimmingCharacters(in: .whitespacesAndNewlines)
+        let modelName = ZDRModelCatalog.displayName(for: fallbackModelID, catalog: models)
+        var sections: [String] = [
+            "# \(safeTitle.isEmpty ? "Conversation" : safeTitle)",
+            "Target: \(redactForExport(targetLabel)) | Model: \(redactForExport(modelName))"
+        ]
+
+        for msg in exportMessages {
+            switch msg.role {
+            case .user:
+                var bodyParts: [String] = []
+                let redactedText = redactForExport(msg.text).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !redactedText.isEmpty {
+                    bodyParts.append(redactedText)
+                }
+                if !msg.attachments.isEmpty {
+                    let safeFiles = msg.attachments.map { "`\(redactForExport($0))`" }.joined(separator: ", ")
+                    bodyParts.append("Attachments: \(safeFiles)")
+                }
+                if !msg.attachedPhotos.isEmpty {
+                    let count = msg.attachedPhotos.count
+                    bodyParts.append(count == 1 ? "[1 attached photo]" : "[\(count) attached photos]")
+                }
+                if !bodyParts.isEmpty {
+                    sections.append("## You\n\n\(bodyParts.joined(separator: "\n\n"))")
+                }
+
+            case .assistant:
+                var bodyParts: [String] = []
+                let redactedText = redactForExport(msg.text).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !redactedText.isEmpty {
+                    bodyParts.append(redactedText)
+                }
+                for image in msg.generatedImages where !image.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let safePrompt = redactForExport(image.prompt)
+                    bodyParts.append("[Generated picture (\(image.style.displayName)): \(safePrompt)]")
+                }
+                if !bodyParts.isEmpty {
+                    let heading: String
+                    if let msgModel = msg.modelID, !msgModel.isEmpty {
+                        let name = ZDRModelCatalog.displayName(for: msgModel, catalog: models)
+                        heading = "## Assistant (\(redactForExport(name)))"
+                    } else {
+                        heading = "## Assistant"
+                    }
+                    sections.append("\(heading)\n\n\(bodyParts.joined(separator: "\n\n"))")
+                }
+
+            case .notice:
+                continue
+            }
+        }
+
+        return sections.joined(separator: "\n\n") + "\n"
     }
 
     public func burnSession(id sessionID: String) async {
         sessions.removeAll(where: { $0.id == sessionID })
+        draftsBySessionID.removeValue(forKey: sessionID)
         try? await localVault.delete(id: sessionID)
         if activeSessionID == sessionID {
+            if isDictating {
+                cancelVoiceDictation()
+            }
             activeStreamGeneration &+= 1
             streamingTask?.cancel()
             streamingTask = nil
@@ -2592,13 +2985,16 @@ public final class HarnessCoordinator {
             isGenerating = false
             activeStatusVerb = nil
             streamingMessageID = nil
+            streamStartedAt = nil
+            streamingReportedOutputTokens = nil
             activeSessionID = ZDRBrandedID.makeSessionID()
             messages = []
-            composerDraft = ""
+            setComposerDraftSilently("")
             pendingAttachments = []
             pendingAttachmentContents = [:]
             pendingPhotos = []
             bannerError = nil
+            dictationError = nil
             lastResponseMeta = nil
             if activeTarget.isHarness {
                 activeHarnessSessionID = nil
@@ -2608,6 +3004,7 @@ public final class HarnessCoordinator {
 
     /// One-tap cryptographic Burn of all local conversations, buffers, and caches.
     public func burnAllSessions() async {
+        cancelVoiceDictation()
         activeStreamGeneration &+= 1
         streamingTask?.cancel()
         streamingTask = nil
@@ -2617,9 +3014,12 @@ public final class HarnessCoordinator {
         isGenerating = false
         activeStatusVerb = nil
         streamingMessageID = nil
+        streamStartedAt = nil
+        streamingReportedOutputTokens = nil
         pendingTextBuffer.removeAll(keepingCapacity: false)
         pendingReasoningBuffer.removeAll(keepingCapacity: false)
-        composerDraft = ""
+        draftsBySessionID.removeAll()
+        setComposerDraftSilently("")
         pendingAttachments = []
         pendingAttachmentContents = [:]
         pendingPhotos = []
@@ -2628,6 +3028,7 @@ public final class HarnessCoordinator {
         sessions = []
         lastResponseMeta = nil
         bannerError = nil
+        dictationError = nil
         clearApprovalState()
 
         try? await burnService.burnLocalSessions()
@@ -2671,11 +3072,9 @@ public final class HarnessCoordinator {
             }
             if messagesChanged {
                 sessions[idx].updatedAt = now
-                if idx != 0 {
-                    let moved = sessions.remove(at: idx)
-                    sessions.insert(moved, at: 0)
-                    return moved
-                }
+                let updated = sessions[idx]
+                sortSessions()
+                return updated
             }
             return sessions[idx]
         } else if !effectiveMessages.isEmpty {
@@ -2695,9 +3094,22 @@ public final class HarnessCoordinator {
                 messages: effectiveMessages
             )
             sessions.insert(newSession, at: 0)
+            sortSessions()
             return newSession
         }
         return nil
+    }
+
+    private func sortSessions() {
+        sessions.sort { lhs, rhs in
+            if lhs.isPinned != rhs.isPinned {
+                return lhs.isPinned && !rhs.isPinned
+            }
+            if lhs.updatedAt != rhs.updatedAt {
+                return lhs.updatedAt > rhs.updatedAt
+            }
+            return lhs.id < rhs.id
+        }
     }
 
     private static func deriveSessionTitle(
@@ -2773,7 +3185,8 @@ public final class HarnessCoordinator {
                 }
             }
         }
-        sessions = loaded.sorted { $0.updatedAt > $1.updatedAt }
+        sessions = loaded
+        sortSessions()
     }
 
     private func pruneExpiredSessions() async {
@@ -2833,7 +3246,7 @@ public final class HarnessCoordinator {
         }
     }
 
-    private func reconcileDiscoveredPeers(_ peers: [DiscoveredHarnessPeer]) {
+    internal func reconcileDiscoveredPeers(_ peers: [DiscoveredHarnessPeer]) {
         let byID = Dictionary(uniqueKeysWithValues: peers.map { ($0.harnessID, $0) })
         for idx in pairedHarnesses.indices {
             let hid = pairedHarnesses[idx].id
@@ -2865,7 +3278,7 @@ public final class HarnessCoordinator {
 
     // MARK: - Error Mapping
 
-    private func handleTransportError(_ error: Error) {
+    internal func handleTransportError(_ error: Error) {
         if let transportError = error as? ZDRTransportError {
             switch transportError {
             case .unauthorized:
@@ -3157,6 +3570,11 @@ public final class HarnessCoordinator {
         isImageCreationMode = false
         selectedImageStyle = .illustration
         pendingPhotos = []
+        isDictating = false
+        dictationAudioLevel = 0.0
+        dictationError = nil
+        draftsBySessionID = [:]
+        setComposerDraftSilently("")
 
         let sampleDiff = FileDiffRecord(
             path: "RelayClient.swift",
@@ -3242,7 +3660,9 @@ public final class HarnessCoordinator {
                 modelID: ZDRModelCatalog.defaultModelID,
                 isStreaming: false,
                 zdrVerified: true,
-                timestamp: now.addingTimeInterval(-12)
+                timestamp: now.addingTimeInterval(-12),
+                responseDurationSeconds: 1.8,
+                approximateOutputTokens: 148
             )
         ]
 

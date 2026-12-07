@@ -27,11 +27,33 @@ public protocol KeychainStorage: Sendable {
     func deleteAll(service: String) throws
 }
 
+internal struct KeychainSecItemBackend: Sendable {
+    let add: @Sendable (CFDictionary) -> OSStatus
+    let copyMatching: @Sendable (CFDictionary, UnsafeMutablePointer<CFTypeRef?>) -> OSStatus
+    let update: @Sendable (CFDictionary, CFDictionary) -> OSStatus
+    let delete: @Sendable (CFDictionary) -> OSStatus
+
+    static let system = KeychainSecItemBackend(
+        add: { SecItemAdd($0, nil) },
+        copyMatching: { SecItemCopyMatching($0, $1) },
+        update: { SecItemUpdate($0, $1) },
+        delete: { SecItemDelete($0) }
+    )
+}
+
 /// Production iOS Keychain wrapper strictly enforcing:
 /// - `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`
 /// - `kSecAttrSynchronizable = kCFBooleanFalse` (zero iCloud Keychain sync)
 public final class SystemKeychainStorage: KeychainStorage, Sendable {
-    public init() {}
+    private let backend: KeychainSecItemBackend
+
+    public convenience init() {
+        self.init(backend: .system)
+    }
+
+    internal init(backend: KeychainSecItemBackend) {
+        self.backend = backend
+    }
 
     public func save(_ data: Data, service: String, account: String) throws {
         let addQuery: [CFString: Any] = [
@@ -43,7 +65,7 @@ public final class SystemKeychainStorage: KeychainStorage, Sendable {
             kSecValueData: data
         ]
 
-        let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+        let addStatus = backend.add(addQuery as CFDictionary)
         if addStatus == errSecSuccess {
             return
         }
@@ -59,7 +81,7 @@ public final class SystemKeychainStorage: KeychainStorage, Sendable {
                 kSecAttrAccessible: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
                 kSecValueData: data
             ]
-            let updateStatus = SecItemUpdate(matchQuery as CFDictionary, updateAttrs as CFDictionary)
+            let updateStatus = backend.update(matchQuery as CFDictionary, updateAttrs as CFDictionary)
             guard updateStatus == errSecSuccess else {
                 throw ZDRCryptoError.keychainFailure(status: updateStatus)
             }
@@ -80,7 +102,7 @@ public final class SystemKeychainStorage: KeychainStorage, Sendable {
         ]
 
         var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        let status = backend.copyMatching(query as CFDictionary, &result)
         if status == errSecItemNotFound {
             return nil
         }
@@ -97,7 +119,7 @@ public final class SystemKeychainStorage: KeychainStorage, Sendable {
             kSecAttrAccount: account,
             kSecAttrSynchronizable: kCFBooleanFalse as Any
         ]
-        let status = SecItemDelete(query as CFDictionary)
+        let status = backend.delete(query as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else {
             throw ZDRCryptoError.keychainFailure(status: status)
         }
@@ -114,7 +136,7 @@ public final class SystemKeychainStorage: KeychainStorage, Sendable {
         ]
 
         var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        let status = backend.copyMatching(query as CFDictionary, &result)
         if status == errSecItemNotFound {
             return []
         }
@@ -133,7 +155,7 @@ public final class SystemKeychainStorage: KeychainStorage, Sendable {
             kSecAttrService: service,
             kSecAttrSynchronizable: kCFBooleanFalse as Any
         ]
-        let status = SecItemDelete(query as CFDictionary)
+        let status = backend.delete(query as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else {
             throw ZDRCryptoError.keychainFailure(status: status)
         }

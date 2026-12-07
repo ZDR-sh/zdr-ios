@@ -2459,6 +2459,7 @@ public struct SessionSummaryView: Codable, Sendable, Equatable, Identifiable {
     public let hasPendingApproval: Bool
     public let activeInMemory: Bool
     public let createdAtMs: Int64
+    public let isPinned: Bool
 
     private enum CodingKeys: String, CodingKey {
         case id
@@ -2475,6 +2476,7 @@ public struct SessionSummaryView: Codable, Sendable, Equatable, Identifiable {
         case hasPendingApproval = "has_pending_approval"
         case activeInMemory = "active_in_memory"
         case createdAtMs = "created_at_ms"
+        case isPinned = "is_pinned"
     }
 
     public init(
@@ -2491,7 +2493,8 @@ public struct SessionSummaryView: Codable, Sendable, Equatable, Identifiable {
         savedEur: Double = 0,
         hasPendingApproval: Bool = false,
         activeInMemory: Bool = true,
-        createdAtMs: Int64 = 0
+        createdAtMs: Int64 = 0,
+        isPinned: Bool = false
     ) {
         self.id = id
         self.title = title
@@ -2507,6 +2510,7 @@ public struct SessionSummaryView: Codable, Sendable, Equatable, Identifiable {
         self.hasPendingApproval = hasPendingApproval
         self.activeInMemory = activeInMemory
         self.createdAtMs = createdAtMs
+        self.isPinned = isPinned
     }
 
     public init(from decoder: Decoder) throws {
@@ -2525,6 +2529,7 @@ public struct SessionSummaryView: Codable, Sendable, Equatable, Identifiable {
         hasPendingApproval = try c.decodeIfPresent(Bool.self, forKey: .hasPendingApproval) ?? false
         activeInMemory = try c.decodeIfPresent(Bool.self, forKey: .activeInMemory) ?? false
         createdAtMs = try c.decodeIfPresent(Int64.self, forKey: .createdAtMs) ?? 0
+        isPinned = try c.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
     }
 }
 

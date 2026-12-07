@@ -202,7 +202,7 @@ struct PairingSheetView: View {
         .background(ZDRColor.codeWell)
     }
 
-    private var cameraDeniedPlaceholder: some View {
+    var cameraDeniedPlaceholder: some View {
         VStack(spacing: ZDRSpacing.sm) {
             Image(systemName: "camera.slash")
                 .font(.title2)
@@ -425,7 +425,7 @@ struct PairingSheetView: View {
 
 // MARK: - Viewfinder Corner Registration Brackets
 
-private struct ViewfinderCornerBrackets: Shape {
+struct ViewfinderCornerBrackets: Shape {
     func path(in rect: CGRect) -> Path {
         let len: CGFloat = min(rect.width, rect.height) * 0.14
         var p = Path()

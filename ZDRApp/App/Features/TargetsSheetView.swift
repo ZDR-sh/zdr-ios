@@ -17,7 +17,12 @@ struct TargetsSheetView: View {
     @ScaledMetric(relativeTo: .body) private var iconColumnWidth: CGFloat = 24
 
     @State private var selectionTick = 0
-    @State private var showAllModels = false
+    @State private var showAllModels: Bool
+
+    init(coordinator: HarnessCoordinator, initialShowAllModels: Bool = false) {
+        self.coordinator = coordinator
+        _showAllModels = State(initialValue: initialShowAllModels)
+    }
 
     private var groupedListBackground: Color {
         colorScheme == .dark ? ZDRColor.canvas : ZDRColor.rail
@@ -148,19 +153,23 @@ struct TargetsSheetView: View {
         .listRowSeparatorTint(ZDRColor.hairline)
     }
 
+    func selectCloudModelRow(_ model: ZdrModelInfo) {
+        selectionTick += 1
+        if coordinator.activeTarget == .zdrCloud {
+            Task { await coordinator.selectModel(model.id) }
+        } else {
+            Task { await coordinator.selectCloudModel(model.id) }
+        }
+        dismiss()
+    }
+
     private func cloudModelRow(_ model: ZdrModelInfo, isFirst: Bool) -> some View {
         let isSelected = coordinator.activeTarget == .zdrCloud && coordinator.selectedModelID == model.id
         let contextLabel = CloudModelPickerView.compactContextLabel(model.contextWindow)
         let supportsReasoning = !model.supportedReasoningEfforts.isEmpty
 
         return Button {
-            selectionTick += 1
-            if coordinator.activeTarget == .zdrCloud {
-                Task { await coordinator.selectModel(model.id) }
-            } else {
-                Task { await coordinator.selectCloudModel(model.id) }
-            }
-            dismiss()
+            selectCloudModelRow(model)
         } label: {
             HStack(alignment: .center, spacing: ZDRSpacing.sm) {
                 rowIcon("cloud", color: isSelected ? ZDRColor.positive : ZDRColor.inkSecondary)

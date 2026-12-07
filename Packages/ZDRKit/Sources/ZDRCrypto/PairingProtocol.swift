@@ -269,15 +269,16 @@ public enum PairingQRParser: Sendable {
         }
         var v6 = in6_addr()
         if v6Host.withCString({ inet_pton(AF_INET6, $0, &v6) }) == 1 {
-            let bytes = withUnsafeBytes(of: &v6) { Array($0) }
-            guard bytes.count == 16 else { return false }
-            let isULA = (bytes[0] & 0xFE) == 0xFC                          // fc00::/7
-            let isLinkLocal = bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80 // fe80::/10
-            let isLoopback = bytes[0..<15].allSatisfy({ $0 == 0 }) && bytes[15] == 1
-            if hasZoneID {
-                return isLinkLocal
+            return withUnsafeBytes(of: &v6) { raw -> Bool in
+                let bytes = raw.bindMemory(to: UInt8.self)
+                let isULA = (bytes[0] & 0xFE) == 0xFC                          // fc00::/7
+                let isLinkLocal = bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80 // fe80::/10
+                let isLoopback = bytes[15] == 1 && (0..<15).allSatisfy { bytes[$0] == 0 }
+                if hasZoneID {
+                    return isLinkLocal
+                }
+                return isULA || isLinkLocal || (allowLoopback && isLoopback)
             }
-            return isULA || isLinkLocal || (allowLoopback && isLoopback)
         }
 
         // 3. Bonjour single-label `.local` hostname: ^[A-Za-z0-9-]{1,63}\.local$
@@ -356,10 +357,8 @@ public enum PairingCrypto: Sendable {
         hasher.update(data: clientPairNonce)
         hasher.update(data: serverPairNonce)
         hasher.update(data: sharedSecret)
-        let digest = Data(hasher.finalize())
-        let value = digest.withUnsafeBytes { raw -> UInt32 in
-            let b = raw.bindMemory(to: UInt8.self)
-            return (UInt32(b[0]) << 24) | (UInt32(b[1]) << 16) | (UInt32(b[2]) << 8) | UInt32(b[3])
+        let value = hasher.finalize().withUnsafeBytes { raw -> UInt32 in
+            raw.loadUnaligned(as: UInt32.self).bigEndian
         }
         let mod = value % 1_000_000
         let raw = String(mod)
@@ -404,7 +403,7 @@ public enum PairingCrypto: Sendable {
         hasher.update(data: Data("zdr-relay-room-v1\0".utf8))
         hasher.update(data: harnessIDRaw)
         hasher.update(data: Data(deviceID.utf8))
-        return ZDRHex.encode(Data(hasher.finalize()))
+        return hasher.finalize().withUnsafeBytes { ZDRHex.encode($0) }
     }
 
     static func canonicalPairInitBytes(
@@ -415,10 +414,19 @@ public enum PairingCrypto: Sendable {
         clientEphKemPK: Data,
         clientPairNonce: Data
     ) -> Data {
-        var out = Data()
+        let devIDBytes = Data(deviceID.utf8)
+        let devNameBytes = Data(deviceName.utf8)
+        var out = Data(
+            capacity: harnessIDRaw.count
+                + 2 + devIDBytes.count
+                + 2 + devNameBytes.count
+                + clientSigPK.count
+                + clientEphKemPK.count
+                + clientPairNonce.count
+        )
         out.append(harnessIDRaw)
-        appendLengthPrefixed(&out, Data(deviceID.utf8))
-        appendLengthPrefixed(&out, Data(deviceName.utf8))
+        appendLengthPrefixed(&out, devIDBytes)
+        appendLengthPrefixed(&out, devNameBytes)
         out.append(clientSigPK)
         out.append(clientEphKemPK)
         out.append(clientPairNonce)
@@ -559,7 +567,8 @@ public struct PairingClientSession: Sendable {
         )
         let pairMacC = ZDRRemoteKeySchedule.hmacSHA3_256(
             key: qr.pairingToken,
-            data: Data("zdr-pair-v1-init\0".utf8) + initCanonical
+            prefix: "zdr-pair-v1-init\0",
+            initCanonical
         )
 
         let msg = PairInitMessage(
@@ -637,7 +646,9 @@ public struct PairingClientSession: Sendable {
 
         let expectedMacS = ZDRRemoteKeySchedule.hmacSHA3_256(
             key: pairingToken,
-            data: Data("zdr-pair-v1-resp\0".utf8) + transcript + harnessSig
+            prefix: "zdr-pair-v1-resp\0",
+            transcript,
+            harnessSig
         )
         guard ZDRConstantTime.equals(pairMacS, expectedMacS) else {
             throw ZDRCryptoError.authenticationFailed
@@ -795,7 +806,8 @@ public struct PairingHarnessSession: Sendable {
         )
         let expectedMacC = ZDRRemoteKeySchedule.hmacSHA3_256(
             key: expectedPairingToken,
-            data: Data("zdr-pair-v1-init\0".utf8) + initCanonical
+            prefix: "zdr-pair-v1-init\0",
+            initCanonical
         )
         guard ZDRConstantTime.equals(pairMacC, expectedMacC) else {
             throw ZDRCryptoError.authenticationFailed
@@ -823,7 +835,9 @@ public struct PairingHarnessSession: Sendable {
         let harnessSig = try harnessSigKey.signature(for: transcript, context: PairingCrypto.respSigContext)
         let pairMacS = ZDRRemoteKeySchedule.hmacSHA3_256(
             key: expectedPairingToken,
-            data: Data("zdr-pair-v1-resp\0".utf8) + transcript + harnessSig
+            prefix: "zdr-pair-v1-resp\0",
+            transcript,
+            harnessSig
         )
 
         let response = PairResponseMessage(
@@ -1058,10 +1072,12 @@ public struct RevokePairingMessage: Codable, Sendable, Equatable {
     }
 
     private static func canonicalBytes(harnessID: String, deviceID: String, revokedAtMs: Int64) -> Data {
-        var out = Data("zdr-revoke-v1\0".utf8)
-        out.append(Data(harnessID.utf8))
+        let prefix = "zdr-revoke-v1\0"
+        var out = Data(capacity: prefix.utf8.count + harnessID.utf8.count + 1 + deviceID.utf8.count + 1 + 8)
+        out.append(contentsOf: prefix.utf8)
+        out.append(contentsOf: harnessID.utf8)
         out.append(0x00)
-        out.append(Data(deviceID.utf8))
+        out.append(contentsOf: deviceID.utf8)
         out.append(0x00)
         var tsLE = revokedAtMs.littleEndian
         withUnsafeBytes(of: &tsLE) { out.append(contentsOf: $0) }

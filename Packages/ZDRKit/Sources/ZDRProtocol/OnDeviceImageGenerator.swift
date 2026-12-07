@@ -281,7 +281,7 @@ public struct OnDeviceImageGenerator: OnDeviceImageGenerating, Sendable {
     }
 
     #if canImport(ImagePlayground)
-    private static func mapStyle(_ style: ZDRImageStyle) -> ImagePlaygroundStyle {
+    internal static func mapStyle(_ style: ZDRImageStyle) -> ImagePlaygroundStyle {
         switch style {
         case .illustration: return .illustration
         case .animation: return .animation

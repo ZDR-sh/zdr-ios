@@ -3,6 +3,269 @@ import SwiftUI
 import UIKit
 #endif
 
+/// Pure state & timing math for `HoldToConfirmCapsule`.
+public enum ZDRHoldToConfirmMath: Sendable {
+    public static let cancelDistancePoints: CGFloat = 52.0
+
+    public static func effectiveDurationSeconds(holdDurationMs: Int, clockHeadroomMs: Int) -> Double {
+        let clampedHold = max(holdDurationMs, 0)
+        let clampedHeadroom = max(clockHeadroomMs, 0)
+        let totalMs = clampedHold > 0 ? clampedHold + clampedHeadroom : 0
+        return Double(totalMs) / 1000.0
+    }
+
+    public static func progress(elapsedSeconds: Double, targetSeconds: Double) -> Double {
+        guard targetSeconds > 0 else { return 1.0 }
+        return min(max(elapsedSeconds / targetSeconds, 0.0), 1.0)
+    }
+
+    public static func remainingSeconds(progress: Double, targetSeconds: Double) -> Double {
+        max(0.0, targetSeconds * (1.0 - min(max(progress, 0.0), 1.0)))
+    }
+
+    public static func isDragCancelled(translation: CGSize) -> Bool {
+        hypot(translation.width, translation.height) > cancelDistancePoints
+    }
+
+    public static func shouldShowEarlyReleaseHint(progress: Double) -> Bool {
+        progress > 0.08 && progress < 1.0
+    }
+}
+
+/// Main-actor controller managing monotonic hold progress, milestone haptics,
+/// early-release hints, and VoiceOver confirmation delays for `HoldToConfirmCapsule`.
+@Observable
+@MainActor
+public final class ZDRHoldToConfirmController {
+    public var isHolding = false
+    public var progress: Double = 0
+    public var isCompleted = false
+    public var showEarlyReleaseHint = false
+    public var showAccessibleConfirm = false
+
+    public private(set) var pressTickCount = 0
+    public private(set) var milestoneTickCount = 0
+    public private(set) var successTickCount = 0
+
+    private var holdTask: Task<Void, Never>?
+    private var hintTask: Task<Void, Never>?
+
+    public init() {}
+
+    public func handleTap(
+        isDisabled: Bool,
+        voiceOverEnabled: Bool,
+        holdDurationMs: Int,
+        reduceMotion: Bool,
+        hintDurationSeconds: TimeInterval = 1.8,
+        onComplete: @escaping @MainActor () -> Void
+    ) {
+        guard !isDisabled, !isCompleted else { return }
+        if voiceOverEnabled || holdDurationMs == 0 {
+            if holdDurationMs == 0 {
+                commitImmediately(reduceMotion: reduceMotion, onComplete: onComplete)
+            } else {
+                showAccessibleConfirm = true
+            }
+        } else {
+            triggerEarlyReleaseHint(reduceMotion: reduceMotion, duration: hintDurationSeconds)
+        }
+    }
+
+    public func handleDragChanged(
+        translation: CGSize,
+        isDisabled: Bool,
+        holdDurationMs: Int,
+        clockHeadroomMs: Int,
+        reduceMotion: Bool,
+        onComplete: @escaping @MainActor () -> Void
+    ) {
+        guard !isDisabled, !isCompleted else { return }
+        if ZDRHoldToConfirmMath.isDragCancelled(translation: translation) {
+            cancelHold(showHint: false, reduceMotion: reduceMotion)
+            return
+        }
+        if !isHolding {
+            startHold(
+                holdDurationMs: holdDurationMs,
+                clockHeadroomMs: clockHeadroomMs,
+                reduceMotion: reduceMotion,
+                onComplete: onComplete
+            )
+        }
+    }
+
+    public func handleDragEnded(reduceMotion: Bool, hintDurationSeconds: TimeInterval = 1.8) {
+        guard !isCompleted else { return }
+        if isHolding {
+            cancelHold(
+                showHint: ZDRHoldToConfirmMath.shouldShowEarlyReleaseHint(progress: progress),
+                reduceMotion: reduceMotion,
+                hintDurationSeconds: hintDurationSeconds
+            )
+        }
+    }
+
+    public func startHold(
+        holdDurationMs: Int,
+        clockHeadroomMs: Int,
+        reduceMotion: Bool,
+        pollMilliseconds: Int = 16,
+        onComplete: @escaping @MainActor () -> Void
+    ) {
+        guard !isHolding, !isCompleted else { return }
+        if holdDurationMs <= 0 {
+            commitImmediately(reduceMotion: reduceMotion, onComplete: onComplete)
+            return
+        }
+
+        isHolding = true
+        showEarlyReleaseHint = false
+        hintTask?.cancel()
+        pressTickCount += 1
+
+        let targetSeconds = ZDRHoldToConfirmMath.effectiveDurationSeconds(
+            holdDurationMs: holdDurationMs,
+            clockHeadroomMs: clockHeadroomMs
+        )
+        holdTask?.cancel()
+        holdTask = Task { @MainActor [weak self] in
+            let clock = ContinuousClock()
+            let start = clock.now
+            var hit33 = false
+            var hit66 = false
+
+            while !Task.isCancelled, let self {
+                let elapsed = start.duration(to: clock.now)
+                let seconds = Double(elapsed.components.seconds)
+                    + Double(elapsed.components.attoseconds) / 1e18
+                let fraction = ZDRHoldToConfirmMath.progress(
+                    elapsedSeconds: seconds,
+                    targetSeconds: targetSeconds
+                )
+                self.progress = fraction
+
+                if !hit33 && fraction >= 0.33 {
+                    hit33 = true
+                    self.milestoneTickCount += 1
+                }
+                if !hit66 && fraction >= 0.66 {
+                    hit66 = true
+                    self.milestoneTickCount += 1
+                }
+
+                if fraction >= 1.0 {
+                    self.finishHold(reduceMotion: reduceMotion, onComplete: onComplete)
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(max(4, pollMilliseconds)))
+            }
+        }
+    }
+
+    public func cancelHold(
+        showHint: Bool,
+        reduceMotion: Bool,
+        hintDurationSeconds: TimeInterval = 1.8
+    ) {
+        holdTask?.cancel()
+        holdTask = nil
+        isHolding = false
+        withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+            progress = 0
+        }
+        if showHint {
+            triggerEarlyReleaseHint(reduceMotion: reduceMotion, duration: hintDurationSeconds)
+        }
+    }
+
+    public func triggerEarlyReleaseHint(reduceMotion: Bool, duration: TimeInterval = 1.8) {
+        hintTask?.cancel()
+        withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+            showEarlyReleaseHint = true
+        }
+        hintTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(max(0.01, duration)))
+            guard !Task.isCancelled, let self else { return }
+            withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+                self.showEarlyReleaseHint = false
+            }
+        }
+    }
+
+    public func finishHold(reduceMotion: Bool, onComplete: @escaping @MainActor () -> Void) {
+        holdTask = nil
+        isHolding = false
+        withAnimation(ZDRMotion.morph(reduceMotion: reduceMotion)) {
+            progress = 1.0
+            isCompleted = true
+        }
+        successTickCount += 1
+        onComplete()
+    }
+
+    public func commitImmediately(reduceMotion: Bool, onComplete: @escaping @MainActor () -> Void) {
+        withAnimation(ZDRMotion.morph(reduceMotion: reduceMotion)) {
+            progress = 1.0
+            isCompleted = true
+        }
+        successTickCount += 1
+        onComplete()
+    }
+
+    public func runAccessibleDelayedCommit(
+        holdDurationMs: Int,
+        clockHeadroomMs: Int,
+        reduceMotion: Bool,
+        pollMilliseconds: Int = 25,
+        onComplete: @escaping @MainActor () -> Void
+    ) {
+        guard !isCompleted else { return }
+        let targetSeconds = ZDRHoldToConfirmMath.effectiveDurationSeconds(
+            holdDurationMs: holdDurationMs,
+            clockHeadroomMs: clockHeadroomMs
+        )
+        guard targetSeconds > 0 else {
+            commitImmediately(reduceMotion: reduceMotion, onComplete: onComplete)
+            return
+        }
+        isHolding = true
+        holdTask?.cancel()
+        holdTask = Task { @MainActor [weak self] in
+            let clock = ContinuousClock()
+            let start = clock.now
+            while !Task.isCancelled, let self {
+                let elapsed = start.duration(to: clock.now)
+                let seconds = Double(elapsed.components.seconds)
+                    + Double(elapsed.components.attoseconds) / 1e18
+                self.progress = ZDRHoldToConfirmMath.progress(
+                    elapsedSeconds: seconds,
+                    targetSeconds: targetSeconds
+                )
+                if self.progress >= 1.0 {
+                    self.finishHold(reduceMotion: reduceMotion, onComplete: onComplete)
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(max(4, pollMilliseconds)))
+            }
+        }
+    }
+
+    public func reset() {
+        holdTask?.cancel()
+        holdTask = nil
+        isHolding = false
+        isCompleted = false
+        progress = 0
+        showEarlyReleaseHint = false
+    }
+
+    public func cancelTasks() {
+        holdTask?.cancel()
+        hintTask?.cancel()
+    }
+}
+
 /// Tactile Liquid Glass hold-to-confirm capsule synchronized with server-enforced
 /// hold durations (e.g. 900 ms for high risk, 1400 ms for critical risk).
 ///
@@ -29,17 +292,7 @@ public struct HoldToConfirmCapsule: View {
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
 
-    @State private var isHolding = false
-    @State private var progress: Double = 0
-    @State private var isCompleted = false
-    @State private var showEarlyReleaseHint = false
-    @State private var holdTask: Task<Void, Never>?
-    @State private var hintTask: Task<Void, Never>?
-    @State private var showAccessibleConfirm = false
-
-    @State private var pressTickCount = 0
-    @State private var milestoneTickCount = 0
-    @State private var successTickCount = 0
+    @State private var controller: ZDRHoldToConfirmController
 
     public init(
         title: String = "Hold to allow",
@@ -53,6 +306,34 @@ public struct HoldToConfirmCapsule: View {
         resetTrigger: Int = 0,
         onComplete: @escaping @MainActor () -> Void
     ) {
+        self.init(
+            title: title,
+            holdingTitle: holdingTitle,
+            completedTitle: completedTitle,
+            holdDurationMs: holdDurationMs,
+            clockHeadroomMs: clockHeadroomMs,
+            isDestructive: isDestructive,
+            isDisabled: isDisabled,
+            systemImage: systemImage,
+            resetTrigger: resetTrigger,
+            controller: ZDRHoldToConfirmController(),
+            onComplete: onComplete
+        )
+    }
+
+    internal init(
+        title: String = "Hold to allow",
+        holdingTitle: String = "Keep holding",
+        completedTitle: String = "Allowed",
+        holdDurationMs: Int = 900,
+        clockHeadroomMs: Int = 50,
+        isDestructive: Bool = true,
+        isDisabled: Bool = false,
+        systemImage: String? = nil,
+        resetTrigger: Int = 0,
+        controller: ZDRHoldToConfirmController,
+        onComplete: @escaping @MainActor () -> Void
+    ) {
         self.title = title
         self.holdingTitle = holdingTitle
         self.completedTitle = completedTitle
@@ -62,12 +343,15 @@ public struct HoldToConfirmCapsule: View {
         self.isDisabled = isDisabled
         self.systemImage = systemImage
         self.resetTrigger = resetTrigger
+        self._controller = State(initialValue: controller)
         self.onComplete = onComplete
     }
 
     private var effectiveDurationSeconds: Double {
-        let totalMs = holdDurationMs > 0 ? holdDurationMs + clockHeadroomMs : 0
-        return Double(totalMs) / 1000.0
+        ZDRHoldToConfirmMath.effectiveDurationSeconds(
+            holdDurationMs: holdDurationMs,
+            clockHeadroomMs: clockHeadroomMs
+        )
     }
 
     private var fillTint: Color {
@@ -75,15 +359,15 @@ public struct HoldToConfirmCapsule: View {
     }
 
     private var activeInk: Color {
-        if isCompleted || progress > 0.52 {
+        if controller.isCompleted || controller.progress > 0.52 {
             return isDestructive ? Color.white : ZDRColor.primaryActionInk
         }
         return isDestructive ? ZDRColor.dangerText : ZDRColor.inkPrimary
     }
 
     private var currentLabel: String {
-        if isCompleted { return completedTitle }
-        if isHolding { return holdingTitle }
+        if controller.isCompleted { return completedTitle }
+        if controller.isHolding { return holdingTitle }
         return title
     }
 
@@ -91,20 +375,17 @@ public struct HoldToConfirmCapsule: View {
         VStack(spacing: ZDRSpacing.xxs) {
             capsuleBody
                 .contentShape(Capsule())
-                .scaleEffect(isHolding && !reduceMotion ? 0.985 : 1.0)
-                .animation(ZDRMotion.snappy(reduceMotion: reduceMotion), value: isHolding)
-                .gesture(holdGesture, isEnabled: !isDisabled && !isCompleted && !voiceOverEnabled)
+                .scaleEffect(controller.isHolding && !reduceMotion ? 0.985 : 1.0)
+                .animation(ZDRMotion.snappy(reduceMotion: reduceMotion), value: controller.isHolding)
+                .gesture(holdGesture, isEnabled: !isDisabled && !controller.isCompleted && !voiceOverEnabled)
                 .onTapGesture {
-                    guard !isDisabled, !isCompleted else { return }
-                    if voiceOverEnabled || holdDurationMs == 0 {
-                        if holdDurationMs == 0 {
-                            commitImmediately()
-                        } else {
-                            showAccessibleConfirm = true
-                        }
-                    } else {
-                        triggerEarlyReleaseHint()
-                    }
+                    controller.handleTap(
+                        isDisabled: isDisabled,
+                        voiceOverEnabled: voiceOverEnabled,
+                        holdDurationMs: holdDurationMs,
+                        reduceMotion: reduceMotion,
+                        onComplete: onComplete
+                    )
                 }
                 .accessibilityElement(children: .ignore)
                 .accessibilityAddTraits(.isButton)
@@ -117,26 +398,31 @@ public struct HoldToConfirmCapsule: View {
                     )
                 )
                 .accessibilityAction(named: Text("Confirm action")) {
-                    guard !isDisabled, !isCompleted else { return }
-                    showAccessibleConfirm = true
+                    guard !isDisabled, !controller.isCompleted else { return }
+                    controller.showAccessibleConfirm = true
                 }
                 .confirmationDialog(
                     title,
-                    isPresented: $showAccessibleConfirm,
+                    isPresented: $controller.showAccessibleConfirm,
                     titleVisibility: .visible
                 ) {
                     Button(
                         isDestructive ? "Confirm destructive action" : "Confirm",
                         role: isDestructive ? .destructive : nil
                     ) {
-                        runAccessibleDelayedCommit()
+                        controller.runAccessibleDelayedCommit(
+                            holdDurationMs: holdDurationMs,
+                            clockHeadroomMs: clockHeadroomMs,
+                            reduceMotion: reduceMotion,
+                            onComplete: onComplete
+                        )
                     }
                     Button("Cancel", role: .cancel) {}
                 } message: {
                     Text("This action requires deliberate confirmation before running.")
                 }
 
-            if showEarlyReleaseHint && !isCompleted {
+            if controller.showEarlyReleaseHint && !controller.isCompleted {
                 Text("Keep holding to confirm")
                     .font(ZDRTypography.micro)
                     .foregroundStyle(ZDRColor.inkSecondary)
@@ -144,32 +430,26 @@ public struct HoldToConfirmCapsule: View {
             }
         }
         .opacity(isDisabled ? 0.45 : 1.0)
-        .sensoryFeedback(trigger: pressTickCount) {
+        .sensoryFeedback(trigger: controller.pressTickCount) {
             hapticsEnabled ? .impact(weight: .light, intensity: 0.65) : nil
         }
-        .sensoryFeedback(trigger: milestoneTickCount) {
+        .sensoryFeedback(trigger: controller.milestoneTickCount) {
             hapticsEnabled ? .impact(flexibility: .rigid, intensity: 0.45) : nil
         }
-        .sensoryFeedback(trigger: successTickCount) {
+        .sensoryFeedback(trigger: controller.successTickCount) {
             hapticsEnabled ? .success : nil
         }
         .onChange(of: resetTrigger) { _, _ in
-            holdTask?.cancel()
-            holdTask = nil
-            isHolding = false
-            isCompleted = false
-            progress = 0
-            showEarlyReleaseHint = false
+            controller.reset()
         }
         .onDisappear {
-            holdTask?.cancel()
-            hintTask?.cancel()
+            controller.cancelTasks()
         }
     }
 
     private var capsuleBody: some View {
         HStack(spacing: ZDRSpacing.xs) {
-            if isCompleted {
+            if controller.isCompleted {
                 Image(systemName: "checkmark")
                     .font(ZDRTypography.control)
                     .transition(.opacity)
@@ -183,11 +463,14 @@ public struct HoldToConfirmCapsule: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
 
-            if holdDurationMs > 0 && !isCompleted {
-                let remaining = max(0, effectiveDurationSeconds * (1.0 - progress))
+            if holdDurationMs > 0 && !controller.isCompleted {
+                let remaining = ZDRHoldToConfirmMath.remainingSeconds(
+                    progress: controller.progress,
+                    targetSeconds: effectiveDurationSeconds
+                )
                 Text(String(format: "%.1fs", remaining))
                     .font(ZDRTypography.micro.monospacedDigit())
-                    .opacity(isHolding ? 0.96 : 0.86)
+                    .opacity(controller.isHolding ? 0.96 : 0.86)
             }
         }
         .foregroundStyle(activeInk)
@@ -197,8 +480,8 @@ public struct HoldToConfirmCapsule: View {
         .background {
             GeometryReader { proxy in
                 Rectangle()
-                    .fill(isCompleted ? (isDestructive ? ZDRColor.danger : ZDRColor.positive) : fillTint)
-                    .frame(width: max(0, proxy.size.width * progress))
+                    .fill(controller.isCompleted ? (isDestructive ? ZDRColor.danger : ZDRColor.positive) : fillTint)
+                    .frame(width: max(0, proxy.size.width * controller.progress))
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             .clipShape(Capsule())
@@ -207,7 +490,7 @@ public struct HoldToConfirmCapsule: View {
         .zdrGlassChrome(
             in: Capsule(),
             tint: isDestructive ? ZDRColor.dangerTint : nil,
-            interactive: !isDisabled && !isCompleted,
+            interactive: !isDisabled && !controller.isCompleted,
             borderColor: isDestructive ? ZDRColor.danger.opacity(reduceTransparency ? 0.9 : 0.45) : nil
         )
     }
@@ -215,138 +498,17 @@ public struct HoldToConfirmCapsule: View {
     private var holdGesture: some Gesture {
         DragGesture(minimumDistance: 0)
             .onChanged { value in
-                guard !isDisabled, !isCompleted else { return }
-                let movedFar = hypot(value.translation.width, value.translation.height) > 52
-                if movedFar {
-                    cancelHold(showHint: false)
-                    return
-                }
-                if !isHolding {
-                    startHold()
-                }
+                controller.handleDragChanged(
+                    translation: value.translation,
+                    isDisabled: isDisabled,
+                    holdDurationMs: holdDurationMs,
+                    clockHeadroomMs: clockHeadroomMs,
+                    reduceMotion: reduceMotion,
+                    onComplete: onComplete
+                )
             }
             .onEnded { _ in
-                guard !isCompleted else { return }
-                if isHolding {
-                    cancelHold(showHint: progress > 0.08 && progress < 1.0)
-                }
+                controller.handleDragEnded(reduceMotion: reduceMotion)
             }
-    }
-
-    private func startHold() {
-        guard !isHolding, !isCompleted else { return }
-        if holdDurationMs == 0 {
-            commitImmediately()
-            return
-        }
-
-        isHolding = true
-        showEarlyReleaseHint = false
-        hintTask?.cancel()
-        pressTickCount += 1
-
-        let targetSeconds = effectiveDurationSeconds
-        holdTask?.cancel()
-        holdTask = Task { @MainActor in
-            let clock = ContinuousClock()
-            let start = clock.now
-            var hit33 = false
-            var hit66 = false
-
-            while !Task.isCancelled {
-                let elapsed = start.duration(to: clock.now)
-                let seconds = Double(elapsed.components.seconds)
-                    + Double(elapsed.components.attoseconds) / 1e18
-                let fraction = min(max(seconds / targetSeconds, 0), 1)
-                progress = fraction
-
-                if !hit33 && fraction >= 0.33 {
-                    hit33 = true
-                    milestoneTickCount += 1
-                }
-                if !hit66 && fraction >= 0.66 {
-                    hit66 = true
-                    milestoneTickCount += 1
-                }
-
-                if fraction >= 1.0 {
-                    finishHold()
-                    return
-                }
-                try? await Task.sleep(for: .milliseconds(16))
-            }
-        }
-    }
-
-    private func cancelHold(showHint: Bool) {
-        holdTask?.cancel()
-        holdTask = nil
-        isHolding = false
-        withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
-            progress = 0
-        }
-        if showHint {
-            triggerEarlyReleaseHint()
-        }
-    }
-
-    private func triggerEarlyReleaseHint() {
-        hintTask?.cancel()
-        withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
-            showEarlyReleaseHint = true
-        }
-        hintTask = Task { @MainActor in
-            try? await Task.sleep(for: .seconds(1.8))
-            guard !Task.isCancelled else { return }
-            withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
-                showEarlyReleaseHint = false
-            }
-        }
-    }
-
-    private func finishHold() {
-        holdTask = nil
-        isHolding = false
-        withAnimation(ZDRMotion.morph(reduceMotion: reduceMotion)) {
-            progress = 1.0
-            isCompleted = true
-        }
-        successTickCount += 1
-        onComplete()
-    }
-
-    private func commitImmediately() {
-        withAnimation(ZDRMotion.morph(reduceMotion: reduceMotion)) {
-            progress = 1.0
-            isCompleted = true
-        }
-        successTickCount += 1
-        onComplete()
-    }
-
-    private func runAccessibleDelayedCommit() {
-        guard !isCompleted else { return }
-        let targetSeconds = effectiveDurationSeconds
-        guard targetSeconds > 0 else {
-            commitImmediately()
-            return
-        }
-        isHolding = true
-        holdTask?.cancel()
-        holdTask = Task { @MainActor in
-            let clock = ContinuousClock()
-            let start = clock.now
-            while !Task.isCancelled {
-                let elapsed = start.duration(to: clock.now)
-                let seconds = Double(elapsed.components.seconds)
-                    + Double(elapsed.components.attoseconds) / 1e18
-                progress = min(max(seconds / targetSeconds, 0), 1)
-                if progress >= 1.0 {
-                    finishHold()
-                    return
-                }
-                try? await Task.sleep(for: .milliseconds(25))
-            }
-        }
     }
 }

@@ -203,8 +203,7 @@ public struct UnifiedDiffWell: View {
     public let onExpand: (() -> Void)?
 
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
-    @State private var copied = false
-    @State private var resetTask: Task<Void, Never>?
+    @State private var copyFeedback = ZDRTransientFeedbackState()
     @State private var wellWidth: CGFloat = 0
 
     public init(
@@ -278,17 +277,17 @@ public struct UnifiedDiffWell: View {
                 }
 
                 Button {
-                    copyDiff()
+                    copyFeedback.trigger { onCopy?(unifiedDiff) }
                 } label: {
-                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                    Image(systemName: copyFeedback.isActive ? "checkmark" : "doc.on.doc")
                         .font(.caption)
                         .contentTransition(.symbolEffect(.replace))
-                        .foregroundStyle(copied ? ZDRColor.positive : ZDRColor.inkSecondary)
+                        .foregroundStyle(copyFeedback.isActive ? ZDRColor.positive : ZDRColor.inkSecondary)
                         .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: ZDRSpacing.minTouchTarget)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(Text(copied ? "Copied diff" : "Copy diff"))
+                .accessibilityLabel(Text(copyFeedback.isActive ? "Copied diff" : "Copy diff"))
             }
             .padding(.leading, ZDRSpacing.sm)
             .padding(.trailing, ZDRSpacing.xxs)
@@ -316,11 +315,11 @@ public struct UnifiedDiffWell: View {
                 wellWidth = newWidth
             }
         }
-        .sensoryFeedback(trigger: copied) {
-            (hapticsEnabled && copied) ? .selection : nil
+        .sensoryFeedback(trigger: copyFeedback.isActive) {
+            (hapticsEnabled && copyFeedback.isActive) ? .selection : nil
         }
         .onDisappear {
-            resetTask?.cancel()
+            copyFeedback.cancel()
         }
     }
 
@@ -364,20 +363,9 @@ public struct UnifiedDiffWell: View {
             content
         }
     }
-
-    private func copyDiff() {
-        onCopy?(unifiedDiff)
-        copied = true
-        resetTask?.cancel()
-        resetTask = Task { @MainActor in
-            try? await Task.sleep(for: .seconds(1.5))
-            guard !Task.isCancelled else { return }
-            copied = false
-        }
-    }
 }
 
-private struct DiffLine: Identifiable {
+internal struct DiffLine: Identifiable {
     enum Kind {
         case hunk
         case addition
@@ -419,13 +407,13 @@ private struct DiffLine: Identifiable {
     }
 }
 
-private struct ParsedDiff {
+internal struct ParsedDiff {
     let lines: [DiffLine]
     let addedCount: Int
     let removedCount: Int
 }
 
-private enum UnifiedDiffParser {
+internal enum UnifiedDiffParser {
     static func parse(_ raw: String) -> ParsedDiff {
         let normalized = raw
             .replacingOccurrences(of: "\r\n", with: "\n")
@@ -501,8 +489,7 @@ public struct CollapsibleToolRow: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
     @State private var isExpanded: Bool
-    @State private var copiedOutput = false
-    @State private var copyResetTask: Task<Void, Never>?
+    @State private var copyFeedback = ZDRTransientFeedbackState()
 
     public init(
         systemImage: String = "terminal",
@@ -621,11 +608,11 @@ public struct CollapsibleToolRow: View {
         .sensoryFeedback(trigger: isExpanded) {
             hapticsEnabled ? .selection : nil
         }
-        .sensoryFeedback(trigger: copiedOutput) {
-            (hapticsEnabled && copiedOutput) ? .selection : nil
+        .sensoryFeedback(trigger: copyFeedback.isActive) {
+            (hapticsEnabled && copyFeedback.isActive) ? .selection : nil
         }
         .onDisappear {
-            copyResetTask?.cancel()
+            copyFeedback.cancel()
         }
     }
 
@@ -685,24 +672,17 @@ public struct CollapsibleToolRow: View {
                     .foregroundStyle(ZDRColor.inkTertiary)
                 Spacer()
                 Button {
-                    onCopy?(text)
-                    copiedOutput = true
-                    copyResetTask?.cancel()
-                    copyResetTask = Task { @MainActor in
-                        try? await Task.sleep(for: .seconds(1.5))
-                        guard !Task.isCancelled else { return }
-                        copiedOutput = false
-                    }
+                    copyFeedback.trigger { onCopy?(text) }
                 } label: {
-                    Image(systemName: copiedOutput ? "checkmark" : "doc.on.doc")
+                    Image(systemName: copyFeedback.isActive ? "checkmark" : "doc.on.doc")
                         .font(.caption)
                         .contentTransition(.symbolEffect(.replace))
-                        .foregroundStyle(copiedOutput ? ZDRColor.positive : ZDRColor.inkSecondary)
+                        .foregroundStyle(copyFeedback.isActive ? ZDRColor.positive : ZDRColor.inkSecondary)
                         .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: ZDRSpacing.minTouchTarget)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(Text(copiedOutput ? "Copied output" : "Copy output"))
+                .accessibilityLabel(Text(copyFeedback.isActive ? "Copied output" : "Copy output"))
             }
             .padding(.leading, ZDRSpacing.sm)
             .padding(.trailing, ZDRSpacing.xxs)
@@ -789,20 +769,21 @@ public struct ZDRReasoningDisclosure: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
 
-    @State private var isExpanded = false
+    @State private var isExpanded: Bool
     @State private var isDotBright = false
-    @State private var copied = false
-    @State private var copyResetTask: Task<Void, Never>?
+    @State private var copyFeedback = ZDRTransientFeedbackState()
 
     public init(
         durationSeconds: Int? = nil,
         reasoningText: String,
         isStreaming: Bool = false,
+        initiallyExpanded: Bool = false,
         onCopy: ((String) -> Void)? = nil
     ) {
         self.durationSeconds = durationSeconds
         self.reasoningText = reasoningText
         self.isStreaming = isStreaming
+        self._isExpanded = State(initialValue: initiallyExpanded)
         self.onCopy = onCopy
     }
 
@@ -859,11 +840,11 @@ public struct ZDRReasoningDisclosure: View {
         .sensoryFeedback(trigger: isExpanded) {
             hapticsEnabled ? .selection : nil
         }
-        .sensoryFeedback(trigger: copied) {
-            (hapticsEnabled && copied) ? .selection : nil
+        .sensoryFeedback(trigger: copyFeedback.isActive) {
+            (hapticsEnabled && copyFeedback.isActive) ? .selection : nil
         }
         .onDisappear {
-            copyResetTask?.cancel()
+            copyFeedback.cancel()
         }
     }
 
@@ -996,22 +977,22 @@ public struct ZDRReasoningDisclosure: View {
             HStack {
                 Spacer(minLength: 0)
                 Button {
-                    copyReasoning()
+                    copyFeedback.trigger { onCopy?(reasoningText) }
                 } label: {
                     HStack(spacing: 4) {
-                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                        Image(systemName: copyFeedback.isActive ? "checkmark" : "doc.on.doc")
                             .font(.caption.weight(.medium))
                             .contentTransition(.symbolEffect(.replace))
-                        Text(copied ? "Copied" : "Copy")
+                        Text(copyFeedback.isActive ? "Copied" : "Copy")
                             .font(ZDRTypography.micro.weight(.medium))
                     }
-                    .foregroundStyle(copied ? ZDRColor.positive : ZDRColor.inkTertiary)
+                    .foregroundStyle(copyFeedback.isActive ? ZDRColor.positive : ZDRColor.inkTertiary)
                     .padding(.horizontal, ZDRSpacing.sm)
                     .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: ZDRSpacing.minTouchTarget)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(Text(copied ? "Copied reasoning" : "Copy reasoning"))
+                .accessibilityLabel(Text(copyFeedback.isActive ? "Copied reasoning" : "Copy reasoning"))
             }
         }
     }
@@ -1023,19 +1004,6 @@ public struct ZDRReasoningDisclosure: View {
         }
         withAnimation(ZDRMotion.breathe) {
             isDotBright = true
-        }
-    }
-
-    private func copyReasoning() {
-        if let onCopy {
-            onCopy(reasoningText)
-        }
-        copied = true
-        copyResetTask?.cancel()
-        copyResetTask = Task { @MainActor in
-            try? await Task.sleep(for: .seconds(1.5))
-            guard !Task.isCancelled else { return }
-            copied = false
         }
     }
 }
@@ -1336,6 +1304,201 @@ public struct ZDRGroupedSection<Content: View>: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, ZDRSpacing.xxs)
             }
+        }
+    }
+}
+
+// MARK: - 120 Hz Monochrome Voice Dictation Waveform Pill
+
+/// Pure harmonic waveform math for `ZDRVoiceWaveformView`.
+public enum ZDRVoiceWaveformMath: Sendable {
+    public static func normalizedLevel(_ raw: Double) -> Double {
+        guard raw.isFinite else { return 0 }
+        let clamped = min(1.0, max(0.0, raw))
+        return pow(clamped, 0.72)
+    }
+
+    public static func barHeights(
+        count: Int,
+        audioLevel: Double,
+        time: TimeInterval,
+        isListening: Bool,
+        reduceMotion: Bool,
+        minHeight: CGFloat = 3.0,
+        maxHeight: CGFloat = 22.0
+    ) -> [CGFloat] {
+        let safeCount = max(1, count)
+        let safeMin = max(1.0, minHeight)
+        let safeMax = max(safeMin, maxHeight)
+        let level = normalizedLevel(audioLevel)
+
+        return (0..<safeCount).map { index in
+            let position = safeCount > 1
+                ? (Double(index) / Double(safeCount - 1))
+                : 0.5
+            // Bell-shaped symmetric envelope tapering smoothly at outer edges
+            let envelope = sin(position * .pi)
+            let centeredEnvelope = 0.28 + 0.72 * pow(max(0, envelope), 0.85)
+
+            if !isListening {
+                return safeMin + CGFloat(centeredEnvelope * 0.12) * (safeMax - safeMin)
+            }
+
+            if reduceMotion {
+                let amplitude = (0.18 + 0.82 * level) * centeredEnvelope
+                return safeMin + CGFloat(amplitude) * (safeMax - safeMin)
+            }
+
+            let waveA = sin(time * 7.4 + Double(index) * 0.62)
+            let waveB = cos(time * 4.8 - Double(index) * 0.41)
+            let harmonic = (waveA * 0.62 + waveB * 0.38 + 1.0) * 0.5
+            let dynamicFloor = 0.14 + 0.24 * harmonic
+            let vocalLift = level * (0.52 + 0.48 * harmonic)
+            let amplitude = min(1.0, (dynamicFloor + vocalLift) * centeredEnvelope)
+            return safeMin + CGFloat(amplitude) * (safeMax - safeMin)
+        }
+    }
+}
+
+/// Crisp 120 Hz monochrome voice-dictation waveform pill rendered via native `Canvas`.
+/// Automatically runs at 120 Hz ProMotion only while `isListening` is active, and
+/// switches to a calm static level meter under `accessibilityReduceMotion`.
+public struct ZDRVoiceWaveformView: View {
+    public let audioLevel: Double
+    public let isListening: Bool
+    public let barCount: Int
+    public let onStop: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
+
+    @State private var displayDriver = ZDRProMotionDisplayDriver()
+    @State private var isDotBright = false
+    @State private var stopTick = 0
+
+    public init(
+        audioLevel: Double,
+        isListening: Bool,
+        barCount: Int = 18,
+        onStop: @escaping () -> Void
+    ) {
+        self.audioLevel = audioLevel
+        self.isListening = isListening
+        self.barCount = max(5, barCount)
+        self.onStop = onStop
+    }
+
+    public var body: some View {
+        let shouldAnimate = isListening && !reduceMotion
+
+        HStack(spacing: ZDRSpacing.sm) {
+            HStack(spacing: ZDRSpacing.xs) {
+                Circle()
+                    .fill(isListening ? ZDRColor.danger : ZDRColor.inkTertiary)
+                    .frame(width: 7, height: 7)
+                    .opacity(reduceMotion ? 0.9 : (isListening ? (isDotBright ? 1.0 : 0.35) : 0.5))
+                    .accessibilityHidden(true)
+
+                Text(isListening ? "Listening" : "Paused")
+                    .font(ZDRTypography.metadata.weight(.medium))
+                    .foregroundStyle(ZDRColor.inkPrimary)
+                    .lineLimit(1)
+            }
+
+            TimelineView(
+                .animation(
+                    minimumInterval: StreamingRevealTimeline.proMotionFrameInterval,
+                    paused: !shouldAnimate
+                )
+            ) { context in
+                let time = shouldAnimate ? context.date.timeIntervalSinceReferenceDate : 0.0
+                Canvas { graphics, size in
+                    drawWaveform(in: &graphics, size: size, time: time)
+                }
+                .frame(maxWidth: .infinity, minHeight: 24, maxHeight: 24)
+                .accessibilityHidden(true)
+            }
+
+            Button {
+                stopTick += 1
+                onStop()
+            } label: {
+                ZStack {
+                    Circle()
+                        .fill(ZDRColor.primaryActionFill)
+                        .frame(width: 32, height: 32)
+                    RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                        .fill(ZDRColor.primaryActionInk)
+                        .frame(width: 10, height: 10)
+                }
+                .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: ZDRSpacing.minTouchTarget)
+                .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text("Stop voice dictation"))
+        }
+        .padding(.leading, ZDRSpacing.sm)
+        .padding(.trailing, ZDRSpacing.xxs)
+        .frame(minHeight: ZDRSpacing.minTouchTarget)
+        .background(ZDRColor.surfaceElevated, in: Capsule())
+        .zdrHairlineBorder(in: Capsule())
+        .onAppear {
+            displayDriver.setActive(shouldAnimate)
+            if shouldAnimate {
+                withAnimation(ZDRMotion.breathe) {
+                    isDotBright = true
+                }
+            }
+        }
+        .onChange(of: shouldAnimate) { _, active in
+            displayDriver.setActive(active)
+            if active {
+                withAnimation(ZDRMotion.breathe) {
+                    isDotBright = true
+                }
+            } else {
+                isDotBright = false
+            }
+        }
+        .onDisappear {
+            displayDriver.stop()
+        }
+        .sensoryFeedback(trigger: stopTick) {
+            hapticsEnabled ? .selection : nil
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(Text(isListening ? "On-device voice dictation active" : "Voice dictation paused"))
+    }
+
+    private func drawWaveform(in context: inout GraphicsContext, size: CGSize, time: TimeInterval) {
+        let heights = ZDRVoiceWaveformMath.barHeights(
+            count: barCount,
+            audioLevel: audioLevel,
+            time: time,
+            isListening: isListening,
+            reduceMotion: reduceMotion,
+            minHeight: 3.0,
+            maxHeight: max(6.0, size.height - 2.0)
+        )
+        let count = heights.count
+        guard count > 0, size.width > 0 else { return }
+
+        let barWidth: CGFloat = 2.5
+        let totalBarsWidth = CGFloat(count) * barWidth
+        let spacing = count > 1 ? max(2.0, (size.width - totalBarsWidth) / CGFloat(count - 1)) : 0
+        let occupiedWidth = totalBarsWidth + spacing * CGFloat(max(0, count - 1))
+        let startX = max(0, (size.width - occupiedWidth) * 0.5)
+        let midY = size.height * 0.5
+
+        for (index, height) in heights.enumerated() {
+            let x = startX + CGFloat(index) * (barWidth + spacing)
+            let rect = CGRect(x: x, y: midY - height * 0.5, width: barWidth, height: height)
+            let normalizedRatio = Double(height / max(size.height, 1.0))
+            let opacity = isListening ? (0.36 + 0.64 * normalizedRatio) : 0.30
+            context.fill(
+                Path(roundedRect: rect, cornerRadius: barWidth * 0.5),
+                with: .color(ZDRColor.inkPrimary.opacity(opacity))
+            )
         }
     }
 }

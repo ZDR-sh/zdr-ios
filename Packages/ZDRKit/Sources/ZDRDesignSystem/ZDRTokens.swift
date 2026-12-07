@@ -366,3 +366,33 @@ public struct ZDRHairlineDivider: View {
             .accessibilityHidden(true)
     }
 }
+
+// MARK: - Shared Transient Feedback State (Copy / Save Confirmation)
+
+/// Reusable main-actor transient confirmation state (e.g. Copy -> Copied or Save -> Saved)
+/// with automatic cancellation on rapid re-triggers or view disappearance.
+@Observable
+@MainActor
+internal final class ZDRTransientFeedbackState {
+    var isActive: Bool = false
+    private var resetTask: Task<Void, Never>?
+
+    init() {}
+
+    func trigger(duration: TimeInterval = 1.5, action: (() -> Void)? = nil) {
+        action?()
+        isActive = true
+        resetTask?.cancel()
+        resetTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(max(0.01, duration)))
+            guard !Task.isCancelled else { return }
+            self?.isActive = false
+            self?.resetTask = nil
+        }
+    }
+
+    func cancel() {
+        resetTask?.cancel()
+        resetTask = nil
+    }
+}

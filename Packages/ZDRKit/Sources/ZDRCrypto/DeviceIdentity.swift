@@ -81,8 +81,9 @@ public actor DeviceIdentityStore {
         var hasher = SHA3_256()
         hasher.update(data: Data("zdr-device-id-v1\0".utf8))
         hasher.update(data: publicKeyRaw)
-        let digest = Data(hasher.finalize())
-        return "ios-" + ZDRHex.encode(Data(digest.prefix(16)))
+        return hasher.finalize().withUnsafeBytes { raw in
+            "ios-" + ZDRHex.encode(UnsafeRawBufferPointer(rebasing: raw.prefix(16)))
+        }
     }
 
     /// Loads the existing identity (failing closed on hardware tier mismatch) or provisions a new one.

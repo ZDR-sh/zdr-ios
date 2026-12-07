@@ -239,7 +239,13 @@ struct UITextComplianceTests {
             ZDRImageGenerationError.backgroundForbidden,
             ZDRImageGenerationError.unsupportedPromptContent,
             ZDRImageGenerationError.encodingFailed,
-            ZDRImageGenerationError.creationFailed
+            ZDRImageGenerationError.creationFailed,
+            ZDRVoiceDictationError.speechPermissionDenied,
+            ZDRVoiceDictationError.microphonePermissionDenied,
+            ZDRVoiceDictationError.onDeviceRecognitionUnavailable,
+            ZDRVoiceDictationError.audioSessionFailed,
+            ZDRVoiceDictationError.recognitionFailed("Audio interrupted."),
+            ZDRVoiceDictationError.cancelled
         ]
         for err in errors {
             if let desc = err.errorDescription {
@@ -303,6 +309,25 @@ struct UITextComplianceTests {
         )
         #expect(byType["NSPrivacyAccessedAPICategoryUserDefaults"]?.contains("CA92.1") == true)
         #expect(byType["NSPrivacyAccessedAPICategoryFileTimestamp"]?.contains("C617.1") == true)
+
+        // 3. Build 6 version verification in project.pbxproj
+        let pbxprojURL = repoRoot.appendingPathComponent("ZDRApp.xcodeproj/project.pbxproj")
+        let pbxproj = try String(contentsOf: pbxprojURL, encoding: .utf8)
+        #expect(pbxproj.contains("CURRENT_PROJECT_VERSION = 6;"))
+        #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 5;"))
+
+        // 4. AppIntents metadata copy hygiene verification
+        let intentTexts: [String] = [
+            String(localized: NewPrivateChatIntent.title),
+            String(localized: AskZDRIntent.title),
+            String(localized: CreateZDRPictureIntent.title),
+            String(localized: BurnZDRVaultIntent.title)
+        ]
+        var intentViolations: [String] = []
+        for text in intentTexts {
+            intentViolations.append(contentsOf: auditUserText(text, context: "AppIntents"))
+        }
+        #expect(intentViolations.isEmpty, "AppIntents copy violations:\n\(intentViolations.joined(separator: "\n"))")
     }
 
     // MARK: - Helpers

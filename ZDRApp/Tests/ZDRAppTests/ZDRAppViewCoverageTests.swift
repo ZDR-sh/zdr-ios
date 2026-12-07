@@ -1,0 +1,1213 @@
+import AuthenticationServices
+import Foundation
+import SwiftUI
+import Testing
+#if canImport(UIKit)
+import UIKit
+#endif
+@testable import ZDRApp
+import ZDRCrypto
+import ZDRDesignSystem
+import ZDRProtocol
+
+@Suite(.serialized)
+struct ZDRAppViewCoverageTests {
+    #if canImport(UIKit)
+    @MainActor
+    private func renderInLiveWindow<V: View>(
+        _ view: V,
+        size: CGSize = CGSize(width: 393, height: 1400),
+        colorScheme: ColorScheme = .dark,
+        dynamicTypeSize: DynamicTypeSize = .large,
+        reduceMotion: Bool = false,
+        hapticsEnabled: Bool = true
+    ) {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        guard let scene = scenes.first else {
+            return
+        }
+        let configured = view
+            .preferredColorScheme(colorScheme)
+            .environment(\.colorScheme, colorScheme)
+            .environment(\.dynamicTypeSize, dynamicTypeSize)
+            .environment(\.zdrHapticsEnabled, hapticsEnabled)
+
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(origin: .zero, size: size)
+        window.overrideUserInterfaceStyle = colorScheme == .dark ? .dark : .light
+
+        let host = UIHostingController(rootView: configured)
+        host.view.frame = window.bounds
+        window.rootViewController = host
+        window.isHidden = false
+        window.makeKeyAndVisible()
+
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        host.view.layoutIfNeeded()
+
+        window.isHidden = true
+        window.rootViewController = nil
+    }
+    #endif
+
+    @MainActor
+    private func makeCoordinator(scene: ZDRQAScene? = nil) -> HarnessCoordinator {
+        let suite = "zdr.test.viewcov.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite) ?? .standard
+        let coord = HarnessCoordinator(
+            keychain: InMemoryKeychainStorage(),
+            userDefaults: defaults,
+            allowLoopbackForTesting: true
+        )
+        if let scene {
+            coord.applyQAScene(scene)
+        }
+        return coord
+    }
+
+    @MainActor
+    private func makeSamplePNGData() -> Data {
+        #if canImport(UIKit)
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 32, height: 32))
+        let image = renderer.image { ctx in
+            UIColor.systemGray.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 32, height: 32))
+        }
+        return image.pngData() ?? Data([0x89, 0x50, 0x4E, 0x47])
+        #else
+        return Data([0x89, 0x50, 0x4E, 0x47])
+        #endif
+    }
+
+    // MARK: - RootAgentView Coverage (All States, Schemes, AX2, Banners, Sheets)
+
+    @Test @MainActor func rootAgentViewAllCanvasStatesAndAppearances() {
+        #if canImport(UIKit)
+        // 1. Signed-out empty cloud canvas (Dark + Warm Paper Light + AX2)
+        let signedOutCoord = makeCoordinator()
+        signedOutCoord.cloudAuthState = .signedOut
+        renderInLiveWindow(RootAgentView(coordinator: signedOutCoord), colorScheme: .dark)
+        renderInLiveWindow(RootAgentView(coordinator: signedOutCoord), colorScheme: .light)
+        renderInLiveWindow(
+            RootAgentView(coordinator: signedOutCoord),
+            colorScheme: .dark,
+            dynamicTypeSize: .accessibility2
+        )
+
+        // 2. Signed-in empty cloud canvas with starter cards & image creation mode + attachments + photos
+        let emptyCloud = makeCoordinator(scene: .canvasEmpty)
+        renderInLiveWindow(RootAgentView(coordinator: emptyCloud), colorScheme: .dark)
+        renderInLiveWindow(RootAgentView(coordinator: emptyCloud), colorScheme: .light)
+
+        emptyCloud.isImageCreationMode = true
+        emptyCloud.composerDraft = "Obsidian stone on linen"
+        emptyCloud.addAttachment(name: "README.md", textContent: "# ZDR")
+        emptyCloud.addPhoto(filename: "sample.jpg", jpegData: makeSamplePNGData())
+        renderInLiveWindow(RootAgentView(coordinator: emptyCloud), colorScheme: .dark)
+        renderInLiveWindow(
+            RootAgentView(coordinator: emptyCloud),
+            colorScheme: .light,
+            dynamicTypeSize: .accessibility2
+        )
+
+        // 3. Empty paired harness canvas (Plan mode + Git branch + online/offline)
+        let harnessEmpty = makeCoordinator(scene: .canvasEmptyHarness)
+        harnessEmpty.executionMode = .plan
+        renderInLiveWindow(RootAgentView(coordinator: harnessEmpty), colorScheme: .dark)
+        harnessEmpty.connectionState = .disconnected
+        renderInLiveWindow(RootAgentView(coordinator: harnessEmpty), colorScheme: .light)
+
+        // 4. Streaming & tools canvas (user bubble + reasoning + tool calls + diff + assistant actions + notice)
+        let streamingCoord = makeCoordinator(scene: .canvasStreamingTools)
+        streamingCoord.messages.append(
+            ChatMessage(role: .notice, text: "Switched to ZDR Cloud.")
+        )
+        streamingCoord.messages.append(
+            ChatMessage(
+                role: .user,
+                text: "Check this screenshot",
+                attachments: ["notes.txt"],
+                attachedPhotos: [AttachedPhotoItem(filename: "shot.jpg", jpegData: makeSamplePNGData())]
+            )
+        )
+        streamingCoord.messages.append(
+            ChatMessage(
+                role: .assistant,
+                text: "Verified the diff and [docs](https://zdr.sh/docs).",
+                reasoning: "Inspecting the state transitions.",
+                reasoningDurationSeconds: 2,
+                toolCalls: [
+                    ToolCallItem(id: "t-run", name: "bash", title: "Running tests", summary: "", isRunning: true),
+                    ToolCallItem(id: "t-err", name: "read", title: "Read file", summary: "Not found", isError: true),
+                    ToolCallItem(id: "t-ok", name: "grep", title: "Search", summary: "3 matches")
+                ],
+                isStreaming: false,
+                responseDurationSeconds: 1.4,
+                approximateOutputTokens: 48
+            )
+        )
+        renderInLiveWindow(RootAgentView(coordinator: streamingCoord), size: CGSize(width: 440, height: 1400), colorScheme: .dark)
+        streamingCoord.isGenerating = false
+        renderInLiveWindow(RootAgentView(coordinator: streamingCoord), size: CGSize(width: 375, height: 1400), colorScheme: .dark)
+        renderInLiveWindow(
+            RootAgentView(coordinator: streamingCoord),
+            colorScheme: .light,
+            dynamicTypeSize: .accessibility2
+        )
+
+        // 4b. Voice dictation active (empty draft, live transcript draft, dictation error banner)
+        let dictatingCoord = makeCoordinator(scene: .canvasEmpty)
+        dictatingCoord.isDictating = true
+        dictatingCoord.dictationAudioLevel = 0.65
+        renderInLiveWindow(RootAgentView(coordinator: dictatingCoord), colorScheme: .dark)
+        dictatingCoord.composerDraft = "Draft a release checklist for build six"
+        renderInLiveWindow(RootAgentView(coordinator: dictatingCoord), colorScheme: .light)
+        dictatingCoord.isDictating = false
+        dictatingCoord.dictationError = ZDRVoiceDictationError.onDeviceRecognitionUnavailable.errorDescription
+        renderInLiveWindow(RootAgentView(coordinator: dictatingCoord), colorScheme: .dark)
+
+        // 5. Image generation scene (generating + completed + failed)
+        let imageCoord = makeCoordinator(scene: .canvasImageGen)
+        renderInLiveWindow(RootAgentView(coordinator: imageCoord), colorScheme: .dark)
+        renderInLiveWindow(RootAgentView(coordinator: imageCoord), colorScheme: .light)
+
+        // 6. All BannerError kinds + minimized approval pill
+        let bannerKinds: [CanvasBannerError] = [
+            CanvasBannerError(kind: .unauthorized, message: "Sign in to continue."),
+            CanvasBannerError(kind: .offline, message: "Computer is offline."),
+            CanvasBannerError(kind: .zdrBlocked, message: "Zero-retention route unavailable."),
+            CanvasBannerError(kind: .insufficientBalance, message: "No usage credit remaining on this account."),
+            CanvasBannerError(kind: .rateLimited, message: "Too many requests. Try again shortly."),
+            CanvasBannerError(kind: .general, message: "Something went wrong.", retryable: false)
+        ]
+        let bannerCoord = makeCoordinator(scene: .approvalStandard)
+        bannerCoord.minimizeApproval()
+        for banner in bannerKinds {
+            bannerCoord.bannerError = banner
+            renderInLiveWindow(RootAgentView(coordinator: bannerCoord), colorScheme: .dark)
+        }
+
+        // 7. Sidebar open + scroll-to-bottom orb (generating & idle) inside RootAgentView
+        let sidebarOpenCoord = makeCoordinator(scene: .sessionDrawer)
+        renderInLiveWindow(RootAgentView(coordinator: sidebarOpenCoord), colorScheme: .dark)
+        renderInLiveWindow(RootAgentView(coordinator: sidebarOpenCoord), colorScheme: .light)
+
+        let orbCoord = makeCoordinator(scene: .canvasStreamingTools)
+        orbCoord.isGenerating = true
+        renderInLiveWindow(
+            RootAgentView(coordinator: orbCoord, initialIsNearBottom: false),
+            colorScheme: .dark
+        )
+        orbCoord.isGenerating = false
+        renderInLiveWindow(
+            RootAgentView(coordinator: orbCoord, initialIsNearBottom: false),
+            colorScheme: .light
+        )
+
+        // 8. FullScreenDiffSheet + RootAgentView overlays (diff sheet, lightbox, external link alert) + pure helpers
+        let diffPayload = ExpandedDiffPayload(
+            filePath: "Sources/Auth.swift",
+            unifiedDiff: "@@ -1,2 +1,3 @@\n-old\n+new\n+added\n",
+            addedLines: 2,
+            removedLines: 1
+        )
+        renderInLiveWindow(FullScreenDiffSheet(payload: diffPayload), colorScheme: .dark)
+        renderInLiveWindow(FullScreenDiffSheet(payload: diffPayload), colorScheme: .light)
+
+        let overlayCoord = makeCoordinator(scene: .canvasEmpty)
+        let sampleLightbox = LightboxImagePayload(
+            id: "lb-1",
+            prompt: "Minimalist studio pebble",
+            styleLabel: "Illustration",
+            imageData: makeSamplePNGData(),
+            messageID: "m-1",
+            imageItemID: "img-1"
+        )
+        renderInLiveWindow(
+            RootAgentView(
+                coordinator: overlayCoord,
+                initialExpandedDiff: diffPayload,
+                initialPendingExternalURL: SafeURLValidator.validateExternalLink("https://zdr.sh/docs")
+            ),
+            colorScheme: .dark
+        )
+        renderInLiveWindow(
+            RootAgentView(
+                coordinator: overlayCoord,
+                initialLightboxImage: sampleLightbox
+            ),
+            colorScheme: .dark
+        )
+
+        #expect(RootAgentView.sidebarProgress(for: 0, isOpen: false, dragTranslation: 0) == 0)
+        #expect(RootAgentView.sidebarProgress(for: 0, isOpen: true, dragTranslation: 0) == 1)
+        #expect(RootAgentView.sidebarProgress(for: 320, isOpen: false, dragTranslation: 160) == 0.5)
+        #expect(RootAgentView.sidebarProgress(for: 320, isOpen: true, dragTranslation: -160) == 0.5)
+        #expect(RootAgentView.shouldOpenSidebar(translationX: 120, predictedX: 120, width: 320) == true)
+        #expect(RootAgentView.shouldOpenSidebar(translationX: 20, predictedX: 30, width: 320) == false)
+        #expect(RootAgentView.shouldCloseSidebar(translationX: -120, predictedX: -120, width: 320) == true)
+        #expect(RootAgentView.shouldCloseSidebar(translationX: -10, predictedX: -20, width: 320) == false)
+        #expect(RootAgentView.isLeadingEdgeOpenDrag(startX: 12, translation: CGSize(width: 40, height: 5)) == true)
+        #expect(RootAgentView.isLeadingEdgeOpenDrag(startX: 100, translation: CGSize(width: 40, height: 5)) == false)
+        #expect(RootAgentView.isHorizontalCloseDrag(translation: CGSize(width: -40, height: 5)) == true)
+        #expect(RootAgentView.isHorizontalCloseDrag(translation: CGSize(width: 40, height: 5)) == false)
+
+        let encodedJPEG = RootAgentView.encodePickedPhotoJPEG(makeSamplePNGData())
+        #expect(!encodedJPEG.isEmpty)
+        let passthroughBytes = Data([0x01, 0x02, 0x03])
+        #expect(RootAgentView.encodePickedPhotoJPEG(passthroughBytes) == passthroughBytes)
+
+        #expect(RootAgentView.bannerError(forPhotoSaveResult: .saved) == nil)
+        #expect(RootAgentView.bannerError(forPhotoSaveResult: .permissionDenied)?.kind == .general)
+        #expect(RootAgentView.bannerError(forPhotoSaveResult: .failed)?.kind == .general)
+
+        if let normalURL = SafeURLValidator.validateExternalLink("https://zdr.sh/docs") {
+            #expect(RootAgentView.externalLinkConfirmationMessage(for: normalURL).contains("zdr.sh"))
+        }
+        if let punyURL = SafeURLValidator.validateExternalLink("https://xn--bcher-kva.example/path") {
+            #expect(RootAgentView.externalLinkConfirmationMessage(for: punyURL).contains("internationalized"))
+        }
+
+        let rootView = RootAgentView(coordinator: streamingCoord)
+        #expect(rootView.effortLabel(.off) == "Off")
+        #expect(rootView.effortLabel(.low) == "Low")
+        #expect(rootView.effortLabel(.medium) == "Medium")
+        #expect(rootView.effortLabel(.high) == "High")
+        #expect(rootView.effortLabel(.max) == "Max")
+        #expect(!rootView.hasPrecedingUserPrompt(for: "missing-id"))
+        if let assistantMsg = streamingCoord.messages.last(where: { $0.role == .assistant }) {
+            #expect(rootView.hasPrecedingUserPrompt(for: assistantMsg.id))
+        }
+        let runningTool = ToolCallItem(id: "1", name: "bash", title: "Run", summary: "", isRunning: true)
+        let failedTool = ToolCallItem(id: "2", name: "bash", title: "Run", summary: "", isError: true)
+        let diffTool = ToolCallItem(
+            id: "3",
+            name: "edit",
+            title: "Edit",
+            summary: "",
+            diff: FileDiffRecord(
+                path: "a.swift",
+                addedLines: 1,
+                removedLines: 0,
+                unifiedDiff: "+a",
+                beforeBlake3: nil,
+                afterBlake3: "abc123"
+            )
+        )
+        let doneTool = ToolCallItem(id: "4", name: "read", title: "Read", summary: "Done")
+        _ = rootView.toolStatus(for: runningTool)
+        _ = rootView.toolStatus(for: failedTool)
+        _ = rootView.toolStatus(for: diffTool)
+        _ = rootView.toolStatus(for: doneTool)
+
+        // readBoundedUTF8Text: valid UTF-8, NUL binary, empty, missing
+        let tmpDir = FileManager.default.temporaryDirectory
+        let utf8URL = tmpDir.appendingPathComponent("zdr-utf8-\(UUID().uuidString).txt")
+        let binURL = tmpDir.appendingPathComponent("zdr-bin-\(UUID().uuidString).bin")
+        let emptyURL = tmpDir.appendingPathComponent("zdr-empty-\(UUID().uuidString).txt")
+        let missingURL = tmpDir.appendingPathComponent("zdr-missing-\(UUID().uuidString).txt")
+        defer {
+            try? FileManager.default.removeItem(at: utf8URL)
+            try? FileManager.default.removeItem(at: binURL)
+            try? FileManager.default.removeItem(at: emptyURL)
+        }
+        try? Data("hello zdr".utf8).write(to: utf8URL)
+        try? Data([0x41, 0x00, 0x42]).write(to: binURL)
+        try? Data().write(to: emptyURL)
+        #expect(RootAgentView.readBoundedUTF8Text(from: utf8URL, maxBytes: 1024) == "hello zdr")
+        #expect(RootAgentView.readBoundedUTF8Text(from: binURL, maxBytes: 1024) == nil)
+        #expect(RootAgentView.readBoundedUTF8Text(from: emptyURL, maxBytes: 1024) == nil)
+        #expect(RootAgentView.readBoundedUTF8Text(from: missingURL, maxBytes: 1024) == nil)
+
+        // Test RootSidebarGestureState open/close/cancel flows
+        var drag = RootSidebarGestureState()
+        #expect(drag.progress(for: 320, isOpen: false) == 0)
+        #expect(drag.updateEdgeOpenDrag(isSidebarOpen: true, hasActiveSheet: false, startX: 10, translation: CGSize(width: 60, height: 0), width: 320) == false)
+        #expect(drag.updateEdgeOpenDrag(isSidebarOpen: false, hasActiveSheet: false, startX: 10, translation: CGSize(width: 120, height: 0), width: 320) == true)
+        #expect(drag.updateEdgeOpenDrag(isSidebarOpen: false, hasActiveSheet: false, startX: 10, translation: CGSize(width: 160, height: 0), width: 320) == false)
+        #expect(drag.progress(for: 320, isOpen: false) == 0.5)
+        #expect(drag.endEdgeOpenDrag(translationX: 160, predictedX: 200, width: 320) == true)
+        drag.reset()
+        #expect(drag.endEdgeOpenDrag(translationX: 160, predictedX: 200, width: 320) == false)
+
+        drag.updateCloseDrag(isSidebarOpen: false, translationX: -50, width: 320)
+        #expect(!drag.isDragging)
+        drag.updateCloseDrag(isSidebarOpen: true, translationX: -120, width: 320)
+        #expect(drag.isDragging)
+        #expect(drag.endCloseDrag(translationX: -120, predictedX: -200, width: 320) == true)
+        drag.reset()
+        #expect(drag.endCloseDrag(translationX: -120, predictedX: -200, width: 320) == false)
+
+        // importAttachedFiles & addPickedPhotos
+        let attachCoord = makeCoordinator()
+        RootAgentView.importAttachedFiles(from: [utf8URL], into: attachCoord)
+        #expect(attachCoord.pendingAttachments == [utf8URL.lastPathComponent])
+        #expect(attachCoord.pendingAttachmentContents[utf8URL.lastPathComponent] == "hello zdr")
+        RootAgentView.addPickedPhotos(rawDataItems: [makeSamplePNGData()], into: attachCoord)
+        #expect(attachCoord.pendingPhotos.count == 1)
+        #endif
+    }
+
+    // MARK: - SessionSidebarView Coverage
+
+    @Test @MainActor func sessionSidebarViewAllStatesAndBuckets() {
+        #if canImport(UIKit)
+        // Empty sessions state
+        let emptyCoord = makeCoordinator()
+        emptyCoord.sessions = []
+        emptyCoord.cloudAuthState = .signedOut
+        renderInLiveWindow(
+            SessionSidebarView(
+                coordinator: emptyCoord,
+                onClose: {},
+                onSelectSession: { _ in },
+                onNewSession: {},
+                onOpenSettings: {},
+                onOpenSignIn: {},
+                onCloseDragChanged: { _ in },
+                onCloseDragEnded: { _, _ in }
+            ),
+            size: CGSize(width: 340, height: 1200),
+            colorScheme: .dark
+        )
+
+        // Authorizing state + populated sessions across Today, Yesterday, Previous 7 days, Earlier
+        let richCoord = makeCoordinator(scene: .sessionDrawer)
+        richCoord.cloudAuthState = .authorizing(
+            userCode: "ABCD-1234",
+            verificationURL: URL(string: "https://zdr.sh/device")!,
+            expiresAt: Date().addingTimeInterval(300)
+        )
+        let now = Date()
+        richCoord.sessions = [
+            ConversationSession(
+                id: "s-pinned",
+                title: "Pinned architecture",
+                targetName: "ZDR Cloud",
+                updatedAt: now.addingTimeInterval(-3600 * 5),
+                messages: [ChatMessage(role: .assistant, text: "Pinned summary")],
+                isPinned: true
+            ),
+            ConversationSession(
+                id: "s-now",
+                title: "Active chat",
+                targetName: "ZDR Cloud",
+                updatedAt: now.addingTimeInterval(-10),
+                messages: [ChatMessage(role: .assistant, text: "Just now reply")]
+            ),
+            ConversationSession(
+                id: "s-min",
+                title: "Minutes ago",
+                targetName: "Mac Studio",
+                targetIsHarness: true,
+                harnessID: richCoord.pairedHarnesses.first?.id,
+                updatedAt: now.addingTimeInterval(-1200),
+                messages: []
+            ),
+            ConversationSession(
+                id: "s-yest",
+                title: "Yesterday build",
+                targetName: "Linux Box",
+                targetIsHarness: true,
+                updatedAt: Calendar.current.date(byAdding: .day, value: -1, to: now) ?? now,
+                messages: [ChatMessage(role: .user, text: "Run cargo test")]
+            ),
+            ConversationSession(
+                id: "s-week",
+                title: "Four days ago",
+                targetName: "ZDR Cloud",
+                updatedAt: Calendar.current.date(byAdding: .day, value: -4, to: now) ?? now,
+                messages: [ChatMessage(role: .user, text: "Plan schema")]
+            ),
+            ConversationSession(
+                id: "s-weeks",
+                title: "Two weeks ago",
+                targetName: "ZDR Cloud",
+                updatedAt: Calendar.current.date(byAdding: .day, value: -16, to: now) ?? now,
+                messages: [ChatMessage(role: .user, text: "Older note")]
+            ),
+            ConversationSession(
+                id: "s-months",
+                title: "Months ago",
+                targetName: "ZDR Cloud",
+                updatedAt: Calendar.current.date(byAdding: .day, value: -75, to: now) ?? now,
+                messages: [ChatMessage(role: .user, text: "Archived discussion")]
+            )
+        ]
+        richCoord.activeSessionID = "s-now"
+
+        renderInLiveWindow(
+            SessionSidebarView(
+                coordinator: richCoord,
+                onClose: {},
+                onSelectSession: { _ in },
+                onNewSession: {},
+                onOpenSettings: {},
+                onOpenSignIn: {},
+                onCloseDragChanged: { _ in },
+                onCloseDragEnded: { _, _ in }
+            ),
+            size: CGSize(width: 340, height: 1400),
+            colorScheme: .dark
+        )
+
+        richCoord.cloudAuthState = .signedIn(email: "alessandro@zdr.sh", accountName: "Alessandro", balanceEur: 12.5)
+        renderInLiveWindow(
+            SessionSidebarView(
+                coordinator: richCoord,
+                onClose: {},
+                onSelectSession: { _ in },
+                onNewSession: {},
+                onOpenSettings: {},
+                onOpenSignIn: {},
+                onCloseDragChanged: { _ in },
+                onCloseDragEnded: { _, _ in }
+            ),
+            size: CGSize(width: 340, height: 1400),
+            colorScheme: .light
+        )
+
+        // Empty search results state & active search bar clear button
+        renderInLiveWindow(
+            SessionSidebarView(
+                coordinator: richCoord,
+                onClose: {},
+                onSelectSession: { _ in },
+                onNewSession: {},
+                onOpenSettings: {},
+                onOpenSignIn: {},
+                onCloseDragChanged: { _ in },
+                onCloseDragEnded: { _, _ in },
+                initialSearchQuery: "zzz-no-match"
+            ),
+            size: CGSize(width: 340, height: 1000),
+            colorScheme: .dark
+        )
+
+        // Direct pure helper assertions for sidebar filtering, pinning, grouping & timestamps
+        #expect(SessionSidebarView.filterSessions(richCoord.sessions, query: "").count == richCoord.sessions.count)
+        #expect(SessionSidebarView.filterSessions(richCoord.sessions, query: "Pinned architecture").count == 1)
+        #expect(SessionSidebarView.filterSessions(richCoord.sessions, query: "Mac Studio").count == 1)
+        #expect(SessionSidebarView.filterSessions(richCoord.sessions, query: "cargo test").count == 1)
+        #expect(SessionSidebarView.filterSessions(richCoord.sessions, query: "nonexistent-xyz").isEmpty)
+
+        let groups = SessionSidebarView.groupSessions(richCoord.sessions, now: now)
+        #expect(groups.first?.id == "pinned")
+        #expect(groups.first?.title == "Pinned")
+        #expect(groups.map(\.id) == ["pinned", "today", "yesterday", "previous7", "earlier"])
+
+        #expect(SessionSidebarView.compactRelativeTimestamp(now.addingTimeInterval(-15), now: now) == "Now")
+        #expect(SessionSidebarView.compactRelativeTimestamp(now.addingTimeInterval(-300), now: now) == "5m")
+        #expect(SessionSidebarView.compactRelativeTimestamp(now.addingTimeInterval(-7200), now: now) == "2h")
+        #expect(SessionSidebarView.compactRelativeTimestamp(now.addingTimeInterval(-86_400 * 3), now: now) == "3d")
+        #expect(SessionSidebarView.compactRelativeTimestamp(now.addingTimeInterval(-86_400 * 14), now: now) == "2w")
+        #expect(SessionSidebarView.compactRelativeTimestamp(now.addingTimeInterval(-86_400 * 65), now: now) == "2mo")
+        #endif
+    }
+
+    // MARK: - SettingsSheetView, CloudModelPickerView, PairedDeviceDetailView Coverage
+
+    @Test @MainActor func settingsModelPickerAndDeviceDetailAllStates() {
+        #if canImport(UIKit)
+        // Signed-in Settings (Dark, Light, AX2, all history policies)
+        let signedIn = makeCoordinator(scene: .settings)
+        for policy in SessionHistoryPolicy.allCases {
+            signedIn.historyPolicy = policy
+            renderInLiveWindow(
+                SettingsSheetView(coordinator: signedIn),
+                size: CGSize(width: 393, height: 2200),
+                colorScheme: .dark
+            )
+        }
+        renderInLiveWindow(
+            SettingsSheetView(coordinator: signedIn),
+            size: CGSize(width: 393, height: 2400),
+            colorScheme: .light
+        )
+        renderInLiveWindow(
+            SettingsSheetView(coordinator: signedIn),
+            size: CGSize(width: 393, height: 2600),
+            colorScheme: .dark,
+            dynamicTypeSize: .accessibility2
+        )
+
+        // Signed-out Settings
+        let signedOut = makeCoordinator()
+        signedOut.cloudAuthState = .signedOut
+        renderInLiveWindow(
+            SettingsSheetView(coordinator: signedOut),
+            size: CGSize(width: 393, height: 2200),
+            colorScheme: .dark
+        )
+
+        // Authorizing Settings + securityAuthError + narrow ViewThatFits + helpers
+        let authorizing = makeCoordinator()
+        authorizing.cloudAuthState = .authorizing(
+            userCode: "WXYZ-9876",
+            verificationURL: URL(string: "https://zdr.sh/device")!,
+            expiresAt: Date().addingTimeInterval(300)
+        )
+        renderInLiveWindow(
+            SettingsSheetView(
+                coordinator: authorizing,
+                initialSecurityAuthError: "Face ID is required to disable this setting."
+            ),
+            size: CGSize(width: 260, height: 2200),
+            colorScheme: .light
+        )
+
+        let settingsHelperView = SettingsSheetView(coordinator: signedIn)
+        for policy in SessionHistoryPolicy.allCases {
+            #expect(!settingsHelperView.historyPolicyMenuLabel(policy).isEmpty)
+            #expect(!settingsHelperView.historyPolicyCompactValue(policy).isEmpty)
+        }
+        #expect(SettingsSheetView.SettingsAuthModal.deviceLogin.id == "deviceLogin")
+        #expect(SettingsSheetView.SettingsAuthModal.apiKey.id == "apiKey")
+
+        // Test signed-in account avatar with non-alphanumeric seed fallback
+        let symbolSeedCoord = makeCoordinator(scene: .settings)
+        symbolSeedCoord.cloudAuthState = .signedIn(email: "!!!", accountName: "zdr.sh", balanceEur: nil)
+        renderInLiveWindow(
+            SettingsSheetView(coordinator: symbolSeedCoord),
+            size: CGSize(width: 393, height: 1800),
+            colorScheme: .dark
+        )
+
+        // CloudModelPickerView (Dark, Light, AX2)
+        renderInLiveWindow(
+            NavigationStack { CloudModelPickerView(coordinator: signedIn) },
+            size: CGSize(width: 393, height: 2200),
+            colorScheme: .dark
+        )
+        renderInLiveWindow(
+            NavigationStack { CloudModelPickerView(coordinator: signedIn) },
+            size: CGSize(width: 393, height: 2400),
+            colorScheme: .light,
+            dynamicTypeSize: .accessibility2
+        )
+        #expect(CloudModelPickerView.compactContextLabel(1_048_576) == "1M")
+        #expect(CloudModelPickerView.compactContextLabel(1_572_864) == "1.5M")
+        #expect(CloudModelPickerView.compactContextLabel(262_144) == "262k")
+
+        // PairedDeviceDetailView (Online + Offline + Missing)
+        if let harnessID = signedIn.pairedHarnesses.first?.id {
+            renderInLiveWindow(
+                NavigationStack { PairedDeviceDetailView(coordinator: signedIn, harnessID: harnessID) },
+                size: CGSize(width: 393, height: 1400),
+                colorScheme: .dark
+            )
+            signedIn.pairedHarnesses[0].isOnline = false
+            signedIn.pairedHarnesses[0].connectionLabel = "Offline"
+            renderInLiveWindow(
+                NavigationStack { PairedDeviceDetailView(coordinator: signedIn, harnessID: harnessID) },
+                size: CGSize(width: 393, height: 1400),
+                colorScheme: .light
+            )
+        }
+        renderInLiveWindow(
+            NavigationStack { PairedDeviceDetailView(coordinator: signedIn, harnessID: "missing") },
+            size: CGSize(width: 393, height: 900),
+            colorScheme: .dark
+        )
+        #endif
+    }
+
+    // MARK: - TargetsSheetView Coverage
+
+    @Test @MainActor func targetsSheetViewAllStates() {
+        #if canImport(UIKit)
+        // Populated targets with nearby peers + selected non-top model
+        let coord = makeCoordinator(scene: .harnessSwitcher)
+        if let lastModel = coord.models.last(where: { !$0.isEmbedding }) {
+            coord.selectedModelID = lastModel.id
+        }
+        coord.discoveredPeers = [
+            DiscoveredHarnessPeer(
+                harnessID: "unpaired-mac",
+                harnessIDBase64URL: "dW5wYWlyZWQtbWFj",
+                fingerprintPrefix8: "12345678",
+                kind: .desktop,
+                displayName: "MacBook Pro",
+                serviceName: "macbook-pro",
+                endpointDescription: "192.168.1.42:8443"
+            )
+        ]
+        renderInLiveWindow(
+            TargetsSheetView(coordinator: coord),
+            size: CGSize(width: 393, height: 2000),
+            colorScheme: .dark
+        )
+        renderInLiveWindow(
+            TargetsSheetView(coordinator: coord, initialShowAllModels: true),
+            size: CGSize(width: 393, height: 2400),
+            colorScheme: .dark
+        )
+        renderInLiveWindow(
+            TargetsSheetView(coordinator: coord),
+            size: CGSize(width: 260, height: 2200),
+            colorScheme: .light,
+            dynamicTypeSize: .accessibility2
+        )
+
+        // Paired harness selected + empty paired harnesses
+        if let harnessID = coord.pairedHarnesses.first?.id {
+            coord.activeTarget = .pairedHarness(id: harnessID)
+            renderInLiveWindow(
+                TargetsSheetView(coordinator: coord),
+                size: CGSize(width: 393, height: 2000),
+                colorScheme: .dark
+            )
+        }
+
+        let emptyTargets = makeCoordinator()
+        emptyTargets.pairedHarnesses = []
+        renderInLiveWindow(
+            TargetsSheetView(coordinator: emptyTargets),
+            size: CGSize(width: 393, height: 1600),
+            colorScheme: .light
+        )
+        #endif
+    }
+
+    // MARK: - ApprovalSheetView Coverage
+
+    @Test @MainActor func approvalSheetViewAllRiskTiersAndResolutionStates() {
+        #if canImport(UIKit)
+        // No pending approval empty state
+        let emptyCoord = makeCoordinator()
+        emptyCoord.pendingApproval = nil
+        renderInLiveWindow(ApprovalSheetView(coordinator: emptyCoord), colorScheme: .dark)
+
+        // Standard approval (with session rule menu)
+        let standard = makeCoordinator(scene: .approvalStandard)
+        renderInLiveWindow(ApprovalSheetView(coordinator: standard), colorScheme: .dark)
+        renderInLiveWindow(
+            ApprovalSheetView(coordinator: standard),
+            size: CGSize(width: 320, height: 1200),
+            colorScheme: .light,
+            dynamicTypeSize: .accessibility2
+        )
+
+        // High risk approval + hidden characters warning + error message
+        let destructive = makeCoordinator(scene: .approvalDestructive)
+        destructive.approvalErrorMessage = "Biometric verification was cancelled."
+        renderInLiveWindow(ApprovalSheetView(coordinator: destructive), colorScheme: .dark)
+
+        // Critical risk with hidden bidi character and short expiration
+        let criticalCoord = makeCoordinator()
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        criticalCoord.presentApproval(
+            ApprovalChallenge(
+                challengeID: "chg-crit",
+                sessionID: "sess-1",
+                toolCallID: "tc-1",
+                toolName: "bash",
+                consequenceHeadline: "Delete cache directory",
+                commandPreview: "rm -rf \u{202E}/tmp/cache",
+                cwd: "/Users/dev/project",
+                riskTier: .critical,
+                sandboxKind: .unsandboxedApproved,
+                argsBlake3: "deadbeef",
+                issuedAtMs: nowMs,
+                expiresAtMs: nowMs + 30_000,
+                minHoldMs: 1400,
+                macHex: "001122"
+            )
+        )
+        renderInLiveWindow(ApprovalSheetView(coordinator: criticalCoord), colorScheme: .dark)
+
+        // Settled states: approved, denied, expired, authenticating, submitting
+        let states: [ApprovalResolutionState] = [
+            .authenticating,
+            .submitting,
+            .approved(label: "Allowed once"),
+            .denied,
+            .expired
+        ]
+        for state in states {
+            criticalCoord.approvalState = state
+            renderInLiveWindow(ApprovalSheetView(coordinator: criticalCoord), colorScheme: .dark)
+        }
+
+        // Low-risk non-shell tool showing session-rule grant menu button
+        let allowedChallenge = ApprovalChallenge(
+            challengeID: "c1",
+            sessionID: "s1",
+            toolCallID: "t1",
+            toolName: "write_file",
+            consequenceHeadline: "Write file",
+            commandPreview: "write",
+            cwd: "/Users/dev/zdr",
+            riskTier: .low,
+            sandboxKind: .seatbeltOrLandlock,
+            argsBlake3: "deadbeef",
+            issuedAtMs: nowMs,
+            expiresAtMs: nowMs + 125_000,
+            minHoldMs: 0,
+            macHex: "001122"
+        )
+        criticalCoord.approvalState = .pending
+        criticalCoord.presentApproval(allowedChallenge)
+        renderInLiveWindow(ApprovalSheetView(coordinator: criticalCoord), colorScheme: .dark)
+
+        // Expired timestamp
+        criticalCoord.approvalState = .pending
+        criticalCoord.presentApproval(
+            ApprovalChallenge(
+                challengeID: "chg-exp",
+                sessionID: "sess-1",
+                toolCallID: "tc-2",
+                toolName: "write_file",
+                consequenceHeadline: "Update notes.md",
+                commandPreview: "write notes.md",
+                cwd: "/Users/dev",
+                riskTier: .low,
+                sandboxKind: .seatbeltOrLandlock,
+                argsBlake3: "deadbeef",
+                issuedAtMs: nowMs - 10_000,
+                expiresAtMs: nowMs - 5_000,
+                minHoldMs: 0,
+                macHex: "001122"
+            )
+        )
+        renderInLiveWindow(ApprovalSheetView(coordinator: criticalCoord), colorScheme: .light)
+
+        // Direct pure helper assertions on ApprovalSheetView
+        let approvalView = ApprovalSheetView(coordinator: criticalCoord)
+        let blockedChallenge = ApprovalChallenge(
+            challengeID: "c2",
+            sessionID: "s1",
+            toolCallID: "t2",
+            toolName: "bash",
+            consequenceHeadline: "List files",
+            commandPreview: "ls",
+            cwd: "/var/tmp",
+            riskTier: .low,
+            sandboxKind: .seatbeltOrLandlock,
+            argsBlake3: "deadbeef",
+            issuedAtMs: nowMs - 2_000,
+            expiresAtMs: nowMs - 1_000,
+            minHoldMs: 0,
+            macHex: "001122"
+        )
+        #expect(approvalView.allowsSessionRuleGrant(for: allowedChallenge) == true)
+        #expect(approvalView.allowsSessionRuleGrant(for: blockedChallenge) == false)
+        #expect(approvalView.remainingSeconds(for: allowedChallenge, at: Date()) > 0)
+        #expect(approvalView.remainingSeconds(for: blockedChallenge, at: Date()) == 0)
+        #expect(approvalView.formatRemaining(0) == "Expired")
+        #expect(approvalView.formatRemaining(125) == "02:05 remaining")
+        #expect(approvalView.abbreviateHome("/Users/dev/project/app") == "~/project/app")
+        #expect(approvalView.abbreviateHome("/Users/dev") == "~")
+        #expect(approvalView.abbreviateHome("/var/tmp") == "/var/tmp")
+        #endif
+    }
+
+    // MARK: - PairingSheetView, DeviceLoginSheetView, ManualAPIKeySheetView, ImageLightboxView Coverage
+
+    @Test @MainActor func pairingDeviceLoginAndLightboxAllStates() {
+        #if canImport(UIKit)
+        let coord = makeCoordinator()
+        let pending = PendingPairingVerification(
+            harnessID: "h-1",
+            displayName: "Mac Studio",
+            verificationCode: "482 917",
+            connectionLabel: "Direct Wi-Fi",
+            expiresAt: Date().addingTimeInterval(300)
+        )
+        let pairingStates: [PairingFlowState] = [
+            .scanning,
+            .manualEntry,
+            .connecting,
+            .verifying(pending),
+            .confirming,
+            .paired(deviceName: "Mac Studio"),
+            .failed(message: "Pairing code expired.")
+        ]
+        for state in pairingStates {
+            coord.pairingState = state
+            renderInLiveWindow(PairingSheetView(coordinator: coord), colorScheme: .dark)
+        }
+        coord.pairingState = .verifying(pending)
+        renderInLiveWindow(PairingSheetView(coordinator: coord), colorScheme: .light)
+        renderInLiveWindow(PairingSheetView(coordinator: coord).cameraDeniedPlaceholder, colorScheme: .dark)
+        let bracketsPath = ViewfinderCornerBrackets().path(in: CGRect(x: 0, y: 0, width: 200, height: 200))
+        #expect(!bracketsPath.isEmpty)
+
+        // DeviceLoginSheetView across signedOut (idle, starting, error), authorizing, signedIn
+        let loginCoord = makeCoordinator()
+        loginCoord.cloudAuthState = .signedOut
+        renderInLiveWindow(DeviceLoginSheetView(coordinator: loginCoord), colorScheme: .dark)
+        renderInLiveWindow(
+            DeviceLoginSheetView(
+                coordinator: loginCoord,
+                initialIsStarting: true,
+                initialErrorMessage: "Unable to reach ZDR Cloud."
+            ),
+            colorScheme: .light
+        )
+
+        loginCoord.cloudAuthState = .authorizing(
+            userCode: "ZDR-4242",
+            verificationURL: URL(string: "https://zdr.sh/device")!,
+            expiresAt: Date().addingTimeInterval(300)
+        )
+        renderInLiveWindow(DeviceLoginSheetView(coordinator: loginCoord), colorScheme: .light)
+
+        loginCoord.cloudAuthState = .signedIn(email: "user@zdr.sh", accountName: "User", balanceEur: nil)
+        renderInLiveWindow(DeviceLoginSheetView(coordinator: loginCoord), colorScheme: .dark)
+
+        // ManualAPIKeySheetView (empty, filled/saving/error)
+        renderInLiveWindow(ManualAPIKeySheetView(coordinator: loginCoord), colorScheme: .dark)
+        renderInLiveWindow(
+            ManualAPIKeySheetView(
+                coordinator: loginCoord,
+                initialAPIKey: "zdr-test-key",
+                initialIsSaving: true,
+                initialErrorMessage: "Invalid API key."
+            ),
+            colorScheme: .light
+        )
+
+        // WebAuthSessionPresenter cleanup
+        let presenter = WebAuthSessionPresenter()
+        presenter.close()
+
+        // ImageLightboxView (zoomed, hidden chrome, saved, saving, error, copied, invalid data)
+        let png = makeSamplePNGData()
+        let payloadWithRegen = LightboxImagePayload(
+            id: "img-1",
+            prompt: "Minimalist obsidian pebble on warm linen",
+            styleLabel: "Illustration",
+            imageData: png,
+            messageID: "m-1",
+            imageItemID: "img-1"
+        )
+        #expect(payloadWithRegen.canRegenerate == true)
+        renderInLiveWindow(
+            ImageLightboxView(payload: payloadWithRegen, onRegenerate: {}, photoSaver: { _ in .saved }),
+            colorScheme: .dark
+        )
+        renderInLiveWindow(
+            ImageLightboxView(
+                payload: payloadWithRegen,
+                onRegenerate: {},
+                photoSaver: { _ in .saved },
+                initialScale: 2.0,
+                initialChromeVisible: true,
+                initialSaveState: .saved,
+                initialCopiedImage: true
+            ),
+            colorScheme: .dark
+        )
+        renderInLiveWindow(
+            ImageLightboxView(
+                payload: payloadWithRegen,
+                onRegenerate: {},
+                photoSaver: { _ in .permissionDenied },
+                initialChromeVisible: true,
+                initialSaveState: .error("Allow photo library access in Settings to save pictures.")
+            ),
+            colorScheme: .dark
+        )
+        renderInLiveWindow(
+            ImageLightboxView(
+                payload: payloadWithRegen,
+                onRegenerate: nil,
+                initialChromeVisible: false
+            ),
+            colorScheme: .dark
+        )
+
+        let payloadPhoto = LightboxImagePayload(
+            id: "img-2",
+            prompt: "",
+            styleLabel: "",
+            imageData: Data(),
+            messageID: nil,
+            imageItemID: nil
+        )
+        #expect(payloadPhoto.canRegenerate == false)
+        renderInLiveWindow(ImageLightboxView(payload: payloadPhoto, onRegenerate: nil), colorScheme: .dark)
+
+        // ImageLightboxView pure transform math, pasteboard & save state mapping
+        var tf = LightboxTransformState()
+        let boxSize = CGSize(width: 200, height: 300)
+        #expect(tf.effectiveScale == 1.0)
+        #expect(tf.effectiveOffset == .zero)
+        tf.handleMagnifyChanged(2.0)
+        #expect(tf.effectiveScale == 2.0)
+        tf.handleMagnifyEnded(2.0, containerSize: boxSize)
+        #expect(tf.settledScale == 2.0)
+        tf.handleDragChanged(CGSize(width: 40, height: 20))
+        #expect(tf.effectiveOffset == CGSize(width: 40, height: 20))
+        let dismissedWhenZoomed = tf.handleDragEnded(
+            translation: CGSize(width: 500, height: -500),
+            predictedEndTranslation: .zero,
+            containerSize: boxSize
+        )
+        #expect(!dismissedWhenZoomed)
+        #expect(tf.settledOffset == CGSize(width: 100, height: -150))
+        tf.handleMagnifyEnded(0.25, containerSize: boxSize)
+        #expect(tf.settledScale == 1.0)
+        #expect(tf.settledOffset == .zero)
+
+        // Unzoomed vertical drag (no dismiss vs dismiss)
+        tf.handleDragChanged(CGSize(width: 10, height: 40))
+        #expect(tf.liveDragOffset == CGSize(width: 0, height: 40))
+        #expect(
+            tf.handleDragEnded(
+                translation: CGSize(width: 0, height: 40),
+                predictedEndTranslation: CGSize(width: 0, height: 60),
+                containerSize: boxSize
+            ) == false
+        )
+        #expect(
+            tf.handleDragEnded(
+                translation: CGSize(width: 0, height: 150),
+                predictedEndTranslation: CGSize(width: 0, height: 240),
+                containerSize: boxSize
+            ) == true
+        )
+
+        tf.toggleDoubleTapZoom()
+        #expect(tf.settledScale == 2.0)
+        tf.toggleDoubleTapZoom()
+        #expect(tf.settledScale == 1.0)
+
+        let clamped = ImageLightboxView.clampedOffset(
+            CGSize(width: 500, height: -500),
+            scale: 2.0,
+            size: boxSize
+        )
+        #expect(clamped.width == 100)
+        #expect(clamped.height == -150)
+        #expect(ImageLightboxView.nextDoubleTapScale(from: 1.0) == 2.0)
+        #expect(ImageLightboxView.nextDoubleTapScale(from: 2.0) == 1.0)
+        #expect(ImageLightboxView.saveStateAfterResult(.saved) == .saved)
+        #expect(
+            ImageLightboxView.saveStateAfterResult(.permissionDenied)
+                == .error("Allow photo library access in Settings to save pictures.")
+        )
+        #expect(
+            ImageLightboxView.saveStateAfterResult(.failed)
+                == .error("Could not save picture to Photos.")
+        )
+        #expect(ImageLightboxView.copyPNGToPasteboard(uiImage: UIImage(data: png), fallbackData: png) == true)
+        #expect(ImageLightboxView.copyPNGToPasteboard(uiImage: nil, fallbackData: png) == true)
+        #expect(ImageLightboxView.copyPNGToPasteboard(uiImage: nil, fallbackData: Data()) == false)
+
+        // LightboxImagePayload factories
+        let photoItem = AttachedPhotoItem(filename: "desk.jpg", jpegData: png)
+        let photoPayload = LightboxImagePayload.forAttachedPhoto(photoItem)
+        #expect(!photoPayload.canRegenerate)
+        #expect(photoPayload.styleLabel == "Photo")
+
+        let genWithData = GeneratedImageItem(prompt: "Pebble", style: .illustration, pngData: png, isGenerating: false)
+        let genPayload = LightboxImagePayload.forGeneratedImage(genWithData, messageID: "msg-1")
+        #expect(genPayload?.canRegenerate == true)
+        let genWithoutData = GeneratedImageItem(prompt: "Pebble", style: .sketch, pngData: nil, isGenerating: true)
+        #expect(LightboxImagePayload.forGeneratedImage(genWithoutData, messageID: "msg-1") == nil)
+        #endif
+    }
+
+    @Test @MainActor func lightboxViewModelFullInteractionLifecycle() async {
+        let png = makeSamplePNGData()
+        #if canImport(UIKit)
+        let uiImage = UIImage(data: png)
+        #else
+        let uiImage: UIImage? = nil
+        #endif
+
+        // 1. Save success + auto-reset after short delay
+        let vm = LightboxViewModel(
+            photoSaver: { _ in .saved },
+            feedbackResetDelay: .milliseconds(25)
+        )
+        vm.toggleChrome()
+        #expect(vm.chromeVisible == false)
+        vm.toggleChrome()
+        #expect(vm.chromeVisible == true)
+
+        vm.toggleDoubleTapZoom()
+        #expect(vm.transform.settledScale == 2.0)
+        vm.toggleDoubleTapZoom()
+        #expect(vm.transform.settledScale == 1.0)
+
+        await vm.saveToPhotos(imageData: png)
+        #expect(vm.saveState == .saved)
+        #expect(vm.successHapticTick == 1)
+
+        vm.copyImageToPasteboard(uiImage: uiImage, fallbackData: png)
+        #expect(vm.copiedImage == true)
+        try? await Task.sleep(for: .milliseconds(60))
+        #expect(vm.saveState == .idle)
+        #expect(vm.copiedImage == false)
+
+        // Empty data copy is a no-op
+        vm.copyImageToPasteboard(uiImage: nil, fallbackData: Data())
+        #expect(vm.copiedImage == false)
+        vm.cancelFeedbackReset()
+
+        // 2. Permission denied & error dismiss
+        let deniedVM = LightboxViewModel(photoSaver: { _ in .permissionDenied })
+        await deniedVM.saveToPhotos(imageData: png)
+        #expect(deniedVM.saveState == .error("Allow photo library access in Settings to save pictures."))
+        deniedVM.dismissError()
+        #expect(deniedVM.saveState == .idle)
+
+        // 3. Save failure
+        let failedVM = LightboxViewModel(photoSaver: { _ in .failed })
+        await failedVM.saveToPhotos(imageData: png)
+        #expect(failedVM.saveState == .error("Could not save picture to Photos."))
+    }
+
+    @Test @MainActor func rootCanvasUIStateFullLifecycle() async {
+        let coord = makeCoordinator(scene: .canvasEmpty)
+        let ui = RootCanvasUIState()
+
+        // modalSheet routing
+        #expect(RootCanvasUIState.modalSheet(from: nil) == nil)
+        #expect(RootCanvasUIState.modalSheet(from: .sessionDrawer) == nil)
+        #expect(RootCanvasUIState.modalSheet(from: .settings) == .settings)
+
+        RootCanvasUIState.applyModalSheet(.settings, to: coord)
+        #expect(coord.activeSheet == .settings)
+        RootCanvasUIState.applyModalSheet(nil, to: coord)
+        #expect(coord.activeSheet == nil)
+        coord.activeSheet = .sessionDrawer
+        RootCanvasUIState.applyModalSheet(nil, to: coord)
+        #expect(coord.activeSheet == .sessionDrawer)
+
+        // open/close/settings sidebar + edge drags (open/cancel) + close drags (close/cancel)
+        ui.closeSidebar(on: coord)
+        #expect(coord.activeSheet == nil)
+
+        _ = ui.sidebarDrag.updateEdgeOpenDrag(isSidebarOpen: false, hasActiveSheet: false, startX: 8, translation: CGSize(width: 20, height: 0), width: 320)
+        #expect(ui.finishEdgeOpenDrag(on: coord, translationX: 20, predictedX: 20, width: 320) == false)
+
+        _ = ui.sidebarDrag.updateEdgeOpenDrag(isSidebarOpen: false, hasActiveSheet: false, startX: 8, translation: CGSize(width: 150, height: 0), width: 320)
+        #expect(ui.finishEdgeOpenDrag(on: coord, translationX: 150, predictedX: 200, width: 320) == true)
+        #expect(coord.activeSheet == .sessionDrawer)
+
+        ui.sidebarDrag.updateCloseDrag(isSidebarOpen: true, translationX: -20, width: 320)
+        #expect(ui.finishCloseDrag(on: coord, translationX: -20, predictedX: -20, width: 320) == false)
+
+        ui.sidebarDrag.updateCloseDrag(isSidebarOpen: true, translationX: -150, width: 320)
+        #expect(ui.finishCloseDrag(on: coord, translationX: -150, predictedX: -200, width: 320) == true)
+        #expect(coord.activeSheet == nil)
+
+        ui.openSidebar(on: coord)
+        ui.openSettingsFromSidebar(on: coord)
+        #expect(coord.activeSheet == .settings)
+
+        // expandDiff, photos, generated images, external URLs, copy reset
+        let diff = FileDiffRecord(
+            path: "App.swift",
+            addedLines: 3,
+            removedLines: 1,
+            unifiedDiff: "+line",
+            beforeBlake3: nil,
+            afterBlake3: "abc"
+        )
+        ui.expandDiff(diff)
+        #expect(ui.expandedDiff?.filePath == "App.swift")
+
+        let png = makeSamplePNGData()
+        let photo = AttachedPhotoItem(filename: "pic.jpg", jpegData: png)
+        #expect(ui.presentAttachedPhoto(at: -1, in: [photo]) == false)
+        #expect(ui.presentAttachedPhoto(at: 0, in: [photo]) == true)
+
+        let genReady = GeneratedImageItem(prompt: "Rock", style: .illustration, pngData: png, isGenerating: false)
+        let genLoading = GeneratedImageItem(prompt: "Rock", style: .illustration, pngData: nil, isGenerating: true)
+        #expect(ui.presentGeneratedImage(genLoading, messageID: "m1") == false)
+        #expect(ui.presentGeneratedImage(genReady, messageID: "m1") == true)
+
+        ui.presentExternalURL(URL(string: "javascript:alert(1)")!)
+        #expect(ui.pendingExternalURL == nil)
+        ui.presentExternalURL(URL(string: "https://zdr.sh/docs")!)
+        #expect(ui.pendingExternalURL?.displayHost == "zdr.sh")
+
+        let msg = ChatMessage(id: "m-copy", role: .assistant, text: "Hello ZDR")
+        ui.copyMessageText(msg, resetDelay: .milliseconds(25))
+        #expect(ui.copiedMessageID == "m-copy")
+        try? await Task.sleep(for: .milliseconds(60))
+        #expect(ui.copiedMessageID == nil)
+        ui.cancelCopyReset()
+    }
+
+    @Test @MainActor func photoSaverAndAuthHelpersAllBranches() async {
+        // ZDRPhotoLibrarySaver all branches (authorized saved, limited saved, denied, write failure)
+        struct SaveFailure: Error {}
+        let png = makeSamplePNGData()
+        let saved = await ZDRPhotoLibrarySaver.saveImageData(
+            png,
+            requestAuthorization: { .authorized },
+            performWrite: { _ in }
+        )
+        #expect(saved == .saved)
+
+        let limitedSaved = await ZDRPhotoLibrarySaver.saveImageData(
+            png,
+            requestAuthorization: { .limited },
+            performWrite: { _ in }
+        )
+        #expect(limitedSaved == .saved)
+
+        let denied = await ZDRPhotoLibrarySaver.saveImageData(
+            png,
+            requestAuthorization: { .denied },
+            performWrite: { _ in }
+        )
+        #expect(denied == .permissionDenied)
+
+        let failed = await ZDRPhotoLibrarySaver.saveImageData(
+            png,
+            requestAuthorization: { .authorized },
+            performWrite: { _ in throw SaveFailure() }
+        )
+        #expect(failed == .failed)
+
+        // ManualAPIKeySheetView.submitAPIKey error branch (empty key rejected locally)
+        let coord = makeCoordinator()
+        let keyError = await ManualAPIKeySheetView.submitAPIKey("   ", to: coord)
+        #expect(keyError != nil)
+
+        // DeviceLoginSheetView.startSignIn failure branch using offline mock transport
+        final class OfflineURLProtocol: URLProtocol {
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+            }
+            override func stopLoading() {}
+        }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [OfflineURLProtocol.self]
+        if let offlineTransport = try? ZDRCloudTransport(session: URLSession(configuration: cfg)) {
+            let offlineCoord = HarnessCoordinator(
+                keychain: InMemoryKeychainStorage(),
+                userDefaults: UserDefaults(suiteName: "zdr.test.offline.\(UUID().uuidString)") ?? .standard,
+                cloudTransport: offlineTransport,
+                allowLoopbackForTesting: true
+            )
+            let loginResult = await DeviceLoginSheetView.startSignIn(with: offlineCoord)
+            if case .success = loginResult {
+                Issue.record("Expected offline device login start to fail")
+            }
+        }
+
+        // WebAuthSessionPresenter anchor lookup
+        #if canImport(UIKit)
+        let presenter = WebAuthSessionPresenter()
+        let dummySession = ASWebAuthenticationSession(
+            url: URL(string: "https://zdr.sh/device")!,
+            callbackURLScheme: "zdr"
+        ) { _, _ in }
+        let anchor = presenter.presentationAnchor(for: dummySession)
+        #expect(anchor.windowScene != nil)
+        presenter.close()
+        #endif
+    }
+}

@@ -144,7 +144,7 @@ public final class NWRemoteNetworkPathMonitor: RemoteNetworkPathMonitoring, @unc
 
 // MARK: - Production URLSession WebSocket Connector
 
-private final class URLSessionRemoteWebSocketLink: RemoteWebSocketLink, @unchecked Sendable {
+internal final class URLSessionRemoteWebSocketLink: RemoteWebSocketLink, @unchecked Sendable {
     private let task: URLSessionWebSocketTask
     private let session: URLSession
     private let ownsSession: Bool
@@ -195,7 +195,7 @@ private final class URLSessionRemoteWebSocketLink: RemoteWebSocketLink, @uncheck
         }
     }
 
-    private func mapTaskError(_ error: Error) -> ZDRTransportError {
+    internal func mapTaskError(_ error: Error) -> ZDRTransportError {
         if let http = task.response as? HTTPURLResponse {
             switch http.statusCode {
             case 401, 403:
@@ -1278,7 +1278,7 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
         }
     }
 
-    private func shouldForwardEvent(_ event: ServerEvent) -> Bool {
+    internal func shouldForwardEvent(_ event: ServerEvent) -> Bool {
         guard case .durableEvent(let sessionID, let sessionEvent) = event else {
             return true
         }
@@ -1329,7 +1329,7 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
         stateContinuation.yield(next)
     }
 
-    private static func isTerminalError(_ error: ZDRTransportError) -> Bool {
+    internal static func isTerminalError(_ error: ZDRTransportError) -> Bool {
         switch error {
         case .peerRevoked, .unauthorized, .zdrRetentionUnverified, .insecureTransportBlocked:
             return true
@@ -1338,7 +1338,7 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
         }
     }
 
-    private func mapCryptoError(_ error: ZDRCryptoError) -> ZDRTransportError {
+    internal func mapCryptoError(_ error: ZDRCryptoError) -> ZDRTransportError {
         switch error {
         case .frameTooLarge:
             return .frameTooLarge

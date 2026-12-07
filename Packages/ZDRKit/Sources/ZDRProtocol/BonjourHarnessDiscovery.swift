@@ -112,26 +112,10 @@ public actor BonjourHarnessDiscovery {
             guard let self else { return }
             let now = Date()
             let parsed = results.compactMap { result -> DiscoveredHarnessPeer? in
-                guard case .bonjour(let txtRecord) = result.metadata else {
-                    return nil
-                }
-                let serviceName: String
-                if case .service(let name, _, _, _) = result.endpoint {
-                    serviceName = name
-                } else {
-                    serviceName = result.endpoint.debugDescription
-                }
-                let dict = Self.extractTXTDictionary(from: txtRecord)
-                return Self.parseTXTRecord(
-                    dict,
-                    serviceName: serviceName,
-                    endpoint: result.endpoint,
-                    now: now
-                )
+                guard case .bonjour(let txtRecord) = result.metadata else { return nil }
+                return Self.parseServiceRecord(txtRecord: txtRecord, endpoint: result.endpoint, now: now)
             }
-            Task {
-                await self.replacePeers(parsed)
-            }
+            Task { await self.replacePeers(parsed) }
         }
 
         browser.stateUpdateHandler = { [weak self] state in
@@ -157,7 +141,7 @@ public actor BonjourHarnessDiscovery {
         peersContinuation.yield([])
     }
 
-    private func replacePeers(_ peers: [DiscoveredHarnessPeer]) {
+    internal func replacePeers(_ peers: [DiscoveredHarnessPeer]) {
         var next: [String: DiscoveredHarnessPeer] = [:]
         for peer in peers {
             next[peer.harnessID] = peer
@@ -166,7 +150,7 @@ public actor BonjourHarnessDiscovery {
         peersContinuation.yield(sortedPeers())
     }
 
-    private func handleStopped() {
+    internal func handleStopped() {
         isBrowsing = false
     }
 
@@ -181,7 +165,22 @@ public actor BonjourHarnessDiscovery {
 
     // MARK: - Strict Zero-Trust TXT Parser
 
-    private static func extractTXTDictionary(from record: NWTXTRecord) -> [String: String] {
+    internal static func parseServiceRecord(
+        txtRecord: NWTXTRecord,
+        endpoint: NWEndpoint,
+        now: Date = Date()
+    ) -> DiscoveredHarnessPeer? {
+        let serviceName: String
+        if case .service(let name, _, _, _) = endpoint {
+            serviceName = name
+        } else {
+            serviceName = endpoint.debugDescription
+        }
+        let dict = extractTXTDictionary(from: txtRecord)
+        return parseTXTRecord(dict, serviceName: serviceName, endpoint: endpoint, now: now)
+    }
+
+    internal static func extractTXTDictionary(from record: NWTXTRecord) -> [String: String] {
         var dict: [String: String] = [:]
         let allowedKeys = ["v", "hid", "fp8", "kind", "name"]
         for key in allowedKeys {

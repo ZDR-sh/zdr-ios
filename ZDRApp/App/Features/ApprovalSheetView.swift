@@ -483,7 +483,7 @@ struct ApprovalSheetView: View {
         }
     }
 
-    private func allowsSessionRuleGrant(for challenge: ApprovalChallenge) -> Bool {
+    func allowsSessionRuleGrant(for challenge: ApprovalChallenge) -> Bool {
         guard challenge.riskTier < .high else { return false }
         let blockedTools: Set<String> = ["bash", "shell", "exec", "microvm_exec"]
         return !blockedTools.contains(challenge.toolName.lowercased())
@@ -501,19 +501,19 @@ struct ApprovalSheetView: View {
         .zdrGlassChrome(in: Capsule(), interactive: false)
     }
 
-    private func remainingSeconds(for challenge: ApprovalChallenge, at date: Date) -> Int {
+    func remainingSeconds(for challenge: ApprovalChallenge, at date: Date) -> Int {
         let nowMs = Int64(date.timeIntervalSince1970 * 1000)
         return max(0, Int((challenge.expiresAtMs - nowMs) / 1000))
     }
 
-    private func formatRemaining(_ seconds: Int) -> String {
+    func formatRemaining(_ seconds: Int) -> String {
         if seconds <= 0 { return "Expired" }
         let m = seconds / 60
         let s = seconds % 60
         return String(format: "%02d:%02d remaining", m, s)
     }
 
-    private func abbreviateHome(_ path: String) -> String {
+    func abbreviateHome(_ path: String) -> String {
         if path.hasPrefix("/Users/") {
             let comps = path.split(separator: "/", omittingEmptySubsequences: true)
             if comps.count >= 2 {

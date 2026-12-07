@@ -123,8 +123,8 @@ public enum ZDRWordmarkSize: Sendable {
     case compact
 }
 
-/// Official lowercase `zdr.sh` typographic wordmark aligned with zdr-desktop and zdr-cli.
-/// Uses surgical violet strictly on the period; zero decorative glyphs or gradients.
+/// Official `ZDR.sh` typographic wordmark aligned with the official zdr.sh favicon.
+/// Uses surgical violet strictly on the period; zero decorative glyphs or shaders.
 public struct ZDRWordmark: View {
     private let size: ZDRWordmarkSize
     private let forceDarkPalette: Bool
@@ -154,25 +154,22 @@ public struct ZDRWordmark: View {
         let primary = forceDarkPalette
             ? Color(red: 237.0 / 255.0, green: 234.0 / 255.0, blue: 228.0 / 255.0)
             : ZDRColor.inkPrimary
-        let secondary = forceDarkPalette
-            ? Color(red: 179.0 / 255.0, green: 176.0 / 255.0, blue: 170.0 / 255.0)
-            : ZDRColor.inkSecondary
         let period = forceDarkPalette
-            ? Color(red: 201.0 / 255.0, green: 160.0 / 255.0, blue: 255.0 / 255.0)
-            : ZDRColor.brandAccentText
+            ? Color(red: 168.0 / 255.0, green: 85.0 / 255.0, blue: 247.0 / 255.0)
+            : ZDRColor.brandAccent
 
         HStack(spacing: 0) {
-            Text("zdr")
+            Text("ZDR")
                 .foregroundStyle(primary)
             Text(".")
                 .foregroundStyle(period)
             Text("sh")
-                .foregroundStyle(secondary)
+                .foregroundStyle(primary)
         }
         .font(font)
         .tracking(tracking)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text("zdr.sh"))
+        .accessibilityLabel(Text("ZDR.sh"))
     }
 }
 
@@ -198,6 +195,6 @@ public struct ZDRPrivacyVeil: View {
             }
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(Text("zdr.sh private session hidden"))
+        .accessibilityLabel(Text("ZDR.sh private session hidden"))
     }
 }

@@ -219,35 +219,36 @@ public actor EphemeralLocalVault {
             throw ZDRCryptoError.invalidKeyLength
         }
 
-        let idHash = Data(SHA3_256.hash(data: Data(id.utf8)))
+        let idUTF8 = Data(id.utf8)
+        let idHash = Data(SHA3_256.hash(data: idUTF8))
         let aeadKey = Self.deriveRecordAEADKey(
             sharedSecret: encap.sharedSecret,
-            id: id,
+            idUTF8: idUTF8,
             idHash: idHash
         )
 
+        let headerLength = 6 + encap.encapsulated.count
+        var buffer = Data(
+            capacity: headerLength + max(idHash.count, Self.minChaChaCombinedLength + plaintext.count)
+        )
         var encapLenBE = UInt16(encap.encapsulated.count).bigEndian
-        var header = Data(capacity: 4 + 2 + encap.encapsulated.count)
-        header.append(Self.v2Magic)
-        withUnsafeBytes(of: &encapLenBE) { header.append(contentsOf: $0) }
-        header.append(encap.encapsulated)
-
-        var aad = Data(capacity: header.count + idHash.count)
-        aad.append(header)
-        aad.append(idHash)
+        buffer.append(Self.v2Magic)
+        withUnsafeBytes(of: &encapLenBE) { buffer.append(contentsOf: $0) }
+        buffer.append(encap.encapsulated)
+        buffer.append(idHash)
 
         let sealed = try ChaChaPoly.seal(
             plaintext,
             using: aeadKey,
-            authenticating: aad
+            authenticating: buffer
         )
 
-        var wire = Data(capacity: header.count + sealed.combined.count)
-        wire.append(header)
-        wire.append(sealed.combined)
+        // Reuse the header bytes in-place: strip the AAD idHash suffix and append the AEAD payload.
+        buffer.removeLast(idHash.count)
+        buffer.append(sealed.combined)
 
         let fileURL = recordFileURL(for: id)
-        try wire.write(to: fileURL, options: [.atomic, .completeFileProtection])
+        try buffer.write(to: fileURL, options: [.atomic, .completeFileProtection])
         try excludeFromBackup(fileURL)
     }
 
@@ -255,13 +256,10 @@ public actor EphemeralLocalVault {
         guard fileData.count >= 6 + Self.mlkem768CiphertextLength + Self.minChaChaCombinedLength else {
             throw ZDRCryptoError.authenticationFailed
         }
-        guard fileData.starts(with: Self.v2Magic) else {
-            throw ZDRCryptoError.authenticationFailed
-        }
 
-        let encapLen = Int(UInt16(fileData[4]) << 8 | UInt16(fileData[5]))
-        guard encapLen == Self.mlkem768CiphertextLength,
-              fileData.count >= 6 + encapLen + Self.minChaChaCombinedLength else {
+        let base = fileData.startIndex
+        let encapLen = Int(UInt16(fileData[base + 4]) << 8 | UInt16(fileData[base + 5]))
+        guard encapLen == Self.mlkem768CiphertextLength else {
             throw ZDRCryptoError.authenticationFailed
         }
 
@@ -270,31 +268,33 @@ public actor EphemeralLocalVault {
             return nil
         }
 
-        let headerEnd = 6 + encapLen
-        let header = Data(fileData[0..<headerEnd])
-        let encapsulated = Data(fileData[6..<headerEnd])
-        let combined = Data(fileData[headerEnd...])
+        let encapStart = fileData.index(base, offsetBy: 6)
+        let headerEnd = fileData.index(base, offsetBy: 6 + encapLen)
+        let headerSlice = fileData[base..<headerEnd]
+        let encapSlice = fileData[encapStart..<headerEnd]
+        let combinedSlice = fileData[headerEnd..<fileData.endIndex]
 
         let sharedSecret: SymmetricKey
         do {
-            sharedSecret = try kemKey.decapsulate(encapsulated)
+            sharedSecret = try kemKey.decapsulate(encapSlice)
         } catch {
             throw ZDRCryptoError.authenticationFailed
         }
 
-        let idHash = Data(SHA3_256.hash(data: Data(id.utf8)))
+        let idUTF8 = Data(id.utf8)
+        let idHash = Data(SHA3_256.hash(data: idUTF8))
         let aeadKey = Self.deriveRecordAEADKey(
             sharedSecret: sharedSecret,
-            id: id,
+            idUTF8: idUTF8,
             idHash: idHash
         )
 
-        var aad = Data(capacity: header.count + idHash.count)
-        aad.append(header)
+        var aad = Data(capacity: 6 + encapLen + idHash.count)
+        aad.append(headerSlice)
         aad.append(idHash)
 
         do {
-            let box = try ChaChaPoly.SealedBox(combined: combined)
+            let box = try ChaChaPoly.SealedBox(combined: combinedSlice)
             return try ChaChaPoly.open(box, using: aeadKey, authenticating: aad)
         } catch {
             throw ZDRCryptoError.authenticationFailed
@@ -303,12 +303,12 @@ public actor EphemeralLocalVault {
 
     private static func deriveRecordAEADKey(
         sharedSecret: SymmetricKey,
-        id: String,
+        idUTF8: Data,
         idHash: Data
     ) -> SymmetricKey {
-        var info = Data(capacity: v2InfoPrefix.count + id.utf8.count)
+        var info = Data(capacity: v2InfoPrefix.count + idUTF8.count)
         info.append(v2InfoPrefix)
-        info.append(Data(id.utf8))
+        info.append(idUTF8)
         return HKDF<SHA3_256>.deriveKey(
             inputKeyMaterial: sharedSecret,
             salt: idHash,
@@ -335,7 +335,7 @@ public actor EphemeralLocalVault {
 
         let combined: Data
         if fileData.starts(with: Self.v1Magic) {
-            combined = Data(fileData.dropFirst(Self.v1Magic.count))
+            combined = fileData.dropFirst(Self.v1Magic.count)
         } else {
             combined = fileData
         }
