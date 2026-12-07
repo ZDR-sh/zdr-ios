@@ -53,7 +53,7 @@
 	<key>NSCameraUsageDescription</key>
 	<string>Scan the pairing code shown on your computer.</string>
 	<key>NSFaceIDUsageDescription</key>
-	<string>Confirm sensitive actions on your paired computer.</string>
+	<string>Unlock ZDR.sh and confirm sensitive actions on your paired computer.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Find and connect to your paired ZDR computer on the local network.</string>
 	<key>NSMicrophoneUsageDescription</key>
@@ -61,7 +61,7 @@
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>Save generated pictures to your photo library.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>ZDR transcribes your voice entirely on this iPhone so audio never leaves your device.</string>
+	<string>ZDR.sh transcribes your voice entirely on this device so audio never leaves your device.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

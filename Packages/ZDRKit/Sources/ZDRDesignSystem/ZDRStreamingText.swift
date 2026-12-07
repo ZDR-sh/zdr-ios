@@ -3,7 +3,7 @@ import SwiftUI
 import QuartzCore
 #endif
 
-// MARK: - 120 Hz ProMotion Streaming Timeline & Math
+// MARK: - 120 Hz ProMotion Streaming Timeline & Liquid-Ink Math
 
 /// Immutable animation metrics for a single reveal frame of a streamed text cluster.
 public struct StreamingRevealFrameMetrics: Equatable, Sendable {
@@ -33,7 +33,7 @@ public struct StreamingRevealChunk: Equatable, Sendable {
     }
 }
 
-/// Pure, deterministic timing math for 120 Hz ProMotion streaming text reveal.
+/// Pure, deterministic timing and feather math for 120 Hz ProMotion liquid-ink streaming reveal.
 public enum StreamingRevealTimeline: Sendable {
     /// Target frame interval on 120 Hz ProMotion displays (~8.33 ms).
     public static let proMotionFrameInterval: TimeInterval = 1.0 / 120.0
@@ -41,13 +41,17 @@ public enum StreamingRevealTimeline: Sendable {
     /// Default critically damped ease-out reveal duration per token cluster.
     public static let defaultRevealDuration: TimeInterval = 0.16
 
-    /// Default micro-rise distance in points (`2.5 pt` to `0 pt`).
+    /// Legacy micro-rise reference constant kept for API compatibility.
+    /// Live streaming uses zero vertical offset to guarantee zero line micro-jitter.
     public static let defaultRiseOffset: CGFloat = 2.5
+
+    /// Default trailing liquid-ink feather width in glyphs (8-10 glyphs).
+    public static let defaultFeatherWidth: Double = 9.0
 
     /// Maximum initial block character count that animates on mount during active streaming.
     public static let maxInitialRevealCount: Int = 48
 
-    /// Evaluates critically damped cubic ease-out opacity and vertical micro-rise at `now`.
+    /// Evaluates critically damped cubic ease-out opacity and offset at `now`.
     public static func evaluate(
         now: TimeInterval,
         appearedAt: TimeInterval,
@@ -66,6 +70,36 @@ public enum StreamingRevealTimeline: Sendable {
         )
     }
 
+    /// Evaluates smooth cubic ease-out liquid-ink opacity for a single glyph slice.
+    ///
+    /// - Glyphs below `settledCount` or behind `cursor - featherWidth` draw at `1.0`.
+    /// - Glyphs within the `[cursor - featherWidth, cursor)` frontier ease smoothly `0.0` to `1.0`.
+    /// - Glyphs at or beyond the active reveal frontier return `0.0` so drawing is skipped while
+    ///   native `Text` reserves its exact final geometry.
+    public static func featherOpacity(
+        glyphIndex: Int,
+        settledCount: Int,
+        cursor: Double,
+        tailBoundary: Int = 0,
+        tailHead: Double = 0,
+        featherWidth: Double = defaultFeatherWidth
+    ) -> Double {
+        if glyphIndex < settledCount {
+            return 1.0
+        }
+        let effectiveHead = glyphIndex < tailBoundary ? max(cursor, tailHead) : cursor
+        let distanceBehindHead = effectiveHead - Double(glyphIndex)
+        if distanceBehindHead <= 0.0 {
+            return 0.0
+        }
+        let safeFeather = max(1.0, featherWidth)
+        if distanceBehindHead >= safeFeather {
+            return 1.0
+        }
+        let normalized = distanceBehindHead / safeFeather
+        return 1.0 - pow(1.0 - normalized, 3.0)
+    }
+
     /// Computes how long to wait before pruning the latest active reveal cluster.
     public static func nextCleanupDelay(
         chunks: [StreamingRevealChunk],
@@ -77,10 +111,164 @@ public enum StreamingRevealTimeline: Sendable {
     }
 }
 
-// MARK: - Pure Coalescing & Segmenting State Machine
+// MARK: - 120 Hz Critically Damped Glyph-Cursor Pacer
+
+/// Pure, deterministic 120 Hz glyph-cursor pacer that glides across bursty network
+/// token arrivals like liquid ink without ever popping, dimming backwards, or mutating
+/// CoreText layout.
+public struct StreamingGlyphCursor: Equatable, Sendable {
+    public static let defaultFeatherWidth: Double = StreamingRevealTimeline.defaultFeatherWidth
+    public static let defaultCatchupTimeConstant: TimeInterval = 0.065
+    public static let defaultMinGlyphsPerSecond: Double = 48.0
+    public static let defaultMaxGlyphsPerSecond: Double = 2400.0
+    public static let defaultTailSettleDuration: TimeInterval = 0.095
+
+    public private(set) var targetGlyphCount: Int
+    public private(set) var settledGlyphCount: Int
+    public private(set) var revealedGlyphCursor: Double
+    public private(set) var tailBoundary: Int
+    public private(set) var tailHead: Double
+
+    public let featherWidth: Double
+    public let catchupTimeConstant: TimeInterval
+    public let minGlyphsPerSecond: Double
+    public let maxGlyphsPerSecond: Double
+    public let tailSettleDuration: TimeInterval
+
+    public init(
+        initialCount: Int,
+        isStreaming: Bool,
+        reduceMotion: Bool = false,
+        featherWidth: Double = defaultFeatherWidth,
+        catchupTimeConstant: TimeInterval = defaultCatchupTimeConstant,
+        minGlyphsPerSecond: Double = defaultMinGlyphsPerSecond,
+        maxGlyphsPerSecond: Double = defaultMaxGlyphsPerSecond,
+        tailSettleDuration: TimeInterval = defaultTailSettleDuration
+    ) {
+        let safeCount = max(0, initialCount)
+        self.featherWidth = max(1.0, featherWidth)
+        self.catchupTimeConstant = max(0.016, catchupTimeConstant)
+        self.minGlyphsPerSecond = max(8.0, minGlyphsPerSecond)
+        self.maxGlyphsPerSecond = max(self.minGlyphsPerSecond, maxGlyphsPerSecond)
+        self.tailSettleDuration = max(0.016, tailSettleDuration)
+
+        let shouldRevealInitial = isStreaming
+            && !reduceMotion
+            && safeCount > 0
+            && safeCount <= StreamingRevealTimeline.maxInitialRevealCount
+
+        self.targetGlyphCount = safeCount
+        if shouldRevealInitial {
+            self.settledGlyphCount = 0
+            self.revealedGlyphCursor = 0.0
+            self.tailBoundary = 0
+            self.tailHead = 0.0
+        } else {
+            self.settledGlyphCount = safeCount
+            self.revealedGlyphCursor = Double(safeCount)
+            self.tailBoundary = 0
+            self.tailHead = Double(safeCount)
+        }
+    }
+
+    public var isCaughtUp: Bool {
+        settledGlyphCount >= targetGlyphCount
+            && revealedGlyphCursor >= Double(targetGlyphCount)
+            && tailBoundary == 0
+    }
+
+    public mutating func updateTarget(_ newCount: Int, isStreaming: Bool, reduceMotion: Bool) {
+        let safeCount = max(0, newCount)
+        if !isStreaming || reduceMotion {
+            settleAll(totalCount: safeCount)
+            return
+        }
+        guard safeCount != targetGlyphCount else { return }
+
+        if safeCount < targetGlyphCount {
+            // Markdown delimiter closure (e.g. closing bold markers) can briefly shrink
+            // rendered character count; clamp monotonically without re-hiding visible text.
+            targetGlyphCount = safeCount
+            settledGlyphCount = min(settledGlyphCount, safeCount)
+            revealedGlyphCursor = min(revealedGlyphCursor, Double(safeCount))
+            tailBoundary = min(tailBoundary, safeCount)
+            tailHead = min(tailHead, Double(tailBoundary) + featherWidth)
+            if tailBoundary <= settledGlyphCount {
+                tailBoundary = 0
+            }
+            return
+        }
+
+        targetGlyphCount = safeCount
+    }
+
+    /// Advances the liquid-ink cursor by `rawDelta` seconds (clamped to `[1 ms, 50 ms]`).
+    /// Returns `true` while animation should continue, or `false` once fully settled.
+    @discardableResult
+    public mutating func step(dt rawDelta: TimeInterval) -> Bool {
+        guard !isCaughtUp else { return false }
+
+        let dt = min(0.05, max(0.001, rawDelta))
+        let target = Double(targetGlyphCount)
+
+        if revealedGlyphCursor < target {
+            let backlog = target - revealedGlyphCursor
+            let proportionalSpeed = backlog / catchupTimeConstant
+            let clampedSpeed = min(maxGlyphsPerSecond, max(minGlyphsPerSecond, proportionalSpeed))
+            revealedGlyphCursor = min(target, revealedGlyphCursor + clampedSpeed * dt)
+
+            let cursorSettled = max(0, Int(floor(revealedGlyphCursor - featherWidth)) + 1)
+            if cursorSettled > settledGlyphCount {
+                settledGlyphCount = min(targetGlyphCount, cursorSettled)
+            }
+        }
+
+        if revealedGlyphCursor >= target && settledGlyphCount < targetGlyphCount {
+            if tailBoundary == 0 || (tailBoundary < targetGlyphCount && tailHead <= target) {
+                tailBoundary = targetGlyphCount
+                tailHead = target
+            }
+        }
+
+        if tailBoundary > 0 {
+            let tailTarget = Double(tailBoundary) + featherWidth
+            let tailSpeed = max(minGlyphsPerSecond, featherWidth / tailSettleDuration)
+            tailHead = min(tailTarget, tailHead + tailSpeed * dt)
+
+            let tailSettled = max(0, Int(floor(tailHead - featherWidth)) + 1)
+            if tailSettled > settledGlyphCount {
+                settledGlyphCount = min(tailBoundary, tailSettled)
+            }
+
+            if tailHead >= tailTarget - 1e-6 {
+                settledGlyphCount = max(settledGlyphCount, tailBoundary)
+                tailBoundary = 0
+                if settledGlyphCount < targetGlyphCount && revealedGlyphCursor >= target {
+                    tailBoundary = targetGlyphCount
+                    tailHead = target
+                } else if revealedGlyphCursor >= target {
+                    tailHead = target
+                }
+            }
+        }
+
+        return !isCaughtUp
+    }
+
+    public mutating func settleAll(totalCount: Int) {
+        let safeCount = max(0, totalCount)
+        targetGlyphCount = safeCount
+        settledGlyphCount = safeCount
+        revealedGlyphCursor = Double(safeCount)
+        tailBoundary = 0
+        tailHead = Double(safeCount)
+    }
+}
+
+// MARK: - Pure Coalescing & Segmenting State Machine (Backwards-Compatible)
 
 /// Pure state machine managing settled ranges, 120 Hz sub-phrase arrival clusters,
-/// Markdown delimiter shrinking clamps, and zero-flicker segmentation.
+/// Markdown delimiter shrinking clamps, and deterministic segmentation.
 public struct StreamingDeltaSegmenter: Equatable, Sendable {
     public enum UpdateDecision: Equatable, Sendable {
         case noChange
@@ -113,9 +301,6 @@ public struct StreamingDeltaSegmenter: Equatable, Sendable {
         self.coalesceInterval = max(0.004, coalesceInterval)
         self.revealDuration = max(0.016, revealDuration)
 
-        // If a brand-new short block appears mid-stream, animate its initial phrase;
-        // if an existing longer block mounts (session load or LazyVStack recycle),
-        // render settled immediately so history never flashes.
         let shouldRevealInitial = isStreaming
             && safeCount > 0
             && safeCount <= StreamingRevealTimeline.maxInitialRevealCount
@@ -157,8 +342,6 @@ public struct StreamingDeltaSegmenter: Equatable, Sendable {
             return .settledAll
         }
 
-        // Markdown delimiter closure (e.g. closing bold markers) can briefly keep or shrink
-        // rendered character length; clamp cleanly without re-animating visible text.
         if safeLength <= committedLength {
             settledLength = min(settledLength, safeLength)
             committedLength = safeLength
@@ -265,8 +448,8 @@ public struct StreamingDeltaSegmenter: Equatable, Sendable {
 // MARK: - 120 Hz ProMotion CADisplayLink Driver
 
 /// Requests native 120 Hz ProMotion cadence via `CADisplayLink` exclusively while
-/// streaming animations are active, and invalidates immediately when idle so
-/// battery impact is zero between turns.
+/// streaming animations are active, and invalidates immediately when caught up or idle
+/// so battery impact is zero between bursts and turns.
 @MainActor
 public final class ZDRProMotionDisplayDriver {
     #if canImport(QuartzCore) && os(iOS)
@@ -344,169 +527,91 @@ public final class ZDRProMotionDisplayDriver {
     }
 }
 
-/// Main-actor controller coordinating 120 Hz ProMotion coalescing, cleanup timers,
-/// and `ZDRProMotionDisplayDriver` lifecycle for `StreamingTextRevealView`.
+// MARK: - 120 Hz Liquid-Ink Streaming Controller
+
+/// Main-actor controller driving `StreamingGlyphCursor` directly from the native 120 Hz
+/// `ZDRProMotionDisplayDriver` (`CADisplayLink`) and auto-stopping whenever caught up.
 @Observable
 @MainActor
 internal final class ZDRStreamingRevealController {
-    var segmenter: StreamingDeltaSegmenter
+    var pacer: StreamingGlyphCursor
     let displayDriver = ZDRProMotionDisplayDriver()
-    private var coalesceTask: Task<Void, Never>?
-    private var cleanupTask: Task<Void, Never>?
+    private var lastFrameTimestamp: TimeInterval?
 
     init(
         initialLength: Int,
         isStreaming: Bool,
-        revealDuration: TimeInterval,
-        now: TimeInterval = Date().timeIntervalSinceReferenceDate
+        reduceMotion: Bool = false,
+        featherWidth: Double = StreamingGlyphCursor.defaultFeatherWidth
     ) {
-        self.segmenter = StreamingDeltaSegmenter(
-            initialLength: initialLength,
-            isStreaming: isStreaming,
-            now: now,
-            coalesceInterval: StreamingRevealTimeline.proMotionFrameInterval,
-            revealDuration: revealDuration
-        )
-    }
-
-    func handleAppear(shouldAnimate: Bool, isStreaming: Bool, revealDuration: TimeInterval) {
-        displayDriver.setActive(shouldAnimate)
-        if segmenter.hasActiveReveal {
-            scheduleCleanup(isStreaming: isStreaming, revealDuration: revealDuration)
-        }
-    }
-
-    func handleContentChange(
-        newLength: Int,
-        isStreaming: Bool,
-        reduceMotion: Bool,
-        revealDuration: TimeInterval,
-        currentLengthProvider: @escaping @MainActor () -> Int
-    ) {
-        let now = Date().timeIntervalSinceReferenceDate
-        let decision = segmenter.ingest(
-            newLength: newLength,
+        self.pacer = StreamingGlyphCursor(
+            initialCount: initialLength,
             isStreaming: isStreaming,
             reduceMotion: reduceMotion,
-            now: now
+            featherWidth: featherWidth
         )
-        switch decision {
-        case .settledAll:
-            settleAllImmediately(totalLength: newLength)
-        case .committed:
-            scheduleCleanup(isStreaming: isStreaming, revealDuration: revealDuration)
-        case let .scheduleCoalesce(delay):
-            scheduleCoalescedCommit(
-                delay: delay,
-                isStreaming: isStreaming,
-                revealDuration: revealDuration,
-                currentLengthProvider: currentLengthProvider
-            )
-        case .noChange:
-            break
+        self.displayDriver.onFrame = { [weak self] timestamp in
+            self?.handleDisplayFrame(timestamp: timestamp)
         }
     }
 
-    func scheduleCoalescedCommit(
-        delay: TimeInterval,
-        isStreaming: Bool,
-        revealDuration: TimeInterval,
-        currentLengthProvider: @escaping @MainActor () -> Int
-    ) {
-        guard coalesceTask == nil else { return }
-        coalesceTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(delay))
-            guard let self else { return }
-            self.coalesceTask = nil
-            guard !Task.isCancelled else { return }
-            let currentLength = currentLengthProvider()
-            if currentLength > self.segmenter.committedLength {
-                self.segmenter.commitRange(
-                    upTo: currentLength,
-                    at: Date().timeIntervalSinceReferenceDate
-                )
-                self.scheduleCleanup(isStreaming: isStreaming, revealDuration: revealDuration)
-            }
-        }
-    }
-
-    func commitPendingImmediately(
-        totalLength: Int,
-        isStreaming: Bool,
-        reduceMotion: Bool,
-        revealDuration: TimeInterval
-    ) {
-        coalesceTask?.cancel()
-        coalesceTask = nil
-        segmenter.commitPending(
-            totalLength: totalLength,
-            reduceMotion: reduceMotion,
-            now: Date().timeIntervalSinceReferenceDate
-        )
-        if segmenter.hasActiveReveal {
-            scheduleCleanup(isStreaming: isStreaming, revealDuration: revealDuration)
+    func sync(totalLength: Int, isStreaming: Bool, reduceMotion: Bool) {
+        pacer.updateTarget(totalLength, isStreaming: isStreaming, reduceMotion: reduceMotion)
+        if isStreaming && !reduceMotion && !pacer.isCaughtUp {
+            startDisplayDriver()
         } else {
-            displayDriver.stop()
+            stopDisplayDriver()
         }
     }
 
-    func scheduleCleanup(isStreaming: Bool, revealDuration: TimeInterval) {
-        cleanupTask?.cancel()
-        let now = Date().timeIntervalSinceReferenceDate
-        guard let remaining = StreamingRevealTimeline.nextCleanupDelay(
-            chunks: segmenter.activeChunks,
-            now: now,
-            duration: revealDuration
-        ) else {
-            displayDriver.stop()
-            return
+    func handleDisplayFrame(timestamp: TimeInterval) {
+        let dt: TimeInterval
+        if let previous = lastFrameTimestamp, timestamp > previous {
+            dt = timestamp - previous
+        } else {
+            dt = StreamingRevealTimeline.proMotionFrameInterval
         }
-        cleanupTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(remaining))
-            guard !Task.isCancelled, let self else { return }
-            self.segmenter.pruneExpired(at: Date().timeIntervalSinceReferenceDate)
-            if self.segmenter.hasActiveReveal {
-                self.scheduleCleanup(isStreaming: isStreaming, revealDuration: revealDuration)
-            } else {
-                self.cleanupTask = nil
-                if !isStreaming {
-                    self.displayDriver.stop()
-                }
-            }
+        lastFrameTimestamp = timestamp
+
+        let stillAnimating = pacer.step(dt: dt)
+        if !stillAnimating {
+            stopDisplayDriver()
         }
     }
 
     func settleAllImmediately(totalLength: Int) {
-        coalesceTask?.cancel()
-        coalesceTask = nil
-        cleanupTask?.cancel()
-        cleanupTask = nil
-        segmenter.settleAll(totalLength: totalLength)
-        displayDriver.stop()
+        pacer.settleAll(totalCount: totalLength)
+        stopDisplayDriver()
     }
 
     func stopAll() {
-        coalesceTask?.cancel()
-        coalesceTask = nil
-        cleanupTask?.cancel()
-        cleanupTask = nil
+        stopDisplayDriver()
+    }
+
+    private func startDisplayDriver() {
+        guard !displayDriver.isActive else { return }
+        lastFrameTimestamp = nil
+        displayDriver.start()
+    }
+
+    private func stopDisplayDriver() {
+        lastFrameTimestamp = nil
         displayDriver.stop()
     }
 }
 
-// MARK: - Fluid 120 Hz ProMotion Streaming Text Reveal
+// MARK: - Zero-Flicker 120 Hz Liquid-Ink Streaming Text View
 
-/// Smoothly reveals freshly streamed token clusters inline at up to 120 Hz ProMotion
-/// with a critically damped cubic ease-out opacity + micro-rise (`2.5 pt` to `0 pt`
-/// over `0.16 s`) transition without ever flickering or re-animating settled text.
-///
-/// Under `accessibilityReduceMotion` or when idle (`!isStreaming` and all clusters settled),
-/// renders plain native `Text` directly with zero animation or display-link overhead.
+/// Renders ONE single native `Text(attributedText)` and sweeps a smooth 120 Hz
+/// liquid-ink glyph-opacity frontier across freshly arrived tokens with zero
+/// `Text` concatenation, zero structural view swapping while streaming, zero vertical
+/// bounce, and zero CoreText selection conflicts mid-stream.
 public struct StreamingTextRevealView: View {
     public let attributedText: AttributedString
     public let isStreaming: Bool
     public let revealDuration: TimeInterval
     public let riseOffset: CGFloat
+    public let featherWidth: Double
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var controller: ZDRStreamingRevealController
@@ -515,18 +620,20 @@ public struct StreamingTextRevealView: View {
         attributedText: AttributedString,
         isStreaming: Bool = false,
         revealDuration: TimeInterval = StreamingRevealTimeline.defaultRevealDuration,
-        riseOffset: CGFloat = StreamingRevealTimeline.defaultRiseOffset
+        riseOffset: CGFloat = 0,
+        featherWidth: Double = StreamingGlyphCursor.defaultFeatherWidth
     ) {
         self.attributedText = attributedText
         self.isStreaming = isStreaming
         self.revealDuration = revealDuration
         self.riseOffset = riseOffset
+        self.featherWidth = max(1.0, featherWidth)
 
         self._controller = State(
             initialValue: ZDRStreamingRevealController(
                 initialLength: attributedText.characters.count,
                 isStreaming: isStreaming,
-                revealDuration: revealDuration
+                featherWidth: featherWidth
             )
         )
     }
@@ -535,136 +642,81 @@ public struct StreamingTextRevealView: View {
         text: String,
         isStreaming: Bool = false,
         revealDuration: TimeInterval = StreamingRevealTimeline.defaultRevealDuration,
-        riseOffset: CGFloat = StreamingRevealTimeline.defaultRiseOffset
+        riseOffset: CGFloat = 0,
+        featherWidth: Double = StreamingGlyphCursor.defaultFeatherWidth
     ) {
         self.init(
             attributedText: AttributedString(text),
             isStreaming: isStreaming,
             revealDuration: revealDuration,
-            riseOffset: riseOffset
+            riseOffset: riseOffset,
+            featherWidth: featherWidth
         )
     }
 
     public var body: some View {
         let totalLength = attributedText.characters.count
-        let shouldAnimate = controller.segmenter.shouldAnimate(
-            totalLength: totalLength,
-            isStreaming: isStreaming,
-            reduceMotion: reduceMotion
-        )
 
         Group {
-            if shouldAnimate {
-                TimelineView(
-                    .animation(
-                        minimumInterval: StreamingRevealTimeline.proMotionFrameInterval,
-                        paused: !controller.segmenter.hasActiveReveal
-                    )
-                ) { context in
-                    composedRevealText(totalLength: totalLength)
-                        .textRenderer(
-                            ZDRFluidRevealRenderer(
-                                now: context.date.timeIntervalSinceReferenceDate,
-                                duration: revealDuration,
-                                riseOffset: riseOffset
-                            )
+            if isStreaming && !reduceMotion {
+                Text(attributedText)
+                    .textRenderer(
+                        ZDRFluidRevealRenderer(
+                            revealedGlyphCursor: controller.pacer.revealedGlyphCursor,
+                            settledGlyphCount: controller.pacer.settledGlyphCount,
+                            tailBoundary: controller.pacer.tailBoundary,
+                            tailHead: controller.pacer.tailHead,
+                            expectedGlyphCount: totalLength,
+                            featherWidth: featherWidth,
+                            isFullyRevealed: controller.pacer.isCaughtUp
                         )
-                }
+                    )
+                    .textSelection(.disabled)
             } else {
                 Text(attributedText)
+                    .textSelection(.enabled)
+            }
+        }
+        .transaction { transaction in
+            if isStreaming {
+                transaction.animation = nil
             }
         }
         .onAppear {
-            controller.handleAppear(
-                shouldAnimate: shouldAnimate,
+            controller.sync(
+                totalLength: totalLength,
                 isStreaming: isStreaming,
-                revealDuration: revealDuration
+                reduceMotion: reduceMotion
             )
         }
-        .onChange(of: shouldAnimate) { _, active in
-            controller.displayDriver.setActive(active)
-        }
-        .onChange(of: attributedText) { _, newValue in
-            controller.handleContentChange(
-                newLength: newValue.characters.count,
+        .onChange(of: totalLength) { _, newLength in
+            controller.sync(
+                totalLength: newLength,
                 isStreaming: isStreaming,
-                reduceMotion: reduceMotion,
-                revealDuration: revealDuration,
-                currentLengthProvider: { attributedText.characters.count }
+                reduceMotion: reduceMotion
             )
         }
         .onChange(of: isStreaming) { _, nowStreaming in
-            if !nowStreaming {
-                controller.commitPendingImmediately(
-                    totalLength: attributedText.characters.count,
-                    isStreaming: false,
-                    reduceMotion: reduceMotion,
-                    revealDuration: revealDuration
-                )
-            }
+            controller.sync(
+                totalLength: attributedText.characters.count,
+                isStreaming: nowStreaming,
+                reduceMotion: reduceMotion
+            )
         }
         .onChange(of: reduceMotion) { _, reduced in
-            if reduced {
-                controller.settleAllImmediately(totalLength: attributedText.characters.count)
-            }
+            controller.sync(
+                totalLength: attributedText.characters.count,
+                isStreaming: isStreaming,
+                reduceMotion: reduced
+            )
         }
         .onDisappear {
             controller.stopAll()
         }
     }
-
-    private func composedRevealText(totalLength: Int) -> Text {
-        let logicalSegments = controller.segmenter.segments(totalLength: totalLength)
-        var renderedSegments: [Text] = []
-        renderedSegments.reserveCapacity(logicalSegments.count)
-
-        let farFuture = Date().timeIntervalSinceReferenceDate + 10.0
-        for segment in logicalSegments {
-            switch segment {
-            case let .settled(range):
-                if let slice = sliceAttributed(attributedText, range: range) {
-                    renderedSegments.append(Text(slice))
-                }
-            case let .revealing(range, appearedAt):
-                if let slice = sliceAttributed(attributedText, range: range) {
-                    renderedSegments.append(
-                        Text(slice)
-                            .customAttribute(ZDRStreamingRevealAttribute(appearedAt: appearedAt))
-                    )
-                }
-            case let .pendingTail(range):
-                // Newly arrived tail waiting on the ~8.3 ms coalescer stays hidden
-                // at opacity 0 while preserving native layout geometry so height never jumps.
-                if let slice = sliceAttributed(attributedText, range: range) {
-                    renderedSegments.append(
-                        Text(slice)
-                            .customAttribute(ZDRStreamingRevealAttribute(appearedAt: farFuture))
-                    )
-                }
-            }
-        }
-
-        guard let first = renderedSegments.first else {
-            return Text(attributedText)
-        }
-        return renderedSegments.dropFirst().reduce(first) { partial, next in
-            Text("\(partial)\(next)")
-        }
-    }
-
-    private func sliceAttributed(_ source: AttributedString, range: Range<Int>) -> AttributedString? {
-        let chars = source.characters
-        let count = chars.count
-        guard range.lowerBound >= 0, range.upperBound <= count, range.lowerBound < range.upperBound else {
-            return nil
-        }
-        let startIndex = chars.index(chars.startIndex, offsetBy: range.lowerBound)
-        let endIndex = chars.index(chars.startIndex, offsetBy: range.upperBound)
-        return AttributedString(source[startIndex..<endIndex])
-    }
 }
 
-// MARK: - Native TextRenderer Inline Reveal
+// MARK: - Native TextRenderer Liquid-Ink Reveal
 
 public struct ZDRStreamingRevealAttribute: TextAttribute, Hashable, Sendable {
     public let appearedAt: TimeInterval
@@ -674,39 +726,109 @@ public struct ZDRStreamingRevealAttribute: TextAttribute, Hashable, Sendable {
     }
 }
 
-/// Native SwiftUI `TextRenderer` applying critically damped cubic ease-out
-/// opacity and micro-rise exclusively to freshly arrived token runs.
-public struct ZDRFluidRevealRenderer: TextRenderer, Sendable {
-    public let now: TimeInterval
-    public let duration: TimeInterval
-    public let riseOffset: CGFloat
+/// Native SwiftUI `TextRenderer` drawing settled runs at full `1.0` opacity,
+/// skipping unrevealed trailing runs while preserving full layout height, and
+/// applying a smooth cubic ease-out per-glyph opacity feather across the active
+/// streaming frontier with zero vertical jitter.
+public struct ZDRFluidRevealRenderer: TextRenderer, Equatable, Sendable {
+    public let revealedGlyphCursor: Double
+    public let settledGlyphCount: Int
+    public let tailBoundary: Int
+    public let tailHead: Double
+    public let expectedGlyphCount: Int
+    public let featherWidth: Double
+    public let isFullyRevealed: Bool
 
     public init(
-        now: TimeInterval,
-        duration: TimeInterval = StreamingRevealTimeline.defaultRevealDuration,
-        riseOffset: CGFloat = StreamingRevealTimeline.defaultRiseOffset
+        revealedGlyphCursor: Double,
+        settledGlyphCount: Int = 0,
+        tailBoundary: Int = 0,
+        tailHead: Double = 0,
+        expectedGlyphCount: Int = 0,
+        featherWidth: Double = StreamingGlyphCursor.defaultFeatherWidth,
+        isFullyRevealed: Bool = false
     ) {
-        self.now = now
-        self.duration = duration
-        self.riseOffset = riseOffset
+        self.revealedGlyphCursor = revealedGlyphCursor
+        self.settledGlyphCount = max(0, settledGlyphCount)
+        self.tailBoundary = max(0, tailBoundary)
+        self.tailHead = tailHead
+        self.expectedGlyphCount = max(0, expectedGlyphCount)
+        self.featherWidth = max(1.0, featherWidth)
+        self.isFullyRevealed = isFullyRevealed
     }
 
     public func draw(layout: Text.Layout, in ctx: inout GraphicsContext) {
+        if isFullyRevealed {
+            for line in layout {
+                for run in line {
+                    ctx.draw(run)
+                }
+            }
+            return
+        }
+
+        var layoutSliceCount = 0
         for line in layout {
             for run in line {
-                if let attr = run[ZDRStreamingRevealAttribute.self] {
-                    let metrics = StreamingRevealTimeline.evaluate(
-                        now: now,
-                        appearedAt: attr.appearedAt,
-                        duration: duration,
-                        riseOffset: riseOffset
-                    )
-                    var copy = ctx
-                    copy.opacity = metrics.opacity
-                    copy.translateBy(x: 0, y: metrics.verticalOffset)
-                    copy.draw(run)
-                } else {
+                layoutSliceCount += run.count
+            }
+        }
+        guard layoutSliceCount > 0 else { return }
+
+        let scale: Double
+        if expectedGlyphCount > 0 && expectedGlyphCount != layoutSliceCount {
+            scale = Double(layoutSliceCount) / Double(expectedGlyphCount)
+        } else {
+            scale = 1.0
+        }
+
+        let safeFeather = max(1.0, featherWidth)
+        let scaledSettled = Int((Double(settledGlyphCount) * scale).rounded(.down))
+        let scaledCursor = revealedGlyphCursor * scale
+        let scaledTailBoundary = Int((Double(tailBoundary) * scale).rounded(.down))
+        let tailAdvance = max(0.0, tailHead - Double(tailBoundary))
+        let scaledTailHead = tailBoundary > 0 ? (Double(scaledTailBoundary) + tailAdvance) : scaledCursor
+
+        let maxReachableHead = max(scaledCursor, scaledTailHead)
+        var glyphIndex = 0
+
+        for line in layout {
+            for run in line {
+                let runCount = run.count
+                guard runCount > 0 else { continue }
+                let runEnd = glyphIndex + runCount
+
+                // Fast path 1: entire run is fully settled at opacity 1.0
+                if runEnd <= scaledSettled || Double(runEnd - 1) <= scaledCursor - safeFeather {
                     ctx.draw(run)
+                    glyphIndex = runEnd
+                    continue
+                }
+
+                // Fast path 2: entire run is ahead of the active liquid-ink frontier
+                if Double(glyphIndex) >= maxReachableHead {
+                    glyphIndex = runEnd
+                    continue
+                }
+
+                // Active frontier run: smooth per-glyph cubic ease-out opacity feather
+                for slice in run {
+                    let opacity = StreamingRevealTimeline.featherOpacity(
+                        glyphIndex: glyphIndex,
+                        settledCount: scaledSettled,
+                        cursor: scaledCursor,
+                        tailBoundary: scaledTailBoundary,
+                        tailHead: scaledTailHead,
+                        featherWidth: safeFeather
+                    )
+                    if opacity >= 0.999 {
+                        ctx.draw(slice)
+                    } else if opacity > 0.001 {
+                        var copy = ctx
+                        copy.opacity = opacity
+                        copy.draw(slice)
+                    }
+                    glyphIndex += 1
                 }
             }
         }
@@ -732,7 +854,7 @@ public struct ZDRMessageEntranceModifier: ViewModifier {
 
     public func body(content: Content) -> some View {
         let hiddenScale: CGFloat = (isUserMessage && !reduceMotion) ? 0.96 : 1.0
-        let hiddenOffset: CGFloat = reduceMotion ? 0 : (isUserMessage ? 8 : 4)
+        let hiddenOffset: CGFloat = (isUserMessage && !reduceMotion) ? 8 : 0
 
         content
             .opacity(hasAppeared ? 1.0 : 0.0)
@@ -741,6 +863,11 @@ public struct ZDRMessageEntranceModifier: ViewModifier {
             .onAppear {
                 guard !hasAppeared else { return }
                 withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+                    hasAppeared = true
+                }
+            }
+            .onChange(of: shouldAnimateEntrance) { _, shouldAnimate in
+                if !shouldAnimate && !hasAppeared {
                     hasAppeared = true
                 }
             }
@@ -753,6 +880,112 @@ public extension View {
             ZDRMessageEntranceModifier(
                 isUserMessage: isUserMessage,
                 shouldAnimateEntrance: shouldAnimateEntrance
+            )
+        )
+    }
+}
+
+// MARK: - Staged App-Open Optical Focus Reveal
+
+/// Immutable visual targets evaluated for a staged launch reveal element.
+public struct ZDRLaunchRevealMetrics: Equatable, Sendable {
+    public let opacity: Double
+    public let scale: CGFloat
+    public let offsetY: CGFloat
+    public let blurRadius: CGFloat
+
+    public init(opacity: Double, scale: CGFloat, offsetY: CGFloat, blurRadius: CGFloat) {
+        self.opacity = opacity
+        self.scale = scale
+        self.offsetY = offsetY
+        self.blurRadius = blurRadius
+    }
+}
+
+/// Pure evaluator for `ZDRLaunchRevealModifier` ensuring instant no-op settlement
+/// under `accessibilityReduceMotion` and bounded optical parameters otherwise.
+public enum ZDRLaunchRevealMath: Sendable {
+    public static func evaluate(
+        appeared: Bool,
+        offsetY: CGFloat,
+        blurRadius: CGFloat,
+        scale: CGFloat,
+        reduceMotion: Bool
+    ) -> ZDRLaunchRevealMetrics {
+        if appeared || reduceMotion {
+            return ZDRLaunchRevealMetrics(opacity: 1.0, scale: 1.0, offsetY: 0, blurRadius: 0)
+        }
+        return ZDRLaunchRevealMetrics(
+            opacity: 0.0,
+            scale: max(0.5, min(1.5, scale)),
+            offsetY: offsetY,
+            blurRadius: max(0, blurRadius)
+        )
+    }
+}
+
+/// Serene optical-focus entrance modifier for staged app-open choreography.
+/// Uses a critically damped spring (`response: 0.42, dampingFraction: 0.88`) and
+/// settles immediately with zero motion under `accessibilityReduceMotion`.
+public struct ZDRLaunchRevealModifier: ViewModifier {
+    public let appeared: Bool
+    public let delay: Double
+    public let offsetY: CGFloat
+    public let blurRadius: CGFloat
+    public let scale: CGFloat
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    public init(
+        appeared: Bool,
+        delay: Double = 0,
+        offsetY: CGFloat = 10,
+        blurRadius: CGFloat = 0,
+        scale: CGFloat = 0.985
+    ) {
+        self.appeared = appeared
+        self.delay = max(0, delay)
+        self.offsetY = offsetY
+        self.blurRadius = max(0, blurRadius)
+        self.scale = scale
+    }
+
+    public func body(content: Content) -> some View {
+        let metrics = ZDRLaunchRevealMath.evaluate(
+            appeared: appeared,
+            offsetY: offsetY,
+            blurRadius: blurRadius,
+            scale: scale,
+            reduceMotion: reduceMotion
+        )
+        let animation: Animation? = reduceMotion
+            ? nil
+            : .spring(response: 0.42, dampingFraction: 0.88).delay(delay)
+
+        content
+            .opacity(metrics.opacity)
+            .scaleEffect(metrics.scale)
+            .offset(y: metrics.offsetY)
+            .blur(radius: metrics.blurRadius)
+            .animation(animation, value: appeared)
+    }
+}
+
+public extension View {
+    func zdrLaunchReveal(
+        appeared: Bool,
+        delay: Double = 0,
+        offsetY: CGFloat = 10,
+        blurRadius: CGFloat = 0,
+        scale: CGFloat = 0.985
+    ) -> some View {
+        modifier(
+            ZDRLaunchRevealModifier(
+                appeared: appeared,
+                delay: delay,
+                offsetY: offsetY,
+                blurRadius: blurRadius,
+                scale: scale
             )
         )
     }

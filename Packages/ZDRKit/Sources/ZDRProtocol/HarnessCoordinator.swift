@@ -771,7 +771,8 @@ public final class HarnessCoordinator {
     private let bonjourDiscovery: BonjourHarnessDiscovery
     private let networkPathMonitor: any RemoteNetworkPathMonitoring
     private let cloudTransport: ZDRCloudTransport
-    private let imageGenerator: any OnDeviceImageGenerating
+    private let customImageGenerator: (any ZDRImageGenerating)?
+    private let svgRasterizer: ZDRCloudImageGenerator.SVGRasterizer
     private let voiceDictationEngine: any ZDRVoiceDictationEngine
     private let streamCoalesceNanoseconds: UInt64
     private let pairingClient: RemotePairingClient
@@ -819,7 +820,8 @@ public final class HarnessCoordinator {
         networkPathMonitor: any RemoteNetworkPathMonitoring = NWRemoteNetworkPathMonitor(),
         allowLoopbackForTesting: Bool = false,
         vaultDirectoryURL: URL? = nil,
-        imageGenerator: any OnDeviceImageGenerating = OnDeviceImageGenerator(),
+        imageGenerator: (any ZDRImageGenerating)? = nil,
+        svgRasterizer: ZDRCloudImageGenerator.SVGRasterizer? = nil,
         voiceDictationEngine: any ZDRVoiceDictationEngine = OnDeviceVoiceDictationEngine(),
         streamCoalesceNanoseconds: UInt64 = HarnessCoordinator.streamCoalesceIntervalNanoseconds
     ) {
@@ -829,7 +831,10 @@ public final class HarnessCoordinator {
         self.wsConnector = wsConnector
         self.networkPathMonitor = networkPathMonitor
         self.allowLoopbackForTesting = allowLoopbackForTesting
-        self.imageGenerator = imageGenerator
+        self.customImageGenerator = imageGenerator
+        self.svgRasterizer = svgRasterizer ?? { svg, size in
+            try await ZDRSVGRasterizer.rasterize(svg: svg, size: size)
+        }
         self.voiceDictationEngine = voiceDictationEngine
         self.streamCoalesceNanoseconds = max(1_000_000, streamCoalesceNanoseconds)
         self.identityStore = DeviceIdentityStore(keychain: keychain)
@@ -1099,6 +1104,9 @@ public final class HarnessCoordinator {
 
         try await transport.connect()
         activeTransportMode = transport.mode
+        if !isHarnessConnected {
+            connectionState = .connected(serverVersion: "zdr-remote/v1", zdrEnforced: true)
+        }
 
         if hydrateStateOnConnect {
             // Hydrate authoritative WorkbenchState immediately after WS Ready.
@@ -1306,7 +1314,7 @@ public final class HarnessCoordinator {
         }
     }
 
-    /// Generates an on-device zero-retention picture in the active conversation and saves to the local vault.
+    /// Generates a zero-retention picture via ZDR.sh Cloud in the active conversation and saves to the local vault.
     public func generateImage(prompt: String, style: ZDRImageStyle? = nil) async {
         guard !isGenerating else { return }
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1314,6 +1322,15 @@ public final class HarnessCoordinator {
             bannerError = CanvasBannerError(
                 kind: .general,
                 message: ZDRImageGenerationError.emptyPrompt.localizedDescription,
+                retryable: false
+            )
+            return
+        }
+
+        if customImageGenerator == nil, !isCloudSignedIn {
+            bannerError = CanvasBannerError(
+                kind: .unauthorized,
+                message: ZDRImageGenerationError.signInRequired.localizedDescription,
                 retryable: false
             )
             return
@@ -1338,11 +1355,12 @@ public final class HarnessCoordinator {
             errorMessage: nil,
             createdAt: Date()
         )
+        let resolvedModels = resolveCloudImageModels()
         let assistantMsg = ChatMessage(
             role: .assistant,
             text: "",
             generatedImages: [imageItem],
-            modelID: nil,
+            modelID: customImageGenerator == nil ? (resolvedModels.imageModelID ?? resolvedModels.chatModelID) : nil,
             isStreaming: true,
             zdrVerified: true
         )
@@ -1366,6 +1384,20 @@ public final class HarnessCoordinator {
             return
         }
 
+        if customImageGenerator == nil, !isCloudSignedIn {
+            let signInMsg = ZDRImageGenerationError.signInRequired.localizedDescription
+            bannerError = CanvasBannerError(
+                kind: .unauthorized,
+                message: signInMsg,
+                retryable: false
+            )
+            messages[mIdx].generatedImages[iIdx].isGenerating = false
+            messages[mIdx].generatedImages[iIdx].errorMessage = signInMsg
+            messages[mIdx].isStreaming = false
+            saveCurrentSessionSnapshot()
+            return
+        }
+
         let prompt = messages[mIdx].generatedImages[iIdx].prompt
         let style = messages[mIdx].generatedImages[iIdx].style
         bannerError = nil
@@ -1385,6 +1417,35 @@ public final class HarnessCoordinator {
         )
     }
 
+    internal func resolveCloudImageModels() -> (chatModelID: String, imageModelID: String?) {
+        let imageModelID: String?
+        if let active = activeModelInfo, active.supportsImageOutput {
+            imageModelID = active.id
+        } else if let dedicated = models.first(where: { $0.supportsImageOutput }) {
+            imageModelID = dedicated.id
+        } else {
+            imageModelID = nil
+        }
+
+        let isTextCapable: (ZdrModelInfo) -> Bool = { model in
+            !model.isEmbedding && (
+                !model.supportsImageOutput
+                    || model.outputModalities.contains { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "text" }
+            )
+        }
+
+        let chatModelID: String
+        if let active = activeModelInfo, isTextCapable(active) {
+            chatModelID = active.id
+        } else if let fallbackText = models.first(where: isTextCapable) {
+            chatModelID = fallbackText.id
+        } else {
+            chatModelID = ZDRModelCatalog.defaultModelID
+        }
+
+        return (chatModelID: chatModelID, imageModelID: imageModelID)
+    }
+
     private func runImageGenerationTask(
         messageID: String,
         imageID: String,
@@ -1400,11 +1461,23 @@ public final class HarnessCoordinator {
         startThinkingTimer()
         let startedAt = ContinuousClock.now
 
+        let generator: any ZDRImageGenerating
+        if let customImageGenerator {
+            generator = customImageGenerator
+        } else {
+            let selection = resolveCloudImageModels()
+            generator = ZDRCloudImageGenerator(
+                transport: cloudTransport,
+                modelSelectionProvider: { selection },
+                svgRasterizer: svgRasterizer
+            )
+        }
+
         streamingTask?.cancel()
         streamingTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let pngData = try await self.imageGenerator.generatePNG(prompt: prompt, style: style)
+                let pngData = try await generator.generatePNG(prompt: prompt, style: style)
                 try Task.checkCancellation()
                 guard self.activeSessionID == targetSessionID,
                       self.activeStreamGeneration == streamGeneration else {
@@ -1456,6 +1529,16 @@ public final class HarnessCoordinator {
                 let message: String
                 if let genErr = error as? ZDRImageGenerationError {
                     message = genErr.localizedDescription
+                    if genErr == .signInRequired {
+                        self.bannerError = CanvasBannerError(
+                            kind: .unauthorized,
+                            message: message,
+                            retryable: false
+                        )
+                    }
+                } else if let transportErr = error as? ZDRTransportError {
+                    message = transportErr.localizedDescription
+                    self.handleTransportError(transportErr)
                 } else {
                     let clean = SecretScanner.redact(error.localizedDescription).redacted
                     message = clean.isEmpty

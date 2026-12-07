@@ -85,10 +85,10 @@ struct ZDRAppViewCoverageTests {
 
     @Test @MainActor func rootAgentViewAllCanvasStatesAndAppearances() {
         #if canImport(UIKit)
-        // 1. Signed-out empty cloud canvas (Dark + Warm Paper Light + AX2)
+        // 1. Signed-out empty cloud canvas (Dark + Warm Paper Light + AX2 + staged launch reveal)
         let signedOutCoord = makeCoordinator()
         signedOutCoord.cloudAuthState = .signedOut
-        renderInLiveWindow(RootAgentView(coordinator: signedOutCoord), colorScheme: .dark)
+        renderInLiveWindow(RootAgentView(coordinator: signedOutCoord, initialHasLaunched: false), colorScheme: .dark)
         renderInLiveWindow(RootAgentView(coordinator: signedOutCoord), colorScheme: .light)
         renderInLiveWindow(
             RootAgentView(coordinator: signedOutCoord),
@@ -566,9 +566,9 @@ struct ZDRAppViewCoverageTests {
         #expect(SettingsSheetView.SettingsAuthModal.deviceLogin.id == "deviceLogin")
         #expect(SettingsSheetView.SettingsAuthModal.apiKey.id == "apiKey")
 
-        // Test signed-in account avatar with non-alphanumeric seed fallback
+        // Signed-in Settings with minimal email + default account name
         let symbolSeedCoord = makeCoordinator(scene: .settings)
-        symbolSeedCoord.cloudAuthState = .signedIn(email: "!!!", accountName: "zdr.sh", balanceEur: nil)
+        symbolSeedCoord.cloudAuthState = .signedIn(email: "member@zdr.sh", accountName: "zdr.sh", balanceEur: nil)
         renderInLiveWindow(
             SettingsSheetView(coordinator: symbolSeedCoord),
             size: CGSize(width: 393, height: 1800),
@@ -1135,6 +1135,305 @@ struct ZDRAppViewCoverageTests {
         try? await Task.sleep(for: .milliseconds(60))
         #expect(ui.copiedMessageID == nil)
         ui.cancelCopyReset()
+
+        // Latched isolation flags & scroll-to-bottom token
+        #expect(ui.hasMessages == false)
+        ui.updateHasMessages(true)
+        #expect(ui.hasMessages == true)
+        ui.updateHasMessages(true)
+        #expect(ui.hasMessages == true)
+        ui.updateHasMessages(false)
+        #expect(ui.hasMessages == false)
+
+        #expect(ui.hasComposerDraft == false)
+        ui.updateHasComposerDraft(true)
+        #expect(ui.hasComposerDraft == true)
+        ui.updateHasComposerDraft(true)
+        ui.updateHasComposerDraft(false)
+        #expect(ui.hasComposerDraft == false)
+
+        let beforeToken = ui.scrollToBottomToken
+        ui.requestScrollToBottom()
+        #expect(ui.scrollToBottomToken == beforeToken &+ 1)
+
+        let unlaunchedUI = RootCanvasUIState(hasLaunched: false)
+        #expect(unlaunchedUI.hasLaunched == false)
+        unlaunchedUI.markLaunched()
+        #expect(unlaunchedUI.hasLaunched == true)
+        unlaunchedUI.markLaunched()
+        #expect(unlaunchedUI.hasLaunched == true)
+
+        // Streaming milestone haptic tracker (first token once, none during tokens, completed once, reset)
+        var tracker = StreamHapticMilestoneTracker()
+        let emptyAssistant = ChatMessage(id: "s-1", role: .assistant, text: "", isStreaming: true)
+        let firstTokenAssistant = ChatMessage(id: "s-1", role: .assistant, text: "Hello", isStreaming: true)
+        let moreTokensAssistant = ChatMessage(id: "s-1", role: .assistant, text: "Hello world", isStreaming: true)
+        let finishedAssistant = ChatMessage(id: "s-1", role: .assistant, text: "Hello world", isStreaming: false)
+        #expect(tracker.evaluate(lastMessage: emptyAssistant, isGenerating: true) == .none)
+        #expect(tracker.evaluate(lastMessage: firstTokenAssistant, isGenerating: true) == .firstToken)
+        #expect(tracker.evaluate(lastMessage: moreTokensAssistant, isGenerating: true) == .none)
+        #expect(tracker.evaluate(lastMessage: finishedAssistant, isGenerating: false) == .completed)
+        #expect(tracker.evaluate(lastMessage: finishedAssistant, isGenerating: false) == .none)
+        #expect(tracker.evaluate(lastMessage: firstTokenAssistant, isGenerating: true) == .firstToken)
+        tracker.reset()
+        #expect(tracker.evaluate(lastMessage: finishedAssistant, isGenerating: false) == .none)
+    }
+
+    @Test @MainActor func isolatedCanvasViewsAndSmoothAutoFollowStateMachine() {
+        // 1. StreamScrollMetrics: non-scrollable vs scrollable at top, bottom, mid-scroll, and keyboard inset
+        let shortMetrics = StreamScrollMetrics(
+            contentHeight: 300,
+            contentOffsetY: -110,
+            containerHeight: 852,
+            topInset: 110,
+            bottomInset: 90
+        )
+        #expect(!shortMetrics.isScrollable)
+        #expect(shortMetrics.distanceFromBottom == 0)
+
+        let atBottom = StreamScrollMetrics(
+            contentHeight: 2000,
+            contentOffsetY: 1238,
+            containerHeight: 852,
+            topInset: 110,
+            bottomInset: 90
+        )
+        #expect(atBottom.isScrollable)
+        #expect(atBottom.distanceFromBottom == 0)
+
+        let scrolledUp = StreamScrollMetrics(
+            contentHeight: 2000,
+            contentOffsetY: 1080,
+            containerHeight: 852,
+            topInset: 110,
+            bottomInset: 90
+        )
+        #expect(scrolledUp.isScrollable)
+        #expect(scrolledUp.distanceFromBottom == 158)
+
+        let geometryMetrics = StreamScrollMetrics(
+            geometry: ScrollGeometry(
+                contentOffset: CGPoint(x: 0, y: 1200),
+                contentSize: CGSize(width: 393, height: 2000),
+                contentInsets: EdgeInsets(top: 110, leading: 0, bottom: 90, trailing: 0),
+                containerSize: CGSize(width: 393, height: 852)
+            )
+        )
+        #expect(geometryMetrics.isScrollable)
+        #expect(geometryMetrics.distanceFromBottom == 38)
+
+        // 2. StreamAutoFollowState: never flashes orb during streaming growth; detaches only on user drag
+        var state = StreamAutoFollowState(isAutoFollowing: true)
+        #expect(state.isAutoFollowing)
+        #expect(!state.showScrollToBottomOrb)
+
+        // Initial resting geometry at bottom -> no scroll needed
+        #expect(state.handleGeometryChange(metrics: atBottom, isStreaming: true) == false)
+        #expect(!state.showScrollToBottomOrb)
+
+        // Streaming content grows by +40pt -> lags behind bottom by 40pt (> 6pt) -> smooth follow triggered, orb stays hidden!
+        let grownWithLag = StreamScrollMetrics(
+            contentHeight: 2040,
+            contentOffsetY: 1238,
+            containerHeight: 852,
+            topInset: 110,
+            bottomInset: 90
+        )
+        #expect(state.handleGeometryChange(metrics: grownWithLag, isStreaming: true) == true)
+        #expect(state.isAutoFollowing)
+        #expect(!state.showScrollToBottomOrb)
+
+        // Even a huge 320pt code block jump during streaming does NOT flash the scroll-to-bottom orb!
+        let hugeGrowth = StreamScrollMetrics(
+            contentHeight: 2360,
+            contentOffsetY: 1238,
+            containerHeight: 852,
+            topInset: 110,
+            bottomInset: 90
+        )
+        #expect(state.handleGeometryChange(metrics: hugeGrowth, isStreaming: true) == true)
+        #expect(state.isAutoFollowing)
+        #expect(!state.showScrollToBottomOrb)
+
+        // While animating follow scroll with unchanged height, do NOT re-trigger every frame
+        state.handleScrollPhaseChange(to: .animating, distanceFromBottom: 20, isScrollable: true)
+        #expect(state.isAnimatingScroll)
+        let midGlide = StreamScrollMetrics(
+            contentHeight: 2360,
+            contentOffsetY: 1580,
+            containerHeight: 852,
+            topInset: 110,
+            bottomInset: 90
+        )
+        #expect(state.handleGeometryChange(metrics: midGlide, isStreaming: true) == false)
+
+        // Idle with remaining lag while still streaming -> catches up cleanly
+        state.handleScrollPhaseChange(to: .idle, distanceFromBottom: 18, isScrollable: true)
+        #expect(!state.isAnimatingScroll)
+        #expect(state.handleGeometryChange(metrics: midGlide, isStreaming: true) == true)
+
+        // User places finger down (.tracking) -> pauses auto-follow without detaching
+        state.handleScrollPhaseChange(to: .tracking, distanceFromBottom: 0, isScrollable: true)
+        #expect(state.isUserScrolling)
+        #expect(state.handleGeometryChange(metrics: grownWithLag, isStreaming: true) == false)
+
+        // User drags upward past 96pt threshold -> detaches & shows orb
+        state.handleScrollPhaseChange(to: .interacting, distanceFromBottom: 158, isScrollable: true)
+        #expect(!state.isAutoFollowing)
+        #expect(state.showScrollToBottomOrb)
+
+        // User coasts still above threshold -> stays detached
+        state.handleScrollPhaseChange(to: .decelerating, distanceFromBottom: 120, isScrollable: true)
+        #expect(!state.isAutoFollowing)
+        #expect(state.showScrollToBottomOrb)
+
+        // User lifts finger while detached -> stays detached and geometry growth does NOT yank scroll
+        state.handleScrollPhaseChange(to: .idle, distanceFromBottom: 120, isScrollable: true)
+        #expect(!state.isUserScrolling)
+        #expect(!state.isAutoFollowing)
+        #expect(state.showScrollToBottomOrb)
+        #expect(state.handleGeometryChange(metrics: scrolledUp, isStreaming: true) == false)
+        #expect(state.showScrollToBottomOrb)
+
+        // User scrolls back down within 48pt threshold -> reattaches cleanly
+        state.handleScrollPhaseChange(to: .interacting, distanceFromBottom: 32, isScrollable: true)
+        #expect(state.isAutoFollowing)
+        #expect(!state.showScrollToBottomOrb)
+
+        // Non-scrollable shrink resets cleanly
+        state.handleScrollPhaseChange(to: .interacting, distanceFromBottom: 0, isScrollable: false)
+        #expect(state.isAutoFollowing)
+        #expect(!state.showScrollToBottomOrb)
+        state.handleScrollPhaseChange(to: .idle, distanceFromBottom: 0, isScrollable: false)
+        #expect(state.handleGeometryChange(metrics: shortMetrics, isStreaming: false) == false)
+
+        // Explicit pinToBottom resets detached state
+        var detached = StreamAutoFollowState(isAutoFollowing: false)
+        #expect(detached.showScrollToBottomOrb)
+        #expect(detached.handleGeometryChange(metrics: shortMetrics, isStreaming: false) == false)
+        #expect(detached.showScrollToBottomOrb)
+        detached.pinToBottom()
+        #expect(detached.isAutoFollowing)
+        #expect(!detached.showScrollToBottomOrb)
+
+        // 3. Direct rendering of IsolatedTopBarView, IsolatedComposerBarView, and IsolatedConversationStreamView
+        #if canImport(UIKit)
+        struct IsolatedHostHarness: View {
+            @Bindable var coordinator: HarnessCoordinator
+            let canvasState: RootCanvasUIState
+            let initialIsNearBottom: Bool
+            @FocusState private var focused: Bool
+
+            var body: some View {
+                VStack(spacing: 0) {
+                    IsolatedTopBarView(
+                        coordinator: coordinator,
+                        canvasState: canvasState,
+                        onOpenSidebar: {},
+                        onSelectTarget: {},
+                        onNewSession: {}
+                    )
+                    IsolatedConversationStreamView(
+                        coordinator: coordinator,
+                        canvasState: canvasState,
+                        isComposerFocused: $focused,
+                        initialIsNearBottom: initialIsNearBottom
+                    )
+                    IsolatedComposerBarView(
+                        coordinator: coordinator,
+                        canvasState: canvasState,
+                        isComposerFocused: $focused,
+                        onOpenDeviceLogin: {},
+                        onOpenTargetSwitcher: {}
+                    )
+                }
+            }
+        }
+
+        let liveCoord = makeCoordinator(scene: .canvasStreamingTools)
+        liveCoord.isGenerating = true
+        liveCoord.activeStatusVerb = "Thinking"
+        liveCoord.thinkingElapsedSeconds = 5
+        liveCoord.messages.append(
+            ChatMessage(
+                id: "stream-live-1",
+                role: .assistant,
+                text: "Streaming smoothly with zero composer flicker.",
+                isStreaming: true
+            )
+        )
+        let liveUIState = RootCanvasUIState(hasMessages: true, hasComposerDraft: false)
+        renderInLiveWindow(
+            IsolatedHostHarness(coordinator: liveCoord, canvasState: liveUIState, initialIsNearBottom: true),
+            colorScheme: .dark
+        )
+        renderInLiveWindow(
+            IsolatedHostHarness(coordinator: liveCoord, canvasState: liveUIState, initialIsNearBottom: false),
+            colorScheme: .light,
+            dynamicTypeSize: .accessibility2
+        )
+
+        // 4. Live streaming lifecycle mutation inside mounted window (exercises scroll-to-bottom,
+        // first-token haptic, completion haptic, and session switch onChange hooks)
+        if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
+            let streamCoord = makeCoordinator(scene: .canvasEmpty)
+            let streamView = RootAgentView(coordinator: streamCoord, initialHasLaunched: false)
+                .preferredColorScheme(.dark)
+                .environment(\.colorScheme, .dark)
+                .environment(\.zdrHapticsEnabled, true)
+            let window = UIWindow(windowScene: scene)
+            window.frame = CGRect(origin: .zero, size: CGSize(width: 393, height: 852))
+            let host = UIHostingController(rootView: streamView)
+            host.view.frame = window.bounds
+            window.rootViewController = host
+            window.isHidden = false
+            window.makeKeyAndVisible()
+
+            let pump: () -> Void = {
+                host.view.setNeedsLayout()
+                host.view.layoutIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.025))
+            }
+
+            pump()
+            // User sends message -> empty canvas cross-fades to stream
+            streamCoord.messages.append(ChatMessage(id: "u-live", role: .user, text: "Explain Swift 6 actors"))
+            streamCoord.isGenerating = true
+            streamCoord.activeStatusVerb = "Thinking"
+            streamCoord.thinkingElapsedSeconds = 1
+            pump()
+
+            // Assistant placeholder with reasoning -> thinking row yields to live reasoning box
+            streamCoord.messages.append(
+                ChatMessage(
+                    id: "a-live",
+                    role: .assistant,
+                    text: "",
+                    reasoning: "Structuring isolation rules.",
+                    reasoningDurationSeconds: 1,
+                    isStreaming: true
+                )
+            )
+            pump()
+
+            // First prose token arrives -> first-token milestone haptic fires once
+            streamCoord.messages[1].text = "Actors isolate mutable state."
+            streamCoord.activeStatusVerb = nil
+            pump()
+
+            // Stream completes -> completion milestone haptic fires once
+            streamCoord.messages[1].isStreaming = false
+            streamCoord.isGenerating = false
+            pump()
+
+            // Switch session -> resets auto-follow, haptic tracker, and baseline IDs
+            streamCoord.startNewSession()
+            pump()
+
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        #endif
     }
 
     @Test @MainActor func photoSaverAndAuthHelpersAllBranches() async {

@@ -261,12 +261,65 @@ struct DesignSystemRenderingTests {
         model.isStreaming = false
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.24))
 
-        // Mount settled idle text as well
-        let idleVC = harness.mount(
-            StreamingTextRevealView(text: "Already settled text.", isStreaming: false),
-            spinSeconds: 0.03
-        )
+        // Mount settled idle text plus explicit renderer frontier, fast-path, and shimmer states
+        let rendererShowcase = VStack(alignment: .leading, spacing: 8) {
+            StreamingTextRevealView(text: "Already settled text.", isStreaming: false)
+            Text("First line of settled glyphs followed by an active feather edge and trailing unrevealed glyphs across multiple words.")
+                .textRenderer(
+                    ZDRFluidRevealRenderer(
+                        revealedGlyphCursor: 46.5,
+                        settledGlyphCount: 28,
+                        tailBoundary: 40,
+                        tailHead: 44.0,
+                        expectedGlyphCount: 130,
+                        featherWidth: 9.0,
+                        isFullyRevealed: false
+                    )
+                )
+            Text("Fully revealed fast path text.")
+                .textRenderer(
+                    ZDRFluidRevealRenderer(
+                        revealedGlyphCursor: 30.0,
+                        settledGlyphCount: 30,
+                        isFullyRevealed: true
+                    )
+                )
+            HStack(spacing: 8) {
+                ZDRThinkingPulseMark(size: 14, isActive: true)
+                ZDRThinkingPulseMark(size: 14, isActive: false)
+                ZDRThinkingShimmerText("Thinking", isActive: true)
+                ZDRThinkingShimmerText("Thinking", isActive: false)
+            }
+            Text("Reduced motion shimmer")
+                .textRenderer(ZDRThinkingShimmerRenderer(time: 0.4, reduceMotion: true))
+            Text("Active shimmer wave")
+                .textRenderer(ZDRThinkingShimmerRenderer(time: 0.4, reduceMotion: false))
+            Text("Staged launch hidden")
+                .zdrLaunchReveal(appeared: false, delay: 0.05, offsetY: 8, blurRadius: 3, scale: 0.97)
+            Text("Staged launch settled")
+                .zdrLaunchReveal(appeared: true, delay: 0.10, offsetY: 8, blurRadius: 3, scale: 0.97)
+            Button("Starter card action") {}
+                .buttonStyle(ZDRPressScaleButtonStyle())
+        }
+        .padding()
+
+        let idleVC = harness.mount(rendererShowcase, spinSeconds: 0.06)
         #expect(idleVC.view.bounds.width > 0)
+
+        // Multi-block streaming markdown exercises trailing-block-only streaming & Equatable settled block skip
+        let mdModel = StreamingHostModel(
+            text: "# Plan\n\nFirst settled paragraph.\n\n- Settled bullet\n- Streaming bullet",
+            isStreaming: true
+        )
+        let mdHost = ScrollView {
+            EditorialMarkdownView(markdown: mdModel.text, isStreaming: mdModel.isStreaming)
+                .padding()
+        }
+        _ = harness.mount(mdHost, spinSeconds: 0.05)
+        mdModel.text = "# Plan\n\nFirst settled paragraph.\n\n- Settled bullet\n- Streaming bullet with more words\n\n> Trailing quote"
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        mdModel.isStreaming = false
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.04))
     }
 
     @Test func renderAllCoreComponentsAcrossTonesModesAndAX2() {
@@ -506,6 +559,10 @@ struct DesignSystemRenderingTests {
 
         model.reasoningText = "Initial reasoning step. Added verification pass."
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.03))
+        // Trigger second reasoning delta past the 120ms auto-scroll throttle window
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.14))
+        model.reasoningText = "Initial reasoning step. Added verification pass. Confirming layout stability across three lines."
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.04))
         model.reasoningStreaming = false
         model.audioLevel = 0.9
         model.isListening = false

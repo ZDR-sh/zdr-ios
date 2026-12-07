@@ -319,6 +319,7 @@ final class ZDRAppUITests: XCTestCase {
         app.launch()
 
         XCTAssertTrue(app.otherElements["sessions.sidebar"].waitForExistence(timeout: 8))
+        XCTAssertFalse(app.staticTexts["Private"].exists)
 
         // Pin via context menu on first conversation row before invoking keyboard
         let firstRow = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'sessions.row.'")).firstMatch

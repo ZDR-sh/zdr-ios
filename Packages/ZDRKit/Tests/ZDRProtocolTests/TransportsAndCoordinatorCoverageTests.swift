@@ -3,9 +3,6 @@ import CryptoKit
 import Foundation
 import Network
 import Testing
-#if canImport(ImagePlayground)
-import ImagePlayground
-#endif
 @testable import ZDRProtocol
 import ZDRCrypto
 
@@ -345,30 +342,14 @@ struct TransportsAndCoordinatorCoverageTests {
             #expect(err == .emptyPrompt)
         }
 
-        // Calling live generatePNG in Simulator gracefully maps unavailable / error without crashing
+        // Default unauthenticated generator requires signing in to ZDR.sh
         do {
             _ = try await generator.generatePNG(prompt: "A stone bridge", style: .illustration)
+            Issue.record("Expected signInRequired")
         } catch let err as ZDRImageGenerationError {
-            #expect(!err.localizedDescription.isEmpty)
-        } catch {
-            // Acceptable if system throws another error
+            #expect(err == .signInRequired)
+            #expect(err.localizedDescription == "Sign in to ZDR.sh to create images.")
         }
-
-        #if canImport(ImagePlayground)
-        #expect(OnDeviceImageGenerator.mapStyle(.illustration) == .illustration)
-        #expect(OnDeviceImageGenerator.mapStyle(.animation) == .animation)
-        #expect(OnDeviceImageGenerator.mapStyle(.sketch) == .sketch)
-
-        #expect(OnDeviceImageGenerator.mapCreatorError(.notSupported) == .unavailableOnDevice)
-        #expect(OnDeviceImageGenerator.mapCreatorError(.unavailable) == .unavailableOnDevice)
-        #expect(OnDeviceImageGenerator.mapCreatorError(.creationCancelled) == .cancelled)
-        #expect(OnDeviceImageGenerator.mapCreatorError(.unsupportedLanguage) == .unsupportedLanguage)
-        #expect(OnDeviceImageGenerator.mapCreatorError(.backgroundCreationForbidden) == .backgroundForbidden)
-        #expect(OnDeviceImageGenerator.mapCreatorError(.faceInImageTooSmall) == .unsupportedPromptContent)
-        #expect(OnDeviceImageGenerator.mapCreatorError(.unsupportedInputImage) == .unsupportedPromptContent)
-        #expect(OnDeviceImageGenerator.mapCreatorError(.conceptsRequirePersonIdentity) == .unsupportedPromptContent)
-        #expect(OnDeviceImageGenerator.mapCreatorError(.creationFailed) == .creationFailed)
-        #endif
     }
 
     // MARK: - ZDRCloudTransport Deep Coverage

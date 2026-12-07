@@ -531,6 +531,281 @@ struct DesignSystemLogicTests {
         cache.clearAll()
         #expect(cache.cachedBlocks(for: md) == nil)
         #expect(cache.cachedHighlightedCode(code, language: "swift", colorScheme: .dark, isHighContrast: false) == nil)
+        #expect(cache.cachedInlineAttributed("Hello **world**", baseFontKey: "prose") == nil)
+    }
+
+    @Test func trailingBlockStreamingAndInlineCacheMemoization() {
+        let blocks = EditorialMarkdownParser.parse("# Heading\n\nFirst paragraph.\n\n- Item one\n- Item two")
+        #expect(blocks.count == 3)
+        #expect(EditorialMarkdownView.streamingBlockID(for: blocks, isStreaming: true) == blocks.last?.id)
+        #expect(EditorialMarkdownView.streamingBlockID(for: blocks, isStreaming: false) == nil)
+        #expect(EditorialMarkdownView.streamingBlockID(for: [], isStreaming: true) == nil)
+
+        #expect(!EditorialMarkdownView.isStreamingListItem(isStreamingBlock: false, itemIndex: 1, totalItems: 2))
+        #expect(!EditorialMarkdownView.isStreamingListItem(isStreamingBlock: true, itemIndex: 0, totalItems: 2))
+        #expect(EditorialMarkdownView.isStreamingListItem(isStreamingBlock: true, itemIndex: 1, totalItems: 2))
+        #expect(!EditorialMarkdownView.isStreamingListItem(isStreamingBlock: true, itemIndex: 0, totalItems: 0))
+
+        let cache = ZDRMarkdownCache(countLimit: 32)
+        #expect(cache.cachedInlineAttributed("", baseFontKey: "prose") == nil)
+        #expect(cache.inlineAttributed("", baseFontKey: "prose").characters.isEmpty)
+
+        let sample = "Stream **bold** and `code` with $x^2$"
+        #expect(cache.cachedInlineAttributed(sample, baseFontKey: "prose") == nil)
+        let proseAttr = cache.inlineAttributed(sample, baseFontKey: "prose", baseFont: ZDRTypography.prose)
+        #expect(cache.cachedInlineAttributed(sample, baseFontKey: "prose") == proseAttr)
+        #expect(cache.inlineAttributed(sample, baseFontKey: "prose", baseFont: ZDRTypography.prose) == proseAttr)
+        #expect(cache.cachedInlineAttributed(sample, baseFontKey: "heading1") == nil)
+
+        let headingAttr = cache.inlineAttributed(sample, baseFontKey: "heading1", baseFont: ZDRTypography.assistantHeading1)
+        #expect(cache.cachedInlineAttributed(sample, baseFontKey: "heading1") == headingAttr)
+
+        cache.clearAll()
+        #expect(cache.cachedInlineAttributed(sample, baseFontKey: "prose") == nil)
+    }
+
+    @Test func streamingGlyphCursorAndFeatherOpacityCoverFullLiquidInkLifecycle() {
+        // 1. Pure feather opacity math
+        #expect(StreamingRevealTimeline.featherOpacity(glyphIndex: 0, settledCount: 3, cursor: 0.0) == 1.0)
+        #expect(StreamingRevealTimeline.featherOpacity(glyphIndex: 10, settledCount: 0, cursor: 10.0) == 0.0)
+        #expect(StreamingRevealTimeline.featherOpacity(glyphIndex: 0, settledCount: 0, cursor: 9.0, featherWidth: 9.0) == 1.0)
+        let midOpacity = StreamingRevealTimeline.featherOpacity(glyphIndex: 5, settledCount: 0, cursor: 9.5, featherWidth: 9.0)
+        // distance = 4.5 -> t = 0.5 -> 1 - 0.5^3 = 0.875
+        #expect(abs(midOpacity - 0.875) < 1e-6)
+        let tailOpacity = StreamingRevealTimeline.featherOpacity(
+            glyphIndex: 8,
+            settledCount: 0,
+            cursor: 10.0,
+            tailBoundary: 10,
+            tailHead: 14.5,
+            featherWidth: 9.0
+        )
+        #expect(tailOpacity > StreamingRevealTimeline.featherOpacity(glyphIndex: 8, settledCount: 0, cursor: 10.0, featherWidth: 9.0))
+
+        // 2. Short initial streaming block glides smoothly with strictly monotonic per-glyph opacity
+        var pacer = StreamingGlyphCursor(initialCount: 12, isStreaming: true, reduceMotion: false)
+        #expect(!pacer.isCaughtUp)
+        #expect(pacer.settledGlyphCount == 0)
+        #expect(pacer.revealedGlyphCursor == 0.0)
+
+        var previousOpacities = Array(repeating: 0.0, count: 12)
+        var frames = 0
+        while pacer.step(dt: StreamingRevealTimeline.proMotionFrameInterval) && frames < 120 {
+            frames += 1
+            for i in 0..<12 {
+                let opacity = StreamingRevealTimeline.featherOpacity(
+                    glyphIndex: i,
+                    settledCount: pacer.settledGlyphCount,
+                    cursor: pacer.revealedGlyphCursor,
+                    tailBoundary: pacer.tailBoundary,
+                    tailHead: pacer.tailHead,
+                    featherWidth: pacer.featherWidth
+                )
+                #expect(opacity + 1e-9 >= previousOpacities[i])
+                previousOpacities[i] = opacity
+            }
+        }
+        #expect(pacer.isCaughtUp)
+        #expect(pacer.settledGlyphCount == 12)
+        #expect(frames > 5 && frames < 80)
+        let extraStep = pacer.step(dt: StreamingRevealTimeline.proMotionFrameInterval)
+        #expect(!extraStep)
+
+        // 3. New burst arrives after catch-up: new glyphs start at 0.0 (zero pop), settled glyphs stay 1.0
+        pacer.updateTarget(48, isStreaming: true, reduceMotion: false)
+        #expect(!pacer.isCaughtUp)
+        #expect(StreamingRevealTimeline.featherOpacity(
+            glyphIndex: 11,
+            settledCount: pacer.settledGlyphCount,
+            cursor: pacer.revealedGlyphCursor,
+            tailBoundary: pacer.tailBoundary,
+            tailHead: pacer.tailHead,
+            featherWidth: pacer.featherWidth
+        ) == 1.0)
+        #expect(StreamingRevealTimeline.featherOpacity(
+            glyphIndex: 12,
+            settledCount: pacer.settledGlyphCount,
+            cursor: pacer.revealedGlyphCursor,
+            tailBoundary: pacer.tailBoundary,
+            tailHead: pacer.tailHead,
+            featherWidth: pacer.featherWidth
+        ) == 0.0)
+
+        // Advance midway into tail settle, then inject a tiny trickle (+3 chars)
+        var burstFrames = 0
+        while pacer.revealedGlyphCursor < 48.0 && burstFrames < 100 {
+            _ = pacer.step(dt: StreamingRevealTimeline.proMotionFrameInterval)
+            burstFrames += 1
+        }
+        _ = pacer.step(dt: StreamingRevealTimeline.proMotionFrameInterval)
+        #expect(pacer.tailBoundary == 48)
+        pacer.updateTarget(51, isStreaming: true, reduceMotion: false)
+        // New glyph 48 starts invisible (0.0) even while earlier tail finishes
+        #expect(StreamingRevealTimeline.featherOpacity(
+            glyphIndex: 48,
+            settledCount: pacer.settledGlyphCount,
+            cursor: pacer.revealedGlyphCursor,
+            tailBoundary: pacer.tailBoundary,
+            tailHead: pacer.tailHead,
+            featherWidth: pacer.featherWidth
+        ) == 0.0)
+
+        var tailFrames = 0
+        while pacer.step(dt: StreamingRevealTimeline.proMotionFrameInterval) && tailFrames < 120 {
+            tailFrames += 1
+        }
+        #expect(pacer.isCaughtUp)
+        #expect(pacer.settledGlyphCount == 51)
+
+        // 4. Shrinking target (closing Markdown bold delimiters) clamps cleanly without re-hiding
+        pacer.updateTarget(47, isStreaming: true, reduceMotion: false)
+        #expect(pacer.targetGlyphCount == 47)
+        #expect(pacer.settledGlyphCount == 47)
+        #expect(pacer.isCaughtUp)
+
+        // Same-length update is a no-op
+        pacer.updateTarget(47, isStreaming: true, reduceMotion: false)
+        #expect(pacer.isCaughtUp)
+
+        // 5. Mid-flight shrink clamps tailBoundary cleanly
+        pacer.updateTarget(70, isStreaming: true, reduceMotion: false)
+        _ = pacer.step(dt: 0.02)
+        pacer.updateTarget(55, isStreaming: true, reduceMotion: false)
+        #expect(pacer.targetGlyphCount == 55)
+        // Reduce motion or !isStreaming snaps instantly
+        pacer.updateTarget(80, isStreaming: false, reduceMotion: false)
+        #expect(pacer.isCaughtUp)
+        #expect(pacer.settledGlyphCount == 80)
+
+        // 6. Long initial block and reduceMotion mount already settled
+        let longPacer = StreamingGlyphCursor(initialCount: 120, isStreaming: true, reduceMotion: false)
+        #expect(longPacer.isCaughtUp)
+        let reducedPacer = StreamingGlyphCursor(initialCount: 10, isStreaming: true, reduceMotion: true)
+        #expect(reducedPacer.isCaughtUp)
+
+        // 7. Renderer & attribute value semantics
+        let attr = ZDRStreamingRevealAttribute(appearedAt: 42.0)
+        #expect(attr.appearedAt == 42.0)
+        let r1 = ZDRFluidRevealRenderer(revealedGlyphCursor: 12.5, settledGlyphCount: 3, expectedGlyphCount: 20)
+        let r2 = ZDRFluidRevealRenderer(revealedGlyphCursor: 12.5, settledGlyphCount: 3, expectedGlyphCount: 20)
+        #expect(r1 == r2)
+    }
+
+    @Test func thinkingPulseMarkShimmerAndReasoningViewportMath() {
+        // 3x3 micro-lattice active wave vs static reduceMotion/inactive constellation
+        let activeA = ZDRThinkingPulseMath.computeDots(
+            size: CGSize(width: 14, height: 14),
+            time: 0.0,
+            isActive: true,
+            reduceMotion: false
+        )
+        let activeB = ZDRThinkingPulseMath.computeDots(
+            size: CGSize(width: 14, height: 14),
+            time: 0.6,
+            isActive: true,
+            reduceMotion: false
+        )
+        #expect(activeA.count == 9)
+        #expect(activeA != activeB)
+        #expect(activeA.allSatisfy { $0.radius > 0 && $0.opacity >= 0.20 && $0.opacity <= 1.0 && $0.boundingRect.width > 0 })
+
+        let staticReduced = ZDRThinkingPulseMath.computeDots(
+            size: CGSize(width: 14, height: 14),
+            time: 1.5,
+            isActive: true,
+            reduceMotion: true
+        )
+        let staticPaused = ZDRThinkingPulseMath.computeDots(
+            size: CGSize(width: 14, height: 14),
+            time: 0.0,
+            isActive: false,
+            reduceMotion: false
+        )
+        #expect(staticReduced == staticPaused)
+        // Center dot (index 4) is brightest in static constellation
+        #expect(staticReduced[4].opacity > staticReduced[1].opacity)
+        #expect(staticReduced[1].opacity > staticReduced[0].opacity)
+
+        // Luminance sweep math
+        #expect(ZDRThinkingShimmerMath.glyphOpacity(index: 0, totalCount: 8, time: 0.5, reduceMotion: true) == 0.88)
+        #expect(ZDRThinkingShimmerMath.glyphOpacity(index: 0, totalCount: 0, time: 0.5, reduceMotion: false) == 0.88)
+
+        let sweepSamples = (0..<20).map { step in
+            ZDRThinkingShimmerMath.glyphOpacity(
+                index: 4,
+                totalCount: 8,
+                time: Double(step) * 0.1,
+                reduceMotion: false
+            )
+        }
+        #expect((sweepSamples.min() ?? 0) >= ZDRThinkingShimmerMath.baseOpacity - 1e-6)
+        #expect((sweepSamples.max() ?? 0) > 0.92)
+        #expect(ZDRThinkingShimmerMath.glyphOpacity(index: 0, totalCount: 8, time: -0.4, reduceMotion: false) >= 0.52)
+
+        // Reasoning viewport throttle & edge-fade steps
+        #expect(!ZDRReasoningViewportMath.shouldAutoScroll(now: 10.05, lastScrollAt: 10.0))
+        #expect(ZDRReasoningViewportMath.shouldAutoScroll(now: 10.14, lastScrollAt: 10.0))
+        let alphas = ZDRReasoningViewportMath.edgeFadeAlphas(steps: 12)
+        #expect(alphas.count == 12)
+        #expect(abs((alphas.first ?? 0) - 0.96) < 1e-6)
+        #expect(abs(alphas.last ?? 1) < 1e-6)
+        for idx in 1..<alphas.count {
+            #expect(alphas[idx] < alphas[idx - 1])
+        }
+        #expect(ZDRReasoningViewportMath.edgeFadeAlphas(steps: 1).count == 2)
+    }
+
+    @Test func launchRevealAndPressScaleButtonStyleRespectReduceMotion() {
+        // Pre-appearance hidden state
+        let hidden = ZDRLaunchRevealMath.evaluate(
+            appeared: false,
+            offsetY: 12,
+            blurRadius: 4,
+            scale: 0.96,
+            reduceMotion: false
+        )
+        #expect(hidden == ZDRLaunchRevealMetrics(opacity: 0.0, scale: 0.96, offsetY: 12, blurRadius: 4))
+
+        // Settled state
+        let shown = ZDRLaunchRevealMath.evaluate(
+            appeared: true,
+            offsetY: 12,
+            blurRadius: 4,
+            scale: 0.96,
+            reduceMotion: false
+        )
+        #expect(shown == ZDRLaunchRevealMetrics(opacity: 1.0, scale: 1.0, offsetY: 0, blurRadius: 0))
+
+        // Reduce motion is an instant no-op even when appeared == false
+        let reduced = ZDRLaunchRevealMath.evaluate(
+            appeared: false,
+            offsetY: 12,
+            blurRadius: 4,
+            scale: 0.96,
+            reduceMotion: true
+        )
+        #expect(reduced == ZDRLaunchRevealMetrics(opacity: 1.0, scale: 1.0, offsetY: 0, blurRadius: 0))
+
+        // Clamping guards on invalid inputs
+        let clamped = ZDRLaunchRevealMath.evaluate(
+            appeared: false,
+            offsetY: 8,
+            blurRadius: -3,
+            scale: 0.1,
+            reduceMotion: false
+        )
+        #expect(clamped.blurRadius == 0)
+        #expect(clamped.scale == 0.5)
+
+        // Press scale button style math
+        #expect(ZDRPressScaleButtonStyle.effectiveScale(isPressed: false, reduceMotion: false) == 1.0)
+        #expect(ZDRPressScaleButtonStyle.effectiveScale(isPressed: true, pressedScale: 0.97, reduceMotion: false) == 0.97)
+        #expect(ZDRPressScaleButtonStyle.effectiveScale(isPressed: true, pressedScale: 0.97, reduceMotion: true) == 1.0)
+        #expect(ZDRPressScaleButtonStyle.effectiveScale(isPressed: true, pressedScale: 0.2, reduceMotion: false) == 0.80)
+
+        #expect(ZDRPressScaleButtonStyle.effectiveOpacity(isPressed: false, reduceMotion: false) == 1.0)
+        #expect(ZDRPressScaleButtonStyle.effectiveOpacity(isPressed: true, pressedOpacity: 0.92, reduceMotion: false) == 0.92)
+        #expect(ZDRPressScaleButtonStyle.effectiveOpacity(isPressed: true, pressedOpacity: 0.70, reduceMotion: true) == 0.85)
     }
 
     // MARK: - Syntax Highlighting (All 12 Language Families & Metadata)
@@ -891,83 +1166,49 @@ struct DesignSystemLogicTests {
         controller.cancelTasks()
     }
 
-    @Test @MainActor func streamingRevealControllerCoversCoalesceCleanupAndSettlePaths() async {
-        @MainActor final class LengthBox {
-            var value: Int
-            init(_ value: Int) { self.value = value }
-        }
+    @Test @MainActor func streamingRevealControllerCovers120HzDriveCatchupAndSettlePaths() async {
+        let controller = ZDRStreamingRevealController(initialLength: 6, isStreaming: true)
+        #expect(!controller.pacer.isCaughtUp)
 
-        let box = LengthBox(5)
-        let controller = ZDRStreamingRevealController(initialLength: 5, isStreaming: true, revealDuration: 0.04)
-        controller.handleAppear(shouldAnimate: true, isStreaming: true, revealDuration: 0.04)
+        // Sync starts the 120 Hz ProMotion display driver
+        controller.sync(totalLength: 6, isStreaming: true, reduceMotion: false)
         #expect(controller.displayDriver.isActive)
 
-        // First commit sets lastCommitTime = now; immediate back-to-back delta triggers .scheduleCoalesce
-        box.value = 10
-        controller.handleContentChange(
-            newLength: box.value,
-            isStreaming: true,
-            reduceMotion: false,
-            revealDuration: 0.04,
-            currentLengthProvider: { box.value }
-        )
-        box.value = 14
-        controller.handleContentChange(
-            newLength: box.value,
-            isStreaming: true,
-            reduceMotion: false,
-            revealDuration: 0.04,
-            currentLengthProvider: { box.value }
-        )
-        // Duplicate call while coalesceTask is pending hits guard cleanly
-        controller.scheduleCoalescedCommit(delay: 0.01, isStreaming: true, revealDuration: 0.04, currentLengthProvider: { box.value })
-        let coalesced = await waitUntil { controller.segmenter.committedLength == 14 }
-        #expect(coalesced)
+        // Manual frame steps advance the cursor and auto-stop once caught up
+        controller.handleDisplayFrame(timestamp: 100.0)
+        let afterFirstTick = controller.pacer.revealedGlyphCursor
+        #expect(afterFirstTick > 0)
 
-        // Direct commit after coalesce interval
-        try? await Task.sleep(for: .milliseconds(20))
-        box.value = 20
-        controller.handleContentChange(
-            newLength: box.value,
-            isStreaming: true,
-            reduceMotion: false,
-            revealDuration: 0.04,
-            currentLengthProvider: { box.value }
-        )
-
-        // No-change shrink path
-        box.value = 18
-        controller.handleContentChange(
-            newLength: box.value,
-            isStreaming: true,
-            reduceMotion: false,
-            revealDuration: 0.04,
-            currentLengthProvider: { box.value }
-        )
-
-        // Commit pending when ending stream, then allow cleanup to settle and stop driver
-        controller.commitPendingImmediately(totalLength: 22, isStreaming: false, reduceMotion: false, revealDuration: 0.04)
-        let settled = await waitUntil { !controller.segmenter.hasActiveReveal && !controller.displayDriver.isActive }
-        #expect(settled)
-
-        // Schedule cleanup with no active chunks stops driver cleanly
-        controller.scheduleCleanup(isStreaming: false, revealDuration: 0.04)
+        var ts = 100.0
+        for _ in 0..<80 where controller.displayDriver.isActive {
+            ts += StreamingRevealTimeline.proMotionFrameInterval
+            controller.handleDisplayFrame(timestamp: ts)
+        }
+        #expect(controller.pacer.isCaughtUp)
         #expect(!controller.displayDriver.isActive)
 
-        // SettledAll path (reduceMotion: true)
-        controller.handleContentChange(
-            newLength: 30,
-            isStreaming: true,
-            reduceMotion: true,
-            revealDuration: 0.04,
-            currentLengthProvider: { 30 }
-        )
-        #expect(controller.segmenter.settledLength == 30)
+        // New tokens restart the driver seamlessly
+        controller.sync(totalLength: 24, isStreaming: true, reduceMotion: false)
+        #expect(controller.displayDriver.isActive)
 
-        // Commit pending under reduceMotion
-        controller.commitPendingImmediately(totalLength: 35, isStreaming: false, reduceMotion: true, revealDuration: 0.04)
-        #expect(controller.segmenter.settledLength == 35)
+        // Wait briefly for real CADisplayLink frames to advance in Simulator
+        let progressed = await waitUntil(timeoutSeconds: 0.6) {
+            controller.pacer.revealedGlyphCursor > 6.5
+        }
+        #expect(progressed)
+
+        // Immediate settle stops driver and marks all glyphs settled
+        controller.settleAllImmediately(totalLength: 30)
+        #expect(controller.pacer.isCaughtUp)
+        #expect(controller.pacer.settledGlyphCount == 30)
+        #expect(!controller.displayDriver.isActive)
+
+        // Reduce motion keeps driver stopped even while streaming
+        controller.sync(totalLength: 42, isStreaming: true, reduceMotion: true)
+        #expect(controller.pacer.isCaughtUp)
+        #expect(!controller.displayDriver.isActive)
 
         controller.stopAll()
+        #expect(!controller.displayDriver.isActive)
     }
 }

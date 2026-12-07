@@ -380,7 +380,7 @@ struct MultimodalAndImageGenerationTests {
         #expect(restored.messages.count == 2)
         #expect(restored.messages[1].generatedImages.first?.pngData == secondPNG)
 
-        // 4. Error handling displays plain-English Apple Intelligence message
+        // 4. Error handling displays calm plain-English ZDR.sh message
         await coord.generateImage(prompt: "trigger error", style: .animation)
         let deadline3 = Date().addingTimeInterval(3.0)
         while coord.isGenerating && Date() < deadline3 {
@@ -389,7 +389,7 @@ struct MultimodalAndImageGenerationTests {
         let erroredImg = try #require(coord.messages.last?.generatedImages.first)
         #expect(erroredImg.isGenerating == false)
         #expect(erroredImg.pngData == nil)
-        #expect(erroredImg.errorMessage == "On-device picture creation requires Apple Intelligence enabled in iPhone Settings.")
+        #expect(erroredImg.errorMessage == "Image generation is unavailable right now.")
 
         // 5. Cancellation during image generation cleans up cleanly
         coord.isImageCreationMode = true
@@ -435,6 +435,7 @@ struct MultimodalAndImageGenerationTests {
     func imageErrorCopyCompliance() {
         let allErrors: [ZDRImageGenerationError] = [
             .emptyPrompt,
+            .signInRequired,
             .unavailableOnDevice,
             .cancelled,
             .unsupportedLanguage,
@@ -443,7 +444,7 @@ struct MultimodalAndImageGenerationTests {
             .encodingFailed,
             .creationFailed
         ]
-        let banned = ["ml-kem", "ml-dsa", "x25519", "chacha", "hkdf", "pqc", "post-quantum", "imagecreator", "—", "→"]
+        let banned = ["ml-kem", "ml-dsa", "x25519", "chacha", "hkdf", "pqc", "post-quantum", "imagecreator", "apple intelligence", "image playground", "—", "→"]
         for err in allErrors {
             let desc = err.errorDescription ?? ""
             #expect(!desc.isEmpty)

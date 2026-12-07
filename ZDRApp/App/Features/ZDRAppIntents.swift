@@ -158,7 +158,7 @@ struct AskZDRIntent: AppIntent {
 struct CreateZDRPictureIntent: AppIntent {
     static let title: LocalizedStringResource = "Create Picture"
     static let description = IntentDescription(
-        "Open ZDR in private on-device picture creation mode."
+        "Open ZDR.sh in picture creation mode."
     )
     static let openAppWhenRun: Bool = true
 
@@ -177,9 +177,9 @@ struct CreateZDRPictureIntent: AppIntent {
         let normalized = (trimmed?.isEmpty == false) ? trimmed : nil
         ZDRIntentRouter.shared.enqueue(.createPicture(prompt: normalized))
         if normalized != nil {
-            return .result(dialog: "Creating your picture on this device.")
+            return .result(dialog: "Creating your picture with ZDR.sh.")
         }
-        return .result(dialog: "Opening private picture creation.")
+        return .result(dialog: "Open ZDR.sh in picture creation mode.")
     }
 }
 

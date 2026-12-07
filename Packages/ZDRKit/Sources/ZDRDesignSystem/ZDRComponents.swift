@@ -3,16 +3,274 @@ import SwiftUI
 import UIKit
 #endif
 
-// MARK: - Quiet Thinking Row (Shimmerless)
+// MARK: - 120 Hz Sculptural Thinking Lattice & Luminance Sweep
 
-/// Calm, shimmerless progress indicator: a single breathing 6 pt dot paired
-/// with a concise real status verb and optional tabular elapsed seconds.
+/// Deterministic dot specification for `ZDRThinkingPulseMark`.
+public struct ZDRThinkingLatticeDot: Equatable, Sendable {
+    public let x: CGFloat
+    public let y: CGFloat
+    public let radius: CGFloat
+    public let opacity: Double
+
+    public init(x: CGFloat, y: CGFloat, radius: CGFloat, opacity: Double) {
+        self.x = x
+        self.y = y
+        self.radius = radius
+        self.opacity = opacity
+    }
+
+    public var boundingRect: CGRect {
+        CGRect(x: x - radius, y: y - radius, width: radius * 2, height: radius * 2)
+    }
+}
+
+/// Pure harmonic 3x3 micro-lattice evaluator echoing `ZDRImageGeneratingCanvas`
+/// at compact editorial scale (`14x14`).
+public enum ZDRThinkingPulseMath: Sendable {
+    public static let gridDimension: Int = 3
+
+    public static func computeDots(
+        size: CGSize,
+        time: TimeInterval,
+        isActive: Bool,
+        reduceMotion: Bool
+    ) -> [ZDRThinkingLatticeDot] {
+        let side = max(6.0, min(size.width, size.height))
+        let inset = side * 0.17
+        let usable = max(2.0, side - inset * 2.0)
+        let step = usable / CGFloat(gridDimension - 1)
+        let originX = (size.width - usable) * 0.5
+        let originY = (size.height - usable) * 0.5
+        let scale = side / 14.0
+
+        var dots: [ZDRThinkingLatticeDot] = []
+        dots.reserveCapacity(gridDimension * gridDimension)
+
+        for row in 0..<gridDimension {
+            for col in 0..<gridDimension {
+                let cx = originX + CGFloat(col) * step
+                let cy = originY + CGFloat(row) * step
+
+                if !isActive || reduceMotion {
+                    let distFromCenter = abs(row - 1) + abs(col - 1)
+                    let (baseRadius, baseOpacity): (CGFloat, Double) = switch distFromCenter {
+                    case 0: (1.45, 0.88)
+                    case 1: (1.20, 0.56)
+                    default: (1.02, 0.34)
+                    }
+                    dots.append(
+                        ZDRThinkingLatticeDot(
+                            x: cx,
+                            y: cy,
+                            radius: baseRadius * scale,
+                            opacity: baseOpacity
+                        )
+                    )
+                } else {
+                    let diagonalPhase = Double(row + col) * 0.72
+                    let radial = hypot(Double(col - 1), Double(row - 1))
+                    let diagonalWave = (sin(time * 3.1 - diagonalPhase) + 1.0) * 0.5
+                    let radialRipple = (cos(time * 1.9 - radial * 1.25) + 1.0) * 0.5
+                    let energy = diagonalWave * 0.72 + radialRipple * 0.28
+                    let radius = CGFloat(0.92 + energy * 0.84) * scale
+                    let opacity = 0.24 + energy * 0.72
+                    dots.append(
+                        ZDRThinkingLatticeDot(
+                            x: cx,
+                            y: cy,
+                            radius: radius,
+                            opacity: opacity
+                        )
+                    )
+                }
+            }
+        }
+        return dots
+    }
+}
+
+/// Sculptural `14x14` 3x3 monochrome micro-lattice pulsing in a calm diagonal
+/// harmonic wave at up to 120 Hz ProMotion, with a tranquil static fallback under
+/// `accessibilityReduceMotion`.
+public struct ZDRThinkingPulseMark: View {
+    public let size: CGFloat
+    public let tint: Color
+    public let isActive: Bool
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var displayDriver = ZDRProMotionDisplayDriver()
+
+    public init(
+        size: CGFloat = 14,
+        tint: Color = ZDRColor.inkPrimary,
+        isActive: Bool = true
+    ) {
+        self.size = max(8, size)
+        self.tint = tint
+        self.isActive = isActive
+    }
+
+    public var body: some View {
+        let shouldAnimate = isActive && !reduceMotion
+
+        TimelineView(
+            .animation(
+                minimumInterval: StreamingRevealTimeline.proMotionFrameInterval,
+                paused: !shouldAnimate
+            )
+        ) { context in
+            let time = shouldAnimate ? context.date.timeIntervalSinceReferenceDate : 0.0
+            Canvas { graphics, canvasSize in
+                let dots = ZDRThinkingPulseMath.computeDots(
+                    size: canvasSize,
+                    time: time,
+                    isActive: isActive,
+                    reduceMotion: reduceMotion
+                )
+                for dot in dots {
+                    graphics.fill(
+                        Path(ellipseIn: dot.boundingRect),
+                        with: .color(tint.opacity(dot.opacity))
+                    )
+                }
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+        .onAppear {
+            displayDriver.setActive(shouldAnimate)
+        }
+        .onChange(of: shouldAnimate) { _, active in
+            displayDriver.setActive(active)
+        }
+        .onDisappear {
+            displayDriver.stop()
+        }
+    }
+}
+
+/// Pure deterministic luminance-crest math for `ZDRThinkingShimmerRenderer`.
+public enum ZDRThinkingShimmerMath: Sendable {
+    public static let sweepPeriod: TimeInterval = 1.9
+    public static let baseOpacity: Double = 0.52
+    public static let peakOpacity: Double = 1.0
+    public static let crestRadius: Double = 3.2
+
+    public static func glyphOpacity(
+        index: Int,
+        totalCount: Int,
+        time: TimeInterval,
+        reduceMotion: Bool
+    ) -> Double {
+        guard !reduceMotion, totalCount > 0 else {
+            return 0.88
+        }
+        let wrapped = (time.truncatingRemainder(dividingBy: sweepPeriod) + sweepPeriod)
+            .truncatingRemainder(dividingBy: sweepPeriod)
+        let phase = wrapped / sweepPeriod
+        let travelSpan = Double(totalCount) + crestRadius * 2.0
+        let crestCenter = -crestRadius + phase * travelSpan
+        let distance = abs(Double(index) - crestCenter)
+        guard distance < crestRadius else {
+            return baseOpacity
+        }
+        let bell = 0.5 * (1.0 + cos(.pi * distance / crestRadius))
+        return baseOpacity + (peakOpacity - baseOpacity) * bell
+    }
+}
+
+/// Native SwiftUI `TextRenderer` sweeping a subtle monochrome opacity crest
+/// (`0.52` to `1.0` to `0.52`) across individual glyph slices with zero color ramps.
+public struct ZDRThinkingShimmerRenderer: TextRenderer, Equatable, Sendable {
+    public let time: TimeInterval
+    public let reduceMotion: Bool
+
+    public init(time: TimeInterval, reduceMotion: Bool = false) {
+        self.time = time
+        self.reduceMotion = reduceMotion
+    }
+
+    public func draw(layout: Text.Layout, in ctx: inout GraphicsContext) {
+        if reduceMotion {
+            for line in layout {
+                for run in line {
+                    ctx.draw(run)
+                }
+            }
+            return
+        }
+
+        var totalGlyphs = 0
+        for line in layout {
+            for run in line {
+                totalGlyphs += run.count
+            }
+        }
+        guard totalGlyphs > 0 else { return }
+
+        var glyphIndex = 0
+        for line in layout {
+            for run in line {
+                for slice in run {
+                    let opacity = ZDRThinkingShimmerMath.glyphOpacity(
+                        index: glyphIndex,
+                        totalCount: totalGlyphs,
+                        time: time,
+                        reduceMotion: false
+                    )
+                    var copy = ctx
+                    copy.opacity = opacity
+                    copy.draw(slice)
+                    glyphIndex += 1
+                }
+            }
+        }
+    }
+}
+
+/// Whisper-quiet 120 Hz luminance-swept status text using native `TextRenderer`.
+public struct ZDRThinkingShimmerText: View {
+    public let text: String
+    public let isActive: Bool
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    public init(_ text: String, isActive: Bool = true) {
+        self.text = text
+        self.isActive = isActive
+    }
+
+    public var body: some View {
+        let shouldAnimate = isActive && !reduceMotion
+
+        TimelineView(
+            .animation(
+                minimumInterval: StreamingRevealTimeline.proMotionFrameInterval,
+                paused: !shouldAnimate
+            )
+        ) { context in
+            let time = shouldAnimate ? context.date.timeIntervalSinceReferenceDate : 0.0
+            Text(text)
+                .textRenderer(
+                    ZDRThinkingShimmerRenderer(
+                        time: time,
+                        reduceMotion: !shouldAnimate
+                    )
+                )
+        }
+    }
+}
+
+// MARK: - Quiet Thinking Row (120 Hz Sculptural Mark & Luminance Sweep)
+
+/// Calm editorial progress indicator pairing the 120 Hz 3x3 micro-lattice mark,
+/// a whisper-quiet `TextRenderer` luminance sweep on the real status verb, and
+/// tabular numeric elapsed seconds.
 public struct QuietThinkingRow: View {
     public let status: String
     public let elapsedSeconds: Int?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isBright = false
 
     public init(status: String = "Thinking", elapsedSeconds: Int? = nil) {
         self.status = status
@@ -21,27 +279,19 @@ public struct QuietThinkingRow: View {
 
     public var body: some View {
         HStack(spacing: ZDRSpacing.xs) {
-            Circle()
-                .fill(ZDRColor.positive.opacity(0.85))
-                .frame(width: 6, height: 6)
-                .opacity(reduceMotion ? 0.78 : (isBright ? 1.0 : 0.35))
-                .accessibilityHidden(true)
+            ZDRThinkingPulseMark(size: 14, tint: ZDRColor.inkSecondary, isActive: true)
 
-            Text(status)
-                .font(ZDRTypography.metadata)
-                .foregroundStyle(ZDRColor.inkSecondary)
+            ZDRThinkingShimmerText(status, isActive: true)
+                .font(ZDRTypography.metadata.weight(.medium))
+                .foregroundStyle(ZDRColor.inkPrimary)
                 .lineLimit(1)
 
             if let elapsedSeconds, elapsedSeconds > 0 {
                 Text("\(elapsedSeconds)s")
                     .font(ZDRTypography.metadata.monospacedDigit())
                     .foregroundStyle(ZDRColor.inkTertiary)
-            }
-        }
-        .onAppear {
-            guard !reduceMotion else { return }
-            withAnimation(ZDRMotion.breathe) {
-                isBright = true
+                    .contentTransition(.numericText())
+                    .animation(ZDRMotion.snappy(reduceMotion: reduceMotion), value: elapsedSeconds)
             }
         }
         .accessibilityElement(children: .combine)
@@ -756,9 +1006,69 @@ public struct VerificationCodeDisplay: View {
 
 // MARK: - Curated Live Thinking Box (Opaque Layer 1 Content)
 
+/// Pure math helpers for the live reasoning viewport's throttled auto-scroll
+/// and stepped `Canvas` surface edge-fade masks.
+public enum ZDRReasoningViewportMath: Sendable {
+    public static let minimumAutoScrollInterval: TimeInterval = 0.12
+
+    public static func shouldAutoScroll(
+        now: TimeInterval,
+        lastScrollAt: TimeInterval,
+        minimumInterval: TimeInterval = minimumAutoScrollInterval
+    ) -> Bool {
+        now - lastScrollAt >= max(0.016, minimumInterval)
+    }
+
+    /// Generates smooth quadratic opacity steps from edge (`0.96`) inward (`0.0`)
+    /// so `Canvas` can softly feather clipped lines into `ZDRColor.surface`.
+    public static func edgeFadeAlphas(steps: Int) -> [Double] {
+        let safeSteps = max(2, steps)
+        return (0..<safeSteps).map { idx in
+            let progress = Double(idx) / Double(safeSteps - 1)
+            let eased = pow(1.0 - progress, 1.85)
+            return 0.96 * eased
+        }
+    }
+}
+
+/// Pure `Canvas` soft top/bottom edge-fade mask over `ZDRColor.surface` that
+/// eliminates hard line clipping inside the compact live reasoning viewport.
+private struct ZDRSurfaceEdgeFadeOverlay: View {
+    enum Edge {
+        case top
+        case bottom
+    }
+
+    let edge: Edge
+    let height: CGFloat
+
+    var body: some View {
+        Canvas { graphics, size in
+            guard size.width > 0, size.height > 0 else { return }
+            let steps = max(8, Int(ceil(size.height)))
+            let alphas = ZDRReasoningViewportMath.edgeFadeAlphas(steps: steps)
+            let bandHeight = size.height / CGFloat(alphas.count)
+            for (index, alpha) in alphas.enumerated() where alpha > 0.005 {
+                let y: CGFloat = switch edge {
+                case .top:
+                    CGFloat(index) * bandHeight
+                case .bottom:
+                    size.height - CGFloat(index + 1) * bandHeight
+                }
+                let rect = CGRect(x: 0, y: y, width: size.width, height: bandHeight + 0.5)
+                graphics.fill(Path(rect), with: .color(ZDRColor.surface.opacity(alpha)))
+            }
+        }
+        .frame(height: height)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
 /// Tactile, living reasoning container that streams live thoughts inside a compact
-/// auto-scrolling viewport while thinking, then smoothly folds into an understated
-/// summary row ("Thought for 8s") once prose starts or thinking completes.
+/// auto-scrolling 3-line viewport with soft `Canvas` edge fades, a sculptural 120 Hz
+/// micro-lattice mark, and a whisper-quiet luminance sweep, then smoothly folds into
+/// an understated summary row ("Thought for 8s") once prose starts or thinking completes.
 public struct ZDRReasoningDisclosure: View {
     public let durationSeconds: Int?
     public let reasoningText: String
@@ -770,7 +1080,7 @@ public struct ZDRReasoningDisclosure: View {
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
 
     @State private var isExpanded: Bool
-    @State private var isDotBright = false
+    @State private var lastAutoScrollAt: TimeInterval = 0
     @State private var copyFeedback = ZDRTransientFeedbackState()
 
     public init(
@@ -826,16 +1136,12 @@ public struct ZDRReasoningDisclosure: View {
         .zdrHairlineBorder(in: shape)
         .animation(ZDRMotion.smooth(reduceMotion: reduceMotion), value: isStreaming)
         .animation(ZDRMotion.smooth(reduceMotion: reduceMotion), value: isExpanded)
-        .onAppear {
-            startBreathIfNeeded()
-        }
         .onChange(of: isStreaming) { wasStreaming, nowStreaming in
             if wasStreaming && !nowStreaming {
                 withAnimation(ZDRMotion.smooth(reduceMotion: reduceMotion)) {
                     isExpanded = false
                 }
             }
-            startBreathIfNeeded()
         }
         .sensoryFeedback(trigger: isExpanded) {
             hapticsEnabled ? .selection : nil
@@ -855,13 +1161,9 @@ public struct ZDRReasoningDisclosure: View {
             }
         } label: {
             HStack(spacing: ZDRSpacing.xs) {
-                Circle()
-                    .fill(ZDRColor.positive.opacity(0.9))
-                    .frame(width: 7, height: 7)
-                    .opacity(reduceMotion ? 0.85 : (isDotBright ? 1.0 : 0.32))
-                    .accessibilityHidden(true)
+                ZDRThinkingPulseMark(size: 14, tint: ZDRColor.inkPrimary, isActive: isStreaming)
 
-                Text("Thinking")
+                ZDRThinkingShimmerText("Thinking", isActive: isStreaming)
                     .font(ZDRTypography.metadata.weight(.medium))
                     .foregroundStyle(ZDRColor.inkPrimary)
 
@@ -869,6 +1171,8 @@ public struct ZDRReasoningDisclosure: View {
                     Text("\(durationSeconds)s")
                         .font(ZDRTypography.metadata.monospacedDigit())
                         .foregroundStyle(ZDRColor.inkTertiary)
+                        .contentTransition(.numericText())
+                        .animation(ZDRMotion.snappy(reduceMotion: reduceMotion), value: durationSeconds)
                 }
 
                 Spacer(minLength: ZDRSpacing.xs)
@@ -888,35 +1192,59 @@ public struct ZDRReasoningDisclosure: View {
     }
 
     private var liveThoughtViewport: some View {
-        let compactHeight: CGFloat = dynamicTypeSize.isAccessibilitySize ? 112 : 74
+        let compactHeight: CGFloat = dynamicTypeSize.isAccessibilitySize ? 112 : 76
+        let minHeight: CGFloat = isExpanded ? 120 : compactHeight
         let maxHeight: CGFloat = isExpanded ? 320 : compactHeight
 
         return ScrollViewReader { scrollProxy in
             ScrollView(.vertical, showsIndicators: isExpanded) {
                 VStack(alignment: .leading, spacing: 0) {
-                    Text(reasoningText)
-                        .font(ZDRTypography.metadata)
-                        .lineSpacing(3)
-                        .foregroundStyle(ZDRColor.inkSecondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .textSelection(.enabled)
+                    StreamingTextRevealView(
+                        text: reasoningText,
+                        isStreaming: isStreaming
+                    )
+                    .font(ZDRTypography.metadata)
+                    .lineSpacing(3)
+                    .foregroundStyle(ZDRColor.inkSecondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
 
                     Color.clear
                         .frame(height: 1)
                         .id("live-thought-bottom")
                 }
                 .padding(.horizontal, ZDRSpacing.sm)
-                .padding(.vertical, ZDRSpacing.xs)
+                .padding(.vertical, ZDRSpacing.sm)
             }
-            .zdrSoftScrollEdge()
-            .frame(maxHeight: maxHeight)
+            .defaultScrollAnchor(.bottom)
+            .frame(minHeight: minHeight, maxHeight: maxHeight, alignment: .top)
+            .overlay(alignment: .top) {
+                ZDRSurfaceEdgeFadeOverlay(edge: .top, height: 14)
+            }
+            .overlay(alignment: .bottom) {
+                ZDRSurfaceEdgeFadeOverlay(edge: .bottom, height: 12)
+            }
+            .transaction { transaction in
+                if isStreaming {
+                    transaction.animation = nil
+                }
+            }
             .onAppear {
+                lastAutoScrollAt = Date().timeIntervalSinceReferenceDate
                 scrollProxy.scrollTo("live-thought-bottom", anchor: .bottom)
             }
             .onChange(of: reasoningText.count) { _, _ in
                 guard !isExpanded else { return }
-                scrollProxy.scrollTo("live-thought-bottom", anchor: .bottom)
+                let now = Date().timeIntervalSinceReferenceDate
+                guard ZDRReasoningViewportMath.shouldAutoScroll(now: now, lastScrollAt: lastAutoScrollAt) else {
+                    return
+                }
+                lastAutoScrollAt = now
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) {
+                    scrollProxy.scrollTo("live-thought-bottom", anchor: .bottom)
+                }
             }
         }
     }
@@ -994,16 +1322,6 @@ public struct ZDRReasoningDisclosure: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(Text(copyFeedback.isActive ? "Copied reasoning" : "Copy reasoning"))
             }
-        }
-    }
-
-    private func startBreathIfNeeded() {
-        guard isStreaming, !reduceMotion else {
-            isDotBright = false
-            return
-        }
-        withAnimation(ZDRMotion.breathe) {
-            isDotBright = true
         }
     }
 }
@@ -1500,6 +1818,60 @@ public struct ZDRVoiceWaveformView: View {
                 with: .color(ZDRColor.inkPrimary.opacity(opacity))
             )
         }
+    }
+}
+
+// MARK: - Tactile Micro-Scale Press Button Style
+
+/// Quiet, critically damped press-scale feedback for editorial cards and controls.
+/// Automatically disables scale motion under `accessibilityReduceMotion` while keeping
+/// subtle opacity acknowledgment.
+public struct ZDRPressScaleButtonStyle: ButtonStyle {
+    public let pressedScale: CGFloat
+    public let pressedOpacity: Double
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    public init(pressedScale: CGFloat = 0.97, pressedOpacity: Double = 0.92) {
+        self.pressedScale = max(0.80, min(1.0, pressedScale))
+        self.pressedOpacity = max(0.50, min(1.0, pressedOpacity))
+    }
+
+    public nonisolated static func effectiveScale(
+        isPressed: Bool,
+        pressedScale: CGFloat = 0.97,
+        reduceMotion: Bool
+    ) -> CGFloat {
+        guard isPressed, !reduceMotion else { return 1.0 }
+        return max(0.80, min(1.0, pressedScale))
+    }
+
+    public nonisolated static func effectiveOpacity(
+        isPressed: Bool,
+        pressedOpacity: Double = 0.92,
+        reduceMotion: Bool
+    ) -> Double {
+        guard isPressed else { return 1.0 }
+        let safe = max(0.50, min(1.0, pressedOpacity))
+        return reduceMotion ? max(0.85, safe) : safe
+    }
+
+    public func makeBody(configuration: Configuration) -> some View {
+        let scale = Self.effectiveScale(
+            isPressed: configuration.isPressed,
+            pressedScale: pressedScale,
+            reduceMotion: reduceMotion
+        )
+        let opacity = Self.effectiveOpacity(
+            isPressed: configuration.isPressed,
+            pressedOpacity: pressedOpacity,
+            reduceMotion: reduceMotion
+        )
+
+        configuration.label
+            .scaleEffect(scale)
+            .opacity(opacity)
+            .animation(ZDRMotion.snappy(reduceMotion: reduceMotion), value: configuration.isPressed)
     }
 }
 

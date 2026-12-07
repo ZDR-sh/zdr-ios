@@ -15,8 +15,6 @@ public struct EditorialMarkdownView: View {
     public let onCopyCode: ((String) -> Void)?
     public let onOpenSafeURL: ((URL) -> Void)?
 
-    @ScaledMetric(relativeTo: .body) private var bulletSize: CGFloat = 5
-
     public init(
         markdown: String,
         isStreaming: Bool = false,
@@ -31,12 +29,24 @@ public struct EditorialMarkdownView: View {
 
     public var body: some View {
         let blocks = ZDRMarkdownCache.shared.blocks(for: markdown)
+        let trailingBlockID = Self.streamingBlockID(for: blocks, isStreaming: isStreaming)
+
         VStack(alignment: .leading, spacing: ZDRSpacing.sm) {
             ForEach(blocks) { block in
-                blockView(block)
+                MarkdownBlockRow(
+                    block: block,
+                    isStreamingBlock: block.id == trailingBlockID,
+                    onCopyCode: onCopyCode
+                )
+                .equatable()
             }
         }
         .frame(maxWidth: ZDRSpacing.proseMaxWidth, alignment: .leading)
+        .transaction { transaction in
+            if isStreaming {
+                transaction.animation = nil
+            }
+        }
         .environment(\.openURL, OpenURLAction { url in
             guard Self.isSafeExternalURL(url) else {
                 return .discarded
@@ -49,162 +59,27 @@ public struct EditorialMarkdownView: View {
         })
     }
 
-    @ViewBuilder
-    private func blockView(_ block: MarkdownBlock) -> some View {
-        switch block.kind {
-        case let .heading(level, text):
-            let headingFont = level <= 2 ? ZDRTypography.assistantHeading1 : ZDRTypography.assistantHeading2
-            StreamingTextRevealView(
-                attributedText: Self.parseInlineAttributed(text, baseFont: headingFont),
-                isStreaming: isStreaming
-            )
-            .font(headingFont)
-            .foregroundStyle(ZDRColor.inkPrimary)
-            .padding(.top, ZDRSpacing.sm)
-            .padding(.bottom, 0)
-            .textSelection(.enabled)
-            .accessibilityAddTraits(.isHeader)
-
-        case let .paragraph(text):
-            StreamingTextRevealView(
-                attributedText: Self.parseInlineAttributed(text, baseFont: ZDRTypography.prose),
-                isStreaming: isStreaming
-            )
-            .font(ZDRTypography.prose)
-            .lineSpacing(4)
-            .foregroundStyle(ZDRColor.inkPrimary)
-            .fixedSize(horizontal: false, vertical: true)
-            .textSelection(.enabled)
-
-        case let .unorderedList(items):
-            VStack(alignment: .leading, spacing: ZDRSpacing.xs) {
-                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
-                    HStack(alignment: .firstTextBaseline, spacing: ZDRSpacing.xs) {
-                        unorderedBulletMarker(depth: item.depth)
-                            .accessibilityHidden(true)
-
-                        StreamingTextRevealView(
-                            attributedText: Self.parseInlineAttributed(item.text, baseFont: ZDRTypography.prose),
-                            isStreaming: isStreaming
-                        )
-                        .font(ZDRTypography.prose)
-                        .lineSpacing(4)
-                        .foregroundStyle(ZDRColor.inkPrimary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .textSelection(.enabled)
-                    }
-                    .padding(.leading, CGFloat(item.depth) * ZDRSpacing.md)
-                }
-            }
-
-        case let .orderedList(items):
-            VStack(alignment: .leading, spacing: ZDRSpacing.xs) {
-                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
-                    HStack(alignment: .firstTextBaseline, spacing: ZDRSpacing.xs) {
-                        Text("\(item.ordinal).")
-                            .font(ZDRTypography.metadata.monospacedDigit())
-                            .foregroundStyle(ZDRColor.inkSecondary)
-                            .frame(minWidth: 18, alignment: .trailing)
-
-                        StreamingTextRevealView(
-                            attributedText: Self.parseInlineAttributed(item.text, baseFont: ZDRTypography.prose),
-                            isStreaming: isStreaming
-                        )
-                        .font(ZDRTypography.prose)
-                        .lineSpacing(4)
-                        .foregroundStyle(ZDRColor.inkPrimary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .textSelection(.enabled)
-                    }
-                    .padding(.leading, CGFloat(item.depth) * ZDRSpacing.md)
-                }
-            }
-
-        case let .checklist(items):
-            VStack(alignment: .leading, spacing: ZDRSpacing.xs) {
-                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
-                    HStack(alignment: .firstTextBaseline, spacing: ZDRSpacing.xs) {
-                        Image(systemName: item.isChecked ? "checkmark.circle.fill" : "circle")
-                            .font(.subheadline)
-                            .foregroundStyle(item.isChecked ? ZDRColor.positive : ZDRColor.inkTertiary)
-                            .accessibilityLabel(Text(item.isChecked ? "Completed" : "Not completed"))
-
-                        StreamingTextRevealView(
-                            attributedText: Self.parseInlineAttributed(item.text, baseFont: ZDRTypography.prose),
-                            isStreaming: isStreaming
-                        )
-                        .font(ZDRTypography.prose)
-                        .lineSpacing(4)
-                        .foregroundStyle(item.isChecked ? ZDRColor.inkSecondary : ZDRColor.inkPrimary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .textSelection(.enabled)
-                    }
-                    .padding(.leading, CGFloat(item.depth) * ZDRSpacing.md)
-                }
-            }
-
-        case let .blockquote(text):
-            StreamingTextRevealView(
-                attributedText: Self.parseInlineAttributed(text, baseFont: ZDRTypography.prose),
-                isStreaming: isStreaming
-            )
-            .font(ZDRTypography.prose)
-            .italic()
-            .lineSpacing(4)
-            .foregroundStyle(ZDRColor.inkSecondary)
-            .fixedSize(horizontal: false, vertical: true)
-            .textSelection(.enabled)
-            .padding(.leading, ZDRSpacing.sm + 2)
-            .padding(.vertical, 2)
-            .overlay(alignment: .leading) {
-                Capsule()
-                    .fill(ZDRColor.hairlineStrong.opacity(0.65))
-                    .frame(width: 2)
-                    .padding(.vertical, 3)
-                    .accessibilityHidden(true)
-            }
-            .padding(.leading, ZDRSpacing.xxs)
-
-        case let .mathBlock(tex):
-            MathFormulaCard(tex: tex, onCopy: onCopyCode)
-
-        case let .table(table):
-            MarkdownTableView(table: table)
-
-        case let .codeBlock(language, code):
-            CodeBlockWell(
-                language: language,
-                code: code,
-                onCopy: onCopyCode
-            )
-
-        case .horizontalRule:
-            ZDRHairlineDivider()
-                .padding(.vertical, ZDRSpacing.xxs)
-        }
+    /// Returns the sole block ID eligible for live 120 Hz streaming reveal (always the
+    /// trailing block), ensuring all settled preceding blocks render as static plain `Text`
+    /// with zero `CADisplayLink` or `TextRenderer` overhead.
+    public nonisolated static func streamingBlockID(
+        for blocks: [MarkdownBlock],
+        isStreaming: Bool
+    ) -> Int? {
+        guard isStreaming else { return nil }
+        return blocks.last?.id
     }
 
-    @ViewBuilder
-    private func unorderedBulletMarker(depth: Int) -> some View {
-        if depth == 0 {
-            Circle()
-                .fill(ZDRColor.inkTertiary)
-                .frame(width: bulletSize, height: bulletSize)
-                .offset(y: -bulletSize * 0.4)
-        } else if depth == 1 {
-            Circle()
-                .strokeBorder(ZDRColor.inkTertiary, lineWidth: 1.1)
-                .frame(width: bulletSize, height: bulletSize)
-                .offset(y: -bulletSize * 0.4)
-        } else {
-            RoundedRectangle(cornerRadius: 1, style: .continuous)
-                .fill(ZDRColor.inkTertiary.opacity(0.85))
-                .frame(width: max(4, bulletSize - 0.5), height: max(4, bulletSize - 0.5))
-                .offset(y: -bulletSize * 0.4)
-        }
+    /// Returns whether a list item at `itemIndex` inside a block should actively animate.
+    public nonisolated static func isStreamingListItem(
+        isStreamingBlock: Bool,
+        itemIndex: Int,
+        totalItems: Int
+    ) -> Bool {
+        isStreamingBlock && totalItems > 0 && itemIndex == totalItems - 1
     }
 
-    public static func parseInlineAttributed(_ raw: String, baseFont: Font = ZDRTypography.prose) -> AttributedString {
+    public nonisolated static func parseInlineAttributed(_ raw: String, baseFont: Font = ZDRTypography.prose) -> AttributedString {
         let segments = ZDRMathFormatter.splitInlineMath(raw)
         if segments.count == 1, case let .prose(onlyProse) = segments[0] {
             return parseMarkdownInlineSegment(onlyProse, baseFont: baseFont)
@@ -225,7 +100,7 @@ public struct EditorialMarkdownView: View {
         return combined
     }
 
-    private static func parseMarkdownInlineSegment(_ raw: String, baseFont: Font) -> AttributedString {
+    private nonisolated static func parseMarkdownInlineSegment(_ raw: String, baseFont: Font) -> AttributedString {
         guard !raw.isEmpty else { return AttributedString() }
         let options = AttributedString.MarkdownParsingOptions(
             allowsExtendedAttributes: false,
@@ -301,11 +176,228 @@ public struct EditorialMarkdownView: View {
     }
 }
 
+// MARK: - Equatable Block Row (Skips Diffing Settled Blocks)
+
+/// Isolates each Markdown block behind `Equatable` so SwiftUI completely skips body
+/// evaluation for every settled preceding block while only the trailing block streams.
+private struct MarkdownBlockRow: View, Equatable {
+    let block: MarkdownBlock
+    let isStreamingBlock: Bool
+    let onCopyCode: ((String) -> Void)?
+
+    @ScaledMetric(relativeTo: .body) private var bulletSize: CGFloat = 5
+
+    nonisolated static func == (lhs: MarkdownBlockRow, rhs: MarkdownBlockRow) -> Bool {
+        lhs.block == rhs.block && lhs.isStreamingBlock == rhs.isStreamingBlock
+    }
+
+    var body: some View {
+        blockContent
+            .transaction { transaction in
+                if isStreamingBlock {
+                    transaction.animation = nil
+                }
+            }
+    }
+
+    @ViewBuilder
+    private var blockContent: some View {
+        switch block.kind {
+        case let .heading(level, text):
+            let isPrimary = level <= 2
+            let headingFont = isPrimary ? ZDRTypography.assistantHeading1 : ZDRTypography.assistantHeading2
+            let fontKey = isPrimary ? "heading1" : "heading2"
+            let attributed = ZDRMarkdownCache.shared.inlineAttributed(
+                text,
+                baseFontKey: fontKey,
+                baseFont: headingFont
+            )
+            inlineBlockText(attributed, isStreaming: isStreamingBlock)
+                .font(headingFont)
+                .foregroundStyle(ZDRColor.inkPrimary)
+                .padding(.top, ZDRSpacing.sm)
+                .padding(.bottom, 0)
+                .accessibilityAddTraits(.isHeader)
+
+        case let .paragraph(text):
+            let attributed = ZDRMarkdownCache.shared.inlineAttributed(
+                text,
+                baseFontKey: "prose",
+                baseFont: ZDRTypography.prose
+            )
+            inlineBlockText(attributed, isStreaming: isStreamingBlock)
+                .font(ZDRTypography.prose)
+                .lineSpacing(4)
+                .foregroundStyle(ZDRColor.inkPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+
+        case let .unorderedList(items):
+            VStack(alignment: .leading, spacing: ZDRSpacing.xs) {
+                ForEach(Array(items.enumerated()), id: \.offset) { index, item in
+                    let isItemStreaming = EditorialMarkdownView.isStreamingListItem(
+                        isStreamingBlock: isStreamingBlock,
+                        itemIndex: index,
+                        totalItems: items.count
+                    )
+                    let attributed = ZDRMarkdownCache.shared.inlineAttributed(
+                        item.text,
+                        baseFontKey: "prose",
+                        baseFont: ZDRTypography.prose
+                    )
+                    HStack(alignment: .firstTextBaseline, spacing: ZDRSpacing.xs) {
+                        unorderedBulletMarker(depth: item.depth)
+                            .accessibilityHidden(true)
+
+                        inlineBlockText(attributed, isStreaming: isItemStreaming)
+                            .font(ZDRTypography.prose)
+                            .lineSpacing(4)
+                            .foregroundStyle(ZDRColor.inkPrimary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.leading, CGFloat(item.depth) * ZDRSpacing.md)
+                }
+            }
+
+        case let .orderedList(items):
+            VStack(alignment: .leading, spacing: ZDRSpacing.xs) {
+                ForEach(Array(items.enumerated()), id: \.offset) { index, item in
+                    let isItemStreaming = EditorialMarkdownView.isStreamingListItem(
+                        isStreamingBlock: isStreamingBlock,
+                        itemIndex: index,
+                        totalItems: items.count
+                    )
+                    let attributed = ZDRMarkdownCache.shared.inlineAttributed(
+                        item.text,
+                        baseFontKey: "prose",
+                        baseFont: ZDRTypography.prose
+                    )
+                    HStack(alignment: .firstTextBaseline, spacing: ZDRSpacing.xs) {
+                        Text("\(item.ordinal).")
+                            .font(ZDRTypography.metadata.monospacedDigit())
+                            .foregroundStyle(ZDRColor.inkSecondary)
+                            .frame(minWidth: 18, alignment: .trailing)
+
+                        inlineBlockText(attributed, isStreaming: isItemStreaming)
+                            .font(ZDRTypography.prose)
+                            .lineSpacing(4)
+                            .foregroundStyle(ZDRColor.inkPrimary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.leading, CGFloat(item.depth) * ZDRSpacing.md)
+                }
+            }
+
+        case let .checklist(items):
+            VStack(alignment: .leading, spacing: ZDRSpacing.xs) {
+                ForEach(Array(items.enumerated()), id: \.offset) { index, item in
+                    let isItemStreaming = EditorialMarkdownView.isStreamingListItem(
+                        isStreamingBlock: isStreamingBlock,
+                        itemIndex: index,
+                        totalItems: items.count
+                    )
+                    let attributed = ZDRMarkdownCache.shared.inlineAttributed(
+                        item.text,
+                        baseFontKey: "prose",
+                        baseFont: ZDRTypography.prose
+                    )
+                    HStack(alignment: .firstTextBaseline, spacing: ZDRSpacing.xs) {
+                        Image(systemName: item.isChecked ? "checkmark.circle.fill" : "circle")
+                            .font(.subheadline)
+                            .foregroundStyle(item.isChecked ? ZDRColor.positive : ZDRColor.inkTertiary)
+                            .accessibilityLabel(Text(item.isChecked ? "Completed" : "Not completed"))
+
+                        inlineBlockText(attributed, isStreaming: isItemStreaming)
+                            .font(ZDRTypography.prose)
+                            .lineSpacing(4)
+                            .foregroundStyle(item.isChecked ? ZDRColor.inkSecondary : ZDRColor.inkPrimary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.leading, CGFloat(item.depth) * ZDRSpacing.md)
+                }
+            }
+
+        case let .blockquote(text):
+            let attributed = ZDRMarkdownCache.shared.inlineAttributed(
+                text,
+                baseFontKey: "prose",
+                baseFont: ZDRTypography.prose
+            )
+            inlineBlockText(attributed, isStreaming: isStreamingBlock)
+                .font(ZDRTypography.prose)
+                .italic()
+                .lineSpacing(4)
+                .foregroundStyle(ZDRColor.inkSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.leading, ZDRSpacing.sm + 2)
+                .padding(.vertical, 2)
+                .overlay(alignment: .leading) {
+                    Capsule()
+                        .fill(ZDRColor.hairlineStrong.opacity(0.65))
+                        .frame(width: 2)
+                        .padding(.vertical, 3)
+                        .accessibilityHidden(true)
+                }
+                .padding(.leading, ZDRSpacing.xxs)
+
+        case let .mathBlock(tex):
+            MathFormulaCard(tex: tex, onCopy: onCopyCode)
+
+        case let .table(table):
+            MarkdownTableView(table: table)
+
+        case let .codeBlock(language, code):
+            CodeBlockWell(
+                language: language,
+                code: code,
+                onCopy: onCopyCode
+            )
+
+        case .horizontalRule:
+            ZDRHairlineDivider()
+                .padding(.vertical, ZDRSpacing.xxs)
+        }
+    }
+
+    @ViewBuilder
+    private func inlineBlockText(_ attributed: AttributedString, isStreaming: Bool) -> some View {
+        if isStreaming {
+            StreamingTextRevealView(
+                attributedText: attributed,
+                isStreaming: true
+            )
+        } else {
+            Text(attributed)
+                .textSelection(.enabled)
+        }
+    }
+
+    @ViewBuilder
+    private func unorderedBulletMarker(depth: Int) -> some View {
+        if depth == 0 {
+            Circle()
+                .fill(ZDRColor.inkTertiary)
+                .frame(width: bulletSize, height: bulletSize)
+                .offset(y: -bulletSize * 0.4)
+        } else if depth == 1 {
+            Circle()
+                .strokeBorder(ZDRColor.inkTertiary, lineWidth: 1.1)
+                .frame(width: bulletSize, height: bulletSize)
+                .offset(y: -bulletSize * 0.4)
+        } else {
+            RoundedRectangle(cornerRadius: 1, style: .continuous)
+                .fill(ZDRColor.inkTertiary.opacity(0.85))
+                .frame(width: max(4, bulletSize - 0.5), height: max(4, bulletSize - 0.5))
+                .offset(y: -bulletSize * 0.4)
+        }
+    }
+}
+
 // MARK: - Thread-Safe O(1) Markdown & Syntax Highlighting Cache
 
-/// Thread-safe `NSCache`-backed memoizer for parsed Markdown block arrays and
-/// syntax-highlighted `AttributedString` trees, ensuring 120 Hz scrolling and
-/// long streaming turns never re-parse settled blocks or code tokens.
+/// Thread-safe `NSCache`-backed memoizer for parsed Markdown block arrays,
+/// inline `AttributedString` prose/headings/list items, and syntax-highlighted
+/// code trees, ensuring 120 Hz scrolling and long streaming turns never re-parse
+/// settled blocks or code tokens.
 public final class ZDRMarkdownCache: @unchecked Sendable {
     public static let shared = ZDRMarkdownCache()
 
@@ -317,12 +409,15 @@ public final class ZDRMarkdownCache: @unchecked Sendable {
     }
 
     private let blockCache = NSCache<NSString, Box<[MarkdownBlock]>>()
+    private let inlineCache = NSCache<NSString, Box<AttributedString>>()
     private let highlightCache = NSCache<NSString, Box<AttributedString>>()
     private let linesCache = NSCache<NSString, Box<[AttributedString]>>()
 
     public init(countLimit: Int = 256, totalCostLimit: Int = 8 * 1024 * 1024) {
         blockCache.countLimit = countLimit
         blockCache.totalCostLimit = totalCostLimit
+        inlineCache.countLimit = max(countLimit * 4, 512)
+        inlineCache.totalCostLimit = totalCostLimit
         highlightCache.countLimit = countLimit
         highlightCache.totalCostLimit = totalCostLimit
         linesCache.countLimit = countLimit
@@ -341,6 +436,29 @@ public final class ZDRMarkdownCache: @unchecked Sendable {
 
     public func cachedBlocks(for markdown: String) -> [MarkdownBlock]? {
         blockCache.object(forKey: blockCacheKey(for: markdown))?.value
+    }
+
+    public func inlineAttributed(
+        _ raw: String,
+        baseFontKey: String,
+        baseFont: Font = ZDRTypography.prose
+    ) -> AttributedString {
+        guard !raw.isEmpty else { return AttributedString() }
+        let key = inlineCacheKey(raw: raw, baseFontKey: baseFontKey)
+        if let cached = inlineCache.object(forKey: key) {
+            return cached.value
+        }
+        let parsed = EditorialMarkdownView.parseInlineAttributed(raw, baseFont: baseFont)
+        inlineCache.setObject(Box(parsed), forKey: key, cost: max(1, raw.utf8.count * 2))
+        return parsed
+    }
+
+    public func cachedInlineAttributed(
+        _ raw: String,
+        baseFontKey: String
+    ) -> AttributedString? {
+        guard !raw.isEmpty else { return nil }
+        return inlineCache.object(forKey: inlineCacheKey(raw: raw, baseFontKey: baseFontKey))?.value
     }
 
     public func highlightedCode(
@@ -406,12 +524,17 @@ public final class ZDRMarkdownCache: @unchecked Sendable {
 
     public func clearAll() {
         blockCache.removeAllObjects()
+        inlineCache.removeAllObjects()
         highlightCache.removeAllObjects()
         linesCache.removeAllObjects()
     }
 
     private func blockCacheKey(for markdown: String) -> NSString {
         "\(Self.fnv1a64(markdown))|\(markdown.utf8.count)|\(markdown)" as NSString
+    }
+
+    private func inlineCacheKey(raw: String, baseFontKey: String) -> NSString {
+        "\(Self.fnv1a64(raw))|\(baseFontKey)|\(raw.utf8.count)|\(raw)" as NSString
     }
 
     private func syntaxCacheKey(
@@ -1020,7 +1143,13 @@ private struct MarkdownTableView: View {
                                 .accessibilityHidden(true)
                         }
                         let colAlign = table.alignment(at: colIndex)
-                        Text(EditorialMarkdownView.parseInlineAttributed(header, baseFont: ZDRTypography.metadata.weight(.semibold)))
+                        Text(
+                            ZDRMarkdownCache.shared.inlineAttributed(
+                                header,
+                                baseFontKey: "tableHeader",
+                                baseFont: ZDRTypography.metadata.weight(.semibold)
+                            )
+                        )
                             .font(ZDRTypography.metadata.weight(.semibold))
                             .foregroundStyle(ZDRColor.inkPrimary)
                             .multilineTextAlignment(colAlign.textAlignment)
@@ -1047,7 +1176,13 @@ private struct MarkdownTableView: View {
                             }
                             let cell = colIndex < row.count ? row[colIndex] : ""
                             let colAlign = table.alignment(at: colIndex)
-                            Text(EditorialMarkdownView.parseInlineAttributed(cell, baseFont: ZDRTypography.metadata))
+                            Text(
+                                ZDRMarkdownCache.shared.inlineAttributed(
+                                    cell,
+                                    baseFontKey: "tableCell",
+                                    baseFont: ZDRTypography.metadata
+                                )
+                            )
                                 .font(ZDRTypography.metadata)
                                 .lineSpacing(3)
                                 .foregroundStyle(ZDRColor.inkPrimary)

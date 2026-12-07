@@ -47,6 +47,7 @@ public enum ZDRTransportError: Error, LocalizedError, Sendable, Equatable {
     case rateLimited(retryAfterSeconds: Int)
     case zdrRetentionUnverified
     case zdrRouteUnavailable
+    case imageEndpointUnserved
     case contextWindowExceeded
     case serverHealthCheckFailed
     case handshakeFailed
@@ -89,6 +90,8 @@ public enum ZDRTransportError: Error, LocalizedError, Sendable, Equatable {
             return "Private serving could not be verified. Request blocked."
         case .zdrRouteUnavailable:
             return "Stopped before sending. Zero-retention routing is currently unavailable."
+        case .imageEndpointUnserved:
+            return "Dedicated image generation is not active on this server yet."
         case .contextWindowExceeded:
             return "This conversation is too long for the selected model. Start a new chat or shorten your message."
         case .serverHealthCheckFailed:

@@ -2,11 +2,14 @@ import CoreGraphics
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
-#if canImport(ImagePlayground)
-import ImagePlayground
+#if canImport(UIKit)
+import UIKit
+#endif
+#if canImport(WebKit)
+import WebKit
 #endif
 
-// MARK: - On-Device Picture Creation & Vision Photo Models
+// MARK: - Picture Creation & Vision Photo Models
 
 public enum ZDRImageStyle: String, Codable, Sendable, CaseIterable, Identifiable, Hashable {
     case illustration
@@ -189,6 +192,7 @@ public struct AttachedPhotoItem: Identifiable, Codable, Sendable, Equatable {
 
 public enum ZDRImageGenerationError: Error, LocalizedError, Sendable, Equatable {
     case emptyPrompt
+    case signInRequired
     case unavailableOnDevice
     case cancelled
     case unsupportedLanguage
@@ -201,8 +205,10 @@ public enum ZDRImageGenerationError: Error, LocalizedError, Sendable, Equatable 
         switch self {
         case .emptyPrompt:
             return "Describe the picture you want to create."
+        case .signInRequired:
+            return "Sign in to ZDR.sh to create images."
         case .unavailableOnDevice:
-            return "On-device picture creation requires Apple Intelligence enabled in iPhone Settings."
+            return "Image generation is unavailable right now."
         case .cancelled:
             return "Picture creation was canceled."
         case .unsupportedLanguage:
@@ -210,7 +216,7 @@ public enum ZDRImageGenerationError: Error, LocalizedError, Sendable, Equatable 
         case .backgroundForbidden:
             return "Keep ZDR open while your picture is being created."
         case .unsupportedPromptContent:
-            return "This description could not be rendered on device. Try a simpler scene."
+            return "This description could not be created. Try a simpler scene."
         case .encodingFailed:
             return "Could not prepare the generated picture."
         case .creationFailed:
@@ -219,48 +225,539 @@ public enum ZDRImageGenerationError: Error, LocalizedError, Sendable, Equatable 
     }
 }
 
-// MARK: - Zero-Retention On-Device Image Creator
+// MARK: - Strict Offline SVG Sanitizer (Path 2 Vector Illustration Hardening)
 
-public protocol OnDeviceImageGenerating: Sendable {
+/// Pure, deterministic SVG sanitizer that extracts `<svg ...>...</svg>`, enforces a strict
+/// 512 KiB size ceiling, and strips every scripting, foreign-content, event-handler, external
+/// resource, and network-exfiltration vector before offline rasterization.
+public enum ZDRSVGSanitizer: Sendable {
+    public static let maxSVGBytes = 512 * 1024 // 512 KiB
+
+    private static let svgOpenPattern = #"<svg(?=[\s>/])"#
+    private static let svgClosePattern = #"</svg\s*>"#
+
+    private static let forbiddenBlockPattern =
+        #"<(?:[a-zA-Z0-9_-]+:)?(script|foreignobject|iframe|object|embed|applet)\b[^>]*>[\s\S]*?</(?:[a-zA-Z0-9_-]+:)?\1\s*>"#
+    private static let forbiddenTagPattern =
+        #"</?(?:[a-zA-Z0-9_-]+:)?(script|foreignobject|iframe|object|embed|applet)\b[^>]*>"#
+
+    private static let imageBlockPattern =
+        #"<(?:[a-zA-Z0-9_-]+:)?image\b[^>]*>[\s\S]*?</(?:[a-zA-Z0-9_-]+:)?image\s*>"#
+    private static let imageTagPattern =
+        #"<(?:[a-zA-Z0-9_-]+:)?image\b[^>]*>"#
+
+    private static let eventAttributePattern =
+        #"\s+on[a-zA-Z0-9_-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s/>]+)"#
+    private static let atImportPattern =
+        #"@import\b[^;{}]*(?:;|$)"#
+    private static let linkAttributePattern =
+        #"\s+(?:xlink:)?(?:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s/>]+))"#
+    private static let unsafeCSSURLPattern =
+        #"url\s*\(\s*['"]?\s*(?!#)[^)]*\)"#
+    private static let dangerousSchemePattern =
+        #"(?:(?:javascript|vbscript)\s*:|data\s*:\s*(?:text/html|application/xhtml\+xml|image/svg\+xml)|(?:https?|file)\s*://)[^\s"'<>)]*"#
+
+    private static let svgNamespaceSentinel = "__ZDR_XMLNS_SVG__"
+    private static let svgPrefixNamespaceSentinel = "__ZDR_XMLNS_SVG_PREFIX__"
+    private static let xlinkNamespaceSentinel = "__ZDR_XMLNS_XLINK__"
+
+    /// Extracts and sanitizes a standalone `<svg ...>...</svg>` document.
+    /// Returns `nil` if no valid SVG document is found or if it exceeds `maxSVGBytes`.
+    public static func sanitize(_ raw: String) -> String? {
+        guard let extracted = extractSVGDocument(from: raw) else {
+            return nil
+        }
+        guard extracted.utf8.count <= maxSVGBytes else {
+            return nil
+        }
+
+        var svg = extracted
+
+        // 1. Strip XML comments, DOCTYPE/ENTITY declarations (XXE defense), and processing instructions.
+        svg = replacingMatches(in: svg, pattern: #"<!--[\s\S]*?-->"#, with: "")
+        svg = replacingMatches(in: svg, pattern: #"<!(?:DOCTYPE|ENTITY)[^>]*>"#, with: "")
+        svg = replacingMatches(in: svg, pattern: #"<\?[\s\S]*?\?>"#, with: "")
+
+        // 2. Protect canonical W3C SVG & XLink namespace declarations while stripping all external URLs.
+        svg = replacingMatches(
+            in: svg,
+            pattern: #"xmlns\s*=\s*(?:"http://www\.w3\.org/2000/svg"|'http://www\.w3\.org/2000/svg')"#,
+            with: svgNamespaceSentinel
+        )
+        svg = replacingMatches(
+            in: svg,
+            pattern: #"xmlns:svg\s*=\s*(?:"http://www\.w3\.org/2000/svg"|'http://www\.w3\.org/2000/svg')"#,
+            with: svgPrefixNamespaceSentinel
+        )
+        svg = replacingMatches(
+            in: svg,
+            pattern: #"xmlns:xlink\s*=\s*(?:"http://www\.w3\.org/1999/xlink"|'http://www\.w3\.org/1999/xlink')"#,
+            with: xlinkNamespaceSentinel
+        )
+
+        // 3. Repeatedly strip forbidden elements (paired and dangling/self-closing) until fixed point.
+        svg = stripUntilStable(svg) { current in
+            var next = replacingMatches(in: current, pattern: forbiddenBlockPattern, with: "")
+            next = replacingMatches(in: next, pattern: forbiddenTagPattern, with: "")
+            return next
+        }
+
+        // 4. Strip <image> elements that carry external or non-local unsafe links.
+        svg = stripUnsafeImageElements(in: svg, pattern: imageBlockPattern)
+        svg = stripUnsafeImageElements(in: svg, pattern: imageTagPattern)
+
+        // 5. Strip all on*= event attributes until fixed point.
+        svg = stripUntilStable(svg) { current in
+            replacingMatches(in: current, pattern: eventAttributePattern, with: "")
+        }
+
+        // 6. Strip @import CSS directives.
+        svg = replacingMatches(in: svg, pattern: atImportPattern, with: "")
+
+        // 7. Strip href / xlink:href / src attributes pointing anywhere outside local #fragments
+        //    (or strictly safe inline raster data:image/png|jpeg|webp;base64 payloads).
+        svg = stripUnsafeLinkAttributes(in: svg)
+
+        // 8. Strip external CSS url(...) calls (preserving local url(#id) gradients/clips)
+        //    and any remaining javascript:, vbscript:, data:text/html, http://, https://, file:// URLs.
+        svg = replacingMatches(in: svg, pattern: unsafeCSSURLPattern, with: "")
+        svg = replacingMatches(in: svg, pattern: dangerousSchemePattern, with: "")
+
+        // 9. Restore canonical SVG/XLink namespace declarations.
+        svg = svg.replacingOccurrences(of: svgNamespaceSentinel, with: #"xmlns="http://www.w3.org/2000/svg""#)
+        svg = svg.replacingOccurrences(of: svgPrefixNamespaceSentinel, with: #"xmlns:svg="http://www.w3.org/2000/svg""#)
+        svg = svg.replacingOccurrences(of: xlinkNamespaceSentinel, with: #"xmlns:xlink="http://www.w3.org/1999/xlink""#)
+
+        // 10. Ensure the root <svg> tag declares the SVG namespace.
+        if !svg.lowercased().contains(#"xmlns="http://www.w3.org/2000/svg""#),
+           let openEnd = svg.range(of: "<svg", options: [.caseInsensitive]) {
+            svg.insert(contentsOf: #" xmlns="http://www.w3.org/2000/svg""#, at: openEnd.upperBound)
+        }
+
+        svg = svg.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard svg.lowercased().hasPrefix("<svg"),
+              svg.lowercased().hasSuffix("</svg>"),
+              svg.utf8.count <= maxSVGBytes else {
+            return nil
+        }
+        return svg
+    }
+
+    private static func extractSVGDocument(from raw: String) -> String? {
+        guard let openRegex = try? NSRegularExpression(pattern: svgOpenPattern, options: [.caseInsensitive]),
+              let closeRegex = try? NSRegularExpression(pattern: svgClosePattern, options: [.caseInsensitive]) else {
+            return nil
+        }
+        let fullRange = NSRange(raw.startIndex..., in: raw)
+        guard let firstOpen = openRegex.firstMatch(in: raw, range: fullRange) else {
+            return nil
+        }
+        let closeMatches = closeRegex.matches(in: raw, range: fullRange)
+        guard let lastClose = closeMatches.last,
+              firstOpen.range.location < lastClose.range.location + lastClose.range.length,
+              let startIdx = Range(firstOpen.range, in: raw)?.lowerBound,
+              let endIdx = Range(lastClose.range, in: raw)?.upperBound else {
+            return nil
+        }
+        return String(raw[startIdx..<endIdx])
+    }
+
+    private static func stripUntilStable(_ input: String, transform: (String) -> String) -> String {
+        var current = input
+        for _ in 0..<8 {
+            let next = transform(current)
+            if next == current {
+                break
+            }
+            current = next
+        }
+        return current
+    }
+
+    private static func replacingMatches(in input: String, pattern: String, with template: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return input
+        }
+        let range = NSRange(input.startIndex..., in: input)
+        return regex.stringByReplacingMatches(in: input, range: range, withTemplate: template)
+    }
+
+    private static func stripUnsafeImageElements(in input: String, pattern: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return input
+        }
+        let ns = input as NSString
+        let matches = regex.matches(in: input, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return input }
+
+        let result = NSMutableString(string: input)
+        for match in matches.reversed() {
+            let fragment = ns.substring(with: match.range)
+            if isUnsafeImageElement(fragment) {
+                result.replaceCharacters(in: match.range, with: "")
+            }
+        }
+        return result as String
+    }
+
+    private static func isUnsafeImageElement(_ element: String) -> Bool {
+        let lower = element.lowercased()
+        let directIndicators = [
+            "http:", "https:", "file:", "ftp:", "//",
+            "javascript:", "vbscript:", "data:text/html",
+            "data:application/xhtml", "data:image/svg"
+        ]
+        if directIndicators.contains(where: { lower.contains($0) }) {
+            return true
+        }
+        guard let linkRegex = try? NSRegularExpression(pattern: linkAttributePattern, options: [.caseInsensitive]) else {
+            return true
+        }
+        let matches = linkRegex.matches(in: element, range: NSRange(element.startIndex..., in: element))
+        for match in matches {
+            let rawValue = capturedAttributeValue(from: match, in: element)
+            if !isSafeAttributeLinkValue(rawValue) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func stripUnsafeLinkAttributes(in input: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: linkAttributePattern, options: [.caseInsensitive]) else {
+            return input
+        }
+        let ns = input as NSString
+        let matches = regex.matches(in: input, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return input }
+
+        let result = NSMutableString(string: input)
+        for match in matches.reversed() {
+            let rawValue = capturedAttributeValue(from: match, in: input)
+            if !isSafeAttributeLinkValue(rawValue) {
+                result.replaceCharacters(in: match.range, with: "")
+            }
+        }
+        return result as String
+    }
+
+    private static func capturedAttributeValue(from match: NSTextCheckingResult, in source: String) -> String {
+        for groupIndex in 1...3 {
+            let groupRange = match.range(at: groupIndex)
+            if groupRange.location != NSNotFound,
+               let swiftRange = Range(groupRange, in: source) {
+                return String(source[swiftRange])
+            }
+        }
+        return ""
+    }
+
+    private static func isSafeAttributeLinkValue(_ rawValue: String) -> Bool {
+        // Reject entity-encoded scheme smuggling like `java&#x09;script:` before checking prefixes.
+        let decoded = decodeBasicNumericEntities(rawValue)
+        let compact = decoded.unicodeScalars
+            .filter { $0.value > 0x20 && $0.value != 0x7F }
+            .map(String.init)
+            .joined()
+        guard !compact.isEmpty else { return false }
+        if compact.hasPrefix("#") {
+            return true
+        }
+        let lower = compact.lowercased()
+        if lower.hasPrefix("data:image/png;base64,")
+            || lower.hasPrefix("data:image/jpeg;base64,")
+            || lower.hasPrefix("data:image/webp;base64,") {
+            return true
+        }
+        return false
+    }
+
+    private static func decodeBasicNumericEntities(_ value: String) -> String {
+        guard value.contains("&#"),
+              let regex = try? NSRegularExpression(pattern: #"&#(?:x([0-9a-fA-F]+)|([0-9]+));?"#) else {
+            return value
+        }
+        let ns = value as NSString
+        let matches = regex.matches(in: value, range: NSRange(location: 0, length: ns.length))
+        let result = NSMutableString(string: value)
+        for match in matches.reversed() {
+            let scalarVal: UInt32?
+            if match.range(at: 1).location != NSNotFound {
+                scalarVal = UInt32(ns.substring(with: match.range(at: 1)), radix: 16)
+            } else if match.range(at: 2).location != NSNotFound {
+                scalarVal = UInt32(ns.substring(with: match.range(at: 2)), radix: 10)
+            } else {
+                scalarVal = nil
+            }
+            if let scalarVal, let scalar = UnicodeScalar(scalarVal) {
+                result.replaceCharacters(in: match.range, with: String(scalar))
+            }
+        }
+        return result as String
+    }
+}
+
+// MARK: - Hardened Offline WebKit SVG Rasterizer
+
+/// Renders sanitized SVG documents into crisp `1024x1024` PNG data using an ephemeral,
+/// JavaScript-disabled, offline `WKWebView` that blocks all non-`about:blank` navigations.
+public enum ZDRSVGRasterizer: Sendable {
+    public static let defaultSize = 1024
+
+    /// Strictly permits ONLY the initial `about:blank` HTML document load.
+    public static func shouldAllowNavigation(url: URL?) -> Bool {
+        guard let absolute = url?.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+            return false
+        }
+        return absolute == "about:blank"
+    }
+
+    /// Builds a strict Content-Security-Policy HTML wrapper around a sanitized SVG document.
+    public static func buildHTMLDocument(for sanitizedSVG: String) -> String {
+        """
+        <!DOCTYPE html>
+        <html>
+        <head>
+        <meta charset="utf-8">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src 'none'; script-src 'none'; connect-src 'none'; frame-src 'none'; object-src 'none';">
+        <style>
+        html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #ffffff; }
+        svg { display: block; width: 100vw; height: 100vh; }
+        </style>
+        </head>
+        <body>\(sanitizedSVG)</body>
+        </html>
+        """
+    }
+
+    /// Rasterizes an SVG document into crisp `size x size` PNG bytes on `@MainActor`.
+    @MainActor
+    public static func rasterize(
+        svg: String,
+        size: Int = ZDRSVGRasterizer.defaultSize
+    ) async throws -> Data {
+        guard let sanitized = ZDRSVGSanitizer.sanitize(svg) else {
+            throw ZDRImageGenerationError.creationFailed
+        }
+        let targetSize = max(64, min(size, 2048))
+
+        #if canImport(WebKit) && canImport(UIKit)
+        try Task.checkCancellation()
+
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        config.defaultWebpagePreferences.allowsContentJavaScript = false
+        config.suppressesIncrementalRendering = true
+
+        let webView = WKWebView(
+            frame: CGRect(x: 0, y: 0, width: targetSize, height: targetSize),
+            configuration: config
+        )
+        webView.isOpaque = true
+        webView.backgroundColor = .white
+        webView.scrollView.isScrollEnabled = false
+
+        let bridge = NavigationBridge()
+        webView.navigationDelegate = bridge
+        defer {
+            webView.stopLoading()
+            webView.navigationDelegate = nil
+        }
+
+        let html = buildHTMLDocument(for: sanitized)
+        try await withTaskCancellationHandler {
+            try await bridge.load(html: html, in: webView)
+        } onCancel: {
+            Task { @MainActor in
+                bridge.cancel()
+            }
+        }
+
+        try Task.checkCancellation()
+
+        let snapshotConfig = WKSnapshotConfiguration()
+        snapshotConfig.rect = CGRect(x: 0, y: 0, width: targetSize, height: targetSize)
+        snapshotConfig.snapshotWidth = NSNumber(value: targetSize)
+
+        let image = try await webView.takeSnapshot(configuration: snapshotConfig)
+        guard let cgImage = image.cgImage else {
+            throw ZDRImageGenerationError.encodingFailed
+        }
+        let normalized = normalizeCGImage(cgImage, targetSize: targetSize)
+        return try ZDRCloudImageGenerator.encodePNG(from: normalized)
+        #else
+        throw ZDRImageGenerationError.unavailableOnDevice
+        #endif
+    }
+
+    internal static func normalizeCGImage(_ image: CGImage, targetSize: Int) -> CGImage {
+        if image.width == targetSize && image.height == targetSize {
+            return image
+        }
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                  data: nil,
+                  width: targetSize,
+                  height: targetSize,
+                  bitsPerComponent: 8,
+                  bytesPerRow: 0,
+                  space: colorSpace,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else {
+            return image
+        }
+        ctx.interpolationQuality = .high
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: targetSize, height: targetSize))
+        return ctx.makeImage() ?? image
+    }
+
+    #if canImport(WebKit) && canImport(UIKit)
+    @MainActor
+    internal final class NavigationBridge: NSObject, WKNavigationDelegate {
+        private var continuation: CheckedContinuation<Void, Error>?
+        private var finished = false
+
+        func load(html: String, in webView: WKWebView) async throws {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                self.continuation = cont
+                webView.loadHTMLString(html, baseURL: nil)
+            }
+        }
+
+        func cancel() {
+            resume(with: .failure(CancellationError()))
+        }
+
+        private func resume(with result: Result<Void, Error>) {
+            guard !finished else { return }
+            finished = true
+            let cont = continuation
+            continuation = nil
+            cont?.resume(with: result)
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void
+        ) {
+            if ZDRSVGRasterizer.shouldAllowNavigation(url: navigationAction.request.url) {
+                decisionHandler(.allow)
+            } else {
+                decisionHandler(.cancel)
+            }
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            resume(with: .success(()))
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            resume(with: .failure(ZDRImageGenerationError.encodingFailed))
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            resume(with: .failure(ZDRImageGenerationError.encodingFailed))
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            resume(with: .failure(ZDRImageGenerationError.encodingFailed))
+        }
+    }
+    #endif
+}
+
+// MARK: - Dual-Path ZDR.sh Cloud Image Generator
+
+public protocol ZDRImageGenerating: Sendable {
     func generatePNG(prompt: String, style: ZDRImageStyle) async throws -> Data
 }
 
-/// Zero-retention on-device picture generator powered by Apple's `ImagePlayground.ImageCreator`.
-/// Prompts and rendered pixels never leave the device.
-public struct OnDeviceImageGenerator: OnDeviceImageGenerating, Sendable {
-    public init() {}
+/// Backwards-compatible protocol alias preserved for existing callers and tests.
+public typealias OnDeviceImageGenerating = ZDRImageGenerating
+
+/// Backwards-compatible type alias preserved for existing callers and tests.
+public typealias OnDeviceImageGenerator = ZDRCloudImageGenerator
+
+/// Zero-retention ZDR.sh Cloud picture generator with automatic dual-path routing:
+/// - Path 1: Native `POST https://api.zdr.sh/v1/images/generations` when a ZDR.sh image model is available.
+/// - Path 2: Live ZDR.sh Cloud model SVG synthesis via `POST https://api.zdr.sh/v1/chat/completions`,
+///           strictly sanitized via `ZDRSVGSanitizer` and rasterized offline via `ZDRSVGRasterizer`.
+public struct ZDRCloudImageGenerator: ZDRImageGenerating, Sendable {
+    public typealias ModelSelectionProvider = @Sendable () async -> (chatModelID: String, imageModelID: String?)
+    public typealias SVGRasterizer = @Sendable (_ sanitizedSVG: String, _ size: Int) async throws -> Data
+
+    private let transport: ZDRCloudTransport?
+    private let modelSelectionProvider: ModelSelectionProvider
+    private let svgRasterizer: SVGRasterizer
+    private let imageSize: Int
+
+    /// Default unauthenticated initializer. Requests require a signed-in ZDR.sh Cloud transport.
+    public init() {
+        self.transport = nil
+        self.modelSelectionProvider = { (ZDRModelCatalog.defaultModelID, nil) }
+        self.svgRasterizer = { svg, size in
+            try await ZDRSVGRasterizer.rasterize(svg: svg, size: size)
+        }
+        self.imageSize = ZDRSVGRasterizer.defaultSize
+    }
+
+    public init(
+        transport: ZDRCloudTransport,
+        modelSelectionProvider: @escaping ModelSelectionProvider = { (ZDRModelCatalog.defaultModelID, nil) },
+        svgRasterizer: @escaping SVGRasterizer = { svg, size in
+            try await ZDRSVGRasterizer.rasterize(svg: svg, size: size)
+        },
+        imageSize: Int = ZDRSVGRasterizer.defaultSize
+    ) {
+        self.transport = transport
+        self.modelSelectionProvider = modelSelectionProvider
+        self.svgRasterizer = svgRasterizer
+        self.imageSize = max(64, min(imageSize, 2048))
+    }
 
     public func generatePNG(prompt: String, style: ZDRImageStyle) async throws -> Data {
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw ZDRImageGenerationError.emptyPrompt
         }
-
-        #if canImport(ImagePlayground)
-        do {
-            let creator = try await ImageCreator()
-            let mappedStyle = Self.mapStyle(style)
-            let resolvedStyle = creator.availableStyles.contains(mappedStyle)
-                ? mappedStyle
-                : (creator.availableStyles.first ?? mappedStyle)
-
-            for try await created in creator.images(for: [.text(trimmed)], style: resolvedStyle, limit: 1) {
-                try Task.checkCancellation()
-                return try Self.encodePNG(from: created.cgImage)
-            }
-            throw ZDRImageGenerationError.creationFailed
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch let err as ZDRImageGenerationError {
-            throw err
-        } catch let err as ImageCreator.Error {
-            throw Self.mapCreatorError(err)
-        } catch {
-            throw ZDRImageGenerationError.creationFailed
+        guard let transport else {
+            throw ZDRImageGenerationError.signInRequired
         }
-        #else
-        throw ZDRImageGenerationError.unavailableOnDevice
-        #endif
+
+        try Task.checkCancellation()
+        let selection = await modelSelectionProvider()
+
+        // Path 1: Native ZDR.sh /v1/images/generations when a model advertises image output.
+        if let imageModelID = selection.imageModelID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !imageModelID.isEmpty {
+            do {
+                let imageBytes = try await transport.generateCloudImage(
+                    prompt: trimmed,
+                    style: style,
+                    modelID: imageModelID,
+                    size: "\(imageSize)x\(imageSize)"
+                )
+                try Task.checkCancellation()
+                return imageBytes
+            } catch ZDRTransportError.imageEndpointUnserved {
+                // Dedicated image endpoint returned 404; seamlessly fall through to Path 2.
+            }
+        }
+
+        // Path 2: Live ZDR.sh Cloud model SVG synthesis -> ZDRSVGSanitizer -> ZDRSVGRasterizer.
+        try Task.checkCancellation()
+        let sanitizedSVG = try await transport.generateCloudVectorSVG(
+            prompt: trimmed,
+            style: style,
+            modelID: selection.chatModelID
+        )
+        try Task.checkCancellation()
+        let pngData = try await svgRasterizer(sanitizedSVG, imageSize)
+        guard !pngData.isEmpty else {
+            throw ZDRImageGenerationError.encodingFailed
+        }
+        return pngData
     }
 
     public static func encodePNG(from cgImage: CGImage) throws -> Data {
@@ -279,35 +776,6 @@ public struct OnDeviceImageGenerator: OnDeviceImageGenerating, Sendable {
         }
         return mutableData as Data
     }
-
-    #if canImport(ImagePlayground)
-    internal static func mapStyle(_ style: ZDRImageStyle) -> ImagePlaygroundStyle {
-        switch style {
-        case .illustration: return .illustration
-        case .animation: return .animation
-        case .sketch: return .sketch
-        }
-    }
-
-    internal static func mapCreatorError(_ error: ImageCreator.Error) -> ZDRImageGenerationError {
-        switch error {
-        case .notSupported, .unavailable:
-            return .unavailableOnDevice
-        case .creationCancelled:
-            return .cancelled
-        case .unsupportedLanguage:
-            return .unsupportedLanguage
-        case .backgroundCreationForbidden:
-            return .backgroundForbidden
-        case .faceInImageTooSmall, .unsupportedInputImage, .conceptsRequirePersonIdentity:
-            return .unsupportedPromptContent
-        case .creationFailed:
-            return .creationFailed
-        @unknown default:
-            return .creationFailed
-        }
-    }
-    #endif
 
     /// Deterministically renders a crisp architectural twilight landscape PNG in code
     /// for Simulator visual QA fixtures (zero external network assets).

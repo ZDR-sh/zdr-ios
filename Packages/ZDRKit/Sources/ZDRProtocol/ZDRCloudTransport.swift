@@ -135,10 +135,13 @@ public struct ZDRSSEParser: Sendable {
 
 // MARK: - Mode C: ZDRCloudTransport (Strict TLS 1.3 + Mandatory Fail-Closed ZDR Gate)
 
+public typealias ZDRCloudModel = ZdrModelInfo
+
 public actor ZDRCloudTransport: CloudInferenceTransport {
     public static let defaultAppOrigin = URL(string: "https://zdr.sh")!
     public static let defaultAPIOrigin = URL(string: "https://api.zdr.sh")!
     public static let maxRetryAttempts = 3
+    public static let maxCloudImageDownloadBytes = 16 * 1024 * 1024 // 16 MiB
 
     private let appOrigin: URL
     private let apiOrigin: URL
@@ -606,7 +609,10 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
                     zeroDataRetention: true,
                     supportedReasoningEfforts: item.supportedReasoningEfforts
                         ?? existing?.supportedReasoningEfforts
-                        ?? []
+                        ?? [],
+                    outputModalities: item.outputModalities
+                        ?? existing?.outputModalities
+                        ?? ["text"]
                 )
             )
         }
@@ -647,6 +653,162 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
             throw mapSimpleHTTPStatus(http.statusCode, headers: http)
         }
         return try decoder.decode(ZdrUsageSummary.self, from: data)
+    }
+
+    // MARK: - ZDR.sh Cloud Image Generation (Path 1: /v1/images/generations, Path 2: /v1/chat/completions SVG)
+
+    /// Path 1: Requests an image from the native ZDR.sh image endpoint (`POST /v1/images/generations`).
+    /// Enforces strict HTTPS, mandatory zero-retention headers, and a 16 MiB payload limit.
+    /// Throws `ZDRTransportError.imageEndpointUnserved` on HTTP 404 so callers seamlessly fall back to Path 2.
+    public func generateCloudImage(
+        prompt: String,
+        style: ZDRImageStyle,
+        modelID: String?,
+        size: String = "1024x1024"
+    ) async throws -> Data {
+        guard let key = apiKey, !key.isEmpty else {
+            throw ZDRTransportError.unauthorized
+        }
+        let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPrompt.isEmpty else {
+            throw ZDRImageGenerationError.emptyPrompt
+        }
+
+        let url = apiOrigin.appendingPathComponent("v1/images/generations")
+        try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
+
+        let resolvedModel: String
+        if let candidate = modelID?.trimmingCharacters(in: .whitespacesAndNewlines), !candidate.isEmpty {
+            resolvedModel = candidate
+        } else {
+            resolvedModel = ZDRModelCatalog.defaultModelID
+        }
+
+        let payload: [String: Any] = [
+            "model": resolvedModel,
+            "prompt": Self.styledImagePrompt(prompt: trimmedPrompt, style: style),
+            "n": 1,
+            "size": size,
+            "response_format": "b64_json"
+        ]
+
+        var req = makeAuthorizedRequest(url: url, method: "POST", apiKey: key, isWrite: true)
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("zdr-img-\(UUID().uuidString.lowercased())", forHTTPHeaderField: "Idempotency-Key")
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        let (data, response) = try await performDataRequest(req)
+        guard let http = response as? HTTPURLResponse else {
+            throw ZDRTransportError.protocolViolation
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw mapImageHTTPStatus(http.statusCode, headers: http, allowUnserved404: true)
+        }
+        guard Self.verifyNonStreamingZDRHeaders(http) != nil else {
+            throw ZDRTransportError.zdrRetentionUnverified
+        }
+
+        struct ImageGenerationResponse: Decodable {
+            struct ImageEntry: Decodable {
+                let b64JSON: String?
+                let url: String?
+
+                private enum CodingKeys: String, CodingKey {
+                    case b64JSON = "b64_json"
+                    case url
+                }
+            }
+            let data: [ImageEntry]
+        }
+
+        guard let parsed = try? decoder.decode(ImageGenerationResponse.self, from: data),
+              let first = parsed.data.first else {
+            throw ZDRImageGenerationError.creationFailed
+        }
+
+        if let b64 = first.b64JSON?.trimmingCharacters(in: .whitespacesAndNewlines), !b64.isEmpty {
+            guard let decodedBytes = Data(base64Encoded: b64, options: .ignoreUnknownCharacters),
+                  !decodedBytes.isEmpty else {
+                throw ZDRImageGenerationError.encodingFailed
+            }
+            guard decodedBytes.count <= Self.maxCloudImageDownloadBytes else {
+                throw ZDRTransportError.frameTooLarge
+            }
+            return decodedBytes
+        }
+
+        if let rawURLString = first.url?.trimmingCharacters(in: .whitespacesAndNewlines), !rawURLString.isEmpty {
+            guard let downloadURL = URL(string: rawURLString) else {
+                throw ZDRTransportError.insecureTransportBlocked
+            }
+            return try await downloadBoundedCloudImage(
+                from: downloadURL,
+                maxBytes: Self.maxCloudImageDownloadBytes
+            )
+        }
+
+        throw ZDRImageGenerationError.creationFailed
+    }
+
+    /// Path 2: Asks the active ZDR.sh Cloud chat model (`POST /v1/chat/completions`, `stream: false`)
+    /// to synthesize a self-contained 1024x1024 SVG vector illustration, verifying strict ZDR headers
+    /// and sanitizing the resulting SVG via `ZDRSVGSanitizer`.
+    public func generateCloudVectorSVG(
+        prompt: String,
+        style: ZDRImageStyle,
+        modelID: String
+    ) async throws -> String {
+        guard let key = apiKey, !key.isEmpty else {
+            throw ZDRTransportError.unauthorized
+        }
+        let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPrompt.isEmpty else {
+            throw ZDRImageGenerationError.emptyPrompt
+        }
+
+        let url = apiOrigin.appendingPathComponent("v1/chat/completions")
+        try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
+
+        let trimmedModel = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedModel = trimmedModel.isEmpty ? ZDRModelCatalog.defaultModelID : trimmedModel
+
+        let body: [String: Any] = [
+            "model": resolvedModel,
+            "stream": false,
+            "max_tokens": 4096,
+            "messages": [
+                [
+                    "role": "system",
+                    "content": Self.buildSVGArtworkSystemPrompt(style: style)
+                ],
+                [
+                    "role": "user",
+                    "content": "Create a detailed 1024x1024 SVG \(style.displayName.lowercased()) depicting: \(trimmedPrompt)"
+                ]
+            ]
+        ]
+
+        var req = makeAuthorizedRequest(url: url, method: "POST", apiKey: key, isWrite: true)
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("zdr-svg-\(UUID().uuidString.lowercased())", forHTTPHeaderField: "Idempotency-Key")
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+        let (data, response) = try await performDataRequest(req)
+        guard let http = response as? HTTPURLResponse else {
+            throw ZDRTransportError.protocolViolation
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw mapImageHTTPStatus(http.statusCode, headers: http, allowUnserved404: false)
+        }
+        guard Self.verifyNonStreamingZDRHeaders(http) != nil else {
+            throw ZDRTransportError.zdrRetentionUnverified
+        }
+
+        guard let rawContent = Self.extractNonStreamingChatContent(from: data),
+              let sanitizedSVG = ZDRSVGSanitizer.sanitize(rawContent) else {
+            throw ZDRImageGenerationError.creationFailed
+        }
+        return sanitizedSVG
     }
 
     // MARK: - Streaming Chat Completions (Mandatory Fail-Closed ZDR Gate)
@@ -843,6 +1005,92 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
     }
 
     // MARK: - Pure Static Helpers (Testable)
+
+    /// Fail-closed zero-retention verifier for non-streaming JSON responses
+    /// (`/v1/images/generations` and `stream: false` `/v1/chat/completions`).
+    public static func verifyNonStreamingZDRHeaders(_ response: HTTPURLResponse) -> ZdrResponseMeta? {
+        let parsedMeta = parseZDRHeaders(response)
+        guard let rawRetention = parsedMeta.retention else {
+            return nil
+        }
+        let normalized = rawRetention.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard normalized == "zero" || normalized == "zdr" else {
+            return nil
+        }
+        return parsedMeta
+    }
+
+    /// Strict HTTPS validator for remote image download URLs returned by `/v1/images/generations`.
+    public static func validateImageDownloadURL(_ url: URL, allowLoopback: Bool = false) throws {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.user == nil,
+              components.password == nil,
+              let scheme = components.scheme?.lowercased(),
+              let host = components.host?.lowercased(),
+              !host.isEmpty else {
+            throw ZDRTransportError.insecureTransportBlocked
+        }
+        if scheme == "https" {
+            return
+        }
+        if scheme == "http" && allowLoopback && isLoopbackHost(host) {
+            return
+        }
+        throw ZDRTransportError.insecureTransportBlocked
+    }
+
+    /// Enhances a user picture prompt with subtle art direction matching the selected `ZDRImageStyle`.
+    public static func styledImagePrompt(prompt: String, style: ZDRImageStyle) -> String {
+        switch style {
+        case .illustration:
+            return "\(prompt), editorial architectural illustration, clean composition, refined lighting"
+        case .animation:
+            return "\(prompt), expressive stylized animated scene, warm dimensional lighting, crisp forms"
+        case .sketch:
+            return "\(prompt), fine architectural ink and graphite sketch on textured paper, deliberate linework"
+        }
+    }
+
+    /// Curated art-director system prompt instructing ZDR.sh Cloud models to output a crisp,
+    /// richly detailed, self-contained 1024x1024 SVG matching the requested `ZDRImageStyle`.
+    public static func buildSVGArtworkSystemPrompt(style: ZDRImageStyle) -> String {
+        let styleDirection: String
+        switch style {
+        case .illustration:
+            styleDirection = "Editorial museum-grade vector illustration with a cohesive refined palette, layered foreground/midground/background depth, atmospheric lighting gradients, subtle architectural precision, and balanced negative space."
+        case .animation:
+            styleDirection = "Expressive stylized animated film still with sculptural rounded forms, luminous key and rim lighting, warm radial glows, playful atmospheric perspective, and crisp color harmony."
+        case .sketch:
+            styleDirection = "Fine hand-drawn ink and graphite architectural sketch on warm off-white paper (#faf7f2), varied charcoal stroke weights, delicate hatching lines, clean silhouettes, and restrained watercolor accent washes."
+        }
+        return """
+        You are a master art director and vector illustrator. Output ONLY a single, self-contained, richly detailed SVG document with exact root attributes `<svg viewBox="0 0 1024 1024" xmlns="http://www.w3.org/2000/svg">` and closing tag `</svg>`.
+        Do not output any explanation, prose, or markdown code fences before or after the SVG.
+        Style direction: \(styleDirection)
+        Composition rules:
+        - Cover the full 1024x1024 canvas with a full-bleed backdrop rectangle and multi-layered vector geometry (`<defs>`, `<linearGradient>`, `<radialGradient>`, `<g>`, `<path>`, `<polygon>`, `<circle>`, `<ellipse>`, `<rect>`, `<line>`).
+        - Use crisp proportions, cohesive lighting, reflections or cast shadows, and rich visual craft.
+        - Security rules: NEVER include `<script>`, `<foreignObject>`, `<iframe>`, `<object>`, `<embed>`, `<applet>`, `<image>`, `on*` event attributes, `@import`, or any external URLs.
+        """
+    }
+
+    /// Extracts the assistant text payload from a non-streaming OpenAI chat completion response.
+    public static func extractNonStreamingChatContent(from data: Data) -> String? {
+        guard let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let choices = raw["choices"] as? [[String: Any]],
+              let first = choices.first,
+              let message = first["message"] as? [String: Any] else {
+            return nil
+        }
+        if let text = message["content"] as? String {
+            return text
+        }
+        if let parts = message["content"] as? [[String: Any]] {
+            let joined = parts.compactMap { $0["text"] as? String }.joined()
+            return joined.isEmpty ? nil : joined
+        }
+        return nil
+    }
 
     public static func verifyStreamingZDRHeaders(
         _ response: HTTPURLResponse,
@@ -1080,8 +1328,79 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
     private func performDataRequest(_ request: URLRequest) async throws -> (Data, URLResponse) {
         do {
             return try await session.data(for: request)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let urlErr as URLError where urlErr.code == .cancelled {
+            throw CancellationError()
         } catch {
             throw ZDRTransportError.networkFailure(error.localizedDescription)
+        }
+    }
+
+    private func downloadBoundedCloudImage(from url: URL, maxBytes: Int) async throws -> Data {
+        try Self.validateImageDownloadURL(url, allowLoopback: allowLoopbackForTesting)
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+
+        let asyncBytes: URLSession.AsyncBytes
+        let response: URLResponse
+        do {
+            (asyncBytes, response) = try await session.bytes(for: req)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let urlErr as URLError where urlErr.code == .cancelled {
+            throw CancellationError()
+        } catch {
+            throw ZDRTransportError.networkFailure(error.localizedDescription)
+        }
+
+        guard let http = response as? HTTPURLResponse else {
+            throw ZDRTransportError.protocolViolation
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw mapImageHTTPStatus(http.statusCode, headers: http, allowUnserved404: false)
+        }
+        if http.expectedContentLength > Int64(maxBytes) {
+            throw ZDRTransportError.frameTooLarge
+        }
+
+        var buffer = Data()
+        if http.expectedContentLength > 0 {
+            buffer.reserveCapacity(min(Int(http.expectedContentLength), maxBytes))
+        }
+        for try await byte in asyncBytes {
+            try Task.checkCancellation()
+            if buffer.count >= maxBytes {
+                throw ZDRTransportError.frameTooLarge
+            }
+            buffer.append(byte)
+        }
+        guard !buffer.isEmpty else {
+            throw ZDRImageGenerationError.creationFailed
+        }
+        return buffer
+    }
+
+    private func mapImageHTTPStatus(
+        _ statusCode: Int,
+        headers: HTTPURLResponse,
+        allowUnserved404: Bool
+    ) -> ZDRTransportError {
+        switch statusCode {
+        case 404 where allowUnserved404:
+            return .imageEndpointUnserved
+        case 401:
+            return .unauthorized
+        case 402:
+            return .insufficientBalance
+        case 429:
+            let wait = headers.value(forHTTPHeaderField: "Retry-After").flatMap(Int.init) ?? 5
+            return .rateLimited(retryAfterSeconds: min(max(wait, 1), 60))
+        case 503:
+            return .zdrRouteUnavailable
+        default:
+            return .serverError(statusCode: statusCode)
         }
     }
 

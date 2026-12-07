@@ -2683,6 +2683,13 @@ public struct ZdrModelInfo: Codable, Sendable, Equatable, Hashable, Identifiable
     public let isEmbedding: Bool
     public let zeroDataRetention: Bool
     public let supportedReasoningEfforts: [String]
+    public let outputModalities: [String]
+
+    public var supportsImageOutput: Bool {
+        outputModalities.contains {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "image"
+        }
+    }
 
     private enum CodingKeys: String, CodingKey {
         case id
@@ -2696,6 +2703,7 @@ public struct ZdrModelInfo: Codable, Sendable, Equatable, Hashable, Identifiable
         case isEmbedding = "is_embedding"
         case zeroDataRetention = "zero_data_retention"
         case supportedReasoningEfforts = "supported_reasoning_efforts"
+        case outputModalities = "output_modalities"
     }
 
     public init(
@@ -2709,7 +2717,8 @@ public struct ZdrModelInfo: Codable, Sendable, Equatable, Hashable, Identifiable
         routeDescription: String,
         isEmbedding: Bool = false,
         zeroDataRetention: Bool = true,
-        supportedReasoningEfforts: [String] = []
+        supportedReasoningEfforts: [String] = [],
+        outputModalities: [String] = ["text"]
     ) {
         self.id = id
         self.displayName = displayName
@@ -2722,6 +2731,7 @@ public struct ZdrModelInfo: Codable, Sendable, Equatable, Hashable, Identifiable
         self.isEmbedding = isEmbedding
         self.zeroDataRetention = zeroDataRetention
         self.supportedReasoningEfforts = supportedReasoningEfforts
+        self.outputModalities = outputModalities
     }
 
     public init(from decoder: Decoder) throws {
@@ -2737,6 +2747,7 @@ public struct ZdrModelInfo: Codable, Sendable, Equatable, Hashable, Identifiable
         isEmbedding = try c.decodeIfPresent(Bool.self, forKey: .isEmbedding) ?? false
         zeroDataRetention = try c.decodeIfPresent(Bool.self, forKey: .zeroDataRetention) ?? true
         supportedReasoningEfforts = try c.decodeIfPresent([String].self, forKey: .supportedReasoningEfforts) ?? []
+        outputModalities = try c.decodeIfPresent([String].self, forKey: .outputModalities) ?? ["text"]
     }
 }
 

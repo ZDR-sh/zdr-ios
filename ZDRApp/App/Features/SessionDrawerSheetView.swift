@@ -191,15 +191,7 @@ struct SessionSidebarView: View {
 
     private var sidebarTopBar: some View {
         HStack(spacing: ZDRSpacing.xs) {
-            HStack(spacing: ZDRSpacing.xs) {
-                ZDRWordmark(size: .compact)
-
-                ZDRMicroBadge(
-                    "Private",
-                    systemImage: "lock.shield.fill",
-                    tone: .positive
-                )
-            }
+            ZDRWordmark(size: .compact)
 
             Spacer(minLength: ZDRSpacing.xs)
 
@@ -490,19 +482,6 @@ struct SessionSidebarView: View {
 
     // MARK: - 4. Grounded Pinned Bottom Account & Settings Bar
 
-    private var accountAvatarSeed: String? {
-        switch coordinator.cloudAuthState {
-        case .signedIn(let email, let accountName, _):
-            let trimmedName = accountName.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmedName.isEmpty && trimmedName.lowercased() != "zdr.sh" {
-                return trimmedName
-            }
-            return email
-        case .signedOut, .authorizing:
-            return nil
-        }
-    }
-
     private var accountPrimaryLabel: String {
         switch coordinator.cloudAuthState {
         case .signedIn(let email, _, _):
@@ -529,7 +508,7 @@ struct SessionSidebarView: View {
         VStack(spacing: 0) {
             ZDRHairlineDivider()
 
-            HStack(spacing: 4) {
+            HStack(spacing: 6) {
                 Button {
                     selectionHapticTick += 1
                     if coordinator.isCloudSignedIn {
@@ -538,32 +517,27 @@ struct SessionSidebarView: View {
                         onOpenSignIn()
                     }
                 } label: {
-                    HStack(spacing: 10) {
-                        ZDRMonogramAvatar(text: accountAvatarSeed, size: 34)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(accountPrimaryLabel)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(ZDRColor.inkPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
 
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(accountPrimaryLabel)
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(ZDRColor.inkPrimary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-
-                            HStack(spacing: 4) {
-                                if coordinator.isCloudSignedIn {
-                                    Circle()
-                                        .fill(ZDRColor.positive)
-                                        .frame(width: 5, height: 5)
-                                        .accessibilityHidden(true)
-                                }
-                                Text(accountSubtitleLabel)
-                                    .font(.caption)
-                                    .foregroundStyle(ZDRColor.inkSecondary)
-                                    .lineLimit(1)
+                        HStack(spacing: 5) {
+                            if coordinator.isCloudSignedIn {
+                                Circle()
+                                    .fill(ZDRColor.positive)
+                                    .frame(width: 5, height: 5)
+                                    .accessibilityHidden(true)
                             }
+                            Text(accountSubtitleLabel)
+                                .font(.caption)
+                                .foregroundStyle(ZDRColor.inkSecondary)
+                                .lineLimit(1)
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .frame(minHeight: ZDRSpacing.minTouchTarget)
+                    .frame(maxWidth: .infinity, minHeight: ZDRSpacing.minTouchTarget, alignment: .leading)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -605,7 +579,7 @@ struct SessionSidebarView: View {
                 .accessibilityIdentifier("sessions.settingsButton")
                 .accessibilityLabel(Text("Settings"))
             }
-            .padding(.leading, 14)
+            .padding(.leading, ZDRSpacing.md)
             .padding(.trailing, 10)
             .padding(.vertical, ZDRSpacing.xs)
         }

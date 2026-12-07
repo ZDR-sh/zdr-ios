@@ -55,10 +55,6 @@ struct SettingsSheetView: View {
         colorScheme == .dark ? ZDRColor.surfaceElevated : ZDRColor.surface
     }
 
-    private var avatarSurfaceFill: Color {
-        colorScheme == .dark ? ZDRColor.hairline : ZDRColor.rail
-    }
-
     private var iconSeparatorInset: CGFloat {
         iconColumnWidth + ZDRSpacing.sm
     }
@@ -132,13 +128,11 @@ struct SettingsSheetView: View {
     private var accountAndModelSection: some View {
         Section {
             switch coordinator.cloudAuthState {
-            case .signedIn(let email, let accountName, _):
-                signedInHeroRow(email: email, accountName: accountName)
-                    .settingsIconSeparatorInset(iconSeparatorInset)
+            case .signedIn(let email, _, _):
+                signedInHeroRow(email: email)
 
             case .authorizing(let userCode, _, _):
                 authorizingHeroRow(userCode: userCode)
-                    .settingsIconSeparatorInset(iconSeparatorInset)
 
                 Button(role: .destructive) {
                     selectionHapticTick += 1
@@ -155,7 +149,6 @@ struct SettingsSheetView: View {
 
             case .signedOut:
                 signedOutHeroRow
-                    .settingsIconSeparatorInset(iconSeparatorInset)
 
                 Button {
                     selectionHapticTick += 1
@@ -204,46 +197,21 @@ struct SettingsSheetView: View {
         .listRowSeparatorTint(ZDRColor.hairline)
     }
 
-    @ViewBuilder
-    private func signedInHeroRow(email: String, accountName: String) -> some View {
-        let seed = accountName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || accountName.lowercased() == "zdr.sh"
-            ? email
-            : accountName
+    private func signedInHeroRow(email: String) -> some View {
+        VStack(alignment: .leading, spacing: dynamicTypeSize.isAccessibilitySize ? ZDRSpacing.xxs : 2) {
+            Text(email)
+                .font(.headline)
+                .foregroundStyle(ZDRColor.inkPrimary)
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                .truncationMode(.middle)
+                .fixedSize(horizontal: false, vertical: dynamicTypeSize.isAccessibilitySize)
 
-        Group {
-            if dynamicTypeSize.isAccessibilitySize {
-                VStack(alignment: .leading, spacing: ZDRSpacing.xs) {
-                    accountAvatar(seed: seed)
-                    Text(email)
-                        .font(.headline)
-                        .foregroundStyle(ZDRColor.inkPrimary)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Text("Zero retention active")
-                        .font(.footnote)
-                        .foregroundStyle(ZDRColor.positive)
-                }
-            } else {
-                HStack(spacing: ZDRSpacing.sm) {
-                    accountAvatar(seed: seed)
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(email)
-                            .font(.headline)
-                            .foregroundStyle(ZDRColor.inkPrimary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-
-                        Text("Zero retention active")
-                            .font(.footnote)
-                            .foregroundStyle(ZDRColor.positive)
-                            .lineLimit(1)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-            }
+            Text("Zero retention active")
+                .font(.footnote)
+                .foregroundStyle(ZDRColor.positive)
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, 4)
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("settings.accountHeroRow")
@@ -251,16 +219,6 @@ struct SettingsSheetView: View {
 
     private func authorizingHeroRow(userCode: String) -> some View {
         HStack(spacing: ZDRSpacing.sm) {
-            ZStack {
-                Circle()
-                    .fill(avatarSurfaceFill)
-                Image(systemName: "person.badge.clock")
-                    .font(.body.weight(.medium))
-                    .foregroundStyle(ZDRColor.inkPrimary)
-            }
-            .frame(width: 44, height: 44)
-            .accessibilityHidden(true)
-
             VStack(alignment: .leading, spacing: 2) {
                 Text("Waiting for browser confirmation")
                     .font(.headline)
@@ -279,28 +237,16 @@ struct SettingsSheetView: View {
     }
 
     private var signedOutHeroRow: some View {
-        HStack(spacing: ZDRSpacing.sm) {
-            ZStack {
-                Circle()
-                    .fill(avatarSurfaceFill)
-                Image(systemName: "cloud")
-                    .font(.body.weight(.medium))
-                    .foregroundStyle(ZDRColor.inkPrimary)
-            }
-            .frame(width: 44, height: 44)
-            .accessibilityHidden(true)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text("ZDR Cloud")
-                    .font(.headline)
-                    .foregroundStyle(ZDRColor.inkPrimary)
-                Text("Sign in for zero-retention chat")
-                    .font(.footnote)
-                    .foregroundStyle(ZDRColor.inkSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
+        VStack(alignment: .leading, spacing: 2) {
+            Text("ZDR Cloud")
+                .font(.headline)
+                .foregroundStyle(ZDRColor.inkPrimary)
+            Text("Sign in for zero-retention chat")
+                .font(.footnote)
+                .foregroundStyle(ZDRColor.inkSecondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, 4)
         .accessibilityElement(children: .combine)
     }
@@ -759,30 +705,6 @@ struct SettingsSheetView: View {
             .foregroundStyle(color)
             .frame(width: iconColumnWidth, alignment: .center)
             .accessibilityHidden(true)
-    }
-
-    private func accountAvatar(seed: String) -> some View {
-        let initial: String? = {
-            let trimmed = seed.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let first = trimmed.first, first.isLetter || first.isNumber else { return nil }
-            return String(first).uppercased()
-        }()
-
-        return ZStack {
-            Circle()
-                .fill(avatarSurfaceFill)
-            if let initial {
-                Text(initial)
-                    .font(.headline)
-                    .foregroundStyle(ZDRColor.inkPrimary)
-            } else {
-                Image(systemName: "person.fill")
-                    .font(.body.weight(.medium))
-                    .foregroundStyle(ZDRColor.inkSecondary)
-            }
-        }
-        .frame(width: 44, height: 44)
-        .accessibilityHidden(true)
     }
 
     private func externalLinkRow(icon: String, title: String, urlString: String) -> some View {

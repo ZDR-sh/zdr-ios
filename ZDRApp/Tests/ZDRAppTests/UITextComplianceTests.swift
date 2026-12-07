@@ -114,6 +114,8 @@ struct UITextComplianceTests {
         #expect(!src.contains("ZDRGroupedCard"))
         #expect(!src.contains("ZDRGroupedSection"))
         #expect(!src.contains("StatusPillBadge"))
+        #expect(!src.contains("accountAvatar("))
+        #expect(!src.contains("ZDRMonogramAvatar"))
 
         let targetsFile = repoRoot.appendingPathComponent(
             "ZDRApp/App/Features/TargetsSheetView.swift"
@@ -130,6 +132,31 @@ struct UITextComplianceTests {
         )
         let sidebarSrc = try String(contentsOf: sidebarFile, encoding: .utf8)
         #expect(!sidebarSrc.contains("ZDRSettingIcon("))
+        #expect(!sidebarSrc.contains("ZDRMicroBadge"))
+        #expect(!sidebarSrc.contains("\"Private\""))
+        #expect(!sidebarSrc.contains("ZDRMonogramAvatar"))
+
+        // Streaming smoothness isolation guard: Top bar & Composer must never read streaming message state.
+        let rootAgentFile = repoRoot.appendingPathComponent("ZDRApp/App/RootAgentView.swift")
+        let rootSrc = try String(contentsOf: rootAgentFile, encoding: .utf8)
+        #expect(rootSrc.contains("struct IsolatedTopBarView"))
+        #expect(rootSrc.contains("struct IsolatedComposerBarView"))
+        #expect(rootSrc.contains("struct IsolatedConversationStreamView"))
+
+        let topBarSlice = extractTypeSlice(named: "struct IsolatedTopBarView", from: rootSrc)
+        #expect(!topBarSlice.isEmpty)
+        #expect(!topBarSlice.contains("coordinator.messages"))
+        #expect(!topBarSlice.contains("coordinator.thinkingElapsedSeconds"))
+        #expect(!topBarSlice.contains("coordinator.activeStatusVerb"))
+        #expect(!topBarSlice.contains("coordinator.composerDraft"))
+
+        let composerSlice = extractTypeSlice(named: "struct IsolatedComposerBarView", from: rootSrc)
+        #expect(!composerSlice.isEmpty)
+        #expect(!composerSlice.contains("coordinator.messages"))
+        #expect(!composerSlice.contains("coordinator.thinkingElapsedSeconds"))
+        #expect(!composerSlice.contains("coordinator.activeStatusVerb"))
+        #expect(!composerSlice.contains("coordinator.pendingApproval"))
+        #expect(!composerSlice.contains("coordinator.isApprovalMinimized"))
 
         #expect(CloudModelPickerView.compactContextLabel(1_048_576) == "1M")
         #expect(CloudModelPickerView.compactContextLabel(262_144) == "262k")
@@ -226,6 +253,7 @@ struct UITextComplianceTests {
             ZDRTransportError.deviceLoginDenied,
             ZDRTransportError.deviceLoginExpired,
             ZDRTransportError.deviceKeyLimitReached,
+            ZDRTransportError.imageEndpointUnserved,
             ZDRTransportError.timeout,
             ZDRCryptoError.deviceAuthenticationUnavailable,
             ZDRCryptoError.pairingExpired,
@@ -233,6 +261,7 @@ struct UITextComplianceTests {
             ZDRCryptoError.fingerprintMismatch,
             ZDRCryptoError.deviceRevoked,
             ZDRImageGenerationError.emptyPrompt,
+            ZDRImageGenerationError.signInRequired,
             ZDRImageGenerationError.unavailableOnDevice,
             ZDRImageGenerationError.cancelled,
             ZDRImageGenerationError.unsupportedLanguage,
@@ -310,11 +339,11 @@ struct UITextComplianceTests {
         #expect(byType["NSPrivacyAccessedAPICategoryUserDefaults"]?.contains("CA92.1") == true)
         #expect(byType["NSPrivacyAccessedAPICategoryFileTimestamp"]?.contains("C617.1") == true)
 
-        // 3. Build 7 version verification in project.pbxproj
+        // 3. Build 8 version verification in project.pbxproj
         let pbxprojURL = repoRoot.appendingPathComponent("ZDRApp.xcodeproj/project.pbxproj")
         let pbxproj = try String(contentsOf: pbxprojURL, encoding: .utf8)
-        #expect(pbxproj.contains("CURRENT_PROJECT_VERSION = 7;"))
-        #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 6;"))
+        #expect(pbxproj.contains("CURRENT_PROJECT_VERSION = 8;"))
+        #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 7;"))
 
         // 4. AppIntents metadata copy hygiene + App Store ITMS-90626 Siri compliance
         let intentTexts: [String] = [
@@ -329,7 +358,7 @@ struct UITextComplianceTests {
         }
         let intentsURL = repoRoot.appendingPathComponent("ZDRApp/App/Features/ZDRAppIntents.swift")
         let intentsSrc = try String(contentsOf: intentsURL, encoding: .utf8)
-        let bannedIntentWords = ["iphone", "ipad", "ipod", "apple", "siri"]
+        let bannedIntentWords = ["iphone", "ipad", "ipod", "apple", "siri", "mac", "watch", "vision"]
         for literal in extractStringLiterals(from: intentsSrc) {
             let lowered = literal.lowercased()
             for banned in bannedIntentWords {
@@ -340,7 +369,68 @@ struct UITextComplianceTests {
                 }
             }
         }
+        let shortcutPhrases = extractAppShortcutPhrases(from: intentsSrc)
+        #expect(shortcutPhrases.count >= 4)
+        for phrase in shortcutPhrases {
+            if !phrase.contains("applicationName") {
+                intentViolations.append("ITMS-90626: AppShortcut phrase \"\(phrase)\" is missing \\(.applicationName)")
+            }
+        }
         #expect(intentViolations.isEmpty, "AppIntents copy violations:\n\(intentViolations.joined(separator: "\n"))")
+
+        // 5. Info.plist required App Store & ProMotion keys + specific usage descriptions
+        let infoPlistURL = repoRoot.appendingPathComponent("ZDRApp/Resources/Info.plist")
+        let infoData = try Data(contentsOf: infoPlistURL)
+        let infoObj = try PropertyListSerialization.propertyList(from: infoData, format: nil)
+        let infoDict = try #require(infoObj as? [String: Any])
+        #expect(infoDict["ITSAppUsesNonExemptEncryption"] as? Bool == false)
+        #expect(infoDict["CADisableMinimumFrameDurationOnPhone"] as? Bool == true)
+
+        let requiredUsageKeys = [
+            "NSCameraUsageDescription",
+            "NSFaceIDUsageDescription",
+            "NSLocalNetworkUsageDescription",
+            "NSPhotoLibraryAddUsageDescription",
+            "NSSpeechRecognitionUsageDescription",
+            "NSMicrophoneUsageDescription"
+        ]
+        let placeholderTokens = ["todo", "tbd", "placeholder", "lorem", "insert description", "fixme"]
+        for key in requiredUsageKeys {
+            let value = try #require(infoDict[key] as? String, "Missing required Info.plist key \(key)")
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            #expect(trimmed.count >= 16, "Usage description for \(key) is too brief: \"\(trimmed)\"")
+            let lowered = trimmed.lowercased()
+            for token in placeholderTokens {
+                #expect(!lowered.contains(token), "Placeholder token '\(token)' found in \(key)")
+            }
+        }
+
+        // 6. Guideline 5.1.1 / 5.1.1(v): Verified legal, support, and account deletion links in Settings
+        let settingsURL = repoRoot.appendingPathComponent("ZDRApp/App/Features/SettingsSheetView.swift")
+        let settingsSrc = try String(contentsOf: settingsURL, encoding: .utf8)
+        #expect(settingsSrc.contains("\"Privacy policy\""))
+        #expect(settingsSrc.contains("https://zdr.sh/privacy"))
+        #expect(settingsSrc.contains("\"Terms of service\""))
+        #expect(settingsSrc.contains("https://zdr.sh/terms"))
+        #expect(settingsSrc.contains("\"Support\""))
+        #expect(settingsSrc.contains("\"https://zdr.sh\""))
+        #expect(settingsSrc.contains("\"Manage or delete account\""))
+        #expect(settingsSrc.contains("https://zdr.sh/app/settings"))
+
+        // 7. Zero Apple ImagePlayground imports anywhere in ZDRApp or ZDRKit (ZDR.sh Cloud API image generation only)
+        let imageScanRoots = [
+            repoRoot.appendingPathComponent("ZDRApp/App"),
+            repoRoot.appendingPathComponent("Packages/ZDRKit/Sources")
+        ]
+        for root in imageScanRoots {
+            for file in collectFiles(under: root, pathExtension: "swift") {
+                let source = try String(contentsOf: file, encoding: .utf8)
+                #expect(
+                    !source.contains("import ImagePlayground"),
+                    "Forbidden Apple ImagePlayground import found in \(file.lastPathComponent)"
+                )
+            }
+        }
     }
 
     // MARK: - Helpers
@@ -414,6 +504,41 @@ struct UITextComplianceTests {
             i = source.index(after: i)
         }
         return results
+    }
+
+    private func extractTypeSlice(named declarationPrefix: String, from source: String) -> String {
+        guard let startRange = source.range(of: declarationPrefix),
+              let openBrace = source[startRange.upperBound...].firstIndex(of: "{") else {
+            return ""
+        }
+        var depth = 0
+        var idx = openBrace
+        while idx < source.endIndex {
+            let ch = source[idx]
+            if ch == "{" {
+                depth += 1
+            } else if ch == "}" {
+                depth -= 1
+                if depth == 0 {
+                    return String(source[startRange.lowerBound...idx])
+                }
+            }
+            idx = source.index(after: idx)
+        }
+        return ""
+    }
+
+    private func extractAppShortcutPhrases(from source: String) -> [String] {
+        var phrases: [String] = []
+        var searchStart = source.startIndex
+        while let marker = source.range(of: "phrases:", range: searchStart..<source.endIndex),
+              let openBracket = source[marker.upperBound...].firstIndex(of: "["),
+              let closeBracket = source[openBracket...].firstIndex(of: "]") {
+            let block = String(source[openBracket...closeBracket])
+            phrases.append(contentsOf: extractStringLiterals(from: block))
+            searchStart = source.index(after: closeBracket)
+        }
+        return phrases
     }
 
     private func resolveRepoRoot() throws -> URL {
