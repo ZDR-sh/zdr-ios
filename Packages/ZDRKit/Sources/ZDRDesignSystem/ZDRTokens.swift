@@ -134,6 +134,24 @@ public enum ZDRColor: Sendable {
         darkHC: 0xD96C55, darkHCAlpha: 0.20
     )
 
+    // Calm monochrome-first syntax highlighting tokens (zero neon rainbow slop)
+    public static let codeKeyword = adaptive(
+        "zdrCodeKeyword",
+        light: 0x6D28D9, lightHC: 0x5B21B6,
+        dark: 0xC9A0FF, darkHC: 0xDCBFFF
+    )
+    public static let codeString = adaptive(
+        "zdrCodeString",
+        light: 0x1D6F47, lightHC: 0x115233,
+        dark: 0x7CC99C, darkHC: 0x9BE0B6
+    )
+    public static let codeNumber = adaptive(
+        "zdrCodeNumber",
+        light: 0x9A6008, lightHC: 0x7A4B04,
+        dark: 0xD8A968, darkHC: 0xEAC084
+    )
+    public static let codeComment = inkTertiary
+
     /// Fixed deep obsidian surface used for app-switcher privacy redaction.
     public static let privacyObsidian = Color(red: 8.0 / 255.0, green: 8.0 / 255.0, blue: 11.0 / 255.0)
 
@@ -242,6 +260,7 @@ public enum ZDRMotion: Sendable {
 
 /// Semantic SF Pro & SF Mono text styles. Maximum weight is `.semibold`.
 public enum ZDRTypography: Sendable {
+    public static let wordmarkLarge: Font = .largeTitle.weight(.semibold)
     public static let wordmark: Font = .title2.weight(.semibold)
     public static let wordmarkCompact: Font = .headline.weight(.semibold)
     public static let sheetTitle: Font = .title3.weight(.semibold)
@@ -301,5 +320,34 @@ public extension View {
         strongColor: Color = ZDRColor.hairlineStrong
     ) -> some View {
         modifier(ZDRHairlineBorderModifier(shape: shape, color: color, strongColor: strongColor))
+    }
+}
+
+/// True 1-pixel horizontal hairline divider (strengthens to 1 pt under Increase Contrast).
+public struct ZDRHairlineDivider: View {
+    private let leadingInset: CGFloat
+    private let color: Color
+    private let strongColor: Color
+
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    public init(
+        leadingInset: CGFloat = 0,
+        color: Color = ZDRColor.hairline,
+        strongColor: Color = ZDRColor.hairlineStrong
+    ) {
+        self.leadingInset = leadingInset
+        self.color = color
+        self.strongColor = strongColor
+    }
+
+    public var body: some View {
+        let height: CGFloat = contrast == .increased ? 1.0 : (1.0 / max(displayScale, 1.0))
+        Rectangle()
+            .fill(contrast == .increased ? strongColor : color)
+            .frame(height: height)
+            .padding(.leading, leadingInset)
+            .accessibilityHidden(true)
     }
 }

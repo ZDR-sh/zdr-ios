@@ -52,17 +52,23 @@ struct ApprovalSheetView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 if isPendingInteraction {
-                    ToolbarItem(placement: .topBarLeading) {
-                        Button("Minimize") {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
                             coordinator.minimizeApproval()
+                        } label: {
+                            Image(systemName: "chevron.down")
                         }
+                        .accessibilityLabel(Text("Minimize"))
                         .accessibilityIdentifier("approval.minimizeButton")
                     }
                 } else {
                     ToolbarItem(placement: .topBarTrailing) {
-                        Button("Close") {
+                        Button {
                             coordinator.clearApprovalState()
+                        } label: {
+                            Image(systemName: "xmark")
                         }
+                        .accessibilityLabel(Text("Close"))
                     }
                 }
             }

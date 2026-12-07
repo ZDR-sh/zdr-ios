@@ -149,6 +149,9 @@ struct DeviceLoginSheetView: View {
             .sheet(isPresented: $showManualAPIKey) {
                 ManualAPIKeySheetView(coordinator: coordinator)
             }
+            .onDisappear {
+                authSessionPresenter.close()
+            }
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)

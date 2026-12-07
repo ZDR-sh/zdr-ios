@@ -187,7 +187,7 @@ public struct HoldToConfirmCapsule: View {
                 let remaining = max(0, effectiveDurationSeconds * (1.0 - progress))
                 Text(String(format: "%.1fs", remaining))
                     .font(ZDRTypography.micro.monospacedDigit())
-                    .opacity(isHolding ? 0.92 : 0.72)
+                    .opacity(isHolding ? 0.96 : 0.86)
             }
         }
         .foregroundStyle(activeInk)

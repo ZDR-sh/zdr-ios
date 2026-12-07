@@ -118,6 +118,7 @@ public extension View {
 // MARK: - ZDR.sh Brand Wordmark
 
 public enum ZDRWordmarkSize: Sendable {
+    case large
     case regular
     case compact
 }
@@ -133,8 +134,23 @@ public struct ZDRWordmark: View {
         self.forceDarkPalette = forceDarkPalette
     }
 
+    private var font: Font {
+        switch size {
+        case .large: return ZDRTypography.wordmarkLarge
+        case .regular: return ZDRTypography.wordmark
+        case .compact: return ZDRTypography.wordmarkCompact
+        }
+    }
+
+    private var tracking: CGFloat {
+        switch size {
+        case .large: return -0.9
+        case .regular: return -0.6
+        case .compact: return -0.4
+        }
+    }
+
     public var body: some View {
-        let font = size == .regular ? ZDRTypography.wordmark : ZDRTypography.wordmarkCompact
         let primary = forceDarkPalette
             ? Color(red: 237.0 / 255.0, green: 234.0 / 255.0, blue: 228.0 / 255.0)
             : ZDRColor.inkPrimary
@@ -154,7 +170,7 @@ public struct ZDRWordmark: View {
                 .foregroundStyle(secondary)
         }
         .font(font)
-        .tracking(size == .regular ? -0.6 : -0.4)
+        .tracking(tracking)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text("zdr.sh"))
     }

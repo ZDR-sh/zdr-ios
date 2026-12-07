@@ -115,6 +115,10 @@ public struct EditorialMarkdownView: View {
                 code: code,
                 onCopy: onCopyCode
             )
+
+        case .horizontalRule:
+            ZDRHairlineDivider()
+                .padding(.vertical, ZDRSpacing.xxs)
         }
     }
 
@@ -128,7 +132,8 @@ public struct EditorialMarkdownView: View {
             for run in attributed.runs {
                 if let presentation = run.inlinePresentationIntent, presentation.contains(.code) {
                     attributed[run.range].font = ZDRTypography.inlineCode
-                    attributed[run.range].backgroundColor = ZDRColor.codeWell
+                    attributed[run.range].backgroundColor = ZDRColor.surfaceElevated
+                    attributed[run.range].foregroundColor = ZDRColor.inkPrimary
                 }
                 if let link = run.link {
                     if Self.isSafeExternalURL(link) {
@@ -209,6 +214,7 @@ public struct CodeBlockWell: View {
                     HStack(spacing: ZDRSpacing.xxs) {
                         Image(systemName: copied ? "checkmark" : "doc.on.doc")
                             .font(.caption)
+                            .contentTransition(.symbolEffect(.replace))
                         Text(copied ? "Copied" : "Copy")
                             .font(ZDRTypography.micro)
                     }
@@ -226,16 +232,17 @@ public struct CodeBlockWell: View {
                 .overlay(ZDRColor.hairline)
 
             ScrollView(.horizontal, showsIndicators: true) {
-                Text(code)
+                Text(ZDRCodeSyntaxHighlighter.highlight(code: code, language: language))
                     .font(ZDRTypography.codeBlock)
                     .lineSpacing(3)
-                    .foregroundStyle(ZDRColor.inkPrimary)
                     .fixedSize(horizontal: true, vertical: false)
                     .textSelection(.enabled)
                     .padding(ZDRSpacing.sm)
             }
+            .scrollEdgeEffectStyle(.soft, for: .horizontal)
         }
         .background(ZDRColor.codeWell, in: shape)
+        .clipShape(shape)
         .zdrHairlineBorder(in: shape)
         .sensoryFeedback(trigger: copied) {
             (hapticsEnabled && copied) ? .selection : nil
@@ -263,6 +270,166 @@ public struct CodeBlockWell: View {
     }
 }
 
+// MARK: - Calm Monochrome-First Syntax Highlighter
+
+private enum ZDRCodeSyntaxHighlighter {
+    private static let maxHighlightBytes = 16_384
+
+    private static let hashCommentLanguages: Set<String> = [
+        "py", "python", "sh", "bash", "zsh", "shell", "yaml", "yml", "toml", "rb", "ruby", "dockerfile", "makefile"
+    ]
+
+    private static let keywords: Set<String> = [
+        "actor", "any", "as", "async", "await", "bool", "break", "case", "catch", "class",
+        "const", "continue", "default", "defer", "def", "deinit", "do", "elif", "else", "enum",
+        "export", "extension", "false", "final", "finally", "fn", "for", "from", "func", "function",
+        "guard", "if", "impl", "import", "in", "init", "inout", "interface", "internal", "is",
+        "lambda", "let", "loop", "match", "mod", "mut", "nil", "none", "nonisolated", "null",
+        "override", "package", "pass", "private", "protocol", "pub", "public", "raise", "repeat",
+        "return", "self", "Self", "sendable", "some", "static", "struct", "super", "switch",
+        "throw", "throws", "trait", "true", "try", "type", "typealias", "undefined", "unsafe",
+        "use", "var", "void", "where", "while", "with", "yield"
+    ]
+
+    static func highlight(code: String, language: String?) -> AttributedString {
+        var result = AttributedString(code)
+        result.foregroundColor = ZDRColor.inkPrimary
+
+        guard !code.isEmpty, code.utf8.count <= maxHighlightBytes else {
+            return result
+        }
+
+        let normalizedLang = language?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let allowHashComment = hashCommentLanguages.contains(normalizedLang)
+        let allowSlashComment = !hashCommentLanguages.contains(normalizedLang) || normalizedLang.isEmpty
+
+        let end = code.endIndex
+        var index = code.startIndex
+
+        func applyColor(_ color: Color, start: String.Index, end rangeEnd: String.Index) {
+            guard start < rangeEnd,
+                  let attrStart = AttributedString.Index(start, within: result),
+                  let attrEnd = AttributedString.Index(rangeEnd, within: result),
+                  attrStart < attrEnd else {
+                return
+            }
+            result[attrStart..<attrEnd].foregroundColor = color
+        }
+
+        while index < end {
+            let ch = code[index]
+            let nextIdx = code.index(after: index)
+
+            // Line comments: // ...
+            if allowSlashComment && ch == "/" && nextIdx < end && code[nextIdx] == "/" {
+                let start = index
+                index = code.index(after: nextIdx)
+                while index < end && code[index] != "\n" {
+                    index = code.index(after: index)
+                }
+                applyColor(ZDRColor.codeComment, start: start, end: index)
+                continue
+            }
+
+            // Block comments: /* ... */
+            if allowSlashComment && ch == "/" && nextIdx < end && code[nextIdx] == "*" {
+                let start = index
+                index = code.index(after: nextIdx)
+                while index < end {
+                    let after = code.index(after: index)
+                    if code[index] == "*" && after < end && code[after] == "/" {
+                        index = code.index(after: after)
+                        break
+                    }
+                    index = after
+                }
+                applyColor(ZDRColor.codeComment, start: start, end: index)
+                continue
+            }
+
+            // Hash comments: # ... (for Python, Shell, YAML, TOML, Ruby)
+            if allowHashComment && ch == "#" {
+                let start = index
+                index = nextIdx
+                while index < end && code[index] != "\n" {
+                    index = code.index(after: index)
+                }
+                applyColor(ZDRColor.codeComment, start: start, end: index)
+                continue
+            }
+
+            // Strings: "...", '...', `...`
+            if ch == "\"" || ch == "'" || ch == "`" {
+                let quote = ch
+                let start = index
+                index = nextIdx
+                while index < end {
+                    let current = code[index]
+                    let after = code.index(after: index)
+                    if current == "\\" && after < end {
+                        index = code.index(after: after)
+                        continue
+                    }
+                    if current == quote {
+                        index = after
+                        break
+                    }
+                    if current == "\n" && quote != "`" {
+                        break
+                    }
+                    index = after
+                }
+                applyColor(ZDRColor.codeString, start: start, end: index)
+                continue
+            }
+
+            // Numeric literals (integers, decimals, hex)
+            if ch.isNumber && (index == code.startIndex || !isIdentifierPart(code[code.index(before: index)])) {
+                let start = index
+                index = nextIdx
+                if ch == "0" && index < end && (code[index] == "x" || code[index] == "X") {
+                    index = code.index(after: index)
+                    while index < end && (code[index].isHexDigit || code[index] == "_") {
+                        index = code.index(after: index)
+                    }
+                } else {
+                    while index < end && (code[index].isNumber || code[index] == "." || code[index] == "_") {
+                        index = code.index(after: index)
+                    }
+                }
+                applyColor(ZDRColor.codeNumber, start: start, end: index)
+                continue
+            }
+
+            // Identifiers & Keywords
+            if isIdentifierStart(ch) {
+                let start = index
+                index = nextIdx
+                while index < end && isIdentifierPart(code[index]) {
+                    index = code.index(after: index)
+                }
+                let word = String(code[start..<index])
+                if keywords.contains(word) {
+                    applyColor(ZDRColor.codeKeyword, start: start, end: index)
+                }
+                continue
+            }
+
+            index = nextIdx
+        }
+
+        return result
+    }
+
+    private static func isIdentifierStart(_ ch: Character) -> Bool {
+        ch == "_" || ch.isLetter || ch == "@"
+    }
+
+    private static func isIdentifierPart(_ ch: Character) -> Bool {
+        ch == "_" || ch.isLetter || ch.isNumber
+    }
+}
+
 // MARK: - Lightweight Streaming-Safe Markdown Block Parser
 
 private struct MarkdownBlock: Identifiable {
@@ -273,6 +440,7 @@ private struct MarkdownBlock: Identifiable {
         case orderedList([String])
         case blockquote(String)
         case codeBlock(language: String?, code: String)
+        case horizontalRule
     }
 
     let id: Int
@@ -329,6 +497,13 @@ private enum MarkdownBlockParser {
                 continue
             }
 
+            // Horizontal rule (---, ***, ___)
+            if isHorizontalRule(trimmed) {
+                append(.horizontalRule)
+                index += 1
+                continue
+            }
+
             // Blockquote
             if trimmed.hasPrefix(">") {
                 var quoteLines: [String] = []
@@ -377,6 +552,7 @@ private enum MarkdownBlockParser {
                 if t.isEmpty
                     || t.hasPrefix("```")
                     || parseHeading(t) != nil
+                    || isHorizontalRule(t)
                     || t.hasPrefix(">")
                     || isUnorderedListItem(t)
                     || stripOrderedListPrefix(t) != nil
@@ -405,12 +581,18 @@ private enum MarkdownBlockParser {
         return (hashes, remainder.trimmingCharacters(in: .whitespaces))
     }
 
+    private static func isHorizontalRule(_ line: String) -> Bool {
+        let stripped = line.filter { !$0.isWhitespace }
+        guard stripped.count >= 3, let first = stripped.first else { return false }
+        return (first == "-" || first == "*" || first == "_") && stripped.allSatisfy { $0 == first }
+    }
+
     private static func isUnorderedListItem(_ line: String) -> Bool {
         stripUnorderedListPrefix(line) != nil
     }
 
     private static func stripUnorderedListPrefix(_ line: String) -> String? {
-        if line.hasPrefix("- ") || line.hasPrefix("* ") || line.hasPrefix("+ ") {
+        if line.hasPrefix("- ") || line.hasPrefix("* ") || line.hasPrefix("+ ") || line.hasPrefix("• ") {
             return String(line.dropFirst(2)).trimmingCharacters(in: .whitespaces)
         }
         return nil

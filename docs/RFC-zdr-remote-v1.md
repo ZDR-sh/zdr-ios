@@ -183,11 +183,46 @@ pub fn hkdf_sha3_256_expand(prk: &[u8; 32], info: &[u8], out_len: usize) -> Vec<
 
 ---
 
-## 4. Companion Blind Relay Contract (`RackDuck/rackduckai`, Optional Phase 2)
+## 4. Companion Blind Relay, Failover & Reliability Contract (`RackDuck/rackduckai`)
 
-- Endpoint: `GET wss://api.zdr.sh/v1/remote/relay?room=<64-hex>&role=harness|client`
-- Auth: `Authorization: Bearer <zdr_api_key>` (validates account; both `harness` and `client` sockets MUST belong to the exact same `account_id` and `room`!).
-- Behavior: Pure in-memory stateless binary WebSocket frame forwarder (`<= 544 KiB` per frame, `60s` idle ping/pong, `40 frames/sec` rate cap per room). Zero disk storage, zero payload inspection, zero payload logging. Closes both sides if either disconnects or key is revoked.
+### 4.1 Blind Zero-Knowledge Relay Endpoint (`api.zdr.sh`)
+- **Endpoint:** `GET wss://api.zdr.sh/v1/remote/relay?room=<64-hex>&role=harness|client` (hardcoded origin `wss://api.zdr.sh`, TLS 1.3 minimum, `Origin` omitted on native clients).
+- **Authentication & Isolation:** `Authorization: Bearer <zdr_api_key>` validated against the ZDR account key store (`d.Keys`). Both `harness` and `client` sockets MUST authenticate to the **exact same `account_id`** and match the exact `64`-char lowercase hex `room` (`^[0-9a-f]{64}$`). HTTP `401`/`403` terminates client reconnect immediately (never looping on an invalid or revoked key).
+- **Room Derivation Formulas (Domain-Separated `SHA3-256` -> 64 lowercase hex chars):**
+  - **Pairing Room (single-use 120s ceremony over relay):**
+    ```text
+    pair_room_id = hex(SHA3_256("zdr-pair-room-v1\0" || relay_16))
+    ```
+    where `relay_16` is the 16-byte secret carried in the QR `relay=` base64url parameter (`zdr://pair/v1?...`). The raw `relay_16` bytes are NEVER placed in the URL query string.
+  - **Authenticated Session Room (paired device reconnect over relay):**
+    ```text
+    session_room_id = hex(SHA3_256("zdr-relay-room-v1\0" || hid_16 || device_id_utf8))
+    ```
+    where `hid_16` is the 16-byte raw harness ID and `device_id_utf8` is the branded client ID (`ios-<32hex>`).
+- **Zero-Knowledge Forwarding Behavior:**
+  - Pure in-memory stateless WebSocket frame forwarder supporting both JSON text pairing/handshake frames and opaque E2EE binary frames (`<= 544 KiB` / `557,056 B` per frame; `1009 Message Too Big` if exceeded).
+  - **Zero disk persistence, zero payload buffering across reconnects, zero payload inspection, zero payload or query-string logging** (Caddy strips query strings and auth headers via `log_filter`).
+  - Rate limit: `40 frames/sec` (burst `80`) per room; bounded concurrent rooms per account.
+  - Server WebSocket Ping/Pong keepalive every `30s` (disconnect stale peer after `15s` missed pong) and periodic key-revocation re-check.
+  - **Immediate dual-teardown:** When either `harness` or `client` disconnects, sends a close frame, fails keepalive, or has its Bearer key revoked, the relay immediately closes the paired peer socket and destroys the in-memory room slot.
+
+### 4.2 Carrier Ordering, Failover & Off-LAN Pairing (`zdr-ios`)
+- **Pairing (`RemotePairingClient.beginPairing`):**
+  1. Direct LAN / Tailscale (`ws://<lan>/v1/remote/ws`) with a **`2.5s` connect + handshake failover budget** whenever a Blind Relay fallback candidate is also available.
+  2. Off-LAN Blind Relay (`wss://api.zdr.sh/v1/remote/relay?room=<pair_room_id>&role=client` with `Authorization: Bearer <zdr_api_key>`, strict TLS 1.3, `6.0s` connect budget) when `qr.relayRoomID != nil` and signed into ZDR Cloud — or Relay-only when `qr.lanEndpoint == nil` or `.privateRelayOnly` is selected.
+- **Session Transport (`RemotePQCHarnessTransport`) & `PairedHarnessConnectionPreference`:**
+  - `.automatic`:
+    1. Bonjour LAN (`2.0s` budget)
+    2. Saved LAN / Tailscale hint (`2.5s` budget)
+    3. Blind Relay (`wss://api.zdr.sh/v1/remote/relay?room=<session_room_id>&role=client`, strict TLS 1.3 + Bearer auth, `6.0s` budget)
+  - `.privateRelayOnly` (`.relayOnly`): Strictly Blind Relay ONLY — zero LAN/Bonjour/Tailscale sockets opened.
+
+### 4.3 Active Encrypted Heartbeat, `NWPathMonitor` & Bounded Auto-Reconnect
+- **Encrypted Application Keepalive:** Client sends encrypted `KeepalivePing` (`0x06`, 8-byte big-endian `now_ms`) every **`25s`** and expects an encrypted `KeepalivePong` (`0x07`) within **`12s`**. Missing a pong closes the stale black-holed link immediately so cellular NAT / sleep / Caddy idle timeouts never hang silently.
+- **Bounded Jittered Exponential Backoff:** Transient link loss transitions `.connected` -> `.reconnecting(attempt:)` with backoff **`1s -> 2s -> 4s -> 8s -> 15s`** (`±15%` jitter, capped at `15s`). Explicit `disconnect()`, `RevokePairing` (`0x09` / `.peerRevoked`), `.unauthorized` (`401`/`403`), and `.zdrRetentionUnverified` terminate permanently without reconnecting.
+- **`NWPathMonitor` Network Transitions & State Re-Hydration:**
+  - Switching Wi-Fi -> 5G while on LAN immediately fails over to Blind Relay without waiting for keepalive expiry; switching interfaces while on Blind Relay sends an immediate short-timeout keepalive probe; returning online during backoff wakes the reconnect timer immediately.
+  - Every reconnect transition back to `.connected` automatically dispatches `get-state` (`refreshWorkbenchState()`) so streamed replies, tool calls, and pending approvals are never missed across Wi-Fi <-> 5G transitions.
 
 ---
 

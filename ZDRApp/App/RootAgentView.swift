@@ -6,12 +6,14 @@ import ZDRProtocol
 
 /// Screen 1: Main Agent Canvas.
 /// Strict 2-layer Liquid Glass separation: floating top bar and bottom composer use
-/// Liquid Glass; the conversation stream, prose, user bubbles, tools, and diffs stay
-/// completely opaque on `ZDRColor.canvas` for razor-sharp legibility.
+/// Liquid Glass; the conversation stream, prose, user bubbles, tools, diffs, and starter
+/// cards stay completely opaque on `ZDRColor.canvas` for razor-sharp legibility.
+/// Hosts the interactive full-height Slide-Over Sessions Sidebar from the leading edge.
 struct RootAgentView: View {
     @Bindable var coordinator: HarnessCoordinator
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
     @Environment(\.openURL) private var openURL
@@ -28,35 +30,195 @@ struct RootAgentView: View {
     @State private var copiedMessageID: String?
     @State private var copyFeedbackResetTask: Task<Void, Never>?
 
+    // Interactive slide-over sidebar state
+    @State private var sidebarDragTranslation: CGFloat = 0
+    @State private var isDraggingSidebar = false
+
     @State private var sendHapticTick = 0
     @State private var stopHapticTick = 0
     @State private var selectionHapticTick = 0
+    @State private var sidebarDetentHapticTick = 0
 
-    var body: some View {
-        ScrollViewReader { scrollProxy in
-            ZStack {
-                ZDRColor.canvas
-                    .ignoresSafeArea()
+    private var isSidebarOpen: Bool {
+        coordinator.activeSheet == .sessionDrawer
+    }
 
-                if coordinator.messages.isEmpty {
-                    emptyCanvasView
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            isComposerFocused = false
-                        }
+    /// Routes all non-sidebar sheets through native `.sheet(item:)` while letting
+    /// `.sessionDrawer` drive the integrated interactive Slide-Over Sidebar.
+    private var modalSheetBinding: Binding<ActiveCoordinatorSheet?> {
+        Binding(
+            get: {
+                guard let sheet = coordinator.activeSheet, sheet != .sessionDrawer else {
+                    return nil
+                }
+                return sheet
+            },
+            set: { newValue in
+                if newValue == nil {
+                    if coordinator.activeSheet != .sessionDrawer {
+                        coordinator.activeSheet = nil
+                    }
                 } else {
-                    conversationScrollView(proxy: scrollProxy)
+                    coordinator.activeSheet = newValue
                 }
             }
-            .safeAreaBar(edge: .top, spacing: 0) {
-                topFloatingBar
-            }
-            .safeAreaBar(edge: .bottom, spacing: 0) {
-                bottomFloatingChrome(proxy: scrollProxy)
+        )
+    }
+
+    private func sidebarProgress(for width: CGFloat) -> CGFloat {
+        guard width > 0 else { return isSidebarOpen ? 1 : 0 }
+        if isSidebarOpen {
+            return max(0, min(1, 1 + sidebarDragTranslation / width))
+        } else {
+            return max(0, min(1, sidebarDragTranslation / width))
+        }
+    }
+
+    private func openSidebar() {
+        isComposerFocused = false
+        sidebarDetentHapticTick += 1
+        withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+            sidebarDragTranslation = 0
+            isDraggingSidebar = false
+            coordinator.activeSheet = .sessionDrawer
+        }
+    }
+
+    private func closeSidebar() {
+        sidebarDetentHapticTick += 1
+        withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+            sidebarDragTranslation = 0
+            isDraggingSidebar = false
+            if coordinator.activeSheet == .sessionDrawer {
+                coordinator.activeSheet = nil
             }
         }
-        .sheet(item: $coordinator.activeSheet) { sheet in
+    }
+
+    var body: some View {
+        GeometryReader { geometry in
+            let sidebarWidth = min(geometry.size.width * 0.85, 348)
+            let progress = sidebarProgress(for: sidebarWidth)
+
+            ZStack(alignment: .leading) {
+                mainCanvasContent
+                    .offset(x: reduceMotion ? 0 : progress * min(sidebarWidth * 0.22, 68))
+                    .allowsHitTesting(!isSidebarOpen)
+                    .accessibilityHidden(isSidebarOpen)
+                    .simultaneousGesture(
+                        DragGesture(minimumDistance: 14, coordinateSpace: .global)
+                            .onChanged { value in
+                                guard !isSidebarOpen,
+                                      coordinator.activeSheet == nil,
+                                      value.startLocation.x <= 24,
+                                      value.translation.width > 0,
+                                      abs(value.translation.width) > abs(value.translation.height) * 1.4 else {
+                                    return
+                                }
+                                if !isDraggingSidebar {
+                                    isDraggingSidebar = true
+                                    isComposerFocused = false
+                                }
+                                sidebarDragTranslation = min(sidebarWidth, value.translation.width)
+                            }
+                            .onEnded { value in
+                                guard isDraggingSidebar else { return }
+                                let shouldOpen = value.translation.width > sidebarWidth * 0.28
+                                    || value.predictedEndTranslation.width > sidebarWidth * 0.45
+                                if shouldOpen {
+                                    openSidebar()
+                                } else {
+                                    withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+                                        sidebarDragTranslation = 0
+                                        isDraggingSidebar = false
+                                    }
+                                }
+                            }
+                    )
+
+                // Dimmed depth scrim over canvas while sidebar is open or dragging
+                if progress > 0.001 {
+                    let scrimMaxOpacity = colorScheme == .dark ? 0.62 : 0.28
+                    Color.black
+                        .opacity(scrimMaxOpacity * Double(progress))
+                        .ignoresSafeArea()
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            closeSidebar()
+                        }
+                        .gesture(sidebarCloseDragGesture(sidebarWidth: sidebarWidth))
+                        .accessibilityLabel(Text("Close sessions sidebar"))
+                        .accessibilityAddTraits(.isButton)
+                }
+
+                // Full-height curated Slide-Over Sessions Sidebar
+                if isSidebarOpen || progress > 0.001 {
+                    SessionSidebarView(
+                        coordinator: coordinator,
+                        onClose: { closeSidebar() },
+                        onSelectSession: { session in
+                            sidebarDetentHapticTick += 1
+                            withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+                                sidebarDragTranslation = 0
+                                isDraggingSidebar = false
+                                coordinator.openSession(session)
+                                if coordinator.activeSheet == .sessionDrawer {
+                                    coordinator.activeSheet = nil
+                                }
+                            }
+                        },
+                        onNewSession: {
+                            sidebarDetentHapticTick += 1
+                            withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+                                sidebarDragTranslation = 0
+                                isDraggingSidebar = false
+                                coordinator.startNewSession()
+                                if coordinator.activeSheet == .sessionDrawer {
+                                    coordinator.activeSheet = nil
+                                }
+                            }
+                        },
+                        onOpenSettings: {
+                            withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+                                sidebarDragTranslation = 0
+                                isDraggingSidebar = false
+                                coordinator.activeSheet = .settings
+                            }
+                        },
+                        onOpenSignIn: {
+                            closeSidebar()
+                            showDeviceLogin = true
+                        },
+                        onCloseDragChanged: { translationX in
+                            guard isSidebarOpen else { return }
+                            isDraggingSidebar = true
+                            sidebarDragTranslation = max(-sidebarWidth, translationX)
+                        },
+                        onCloseDragEnded: { translationX, predictedX in
+                            guard isDraggingSidebar else { return }
+                            let shouldClose = translationX < -sidebarWidth * 0.28
+                                || predictedX < -sidebarWidth * 0.45
+                            if shouldClose {
+                                closeSidebar()
+                            } else {
+                                withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+                                    sidebarDragTranslation = 0
+                                    isDraggingSidebar = false
+                                }
+                            }
+                        }
+                    )
+                    .frame(width: sidebarWidth)
+                    .offset(x: -sidebarWidth * (1 - progress))
+                    .shadow(color: Color.black.opacity(0.22 * Double(progress)), radius: 20, x: 4, y: 0)
+                }
+            }
+            .animation(
+                isDraggingSidebar ? nil : ZDRMotion.snappy(reduceMotion: reduceMotion),
+                value: isSidebarOpen
+            )
+        }
+        .sheet(item: modalSheetBinding) { sheet in
             switch sheet {
             case .harnessSwitcher:
                 TargetsSheetView(coordinator: coordinator)
@@ -65,30 +227,28 @@ struct RootAgentView: View {
             case .pairing:
                 PairingSheetView(coordinator: coordinator)
             case .sessionDrawer:
-                SessionDrawerSheetView(coordinator: coordinator)
+                EmptyView()
             case .settings:
                 SettingsSheetView(coordinator: coordinator)
             }
         }
-        .sheet(item: $expandedDiff) { payload in
-            FullScreenDiffSheet(payload: payload)
-        }
-        .sheet(isPresented: $showDeviceLogin) {
-            DeviceLoginSheetView(coordinator: coordinator)
-        }
-        .fileImporter(
-            isPresented: $isImportingFile,
-            allowedContentTypes: [.item],
-            allowsMultipleSelection: true
-        ) { result in
-            if case .success(let urls) = result {
-                for url in urls {
-                    let name = url.lastPathComponent
-                    guard !name.isEmpty else { continue }
-                    let textContent = Self.readBoundedUTF8Text(from: url, maxBytes: 48 * 1024)
-                    coordinator.addAttachment(name: name, textContent: textContent)
+        .background {
+            Color.clear
+                .sheet(item: $expandedDiff) { payload in
+                    FullScreenDiffSheet(payload: payload)
                 }
-            }
+        }
+        .background {
+            Color.clear
+                .sheet(isPresented: $showDeviceLogin) {
+                    DeviceLoginSheetView(coordinator: coordinator)
+                }
+        }
+        .onChange(of: coordinator.activeSessionID) { _, _ in
+            isNearBottom = true
+            lastAutoScrollAt = .distantPast
+            copiedMessageID = nil
+            isComposerFocused = false
         }
         .alert(
             "Open external link?",
@@ -121,8 +281,63 @@ struct RootAgentView: View {
         .sensoryFeedback(trigger: selectionHapticTick) {
             hapticsEnabled ? .selection : nil
         }
+        .sensoryFeedback(trigger: sidebarDetentHapticTick) {
+            hapticsEnabled ? .impact(weight: .light, intensity: 0.55) : nil
+        }
         .onDisappear {
             copyFeedbackResetTask?.cancel()
+        }
+    }
+
+    private func sidebarCloseDragGesture(sidebarWidth: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 16, coordinateSpace: .global)
+            .onChanged { value in
+                guard isSidebarOpen,
+                      value.translation.width < 0,
+                      abs(value.translation.width) > abs(value.translation.height) * 1.35 else {
+                    return
+                }
+                isDraggingSidebar = true
+                sidebarDragTranslation = max(-sidebarWidth, value.translation.width)
+            }
+            .onEnded { value in
+                guard isDraggingSidebar else { return }
+                let shouldClose = value.translation.width < -sidebarWidth * 0.28
+                    || value.predictedEndTranslation.width < -sidebarWidth * 0.45
+                if shouldClose {
+                    closeSidebar()
+                } else {
+                    withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+                        sidebarDragTranslation = 0
+                        isDraggingSidebar = false
+                    }
+                }
+            }
+    }
+
+    private var mainCanvasContent: some View {
+        ScrollViewReader { scrollProxy in
+            ZStack {
+                ZDRColor.canvas
+                    .ignoresSafeArea()
+                    .onTapGesture {
+                        isComposerFocused = false
+                    }
+
+                if coordinator.messages.isEmpty {
+                    emptyCanvasView
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    conversationScrollView(proxy: scrollProxy)
+                        .id(coordinator.activeSessionID)
+                }
+            }
+            .safeAreaBar(edge: .top, spacing: 0) {
+                topFloatingBar
+            }
+            .safeAreaBar(edge: .bottom, spacing: 0) {
+                bottomFloatingChrome(proxy: scrollProxy)
+            }
         }
     }
 
@@ -132,9 +347,7 @@ struct RootAgentView: View {
         GlassEffectContainer(spacing: ZDRSpacing.sm) {
             HStack(spacing: ZDRSpacing.xs) {
                 Button {
-                    selectionHapticTick += 1
-                    isComposerFocused = false
-                    coordinator.activeSheet = .sessionDrawer
+                    openSidebar()
                 } label: {
                     Image(systemName: "line.3.horizontal")
                         .font(.body.weight(.medium))
@@ -179,6 +392,15 @@ struct RootAgentView: View {
         !coordinator.messages.isEmpty || coordinator.isGenerating || !coordinator.composerDraft.isEmpty
     }
 
+    private var topPillPrimaryTitle: String {
+        switch coordinator.activeTarget {
+        case .zdrCloud:
+            return coordinator.activeModelDisplayName
+        case .pairedHarness, .loopback:
+            return coordinator.targetDisplayName
+        }
+    }
+
     private var targetSelectorPill: some View {
         Button {
             selectionHapticTick += 1
@@ -191,7 +413,7 @@ struct RootAgentView: View {
                     .foregroundStyle(targetStatusColor)
                     .accessibilityHidden(true)
 
-                Text(coordinator.targetDisplayName)
+                Text(topPillPrimaryTitle)
                     .font(ZDRTypography.control)
                     .foregroundStyle(ZDRColor.inkPrimary)
                     .lineLimit(1)
@@ -225,11 +447,11 @@ struct RootAgentView: View {
         }
         .buttonStyle(.plain)
         .zdrGlassChrome(in: Capsule(), interactive: true)
-        .animation(ZDRMotion.morph(reduceMotion: reduceMotion), value: coordinator.targetDisplayName)
+        .animation(ZDRMotion.morph(reduceMotion: reduceMotion), value: topPillPrimaryTitle)
         .animation(ZDRMotion.morph(reduceMotion: reduceMotion), value: coordinator.activeGitBranch)
         .accessibilityIdentifier("topBar.targetPill")
-        .accessibilityLabel(Text("Target: \(coordinator.targetDisplayName)"))
-        .accessibilityHint(Text("Double tap to switch between ZDR Cloud and paired devices."))
+        .accessibilityLabel(Text("Target: \(topPillPrimaryTitle)"))
+        .accessibilityHint(Text("Double tap to switch ZDR Cloud models or paired computers."))
     }
 
     private var targetStatusSymbol: String {
@@ -250,78 +472,261 @@ struct RootAgentView: View {
         }
     }
 
-    // MARK: - Empty State (Calm Typographic Focus)
+    // MARK: - Curated Empty State (Typographic Hero + Thumb-Zone Starter Cards)
+
+    private struct StarterCardItem: Identifiable {
+        let id: String
+        let systemImage: String
+        let title: String
+        let subtitle: String
+        let prompt: String
+    }
+
+    private var starterCards: [StarterCardItem] {
+        switch coordinator.activeTarget {
+        case .zdrCloud:
+            return [
+                StarterCardItem(
+                    id: "cloud-review",
+                    systemImage: "chevron.left.forwardslash.chevron.right",
+                    title: "Review Swift code",
+                    subtitle: "Audit concurrency and edge cases",
+                    prompt: "Review a Swift snippet for concurrency issues and edge cases."
+                ),
+                StarterCardItem(
+                    id: "cloud-plan",
+                    systemImage: "list.bullet.indent",
+                    title: "Plan a migration",
+                    subtitle: "Map steps and rollback safety",
+                    prompt: "Draft a step-by-step migration plan with safe rollback checkpoints."
+                ),
+                StarterCardItem(
+                    id: "cloud-debug",
+                    systemImage: "wrench.and.screwdriver",
+                    title: "Debug an error",
+                    subtitle: "Trace root cause from logs",
+                    prompt: "Help me diagnose an error and identify the root cause."
+                ),
+                StarterCardItem(
+                    id: "cloud-shell",
+                    systemImage: "terminal",
+                    title: "Write a shell script",
+                    subtitle: "Safe POSIX build automation",
+                    prompt: "Write a safe, portable shell script for automating a build task."
+                )
+            ]
+        case .pairedHarness, .loopback:
+            return [
+                StarterCardItem(
+                    id: "harness-git",
+                    systemImage: "terminal",
+                    title: "Check git status",
+                    subtitle: "Inspect branch and dirty files",
+                    prompt: "Summarize git status and uncommitted changes in this workspace."
+                ),
+                StarterCardItem(
+                    id: "harness-tests",
+                    systemImage: "wrench.and.screwdriver",
+                    title: "Run project tests",
+                    subtitle: "Run suite and report failures",
+                    prompt: "Run the test suite and summarize any failures."
+                ),
+                StarterCardItem(
+                    id: "harness-diff",
+                    systemImage: "chevron.left.forwardslash.chevron.right",
+                    title: "Review local diff",
+                    subtitle: "Scan edits before committing",
+                    prompt: "Review my uncommitted changes for bugs or regressions."
+                ),
+                StarterCardItem(
+                    id: "harness-map",
+                    systemImage: "list.bullet.indent",
+                    title: "Map this codebase",
+                    subtitle: "Outline modules and entry points",
+                    prompt: "Outline the architecture and main entry points in this workspace."
+                )
+            ]
+        }
+    }
+
+    private var emptyHeroCapsuleLabel: String {
+        switch coordinator.activeTarget {
+        case .zdrCloud:
+            return "Zero retention · \(coordinator.activeModelDisplayName)"
+        case .pairedHarness, .loopback:
+            return coordinator.targetSubtitle
+        }
+    }
+
+    private var emptyHeroCapsuleSymbol: String {
+        switch coordinator.activeTarget {
+        case .zdrCloud:
+            return "lock.shield.fill"
+        case .pairedHarness, .loopback:
+            return coordinator.isHarnessOffline ? "wifi.slash" : "lock.shield.fill"
+        }
+    }
+
+    private var emptyHeroCapsuleColor: Color {
+        switch coordinator.activeTarget {
+        case .zdrCloud:
+            return ZDRColor.positive
+        case .pairedHarness, .loopback:
+            return coordinator.isHarnessOffline ? ZDRColor.warning : ZDRColor.positive
+        }
+    }
 
     private var emptyCanvasView: some View {
-        ScrollView {
-            VStack(spacing: ZDRSpacing.lg) {
-                Spacer(minLength: ZDRSpacing.xxl)
+        let isSignedOutOnCloud = !coordinator.activeTarget.isHarness && !coordinator.isCloudSignedIn
+        let showStarterDock = !isSignedOutOnCloud
+            && coordinator.composerDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
-                VStack(spacing: ZDRSpacing.xs) {
-                    ZDRWordmark(size: .regular)
-                        .accessibilityIdentifier("canvas.wordmark")
+        return VStack(spacing: 0) {
+            Spacer(minLength: ZDRSpacing.lg)
 
+            // Centered slightly above geometric midpoint
+            VStack(spacing: ZDRSpacing.sm) {
+                ZDRWordmark(size: .large)
+                    .accessibilityIdentifier("canvas.wordmark")
+
+                Button {
+                    selectionHapticTick += 1
+                    isComposerFocused = false
+                    coordinator.activeSheet = .harnessSwitcher
+                } label: {
                     HStack(spacing: 6) {
-                        if coordinator.activeTarget.isHarness {
-                            Image(systemName: coordinator.isHarnessOffline ? "wifi.slash" : "lock.shield.fill")
-                                .font(.caption)
-                                .foregroundStyle(coordinator.isHarnessOffline ? ZDRColor.warning : ZDRColor.positive)
-                                .accessibilityHidden(true)
-                        }
-                        Text(coordinator.targetSubtitle)
+                        Image(systemName: emptyHeroCapsuleSymbol)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(emptyHeroCapsuleColor)
+                            .accessibilityHidden(true)
+
+                        Text(emptyHeroCapsuleLabel)
                             .font(ZDRTypography.metadata)
                             .foregroundStyle(ZDRColor.inkSecondary)
-                            .multilineTextAlignment(.center)
-                    }
-                    .padding(.horizontal, ZDRSpacing.lg)
-                }
+                            .lineLimit(1)
+                            .truncationMode(.tail)
 
-                if !coordinator.activeTarget.isHarness && !coordinator.isCloudSignedIn {
-                    Button {
-                        selectionHapticTick += 1
-                        isComposerFocused = false
-                        showDeviceLogin = true
-                    } label: {
-                        Text("Sign in to zdr.sh")
-                            .font(ZDRTypography.control)
-                            .padding(.horizontal, ZDRSpacing.lg)
-                            .frame(minHeight: ZDRSpacing.minTouchTarget)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(ZDRColor.inkTertiary)
+                            .accessibilityHidden(true)
                     }
-                    .zdrPrimaryGlassButton()
-                    .padding(.top, ZDRSpacing.xs)
-                    .accessibilityIdentifier("canvas.signInButton")
-                } else if coordinator.composerDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .frame(minHeight: 34)
+                    .background(ZDRColor.surface, in: Capsule())
+                    .zdrHairlineBorder(in: Capsule())
+                    .frame(minHeight: ZDRSpacing.minTouchTarget)
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("canvas.modelCapsule")
+                .accessibilityHint(Text("Double tap to switch model or paired computer."))
+
+                if isSignedOutOnCloud {
                     VStack(spacing: ZDRSpacing.xs) {
-                        ForEach(coordinator.starterPrompts.prefix(3), id: \.self) { prompt in
-                            Button {
-                                sendHapticTick += 1
-                                isComposerFocused = false
-                                Task { await coordinator.sendPrompt(prompt) }
-                            } label: {
-                                Text(prompt)
-                                    .font(ZDRTypography.control)
-                                    .foregroundStyle(ZDRColor.inkPrimary)
-                                    .padding(.horizontal, ZDRSpacing.md)
-                                    .frame(minHeight: ZDRSpacing.minTouchTarget)
-                                    .background(ZDRColor.surface, in: Capsule())
-                                    .zdrHairlineBorder(in: Capsule())
-                            }
-                            .buttonStyle(.plain)
+                        Button {
+                            selectionHapticTick += 1
+                            isComposerFocused = false
+                            showDeviceLogin = true
+                        } label: {
+                            Text("Sign in to zdr.sh")
+                                .font(ZDRTypography.control)
+                                .padding(.horizontal, ZDRSpacing.lg)
+                                .frame(minHeight: ZDRSpacing.minTouchTarget)
                         }
-                    }
-                    .padding(.top, ZDRSpacing.xs)
-                    .transition(.opacity)
-                }
+                        .zdrPrimaryGlassButton()
+                        .accessibilityIdentifier("canvas.signInButton")
 
-                Spacer(minLength: ZDRSpacing.xxl)
+                        Button {
+                            selectionHapticTick += 1
+                            isComposerFocused = false
+                            coordinator.beginPairingSheet()
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "qrcode.viewfinder")
+                                    .font(.footnote.weight(.medium))
+                                Text("Pair a local computer")
+                                    .font(ZDRTypography.metadata.weight(.medium))
+                            }
+                            .foregroundStyle(ZDRColor.inkSecondary)
+                            .padding(.horizontal, ZDRSpacing.md)
+                            .frame(minHeight: ZDRSpacing.minTouchTarget)
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("canvas.pairLocalButton")
+                    }
+                    .padding(.top, ZDRSpacing.sm)
+                }
             }
-            .frame(maxWidth: ZDRSpacing.proseMaxWidth)
             .padding(.horizontal, ZDRSpacing.screenMargin)
-            .frame(maxWidth: .infinity, minHeight: 420)
+
+            Spacer(minLength: ZDRSpacing.xl)
+            Spacer(minLength: ZDRSpacing.sm)
+
+            // Docked curated starter cards in thumb zone right above composer
+            if showStarterDock {
+                starterCardsDock
+                    .padding(.bottom, ZDRSpacing.sm)
+                    .transition(.opacity)
+            }
         }
-        .zdrSoftScrollEdge()
-        .scrollDismissesKeyboard(.interactively)
-        .animation(ZDRMotion.snappy(reduceMotion: reduceMotion), value: coordinator.composerDraft.isEmpty)
+        .background {
+            Color.clear
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    isComposerFocused = false
+                }
+        }
+        .animation(ZDRMotion.snappy(reduceMotion: reduceMotion), value: showStarterDock)
+    }
+
+    private var starterCardsDock: some View {
+        let cardWidth: CGFloat = dynamicTypeSize.isAccessibilitySize ? 268 : 220
+        let cardShape = RoundedRectangle(cornerRadius: ZDRRadius.card, style: .continuous)
+
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(alignment: .top, spacing: ZDRSpacing.xs) {
+                ForEach(starterCards) { card in
+                    Button {
+                        sendHapticTick += 1
+                        isComposerFocused = false
+                        Task { await coordinator.sendPrompt(card.prompt) }
+                    } label: {
+                        VStack(alignment: .leading, spacing: ZDRSpacing.xs) {
+                            Image(systemName: card.systemImage)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(ZDRColor.inkSecondary)
+                                .accessibilityHidden(true)
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(card.title)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(ZDRColor.inkPrimary)
+                                    .lineLimit(2)
+                                    .fixedSize(horizontal: false, vertical: true)
+
+                                Text(card.subtitle)
+                                    .font(.caption)
+                                    .foregroundStyle(ZDRColor.inkSecondary)
+                                    .lineLimit(2)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .padding(14)
+                        .frame(width: cardWidth, alignment: .leading)
+                        .frame(minHeight: 102, alignment: .topLeading)
+                        .background(ZDRColor.surface, in: cardShape)
+                        .zdrHairlineBorder(in: cardShape)
+                        .contentShape(cardShape)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("canvas.starter.\(card.id)")
+                }
+            }
+            .padding(.horizontal, ZDRSpacing.screenMargin)
+        }
     }
 
     // MARK: - Layer 1: Conversation Stream (Zero Glass)
@@ -357,6 +762,11 @@ struct RootAgentView: View {
         .defaultScrollAnchor(.bottom)
         .zdrSoftScrollEdge()
         .scrollDismissesKeyboard(.interactively)
+        .onAppear {
+            if !coordinator.messages.isEmpty {
+                proxy.scrollTo("stream-bottom-anchor", anchor: .bottom)
+            }
+        }
         .onScrollGeometryChange(for: Bool.self) { geometry in
             let distanceFromBottom = geometry.contentSize.height - geometry.visibleRect.maxY
             return distanceFromBottom <= 240
@@ -390,6 +800,22 @@ struct RootAgentView: View {
                 text: message.text,
                 attachmentNames: message.attachments
             )
+            .contextMenu {
+                Button {
+                    selectionHapticTick += 1
+                    SafePasteboard.copySensitive(message.text)
+                } label: {
+                    Label("Copy message", systemImage: "doc.on.doc")
+                }
+
+                Button {
+                    selectionHapticTick += 1
+                    coordinator.composerDraft = message.text
+                    isComposerFocused = true
+                } label: {
+                    Label("Reuse in composer", systemImage: "arrow.uturn.left")
+                }
+            }
 
         case .assistant:
             VStack(alignment: .leading, spacing: ZDRSpacing.sm) {
@@ -442,6 +868,23 @@ struct RootAgentView: View {
                             }
                         }
                     )
+                    .contextMenu {
+                        Button {
+                            copyMessageText(message)
+                        } label: {
+                            Label("Copy response", systemImage: "doc.on.doc")
+                        }
+
+                        if !coordinator.isGenerating,
+                           hasPrecedingUserPrompt(for: message.id) {
+                            Button {
+                                sendHapticTick += 1
+                                Task { await coordinator.regenerateAssistantMessage(id: message.id) }
+                            } label: {
+                                Label("Regenerate", systemImage: "arrow.clockwise")
+                            }
+                        }
+                    }
                 }
 
                 if !message.isStreaming && !message.text.isEmpty {
@@ -464,6 +907,33 @@ struct RootAgentView: View {
         }
     }
 
+    private func hasPrecedingUserPrompt(for assistantMessageID: String) -> Bool {
+        guard let idx = coordinator.messages.firstIndex(where: { $0.id == assistantMessageID }) else {
+            return false
+        }
+        for i in stride(from: idx - 1, through: 0, by: -1) {
+            let msg = coordinator.messages[i]
+            if msg.role == .user && !msg.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func copyMessageText(_ message: ChatMessage) {
+        selectionHapticTick += 1
+        SafePasteboard.copySensitive(message.text)
+        copiedMessageID = message.id
+        copyFeedbackResetTask?.cancel()
+        copyFeedbackResetTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.5))
+            guard !Task.isCancelled else { return }
+            if copiedMessageID == message.id {
+                copiedMessageID = nil
+            }
+        }
+    }
+
     private func toolStatus(for tool: ToolCallItem) -> ZDRToolRowStatus {
         if tool.isRunning {
             return .running
@@ -479,24 +949,30 @@ struct RootAgentView: View {
 
     private func assistantActionRow(for message: ChatMessage) -> some View {
         let isCopied = copiedMessageID == message.id
-        let isLastAssistant = coordinator.messages.last(where: { $0.role == .assistant })?.id == message.id
+        let modelLabel = ZDRModelCatalog.displayName(
+            for: message.modelID ?? coordinator.selectedModelID,
+            catalog: coordinator.models
+        )
+        let canRegenerate = !coordinator.isGenerating && hasPrecedingUserPrompt(for: message.id)
+
         return HStack(spacing: ZDRSpacing.xs) {
+            Text(modelLabel)
+                .font(ZDRTypography.micro)
+                .foregroundStyle(ZDRColor.inkTertiary)
+                .lineLimit(1)
+
+            Text("·")
+                .font(ZDRTypography.micro)
+                .foregroundStyle(ZDRColor.inkTertiary)
+                .accessibilityHidden(true)
+
             Button {
-                selectionHapticTick += 1
-                SafePasteboard.copySensitive(message.text)
-                copiedMessageID = message.id
-                copyFeedbackResetTask?.cancel()
-                copyFeedbackResetTask = Task { @MainActor in
-                    try? await Task.sleep(for: .seconds(1.5))
-                    guard !Task.isCancelled else { return }
-                    if copiedMessageID == message.id {
-                        copiedMessageID = nil
-                    }
-                }
+                copyMessageText(message)
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
                         .font(.caption)
+                        .contentTransition(.symbolEffect(.replace))
                     Text(isCopied ? "Copied" : "Copy")
                         .font(ZDRTypography.micro)
                 }
@@ -507,17 +983,15 @@ struct RootAgentView: View {
             .buttonStyle(.plain)
             .accessibilityLabel(Text(isCopied ? "Copied response" : "Copy response"))
 
-            if isLastAssistant,
-               let lastPrompt = coordinator.messages.last(where: { $0.role == .user })?.text,
-               !coordinator.isGenerating {
+            if canRegenerate {
                 Button {
                     sendHapticTick += 1
-                    Task { await coordinator.sendPrompt(lastPrompt) }
+                    Task { await coordinator.regenerateAssistantMessage(id: message.id) }
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "arrow.clockwise")
                             .font(.caption)
-                        Text("Retry")
+                        Text("Regenerate")
                             .font(ZDRTypography.micro)
                     }
                     .foregroundStyle(ZDRColor.inkTertiary)
@@ -525,8 +999,10 @@ struct RootAgentView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(Text("Retry prompt"))
+                .accessibilityLabel(Text("Regenerate response"))
             }
+
+            Spacer(minLength: 0)
         }
         .padding(.top, -ZDRSpacing.xxs)
     }
@@ -679,25 +1155,20 @@ struct RootAgentView: View {
                 tone: .danger,
                 actionTitle: "Try again",
                 onAction: {
-                    coordinator.bannerError = nil
-                    if let lastPrompt = coordinator.messages.last(where: { $0.role == .user })?.text {
-                        Task { await coordinator.sendPrompt(lastPrompt) }
-                    }
+                    sendHapticTick += 1
+                    Task { await coordinator.retryLastTurn() }
                 }
             )
             .accessibilityIdentifier("canvas.zdrErrorBanner")
 
         case .insufficientBalance:
             ZDRSectionNotice(
-                systemImage: "creditcard",
+                systemImage: "info.circle",
                 message: banner.message,
                 tone: .warning,
-                actionTitle: banner.actionURL != nil ? "Top up" : nil,
+                actionTitle: "Dismiss",
                 onAction: {
-                    if let url = banner.actionURL,
-                       let validated = SafeURLValidator.validateExternalLink(url.absoluteString) {
-                        pendingExternalURL = validated
-                    }
+                    coordinator.bannerError = nil
                 }
             )
 
@@ -724,6 +1195,7 @@ struct RootAgentView: View {
             HStack(alignment: .bottom, spacing: 10) {
                 Menu {
                     Button {
+                        isComposerFocused = false
                         isImportingFile = true
                     } label: {
                         Label("Attach file", systemImage: "paperclip")
@@ -819,6 +1291,20 @@ struct RootAgentView: View {
                 composerActionButton(canSend: canSend)
             }
             .padding(.horizontal, ZDRSpacing.screenMargin)
+        }
+        .fileImporter(
+            isPresented: $isImportingFile,
+            allowedContentTypes: [.item],
+            allowsMultipleSelection: true
+        ) { result in
+            if case .success(let urls) = result {
+                for url in urls {
+                    let name = url.lastPathComponent
+                    guard !name.isEmpty else { continue }
+                    let textContent = Self.readBoundedUTF8Text(from: url, maxBytes: 48 * 1024)
+                    coordinator.addAttachment(name: name, textContent: textContent)
+                }
+            }
         }
     }
 

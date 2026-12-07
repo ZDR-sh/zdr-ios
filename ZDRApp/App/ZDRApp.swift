@@ -12,6 +12,7 @@ struct ZDRApp: App {
     @State private var lockErrorMessage: String?
     @State private var isUnlockInProgress = false
     @State private var pendingIncomingURL: URL?
+    @State private var hasBootstrapped = false
 
     private let appLockGate = BiometricApprovalGate()
 
@@ -50,6 +51,8 @@ struct ZDRApp: App {
                     if isAppLocked {
                         await unlockApp()
                     }
+                    guard !hasBootstrapped else { return }
+                    hasBootstrapped = true
                     await coordinator.bootstrap()
                 }
                 .onOpenURL { url in

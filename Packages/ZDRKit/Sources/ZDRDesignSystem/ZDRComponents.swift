@@ -19,9 +19,9 @@ public struct QuietThinkingRow: View {
     public var body: some View {
         HStack(spacing: ZDRSpacing.xs) {
             Circle()
-                .fill(ZDRColor.inkSecondary)
+                .fill(ZDRColor.positive.opacity(0.85))
                 .frame(width: 6, height: 6)
-                .opacity(reduceMotion ? 0.65 : (isBright ? 1.0 : 0.30))
+                .opacity(reduceMotion ? 0.78 : (isBright ? 1.0 : 0.35))
                 .accessibilityHidden(true)
 
             Text(status)
@@ -279,6 +279,7 @@ public struct UnifiedDiffWell: View {
                 } label: {
                     Image(systemName: copied ? "checkmark" : "doc.on.doc")
                         .font(.caption)
+                        .contentTransition(.symbolEffect(.replace))
                         .foregroundStyle(copied ? ZDRColor.positive : ZDRColor.inkSecondary)
                         .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: ZDRSpacing.minTouchTarget)
                         .contentShape(Rectangle())
@@ -348,6 +349,7 @@ public struct UnifiedDiffWell: View {
             .frame(minWidth: wellWidth, alignment: .leading)
             .padding(.vertical, ZDRSpacing.xs)
         }
+        .scrollEdgeEffectStyle(.soft, for: .horizontal)
         .textSelection(.enabled)
 
         if let maxHeight {
@@ -607,7 +609,7 @@ public struct CollapsibleToolRow: View {
                     }
                 }
                 .background(ZDRColor.codeWell)
-                .transition(.opacity)
+                .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
             }
         }
         .background(ZDRColor.surface)
@@ -615,6 +617,9 @@ public struct CollapsibleToolRow: View {
         .zdrHairlineBorder(in: shape)
         .sensoryFeedback(trigger: isExpanded) {
             hapticsEnabled ? .selection : nil
+        }
+        .sensoryFeedback(trigger: copiedOutput) {
+            (hapticsEnabled && copiedOutput) ? .selection : nil
         }
         .onDisappear {
             copyResetTask?.cancel()
@@ -688,6 +693,7 @@ public struct CollapsibleToolRow: View {
                 } label: {
                     Image(systemName: copiedOutput ? "checkmark" : "doc.on.doc")
                         .font(.caption)
+                        .contentTransition(.symbolEffect(.replace))
                         .foregroundStyle(copiedOutput ? ZDRColor.positive : ZDRColor.inkSecondary)
                         .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: ZDRSpacing.minTouchTarget)
                         .contentShape(Rectangle())
@@ -707,6 +713,7 @@ public struct CollapsibleToolRow: View {
                     .textSelection(.enabled)
                     .padding([.horizontal, .bottom], ZDRSpacing.sm)
             }
+            .scrollEdgeEffectStyle(.soft, for: .horizontal)
             .frame(maxHeight: 220)
         }
         .background(ZDRColor.codeWell)
@@ -845,7 +852,7 @@ public struct ZDRReasoningDisclosure: View {
 
 // MARK: - User Message Bubble (Opaque Layer 1 Content)
 
-/// Right-aligned opaque user turn bubble (`ZDRColor.surface` + 1px hairline, ZERO glass).
+/// Right-aligned tailored asymmetric iOS user bubble (`ZDRColor.surfaceElevated` + 1px hairline, ZERO glass).
 public struct ZDRUserMessageBubble: View {
     public let text: String
     public let attachmentNames: [String]
@@ -855,8 +862,14 @@ public struct ZDRUserMessageBubble: View {
         self.attachmentNames = attachmentNames
     }
 
-    private var isCompactSingleLine: Bool {
-        attachmentNames.isEmpty && !text.contains("\n") && text.count <= 34
+    private var bubbleShape: UnevenRoundedRectangle {
+        UnevenRoundedRectangle(
+            topLeadingRadius: 20,
+            bottomLeadingRadius: 20,
+            bottomTrailingRadius: 6,
+            topTrailingRadius: 20,
+            style: .continuous
+        )
     }
 
     public var body: some View {
@@ -878,7 +891,8 @@ public struct ZDRUserMessageBubble: View {
                             .foregroundStyle(ZDRColor.inkSecondary)
                             .padding(.horizontal, ZDRSpacing.xs)
                             .padding(.vertical, 3)
-                            .background(ZDRColor.surfaceElevated, in: Capsule())
+                            .background(ZDRColor.surface, in: Capsule())
+                            .zdrHairlineBorder(in: Capsule())
                         }
                     }
                 }
@@ -892,21 +906,206 @@ public struct ZDRUserMessageBubble: View {
                         .textSelection(.enabled)
                 }
             }
-            .padding(.horizontal, ZDRSpacing.md)
-            .padding(.vertical, ZDRSpacing.sm)
-            .background(
-                ZDRColor.surface,
-                in: RoundedRectangle(
-                    cornerRadius: isCompactSingleLine ? 22 : ZDRRadius.bubble,
-                    style: .continuous
-                )
-            )
-            .zdrHairlineBorder(
-                in: RoundedRectangle(
-                    cornerRadius: isCompactSingleLine ? 22 : ZDRRadius.bubble,
-                    style: .continuous
-                )
-            )
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(ZDRColor.surfaceElevated, in: bubbleShape)
+            .zdrHairlineBorder(in: bubbleShape)
+        }
+    }
+}
+
+// MARK: - Curated Chrome-Free UI Craft Primitives (Settings, Targets & Sidebar)
+
+/// Warm-stone circular monogram avatar showing an account initial or a monochrome person symbol.
+public struct ZDRMonogramAvatar: View {
+    public let text: String?
+    public let size: CGFloat
+
+    public init(text: String?, size: CGFloat = 36) {
+        self.text = text
+        self.size = size
+    }
+
+    private var initialCharacter: String? {
+        guard let text else { return nil }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let first = trimmed.first, first.isLetter || first.isNumber else {
+            return nil
+        }
+        return String(first).uppercased()
+    }
+
+    public var body: some View {
+        ZStack {
+            Circle()
+                .fill(ZDRColor.surfaceElevated)
+            if let initial = initialCharacter {
+                Text(initial)
+                    .font(size >= 44 ? .headline.weight(.semibold) : .subheadline.weight(.semibold))
+                    .foregroundStyle(ZDRColor.inkPrimary)
+            } else {
+                Image(systemName: "person.fill")
+                    .font(size >= 44 ? .body.weight(.medium) : .footnote.weight(.medium))
+                    .foregroundStyle(ZDRColor.inkSecondary)
+            }
+        }
+        .frame(width: size, height: size)
+        .zdrHairlineBorder(in: Circle(), color: ZDRColor.hairlineStrong, strongColor: ZDRColor.hairlineStrong)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Uniform rounded icon badge used across curated Settings, Targets, and Sidebar rows.
+public struct ZDRSettingIcon: View {
+    public let systemImage: String
+    public let tone: ZDRStatusTone
+    public let size: CGFloat
+    public let cornerRadius: CGFloat
+    public let elevatedOnSurface: Bool
+
+    public init(
+        systemImage: String,
+        tone: ZDRStatusTone = .neutral,
+        size: CGFloat = 30,
+        cornerRadius: CGFloat = 8,
+        elevatedOnSurface: Bool = false
+    ) {
+        self.systemImage = systemImage
+        self.tone = tone
+        self.size = size
+        self.cornerRadius = cornerRadius
+        self.elevatedOnSurface = elevatedOnSurface
+    }
+
+    private var badgeFill: Color {
+        switch tone {
+        case .neutral:
+            return elevatedOnSurface ? ZDRColor.surface : ZDRColor.surfaceElevated
+        case .positive:
+            return ZDRColor.positiveTint
+        case .warning:
+            return ZDRColor.warningTint
+        case .danger:
+            return ZDRColor.dangerTint
+        }
+    }
+
+    private var iconColor: Color {
+        switch tone {
+        case .neutral: return ZDRColor.inkPrimary
+        case .positive: return ZDRColor.positive
+        case .warning: return ZDRColor.warning
+        case .danger: return ZDRColor.dangerText
+        }
+    }
+
+    public var body: some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        ZStack {
+            shape.fill(badgeFill)
+            Image(systemName: systemImage)
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(iconColor)
+        }
+        .frame(width: size, height: size)
+        .zdrHairlineBorder(
+            in: shape,
+            color: tone == .neutral ? ZDRColor.hairline : tone.border,
+            strongColor: tone == .neutral ? ZDRColor.hairlineStrong : tone.foreground
+        )
+        .accessibilityHidden(true)
+    }
+}
+
+/// Compact inline metadata pill (e.g. `1M`, `Reasoning`, `Private`) with tabular digits.
+public struct ZDRMicroBadge: View {
+    public let label: String
+    public let systemImage: String?
+    public let tone: ZDRStatusTone
+
+    public init(_ label: String, systemImage: String? = nil, tone: ZDRStatusTone = .neutral) {
+        self.label = label
+        self.systemImage = systemImage
+        self.tone = tone
+    }
+
+    public var body: some View {
+        HStack(spacing: 3) {
+            if let systemImage {
+                Image(systemName: systemImage)
+                    .font(.system(size: 9, weight: .semibold))
+                    .accessibilityHidden(true)
+            }
+            Text(label)
+                .font(ZDRTypography.micro.weight(.medium).monospacedDigit())
+                .lineLimit(1)
+        }
+        .foregroundStyle(tone.foreground)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(tone.background, in: Capsule())
+        .zdrHairlineBorder(in: Capsule(), color: tone.border, strongColor: tone.foreground)
+        .fixedSize(horizontal: true, vertical: false)
+    }
+}
+
+/// Precision hairline-grouped container surface (`ZDRColor.surface`, `18pt` continuous radius, `1px` hairline).
+public struct ZDRGroupedCard<Content: View>: View {
+    private let content: Content
+
+    public init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+
+    public var body: some View {
+        let shape = RoundedRectangle(cornerRadius: ZDRRadius.bubble, style: .continuous)
+        VStack(alignment: .leading, spacing: 0) {
+            content
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(ZDRColor.surface, in: shape)
+        .clipShape(shape)
+        .zdrHairlineBorder(in: shape)
+    }
+}
+
+/// Curated sentence-case section container pairing a quiet header, hairline card, and optional footer.
+public struct ZDRGroupedSection<Content: View>: View {
+    private let title: String?
+    private let footer: String?
+    private let content: Content
+
+    public init(
+        _ title: String? = nil,
+        footer: String? = nil,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.title = title
+        self.footer = footer
+        self.content = content()
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: ZDRSpacing.xs) {
+            if let title, !title.isEmpty {
+                Text(title)
+                    .font(ZDRTypography.metadata.weight(.medium))
+                    .foregroundStyle(ZDRColor.inkSecondary)
+                    .padding(.leading, ZDRSpacing.xxs)
+                    .accessibilityAddTraits(.isHeader)
+            }
+
+            ZDRGroupedCard {
+                content
+            }
+
+            if let footer, !footer.isEmpty {
+                Text(footer)
+                    .font(ZDRTypography.micro)
+                    .foregroundStyle(ZDRColor.inkTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, ZDRSpacing.xxs)
+            }
         }
     }
 }

@@ -13,6 +13,7 @@ struct PairingSheetView: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
 
     @State private var manualCode = ""
@@ -64,6 +65,11 @@ struct PairingSheetView: View {
         }
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .active {
+                cameraAuthStatus = AVCaptureDevice.authorizationStatus(for: .video)
+            }
+        }
         .onChange(of: coordinator.pairingState) { _, newState in
             switch newState {
             case .paired:
@@ -286,6 +292,8 @@ struct PairingSheetView: View {
     private func verificationView(_ pending: PendingPairingVerification) -> some View {
         ScrollView {
             VStack(spacing: ZDRSpacing.xl) {
+                Spacer(minLength: ZDRSpacing.xxl)
+
                 VStack(spacing: ZDRSpacing.xs) {
                     ZStack {
                         RoundedRectangle(cornerRadius: ZDRRadius.card, style: .continuous)
@@ -307,16 +315,18 @@ struct PairingSheetView: View {
                         tone: .positive
                     )
                 }
-                .padding(.top, ZDRSpacing.lg)
 
                 VerificationCodeDisplay(
                     code: pending.verificationCode,
                     caption: "Confirm this verification code matches your computer."
                 )
                 .accessibilityIdentifier("pairing.verificationCode")
+
+                Spacer(minLength: ZDRSpacing.xl)
             }
             .padding(.horizontal, ZDRSpacing.screenMargin)
-            .padding(.bottom, ZDRSpacing.xl)
+            .frame(maxWidth: .infinity)
+            .containerRelativeFrame(.vertical, alignment: .center)
         }
         .zdrSoftScrollEdge()
         .safeAreaBar(edge: .bottom, spacing: 0) {
@@ -452,7 +462,8 @@ private final class CaptureSessionRunner: @unchecked Sendable {
     private let queue = DispatchQueue(label: "sh.zdr.ios.camera.session")
 
     func start() {
-        queue.async { [self] in
+        queue.async { [weak self] in
+            guard let self else { return }
             if !self.session.isRunning {
                 self.session.startRunning()
             }
@@ -476,6 +487,10 @@ private struct QRCodeScannerView: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ uiViewController: QRCodeScannerController, context: Context) {}
+
+    static func dismantleUIViewController(_ uiViewController: QRCodeScannerController, coordinator: ()) {
+        uiViewController.stopCaptureSession()
+    }
 }
 
 @MainActor
@@ -508,6 +523,14 @@ private final class QRCodeScannerController: UIViewController, AVCaptureMetadata
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        runner.stop()
+    }
+
+    func stopCaptureSession() {
+        runner.stop()
+    }
+
+    deinit {
         runner.stop()
     }
 

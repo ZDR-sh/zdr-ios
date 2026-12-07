@@ -23,9 +23,10 @@ final class ZDRAppUITests: XCTestCase {
         XCTAssertTrue(attachMenu.exists)
         XCTAssertTrue(textField.exists)
 
-        // Open Targets sheet from the top glass target pill
+        // Open Curated Targets sheet from the top glass target pill
         targetPill.tap()
         XCTAssertTrue(app.navigationBars["Targets"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["targets.zdrCloudRow"].waitForExistence(timeout: 5))
         let pairButton = app.buttons["targets.pairNewButton"]
         XCTAssertTrue(pairButton.waitForExistence(timeout: 5))
 
@@ -35,17 +36,21 @@ final class ZDRAppUITests: XCTestCase {
         XCTAssertTrue(app.buttons["pairing.enterManualButton"].waitForExistence(timeout: 5))
         app.buttons["Close"].firstMatch.tap()
 
-        // Open Sessions drawer and navigate to Settings
+        // Open Interactive Slide-Over Sessions Sidebar and navigate to Curated Settings
         XCTAssertTrue(sessionsButton.waitForExistence(timeout: 5))
         sessionsButton.tap()
-        XCTAssertTrue(app.navigationBars["Sessions"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.otherElements["sessions.sidebar"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["sessions.newChatButton"].waitForExistence(timeout: 5))
         let settingsButton = app.buttons["sessions.settingsButton"]
         XCTAssertTrue(settingsButton.waitForExistence(timeout: 5))
         settingsButton.tap()
 
         XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Account and model"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["Paired devices"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.staticTexts["Privacy and retention"].exists)
+        XCTAssertTrue(app.staticTexts["Privacy and security"].exists)
+        XCTAssertTrue(app.staticTexts["Appearance and feel"].exists)
+        XCTAssertTrue(app.staticTexts["About and legal"].exists)
     }
 
     @MainActor

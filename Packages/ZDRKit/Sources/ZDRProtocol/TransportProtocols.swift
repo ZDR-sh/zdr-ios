@@ -79,7 +79,7 @@ public enum ZDRTransportError: Error, LocalizedError, Sendable, Equatable {
         case .untrustedHost:
             return "The connection was rejected by the local computer."
         case .insufficientBalance:
-            return "Prepaid balance is empty. Top up at zdr.sh to continue."
+            return "No usage credit remaining on this account."
         case .rateLimited(let seconds):
             if seconds > 0 {
                 return "Too many requests. Try again in \(seconds) seconds."

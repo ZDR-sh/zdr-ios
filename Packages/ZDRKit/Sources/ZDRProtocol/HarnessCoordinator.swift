@@ -271,6 +271,30 @@ public struct ConversationSession: Identifiable, Sendable, Equatable, Codable {
         self.updatedAt = updatedAt
         self.messages = messages
     }
+
+    /// Clean single-line preview snippet of the latest conversation message.
+    public var previewSnippet: String {
+        guard let latest = messages.last(where: {
+            $0.role != .notice && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }) else {
+            return ""
+        }
+        var cleaned = latest.text
+            .replacingOccurrences(of: "```", with: " ")
+            .replacingOccurrences(of: "`", with: "")
+            .replacingOccurrences(of: "### ", with: "")
+            .replacingOccurrences(of: "## ", with: "")
+            .replacingOccurrences(of: "# ", with: "")
+            .replacingOccurrences(of: "**", with: "")
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+        while cleaned.contains("  ") {
+            cleaned = cleaned.replacingOccurrences(of: "  ", with: " ")
+        }
+        let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count > 120 else { return trimmed }
+        return String(trimmed.prefix(120)).trimmingCharacters(in: .whitespaces)
+    }
 }
 
 public enum ApprovalResolutionState: Sendable, Equatable {
@@ -585,6 +609,7 @@ public final class HarnessCoordinator {
     private let burnService: VaultBurnService
     private let biometricGate: any BiometricAuthenticating
     private let bonjourDiscovery: BonjourHarnessDiscovery
+    private let networkPathMonitor: any RemoteNetworkPathMonitoring
     private let cloudTransport: ZDRCloudTransport
     private let pairingClient: RemotePairingClient
     private let wsConnector: any RemoteWebSocketConnector
@@ -594,11 +619,13 @@ public final class HarnessCoordinator {
     private var harnessEventTask: Task<Void, Never>?
     private var harnessStateTask: Task<Void, Never>?
     private var bonjourTask: Task<Void, Never>?
+    private var networkPathTask: Task<Void, Never>?
     private var streamingTask: Task<Void, Never>?
     private var deviceLoginTask: Task<Void, Never>?
     private var thinkingTimerTask: Task<Void, Never>?
 
     // Coalesced 50 Hz streaming buffer
+    private var activeStreamGeneration: UInt64 = 0
     private var streamingMessageID: String?
     private var pendingTextBuffer: String = ""
     private var pendingReasoningBuffer: String = ""
@@ -617,12 +644,14 @@ public final class HarnessCoordinator {
         biometricGate: any BiometricAuthenticating = BiometricApprovalGate(),
         cloudTransport: ZDRCloudTransport? = nil,
         wsConnector: any RemoteWebSocketConnector = URLSessionRemoteWebSocketConnector(),
+        networkPathMonitor: any RemoteNetworkPathMonitoring = NWRemoteNetworkPathMonitor(),
         allowLoopbackForTesting: Bool = false
     ) {
         self.keychain = keychain
         self.userDefaults = userDefaults
         self.biometricGate = biometricGate
         self.wsConnector = wsConnector
+        self.networkPathMonitor = networkPathMonitor
         self.allowLoopbackForTesting = allowLoopbackForTesting
         self.identityStore = DeviceIdentityStore(keychain: keychain)
         self.pairedStore = PairedHarnessStore(keychain: keychain)
@@ -665,6 +694,7 @@ public final class HarnessCoordinator {
         await reloadPairedHarnesses()
         await restoreLocalSessionsIfPermitted()
         startBonjourDiscovery()
+        startNetworkPathMonitoring()
 
         #if DEBUG
         // Support automated Simulator live loopback launch via arguments (DEBUG only):
@@ -684,7 +714,24 @@ public final class HarnessCoordinator {
     public func shutdownDiscovery() {
         bonjourTask?.cancel()
         bonjourTask = nil
+        networkPathTask?.cancel()
+        networkPathTask = nil
+        networkPathMonitor.stop()
         Task { await bonjourDiscovery.stop() }
+    }
+
+    private func startNetworkPathMonitoring() {
+        networkPathTask?.cancel()
+        networkPathMonitor.start()
+        networkPathTask = Task { [weak self] in
+            guard let self else { return }
+            for await snapshot in self.networkPathMonitor.pathStream {
+                guard !Task.isCancelled else { return }
+                if let remote = self.activeHarnessTransport as? RemotePQCHarnessTransport {
+                    await remote.handleNetworkPathChange(snapshot)
+                }
+            }
+        }
     }
 
     // MARK: - Target Selection & Connection Management
@@ -694,7 +741,11 @@ public final class HarnessCoordinator {
             return
         }
 
-        cancelActiveGeneration()
+        if isGenerating {
+            cancelActiveGeneration()
+        } else {
+            saveCurrentSessionSnapshot()
+        }
         await disconnectCurrentHarness()
 
         activeTarget = target
@@ -711,7 +762,17 @@ public final class HarnessCoordinator {
             activeGitDirty = false
             activeTransportMode = nil
             connectionState = .disconnected
-            startNewSession()
+            if let recentCloud = sessions.first(where: { !$0.targetIsHarness }) {
+                activeSessionID = recentCloud.id
+                messages = recentCloud.messages
+                selectedModelID = recentCloud.modelID
+                composerDraft = ""
+                pendingAttachments = []
+                pendingAttachmentContents = [:]
+                lastResponseMeta = nil
+            } else {
+                startNewSession()
+            }
 
         case .loopback(let port, let token):
             do {
@@ -741,7 +802,10 @@ public final class HarnessCoordinator {
         }
     }
 
-    private func connectPairedHarness(id harnessID: String) async {
+    private func connectPairedHarness(
+        id harnessID: String,
+        hydrateStateOnConnect: Bool = true
+    ) async {
         do {
             guard let record = try await pairedStore.load(harnessID: harnessID) else {
                 bannerError = CanvasBannerError(
@@ -762,7 +826,11 @@ public final class HarnessCoordinator {
                 connector: wsConnector,
                 allowLoopbackForTesting: allowLoopbackForTesting
             )
-            try await attachAndConnect(transport: transport)
+            try await attachAndConnect(
+                transport: transport,
+                pairedHarnessID: harnessID,
+                hydrateStateOnConnect: hydrateStateOnConnect
+            )
             updatePairedStatus(id: harnessID, isOnline: true, mode: transport.mode)
         } catch {
             updatePairedStatus(id: harnessID, isOnline: false, mode: nil)
@@ -770,27 +838,67 @@ public final class HarnessCoordinator {
         }
     }
 
-    private func attachAndConnect(transport: any HarnessTransport) async throws {
+    internal func attachAndConnect(
+        transport: any HarnessTransport,
+        pairedHarnessID: String? = nil,
+        hydrateStateOnConnect: Bool = true
+    ) async throws {
         activeHarnessTransport = transport
         connectionState = .connecting
 
+        harnessStateTask?.cancel()
         harnessStateTask = Task { [weak self] in
+            var hasConnectedOnce = false
             for await state in transport.stateStream {
+                guard !Task.isCancelled else { return }
                 await MainActor.run {
-                    self?.connectionState = state
-                    if case .connected = state {
-                        self?.activeTransportMode = transport.mode
-                        self?.bannerError = nil
-                    } else if case .failed(let err) = state {
-                        self?.handleTransportError(err)
+                    guard let self else { return }
+                    self.connectionState = state
+                    switch state {
+                    case .connected:
+                        let mode = transport.mode
+                        self.activeTransportMode = mode
+                        self.bannerError = nil
+                        if let hid = pairedHarnessID {
+                            self.updatePairedStatus(id: hid, isOnline: true, mode: mode)
+                        }
+                        if hasConnectedOnce {
+                            // Re-hydrate authoritative state after auto-reconnect (e.g. Wi-Fi <-> 5G switch)
+                            // so streamed replies and pending approvals are never missed.
+                            Task { [weak self] in
+                                try? await self?.refreshWorkbenchState()
+                            }
+                        }
+                        hasConnectedOnce = true
+
+                    case .reconnecting:
+                        if let hid = pairedHarnessID {
+                            self.updatePairedReconnectingStatus(id: hid)
+                        }
+
+                    case .failed(let err):
+                        if let hid = pairedHarnessID {
+                            self.updatePairedStatus(id: hid, isOnline: false, mode: nil)
+                        }
+                        self.handleTransportError(err)
+
+                    case .disconnected:
+                        if let hid = pairedHarnessID {
+                            self.updatePairedStatus(id: hid, isOnline: false, mode: nil)
+                        }
+
+                    case .connecting, .handshaking:
+                        break
                     }
                 }
             }
         }
 
+        harnessEventTask?.cancel()
         harnessEventTask = Task { [weak self] in
             do {
                 for try await event in transport.eventStream {
+                    guard !Task.isCancelled else { return }
                     await MainActor.run {
                         self?.handleServerEvent(event)
                     }
@@ -805,8 +913,10 @@ public final class HarnessCoordinator {
         try await transport.connect()
         activeTransportMode = transport.mode
 
-        // Hydrate authoritative WorkbenchState immediately after WS Ready.
-        try await refreshWorkbenchState()
+        if hydrateStateOnConnect {
+            // Hydrate authoritative WorkbenchState immediately after WS Ready.
+            try await refreshWorkbenchState()
+        }
     }
 
     private func disconnectCurrentHarness() async {
@@ -832,6 +942,7 @@ public final class HarnessCoordinator {
     // MARK: - Messaging & Streaming
 
     public func sendDraft() async {
+        guard !isGenerating else { return }
         let prompt = composerDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { return }
         let attachments = pendingAttachments
@@ -847,31 +958,139 @@ public final class HarnessCoordinator {
         attachments: [String] = [],
         attachmentContents: [String: String] = [:]
     ) async {
+        guard !isGenerating else { return }
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         bannerError = nil
 
         switch activeTarget {
         case .zdrCloud:
-            await sendCloudPrompt(trimmed, attachments: attachments, attachmentContents: attachmentContents)
+            await sendCloudPrompt(
+                trimmed,
+                attachments: attachments,
+                attachmentContents: attachmentContents,
+                appendUserMessage: true
+            )
         case .pairedHarness, .loopback:
-            await sendHarnessPrompt(trimmed, attachments: attachments)
+            await sendHarnessPrompt(
+                trimmed,
+                attachments: attachments,
+                appendUserMessage: true
+            )
+        }
+    }
+
+    /// Regenerates an assistant reply in place without duplicating the preceding user message.
+    public func regenerateAssistantMessage(id messageID: String? = nil) async {
+        if isGenerating {
+            cancelActiveGeneration()
+        }
+
+        let targetIdx: Int?
+        if let messageID {
+            targetIdx = messages.firstIndex(where: { $0.id == messageID && $0.role == .assistant })
+        } else {
+            targetIdx = messages.lastIndex(where: { $0.role == .assistant })
+        }
+
+        guard let targetIdx else {
+            await retryLastTurn()
+            return
+        }
+
+        guard let userIdx = messages[..<targetIdx].lastIndex(where: { $0.role == .user }) else {
+            return
+        }
+
+        let userPrompt = messages[userIdx].text
+        let userAttachments = messages[userIdx].attachments
+        messages.removeSubrange(targetIdx...)
+        bannerError = nil
+        saveCurrentSessionSnapshot()
+
+        switch activeTarget {
+        case .zdrCloud:
+            await sendCloudPrompt(
+                userPrompt,
+                attachments: userAttachments,
+                attachmentContents: [:],
+                appendUserMessage: false
+            )
+        case .pairedHarness, .loopback:
+            await sendHarnessPrompt(
+                userPrompt,
+                attachments: userAttachments,
+                appendUserMessage: false
+            )
+        }
+    }
+
+    /// Retries the latest turn cleanly (re-streaming without duplicating user bubbles if the last
+    /// turn failed before an assistant reply, or regenerating if an assistant reply already exists).
+    public func retryLastTurn() async {
+        if isGenerating {
+            cancelActiveGeneration()
+        }
+        bannerError = nil
+
+        guard let lastNonNoticeIdx = messages.lastIndex(where: { $0.role != .notice }) else {
+            return
+        }
+        let lastNonNotice = messages[lastNonNoticeIdx]
+        switch lastNonNotice.role {
+        case .assistant:
+            await regenerateAssistantMessage(id: lastNonNotice.id)
+
+        case .user:
+            if lastNonNoticeIdx + 1 < messages.count {
+                messages.removeSubrange((lastNonNoticeIdx + 1)...)
+            }
+            saveCurrentSessionSnapshot()
+            switch activeTarget {
+            case .zdrCloud:
+                await sendCloudPrompt(
+                    lastNonNotice.text,
+                    attachments: lastNonNotice.attachments,
+                    attachmentContents: [:],
+                    appendUserMessage: false
+                )
+            case .pairedHarness, .loopback:
+                await sendHarnessPrompt(
+                    lastNonNotice.text,
+                    attachments: lastNonNotice.attachments,
+                    appendUserMessage: false
+                )
+            }
+
+        case .notice:
+            break
         }
     }
 
     public func cancelActiveGeneration() {
         flushStreamingBuffersNow()
+        activeStreamGeneration &+= 1
         streamingTask?.cancel()
         streamingTask = nil
         stopThinkingTimer()
+        let wasGenerating = isGenerating || streamingMessageID != nil
         isGenerating = false
         activeStatusVerb = nil
 
         if let msgID = streamingMessageID,
            let idx = messages.firstIndex(where: { $0.id == msgID }) {
             messages[idx].isStreaming = false
+            if Self.isEmptyGhostAssistantMessage(messages[idx]) {
+                messages.remove(at: idx)
+            } else if messages[idx].reasoning != nil, messages[idx].reasoningDurationSeconds == nil {
+                messages[idx].reasoningDurationSeconds = max(thinkingElapsedSeconds, 1)
+            }
         }
         streamingMessageID = nil
+
+        if wasGenerating {
+            saveCurrentSessionSnapshot()
+        }
 
         if let transport = activeHarnessTransport,
            let sessionID = activeHarnessSessionID {
@@ -929,6 +1148,18 @@ public final class HarnessCoordinator {
         }
     }
 
+    /// Selects a ZDR Cloud model in one tap, switching target to `.zdrCloud` if currently on a harness.
+    public func selectCloudModel(_ modelID: String) async {
+        if activeTarget != .zdrCloud {
+            await selectTarget(.zdrCloud)
+        }
+        selectedModelID = modelID
+        if let idx = sessions.firstIndex(where: { $0.id == activeSessionID }) {
+            sessions[idx].modelID = modelID
+            await persistCurrentSessionIfPermitted()
+        }
+    }
+
     public func toggleToolCallExpanded(messageID: String, toolCallID: String) {
         guard let mIdx = messages.firstIndex(where: { $0.id == messageID }),
               let tIdx = messages[mIdx].toolCalls.firstIndex(where: { $0.id == toolCallID }) else {
@@ -940,7 +1171,8 @@ public final class HarnessCoordinator {
     private func sendCloudPrompt(
         _ prompt: String,
         attachments: [String],
-        attachmentContents: [String: String] = [:]
+        attachmentContents: [String: String] = [:],
+        appendUserMessage: Bool = true
     ) async {
         guard isCloudSignedIn else {
             bannerError = CanvasBannerError(
@@ -951,14 +1183,20 @@ public final class HarnessCoordinator {
             return
         }
 
-        let userMsg = ChatMessage(
-            role: .user,
-            text: prompt,
-            attachments: attachments,
-            zdrVerified: true
-        )
-        messages.append(userMsg)
-        updateCurrentSessionRecord(firstPromptHint: prompt)
+        let latestUserMessageID: String?
+        if appendUserMessage {
+            let userMsg = ChatMessage(
+                role: .user,
+                text: prompt,
+                attachments: attachments,
+                zdrVerified: true
+            )
+            messages.append(userMsg)
+            latestUserMessageID = userMsg.id
+            saveCurrentSessionSnapshot(firstPromptHint: prompt, pruneEmptyAssistantPlaceholders: false)
+        } else {
+            latestUserMessageID = messages.last(where: { $0.role == .user })?.id
+        }
 
         let assistantMsg = ChatMessage(
             role: .assistant,
@@ -969,6 +1207,9 @@ public final class HarnessCoordinator {
             zdrVerified: false
         )
         messages.append(assistantMsg)
+        activeStreamGeneration &+= 1
+        let streamGeneration = activeStreamGeneration
+        let targetSessionID = activeSessionID
         streamingMessageID = assistantMsg.id
         isGenerating = true
         activeStatusVerb = "Thinking"
@@ -978,7 +1219,7 @@ public final class HarnessCoordinator {
             guard msg.id != assistantMsg.id else { return nil }
             switch msg.role {
             case .user:
-                if msg.id == userMsg.id && !attachmentContents.isEmpty {
+                if msg.id == latestUserMessageID && !attachmentContents.isEmpty {
                     let blocks = attachments.compactMap { name -> String? in
                         guard let content = attachmentContents[name], !content.isEmpty else { return nil }
                         return "Attached file `\(name)`:\n```\n\(content)\n```"
@@ -1015,6 +1256,10 @@ public final class HarnessCoordinator {
                 let stream = self.cloudTransport.streamChatCompletion(request)
                 for try await event in stream {
                     try Task.checkCancellation()
+                    guard self.activeSessionID == targetSessionID,
+                          self.activeStreamGeneration == streamGeneration else {
+                        return
+                    }
                     switch event {
                     case .meta(let meta):
                         self.lastResponseMeta = meta
@@ -1027,11 +1272,23 @@ public final class HarnessCoordinator {
                         break
                     }
                 }
+                guard self.activeSessionID == targetSessionID,
+                      self.activeStreamGeneration == streamGeneration else {
+                    return
+                }
                 self.finishStreamingMessage(assistantMsg.id)
                 await self.persistCurrentSessionIfPermitted()
             } catch is CancellationError {
+                guard self.activeSessionID == targetSessionID,
+                      self.activeStreamGeneration == streamGeneration else {
+                    return
+                }
                 self.finishStreamingMessage(assistantMsg.id)
             } catch {
+                guard self.activeSessionID == targetSessionID,
+                      self.activeStreamGeneration == streamGeneration else {
+                    return
+                }
                 self.flushStreamingBuffersNow()
                 self.stopThinkingTimer()
                 self.isGenerating = false
@@ -1039,15 +1296,20 @@ public final class HarnessCoordinator {
                 self.streamingMessageID = nil
                 // Remove empty assistant placeholder if fail-closed rejected before first byte.
                 if let idx = self.messages.firstIndex(where: { $0.id == assistantMsg.id }),
-                   self.messages[idx].text.isEmpty && (self.messages[idx].reasoning ?? "").isEmpty {
+                   Self.isEmptyGhostAssistantMessage(self.messages[idx]) {
                     self.messages.remove(at: idx)
                 }
+                self.saveCurrentSessionSnapshot()
                 self.handleTransportError(error)
             }
         }
     }
 
-    private func sendHarnessPrompt(_ prompt: String, attachments: [String]) async {
+    private func sendHarnessPrompt(
+        _ prompt: String,
+        attachments: [String],
+        appendUserMessage: Bool = true
+    ) async {
         guard let transport = activeHarnessTransport else {
             bannerError = CanvasBannerError(
                 kind: .offline,
@@ -1074,7 +1336,10 @@ public final class HarnessCoordinator {
         }
         guard let sessionID = sid else { return }
 
-        messages.append(ChatMessage(role: .user, text: prompt, attachments: attachments))
+        if appendUserMessage {
+            messages.append(ChatMessage(role: .user, text: prompt, attachments: attachments))
+            saveCurrentSessionSnapshot(firstPromptHint: prompt, pruneEmptyAssistantPlaceholders: false)
+        }
         let assistantMsg = ChatMessage(
             role: .assistant,
             text: "",
@@ -1082,6 +1347,9 @@ public final class HarnessCoordinator {
             isStreaming: true
         )
         messages.append(assistantMsg)
+        activeStreamGeneration &+= 1
+        let streamGeneration = activeStreamGeneration
+        let targetSessionID = activeSessionID
         streamingMessageID = assistantMsg.id
         isGenerating = true
         activeStatusVerb = "Thinking"
@@ -1095,12 +1363,24 @@ public final class HarnessCoordinator {
                     .submitPrompt(sessionID: sessionID, prompt: prompt, attachments: attachments),
                     requestID: ZDRBrandedID.makeRequestID()
                 )
+                guard self.activeSessionID == targetSessionID,
+                      self.activeStreamGeneration == streamGeneration else {
+                    return
+                }
                 self.handleServerEvent(reply)
                 self.finishStreamingMessage(assistantMsg.id)
                 try? await self.refreshWorkbenchState(sessionID: sessionID)
             } catch is CancellationError {
+                guard self.activeSessionID == targetSessionID,
+                      self.activeStreamGeneration == streamGeneration else {
+                    return
+                }
                 self.finishStreamingMessage(assistantMsg.id)
             } catch {
+                guard self.activeSessionID == targetSessionID,
+                      self.activeStreamGeneration == streamGeneration else {
+                    return
+                }
                 self.finishStreamingMessage(assistantMsg.id)
                 self.handleTransportError(error)
             }
@@ -1141,10 +1421,17 @@ public final class HarnessCoordinator {
 
     private func scheduleCoalescedFlush() {
         guard flushTask == nil else { return }
+        let targetSessionID = activeSessionID
+        let streamGeneration = activeStreamGeneration
         flushTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: Self.streamCoalesceNanoseconds)
             await MainActor.run {
-                self?.flushStreamingBuffersNow()
+                guard let self,
+                      self.activeSessionID == targetSessionID,
+                      self.activeStreamGeneration == streamGeneration else {
+                    return
+                }
+                self.flushStreamingBuffersNow()
             }
         }
     }
@@ -1188,12 +1475,14 @@ public final class HarnessCoordinator {
         activeStatusVerb = nil
         if let idx = messages.firstIndex(where: { $0.id == messageID }) {
             messages[idx].isStreaming = false
-            if messages[idx].reasoning != nil, messages[idx].reasoningDurationSeconds == nil {
+            if Self.isEmptyGhostAssistantMessage(messages[idx]) {
+                messages.remove(at: idx)
+            } else if messages[idx].reasoning != nil, messages[idx].reasoningDurationSeconds == nil {
                 messages[idx].reasoningDurationSeconds = max(thinkingElapsedSeconds, 1)
             }
         }
         streamingMessageID = nil
-        updateCurrentSessionRecord(firstPromptHint: nil)
+        saveCurrentSessionSnapshot()
     }
 
     private func startThinkingTimer() {
@@ -1345,6 +1634,9 @@ public final class HarnessCoordinator {
             models = snapshot.models
         }
         if let active = snapshot.activeSession {
+            if active.id != activeSessionID && !messages.isEmpty {
+                saveCurrentSessionSnapshot()
+            }
             activeHarnessSessionID = active.id
             activeSessionID = active.id
             activeWorkspaceCwd = active.cwd
@@ -1357,6 +1649,9 @@ public final class HarnessCoordinator {
 
             // Reconstruct chat items cleanly from authoritative transcript.
             messages = Self.convertTranscript(active.transcript)
+            if !messages.isEmpty {
+                saveCurrentSessionSnapshot()
+            }
 
             if let challenge = active.pendingApproval {
                 if pendingApproval?.challengeID != challenge.challengeID {
@@ -1611,13 +1906,22 @@ public final class HarnessCoordinator {
 
         try? await pairedStore.delete(harnessID: harnessID)
         connectionPreferencesByHarness.removeValue(forKey: harnessID)
+        savePreferences()
         pairedHarnesses.removeAll(where: { $0.id == harnessID })
     }
 
     public func setConnectionPreference(_ preference: RemoteConnectionPreference, forHarnessID harnessID: String) {
+        let previous = connectionPreferencesByHarness[harnessID] ?? .automatic
         connectionPreferencesByHarness[harnessID] = preference
         if let idx = pairedHarnesses.firstIndex(where: { $0.id == harnessID }) {
             pairedHarnesses[idx].connectionPreference = preference
+        }
+        savePreferences()
+        if previous != preference, case .pairedHarness(let activeID) = activeTarget, activeID == harnessID {
+            Task { [weak self] in
+                await self?.disconnectCurrentHarness()
+                await self?.connectPairedHarness(id: harnessID)
+            }
         }
     }
 
@@ -1775,13 +2079,71 @@ public final class HarnessCoordinator {
 
     // MARK: - Sessions, Local Encrypted Vault & One-Tap Burn
 
+    /// Authoritatively saves the active conversation into `sessions` (flushing buffered stream deltas,
+    /// finalizing streaming flags, pruning empty ghost assistant rows, preserving user-renamed titles,
+    /// promoting changed sessions to index `0`, and persisting to the local encrypted vault when enabled).
+    public func saveCurrentSessionSnapshot(firstPromptHint: String? = nil) {
+        saveCurrentSessionSnapshot(firstPromptHint: firstPromptHint, pruneEmptyAssistantPlaceholders: true)
+    }
+
+    private func saveCurrentSessionSnapshot(
+        firstPromptHint: String?,
+        pruneEmptyAssistantPlaceholders: Bool
+    ) {
+        flushStreamingBuffersNow()
+
+        var snapshotMessages: [ChatMessage] = []
+        snapshotMessages.reserveCapacity(messages.count)
+        for var msg in messages {
+            if pruneEmptyAssistantPlaceholders && Self.isEmptyGhostAssistantMessage(msg) {
+                continue
+            }
+            if msg.isStreaming {
+                msg.isStreaming = false
+                if msg.reasoning != nil, msg.reasoningDurationSeconds == nil {
+                    msg.reasoningDurationSeconds = max(thinkingElapsedSeconds, 1)
+                }
+            }
+            snapshotMessages.append(msg)
+        }
+
+        if pruneEmptyAssistantPlaceholders && !isGenerating {
+            messages = snapshotMessages
+        }
+
+        guard let savedSession = updateCurrentSessionRecord(
+            firstPromptHint: firstPromptHint,
+            messagesSnapshot: snapshotMessages
+        ) else {
+            return
+        }
+
+        if historyPolicy != .ephemeralRAMOnly {
+            Task { [weak self] in
+                await self?.persistSessionRecordIfPermitted(savedSession)
+            }
+        }
+    }
+
+    private static func isEmptyGhostAssistantMessage(_ msg: ChatMessage) -> Bool {
+        guard msg.role == .assistant else { return false }
+        let textEmpty = msg.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let reasoningEmpty = (msg.reasoning ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return textEmpty && reasoningEmpty && msg.toolCalls.isEmpty
+    }
+
     public func startNewSession() {
-        cancelActiveGeneration()
+        if isGenerating {
+            cancelActiveGeneration()
+        } else {
+            saveCurrentSessionSnapshot()
+        }
         let newID = ZDRBrandedID.makeSessionID()
         activeSessionID = newID
         messages = []
         composerDraft = ""
         pendingAttachments = []
+        pendingAttachmentContents = [:]
         bannerError = nil
         lastResponseMeta = nil
 
@@ -1791,13 +2153,99 @@ public final class HarnessCoordinator {
     }
 
     public func openSession(_ session: ConversationSession) {
-        cancelActiveGeneration()
-        activeSessionID = session.id
-        messages = session.messages
-        selectedModelID = session.modelID
+        // Re-selecting the active session simply closes the drawer without disrupting active state or streaming.
+        if session.id == activeSessionID {
+            if activeSheet == .sessionDrawer {
+                activeSheet = nil
+            }
+            return
+        }
+
+        if isGenerating {
+            cancelActiveGeneration()
+        } else {
+            saveCurrentSessionSnapshot()
+        }
+
+        // Always read the authoritative latest copy from `sessions` rather than a potentially stale SwiftUI row value.
+        let latest = sessions.first(where: { $0.id == session.id }) ?? session
+
+        activeSessionID = latest.id
+        messages = latest.messages
+        selectedModelID = latest.modelID
+        composerDraft = ""
+        pendingAttachments = []
+        pendingAttachmentContents = [:]
         bannerError = nil
+        lastResponseMeta = nil
         if activeSheet == .sessionDrawer {
             activeSheet = nil
+        }
+
+        if latest.targetIsHarness, let hid = latest.harnessID {
+            activeHarnessSessionID = latest.id
+            let needsHydration = latest.messages.isEmpty
+            Task { [weak self] in
+                await self?.resumeHarnessSession(
+                    harnessID: hid,
+                    sessionID: latest.id,
+                    hydrateIfEmpty: needsHydration
+                )
+            }
+        } else if !latest.targetIsHarness && activeTarget.isHarness {
+            activeTarget = .zdrCloud
+            activeHarnessSessionID = nil
+            activeWorkspaceCwd = nil
+            activeGitBranch = nil
+            activeGitDirty = false
+            activeTransportMode = nil
+            connectionState = .disconnected
+            Task { [weak self] in
+                await self?.disconnectCurrentHarness()
+            }
+        }
+    }
+
+    private func resumeHarnessSession(
+        harnessID: String,
+        sessionID: String,
+        hydrateIfEmpty: Bool
+    ) async {
+        let needsReconnect: Bool
+        if case .pairedHarness(let activeID) = activeTarget, activeID == harnessID, isHarnessConnected {
+            needsReconnect = false
+        } else {
+            needsReconnect = true
+        }
+
+        if needsReconnect {
+            await disconnectCurrentHarness()
+            activeTarget = .pairedHarness(id: harnessID)
+            await connectPairedHarness(id: harnessID, hydrateStateOnConnect: false)
+        }
+
+        guard activeSessionID == sessionID, let transport = activeHarnessTransport else { return }
+        if let reply = try? await transport.send(
+            .resumeSession(sessionID: sessionID),
+            requestID: ZDRBrandedID.makeRequestID()
+        ) {
+            handleServerEvent(reply)
+        }
+        if hydrateIfEmpty && messages.isEmpty {
+            try? await refreshWorkbenchState(sessionID: sessionID)
+        }
+    }
+
+    public func renameSession(id sessionID: String, title: String) async {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let idx = sessions.firstIndex(where: { $0.id == sessionID }) else {
+            return
+        }
+        sessions[idx].title = String(trimmed.prefix(80))
+        sessions[idx].updatedAt = Date()
+        if historyPolicy != .ephemeralRAMOnly {
+            await persistSessionRecordIfPermitted(sessions[idx])
         }
     }
 
@@ -1805,17 +2253,46 @@ public final class HarnessCoordinator {
         sessions.removeAll(where: { $0.id == sessionID })
         try? await localVault.delete(id: sessionID)
         if activeSessionID == sessionID {
-            startNewSession()
+            activeStreamGeneration &+= 1
+            streamingTask?.cancel()
+            streamingTask = nil
+            flushTask?.cancel()
+            flushTask = nil
+            pendingTextBuffer.removeAll(keepingCapacity: false)
+            pendingReasoningBuffer.removeAll(keepingCapacity: false)
+            stopThinkingTimer()
+            isGenerating = false
+            activeStatusVerb = nil
+            streamingMessageID = nil
+            activeSessionID = ZDRBrandedID.makeSessionID()
+            messages = []
+            composerDraft = ""
+            pendingAttachments = []
+            pendingAttachmentContents = [:]
+            bannerError = nil
+            lastResponseMeta = nil
+            if activeTarget.isHarness {
+                activeHarnessSessionID = nil
+            }
         }
     }
 
     /// One-tap cryptographic Burn of all local conversations, buffers, and caches.
     public func burnAllSessions() async {
-        cancelActiveGeneration()
+        activeStreamGeneration &+= 1
+        streamingTask?.cancel()
+        streamingTask = nil
+        flushTask?.cancel()
+        flushTask = nil
+        stopThinkingTimer()
+        isGenerating = false
+        activeStatusVerb = nil
+        streamingMessageID = nil
         pendingTextBuffer.removeAll(keepingCapacity: false)
         pendingReasoningBuffer.removeAll(keepingCapacity: false)
         composerDraft = ""
         pendingAttachments = []
+        pendingAttachmentContents = [:]
         messages = []
         sessions = []
         lastResponseMeta = nil
@@ -1841,21 +2318,37 @@ public final class HarnessCoordinator {
         connectionState = .disconnected
     }
 
-    private func updateCurrentSessionRecord(firstPromptHint: String?) {
+    @discardableResult
+    private func updateCurrentSessionRecord(
+        firstPromptHint: String?,
+        messagesSnapshot: [ChatMessage]? = nil
+    ) -> ConversationSession? {
+        let effectiveMessages = messagesSnapshot ?? messages
         let now = Date()
         if let idx = sessions.firstIndex(where: { $0.id == activeSessionID }) {
-            sessions[idx].messages = messages
-            sessions[idx].updatedAt = now
-            sessions[idx].modelID = selectedModelID
-        } else if !messages.isEmpty {
-            let derivedTitle: String
-            if let hint = firstPromptHint, !hint.isEmpty {
-                derivedTitle = String(hint.prefix(56))
-            } else if let firstUser = messages.first(where: { $0.role == .user }) {
-                derivedTitle = String(firstUser.text.prefix(56))
-            } else {
-                derivedTitle = "Conversation"
+            let messagesChanged = sessions[idx].messages != effectiveMessages
+            if !effectiveMessages.isEmpty || !sessions[idx].messages.isEmpty {
+                sessions[idx].messages = effectiveMessages
             }
+            sessions[idx].modelID = selectedModelID
+            let existingTitle = sessions[idx].title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if existingTitle.isEmpty || existingTitle == "New conversation" || existingTitle == "Conversation" {
+                if let derived = Self.deriveSessionTitle(firstPromptHint: firstPromptHint, messages: effectiveMessages) {
+                    sessions[idx].title = derived
+                }
+            }
+            if messagesChanged {
+                sessions[idx].updatedAt = now
+                if idx != 0 {
+                    let moved = sessions.remove(at: idx)
+                    sessions.insert(moved, at: 0)
+                    return moved
+                }
+            }
+            return sessions[idx]
+        } else if !effectiveMessages.isEmpty {
+            let derivedTitle = Self.deriveSessionTitle(firstPromptHint: firstPromptHint, messages: effectiveMessages)
+                ?? "Conversation"
             let hid: String?
             if case .pairedHarness(let id) = activeTarget { hid = id } else { hid = nil }
             let newSession = ConversationSession(
@@ -1867,22 +2360,53 @@ public final class HarnessCoordinator {
                 modelID: selectedModelID,
                 createdAt: now,
                 updatedAt: now,
-                messages: messages
+                messages: effectiveMessages
             )
             sessions.insert(newSession, at: 0)
+            return newSession
         }
+        return nil
     }
 
-    private func syncVaultMode() async {
+    private static func deriveSessionTitle(
+        firstPromptHint: String?,
+        messages: [ChatMessage]
+    ) -> String? {
+        if let hint = firstPromptHint?.trimmingCharacters(in: .whitespacesAndNewlines), !hint.isEmpty {
+            return String(hint.prefix(56))
+        }
+        if let firstUser = messages.first(where: {
+            $0.role == .user && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }) {
+            return String(firstUser.text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(56))
+        }
+        return nil
+    }
+
+    internal func syncVaultMode() async {
+        if !messages.isEmpty {
+            saveCurrentSessionSnapshot(firstPromptHint: nil, pruneEmptyAssistantPlaceholders: !isGenerating)
+        }
         try? await localVault.setMode(historyPolicy.vaultMode)
         if historyPolicy == .autoBurn24Hours {
             await pruneExpiredSessions()
+        }
+        if historyPolicy != .ephemeralRAMOnly {
+            let snapshotSessions = sessions
+            for session in snapshotSessions {
+                await persistSessionRecordIfPermitted(session)
+            }
         }
     }
 
     private func persistCurrentSessionIfPermitted() async {
         guard historyPolicy != .ephemeralRAMOnly else { return }
         guard let session = sessions.first(where: { $0.id == activeSessionID }) else { return }
+        await persistSessionRecordIfPermitted(session)
+    }
+
+    private func persistSessionRecordIfPermitted(_ session: ConversationSession) async {
+        guard historyPolicy != .ephemeralRAMOnly else { return }
         if var encoded = try? jsonEncoder.encode(session) {
             defer { zeroize(&encoded) }
             try? await localVault.save(id: session.id, plaintext: encoded)
@@ -1993,6 +2517,12 @@ public final class HarnessCoordinator {
         }
     }
 
+    private func updatePairedReconnectingStatus(id: String) {
+        guard let idx = pairedHarnesses.firstIndex(where: { $0.id == id }) else { return }
+        pairedHarnesses[idx].isOnline = false
+        pairedHarnesses[idx].connectionLabel = "Reconnecting..."
+    }
+
     // MARK: - Error Mapping
 
     private func handleTransportError(_ error: Error) {
@@ -2013,9 +2543,9 @@ public final class HarnessCoordinator {
             case .insufficientBalance:
                 bannerError = CanvasBannerError(
                     kind: .insufficientBalance,
-                    message: transportError.localizedDescription,
+                    message: "No usage credit remaining on this account.",
                     retryable: false,
-                    actionURL: URL(string: "https://zdr.sh/app/billing")
+                    actionURL: nil
                 )
             case .rateLimited:
                 bannerError = CanvasBannerError(
@@ -2055,6 +2585,7 @@ public final class HarnessCoordinator {
         static let lockWithFaceID = "zdr.pref.lockWithFaceID"
         static let requireBiometricsForHighRisk = "zdr.pref.requireBiometricsForHighRisk"
         static let disableKeyboardLearning = "zdr.pref.disableKeyboardLearning"
+        static let connectionPreferences = "zdr.pref.connectionPreferencesByHarness"
     }
 
     private func loadPreferences() {
@@ -2087,6 +2618,15 @@ public final class HarnessCoordinator {
         if userDefaults.object(forKey: PrefKey.disableKeyboardLearning) != nil {
             disableKeyboardLearning = userDefaults.bool(forKey: PrefKey.disableKeyboardLearning)
         }
+        if let rawPrefs = userDefaults.dictionary(forKey: PrefKey.connectionPreferences) as? [String: String] {
+            var restored: [String: RemoteConnectionPreference] = [:]
+            for (hid, rawValue) in rawPrefs {
+                if let pref = RemoteConnectionPreference(rawValue: rawValue) {
+                    restored[hid] = pref
+                }
+            }
+            connectionPreferencesByHarness = restored
+        }
     }
 
     private func savePreferences() {
@@ -2099,6 +2639,8 @@ public final class HarnessCoordinator {
         userDefaults.set(lockWithFaceID, forKey: PrefKey.lockWithFaceID)
         userDefaults.set(requireBiometricsForHighRisk, forKey: PrefKey.requireBiometricsForHighRisk)
         userDefaults.set(disableKeyboardLearning, forKey: PrefKey.disableKeyboardLearning)
+        let encodedPrefs = connectionPreferencesByHarness.mapValues(\.rawValue)
+        userDefaults.set(encodedPrefs, forKey: PrefKey.connectionPreferences)
     }
 
     // MARK: - Transcript Conversion Helpers
@@ -2316,6 +2858,15 @@ public final class HarnessCoordinator {
                 - Preserved the active session when the socket closes due to sleep or roaming.
                 - Added bounded exponential backoff on reconnect attempts.
                 - Kept full memory wipe when an explicit burn is triggered.
+
+                ```swift
+                // Preserve session across transient Wi-Fi sleep drops
+                guard reason == .explicitBurn else {
+                    scheduleReconnect(delaySeconds: 1.5)
+                    return
+                }
+                zeroizeSessionBuffers()
+                ```
                 """,
                 reasoning: "Checked RelayClient.swift handleSocketClosed. Socket teardown on app backgrounding cleared sessionToken unconditionally instead of distinguishing transient drops from explicit burn.",
                 reasoningDurationSeconds: 6,
@@ -2346,7 +2897,7 @@ public final class HarnessCoordinator {
                     )
                 ],
                 modelID: ZDRModelCatalog.defaultModelID,
-                isStreaming: true,
+                isStreaming: false,
                 zdrVerified: true,
                 timestamp: now.addingTimeInterval(-12)
             )
@@ -2373,20 +2924,74 @@ public final class HarnessCoordinator {
                 modelID: "glm-5.3",
                 createdAt: now.addingTimeInterval(-3600 * 3),
                 updatedAt: now.addingTimeInterval(-3600 * 2),
-                messages: []
+                messages: [
+                    ChatMessage(
+                        id: "qa-s2-u1",
+                        role: .user,
+                        text: "Check whether our stream flush buffer needs MainActor isolation.",
+                        timestamp: now.addingTimeInterval(-3600 * 3)
+                    ),
+                    ChatMessage(
+                        id: "qa-s2-a1",
+                        role: .assistant,
+                        text: "Isolating buffer updates on the main actor avoids data races and keeps token coalescing deterministic.",
+                        modelID: "glm-5.3",
+                        timestamp: now.addingTimeInterval(-3600 * 2)
+                    )
+                ]
             ),
             ConversationSession(
                 id: "session-qa-3",
+                title: "Draft database migration checkpoints",
+                targetName: "ZDR Cloud",
+                targetIsHarness: false,
+                harnessID: nil,
+                modelID: "deepseek-dgx",
+                createdAt: now.addingTimeInterval(-86_400 - 1800),
+                updatedAt: now.addingTimeInterval(-86_400),
+                messages: [
+                    ChatMessage(
+                        id: "qa-s3-u1",
+                        role: .user,
+                        text: "Outline a zero-downtime migration strategy for adding tenant scoping.",
+                        timestamp: now.addingTimeInterval(-86_400 - 1800)
+                    ),
+                    ChatMessage(
+                        id: "qa-s3-a1",
+                        role: .assistant,
+                        text: "Add the nullable column first, backfill in bounded batches, then switch reads before enforcing not null.",
+                        modelID: "deepseek-dgx",
+                        timestamp: now.addingTimeInterval(-86_400)
+                    )
+                ]
+            ),
+            ConversationSession(
+                id: "session-qa-4",
                 title: "Audit approval sheet expiry countdown",
                 targetName: "mac-studio",
                 targetIsHarness: true,
                 harnessID: studio.id,
                 modelID: ZDRModelCatalog.defaultModelID,
-                createdAt: now.addingTimeInterval(-86_400 * 2),
-                updatedAt: now.addingTimeInterval(-86_400 * 2),
-                messages: []
+                createdAt: now.addingTimeInterval(-86_400 * 3),
+                updatedAt: now.addingTimeInterval(-86_400 * 3),
+                messages: [
+                    ChatMessage(
+                        id: "qa-s4-u1",
+                        role: .user,
+                        text: "Verify that approval challenges expire cleanly if biometrics take too long.",
+                        timestamp: now.addingTimeInterval(-86_400 * 3)
+                    ),
+                    ChatMessage(
+                        id: "qa-s4-a1",
+                        role: .assistant,
+                        text: "Confirmed the expiry check runs again immediately after biometric confirmation returns.",
+                        modelID: ZDRModelCatalog.defaultModelID,
+                        timestamp: now.addingTimeInterval(-86_400 * 3)
+                    )
+                ]
             )
         ]
+        activeSessionID = "session-qa-1"
 
         switch scene {
         case .canvasEmpty:

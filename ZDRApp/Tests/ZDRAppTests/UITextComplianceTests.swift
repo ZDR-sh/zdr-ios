@@ -205,6 +205,46 @@ struct UITextComplianceTests {
         }
     }
 
+    @Test func appStorePolicyComplianceAndPrivacyManifest() throws {
+        let repoRoot = try resolveRepoRoot()
+
+        // 1. Guideline 3.1.1: Zero external billing / checkout steering links in app & protocol sources.
+        let scanRoots = [
+            repoRoot.appendingPathComponent("ZDRApp/App"),
+            repoRoot.appendingPathComponent("Packages/ZDRKit/Sources/ZDRProtocol")
+        ]
+        for root in scanRoots {
+            for file in collectFiles(under: root, pathExtension: "swift") {
+                let source = try String(contentsOf: file, encoding: .utf8)
+                #expect(!source.contains("app/billing"), "External billing URL found in \(file.lastPathComponent)")
+                #expect(!source.contains("\"Top up\""), "External payment CTA found in \(file.lastPathComponent)")
+            }
+        }
+        #expect(ZDRTransportError.insufficientBalance.errorDescription == "No usage credit remaining on this account.")
+
+        // 2. Mandatory Apple Privacy Manifest validation.
+        let manifestURL = repoRoot.appendingPathComponent("ZDRApp/Resources/PrivacyInfo.xcprivacy")
+        let manifestData = try Data(contentsOf: manifestURL)
+        let manifestObj = try PropertyListSerialization.propertyList(from: manifestData, format: nil)
+        let dict = try #require(manifestObj as? [String: Any])
+        #expect(dict["NSPrivacyTracking"] as? Bool == false)
+        #expect((dict["NSPrivacyTrackingDomains"] as? [Any])?.isEmpty == true)
+        #expect((dict["NSPrivacyCollectedDataTypes"] as? [Any])?.isEmpty == true)
+
+        let apiTypes = try #require(dict["NSPrivacyAccessedAPITypes"] as? [[String: Any]])
+        let byType = Dictionary(
+            uniqueKeysWithValues: apiTypes.compactMap { entry -> (String, [String])? in
+                guard let key = entry["NSPrivacyAccessedAPIType"] as? String,
+                      let reasons = entry["NSPrivacyAccessedAPITypeReasons"] as? [String] else {
+                    return nil
+                }
+                return (key, reasons)
+            }
+        )
+        #expect(byType["NSPrivacyAccessedAPICategoryUserDefaults"]?.contains("CA92.1") == true)
+        #expect(byType["NSPrivacyAccessedAPICategoryFileTimestamp"]?.contains("C617.1") == true)
+    }
+
     // MARK: - Helpers
 
     private func auditUserText(_ text: String, context: String) -> [String] {
