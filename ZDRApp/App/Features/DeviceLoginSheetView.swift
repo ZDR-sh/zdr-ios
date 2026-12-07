@@ -237,21 +237,49 @@ struct ManualAPIKeySheetView: View {
                     .font(ZDRTypography.metadata)
                     .foregroundStyle(ZDRColor.inkSecondary)
 
-                SecureField("zdr-...", text: $apiKey)
-                    .font(ZDRTypography.inlineCode)
-                    .foregroundStyle(ZDRColor.inkPrimary)
-                    .keyboardType(.asciiCapable)
-                    .autocorrectionDisabled(true)
-                    .textInputAutocapitalization(.never)
-                    .focused($isKeyFieldFocused)
-                    .padding(ZDRSpacing.sm)
-                    .background(ZDRColor.codeWell, in: fieldShape)
-                    .zdrHairlineBorder(in: fieldShape, color: ZDRColor.hairlineStrong, strongColor: ZDRColor.hairlineStrong)
-                    .onChange(of: apiKey) { _, _ in
-                        if errorMessage != nil {
+                HStack(spacing: ZDRSpacing.xs) {
+                    SecureField("zdr-...", text: $apiKey)
+                        .font(ZDRTypography.inlineCode)
+                        .foregroundStyle(ZDRColor.inkPrimary)
+                        .keyboardType(.asciiCapable)
+                        .autocorrectionDisabled(true)
+                        .textInputAutocapitalization(.never)
+                        .submitLabel(.done)
+                        .focused($isKeyFieldFocused)
+                        .onSubmit {
+                            guard !isSaving, !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                                return
+                            }
+                            isKeyFieldFocused = false
+                            saveTask?.cancel()
+                            saveTask = Task { await saveKey() }
+                        }
+                        .onChange(of: apiKey) { _, _ in
+                            if errorMessage != nil {
+                                errorMessage = nil
+                            }
+                        }
+
+                    Button("Paste") {
+                        if let pasted = Self.trimmedClipboardKey() {
+                            apiKey = pasted
                             errorMessage = nil
                         }
                     }
+                    .font(ZDRTypography.micro.weight(.medium))
+                    .foregroundStyle(ZDRColor.inkPrimary)
+                    .padding(.horizontal, ZDRSpacing.xs)
+                    .padding(.vertical, 6)
+                    .background(ZDRColor.surfaceElevated, in: Capsule())
+                    .zdrHairlineBorder(in: Capsule())
+                    .buttonStyle(.plain)
+                    .disabled(isSaving)
+                    .accessibilityIdentifier("manualAPIKey.pasteButton")
+                }
+                .padding(.horizontal, ZDRSpacing.sm)
+                .padding(.vertical, 10)
+                .background(ZDRColor.codeWell, in: fieldShape)
+                .zdrHairlineBorder(in: fieldShape, color: ZDRColor.hairlineStrong, strongColor: ZDRColor.hairlineStrong)
 
                 if let errorMessage, !errorMessage.isEmpty {
                     ZDRSectionNotice(
@@ -307,6 +335,21 @@ struct ManualAPIKeySheetView: View {
         }
         .presentationDetents([.medium])
         .presentationDragIndicator(.visible)
+    }
+
+    @MainActor
+    static func trimmedClipboardKey(
+        from readPasteboard: () -> String? = {
+            #if canImport(UIKit)
+            UIPasteboard.general.string
+            #else
+            nil
+            #endif
+        }
+    ) -> String? {
+        guard let raw = readPasteboard() else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     @MainActor

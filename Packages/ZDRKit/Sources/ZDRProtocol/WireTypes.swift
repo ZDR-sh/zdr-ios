@@ -1732,6 +1732,20 @@ public struct ApprovalChallenge: Codable, Sendable, Equatable, Hashable, Identif
     public func isExpired(at now: Date = Date()) -> Bool {
         Int64(now.timeIntervalSince1970 * 1000) >= expiresAtMs
     }
+
+    /// Overflow-safe remaining seconds until expiration (guards against hostile `Int64.min`/`Int64.max` timestamps).
+    public func remainingSeconds(at now: Date = Date()) -> Int {
+        let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+        guard expiresAtMs > nowMs else { return 0 }
+        let deltaMs: UInt64
+        if expiresAtMs >= 0 && nowMs < 0 {
+            deltaMs = UInt64(expiresAtMs) &+ UInt64(bitPattern: nowMs == Int64.min ? Int64.min : -nowMs)
+        } else {
+            deltaMs = UInt64(bitPattern: expiresAtMs &- nowMs)
+        }
+        let secs = deltaMs / 1000
+        return secs >= UInt64(Int.max) ? Int.max : Int(secs)
+    }
 }
 
 public struct PlanStep: Codable, Sendable, Equatable, Hashable, Identifiable {

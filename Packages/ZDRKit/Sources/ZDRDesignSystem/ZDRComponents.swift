@@ -1404,17 +1404,20 @@ public struct ZDRUserMessageBubble: View {
     public let text: String
     public let attachmentNames: [String]
     public let photoDataList: [Data]
+    public let isHighlighted: Bool
     public let onTapPhoto: ((Int) -> Void)?
 
     public init(
         text: String,
         attachmentNames: [String] = [],
         photoDataList: [Data] = [],
+        isHighlighted: Bool = false,
         onTapPhoto: ((Int) -> Void)? = nil
     ) {
         self.text = text
         self.attachmentNames = attachmentNames
         self.photoDataList = photoDataList
+        self.isHighlighted = isHighlighted
         self.onTapPhoto = onTapPhoto
     }
 
@@ -1470,6 +1473,13 @@ public struct ZDRUserMessageBubble: View {
             .padding(.vertical, 10)
             .background(ZDRColor.surfaceElevated, in: bubbleShape)
             .zdrHairlineBorder(in: bubbleShape)
+            .overlay {
+                if isHighlighted {
+                    bubbleShape
+                        .strokeBorder(ZDRColor.brandAccent.opacity(0.82), lineWidth: 1.5)
+                        .allowsHitTesting(false)
+                }
+            }
         }
     }
 
@@ -1479,7 +1489,7 @@ public struct ZDRUserMessageBubble: View {
         let thumbShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         HStack(spacing: ZDRSpacing.xs) {
             ForEach(Array(photoDataList.prefix(4).enumerated()), id: \.offset) { index, data in
-                if let uiImage = UIImage(data: data) {
+                if let uiImage = ZDRDecodedImageCache.shared.image(for: data) {
                     Button {
                         onTapPhoto?(index)
                     } label: {

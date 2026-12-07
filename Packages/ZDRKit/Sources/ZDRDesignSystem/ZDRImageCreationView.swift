@@ -470,7 +470,7 @@ public struct ZDRGeneratedImageCard: View {
 
     private func makePlatformImage(from data: Data) -> Image? {
         #if canImport(UIKit)
-        guard let uiImage = UIImage(data: data) else { return nil }
+        guard let uiImage = ZDRDecodedImageCache.shared.image(for: data) else { return nil }
         return Image(uiImage: uiImage)
         #else
         return nil

@@ -506,8 +506,7 @@ struct ApprovalSheetView: View {
     }
 
     func remainingSeconds(for challenge: ApprovalChallenge, at date: Date) -> Int {
-        let nowMs = Int64(date.timeIntervalSince1970 * 1000)
-        return max(0, Int((challenge.expiresAtMs - nowMs) / 1000))
+        challenge.remainingSeconds(at: date)
     }
 
     func formatRemaining(_ seconds: Int) -> String {

@@ -340,11 +340,11 @@ struct UITextComplianceTests {
         #expect(byType["NSPrivacyAccessedAPICategoryUserDefaults"]?.contains("CA92.1") == true)
         #expect(byType["NSPrivacyAccessedAPICategoryFileTimestamp"]?.contains("C617.1") == true)
 
-        // 3. Build 10 version verification in project.pbxproj
+        // 3. Build 11 version verification in project.pbxproj
         let pbxprojURL = repoRoot.appendingPathComponent("ZDRApp.xcodeproj/project.pbxproj")
         let pbxproj = try String(contentsOf: pbxprojURL, encoding: .utf8)
-        #expect(pbxproj.contains("CURRENT_PROJECT_VERSION = 10;"))
-        #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 9;"))
+        #expect(pbxproj.contains("CURRENT_PROJECT_VERSION = 11;"))
+        #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 10;"))
 
         // 4. AppIntents metadata copy hygiene + App Store ITMS-90626 Siri compliance
         let intentTexts: [String] = [

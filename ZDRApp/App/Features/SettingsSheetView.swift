@@ -602,6 +602,26 @@ struct SettingsSheetView: View {
                 urlString: "https://zdr.sh"
             )
 
+            Button {
+                selectionHapticTick += 1
+                dismiss()
+                coordinator.presentOnboarding()
+            } label: {
+                HStack(spacing: ZDRSpacing.sm) {
+                    rowIcon("sparkles")
+                    Text("Setup guide")
+                        .font(.body)
+                        .foregroundStyle(ZDRColor.inkPrimary)
+                    Spacer(minLength: ZDRSpacing.xs)
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(ZDRColor.inkTertiary)
+                        .accessibilityHidden(true)
+                }
+            }
+            .settingsIconSeparatorInset(iconSeparatorInset)
+            .accessibilityIdentifier("settings.setupGuideButton")
+
             if coordinator.isCloudSignedIn {
                 externalLinkRow(
                     icon: "person.crop.circle",

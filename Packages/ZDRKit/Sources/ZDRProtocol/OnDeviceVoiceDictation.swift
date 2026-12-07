@@ -513,9 +513,8 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
         guard let snapshot = takeCaptureSnapshot(cancelTask: true) else {
             return
         }
-        let controller = audioSessionController
-        audioSessionQueue.async {
-            Self.executeCleanup(snapshot: snapshot, controller: controller)
+        audioSessionQueue.async { [self] in
+            self.executeCleanup(snapshot: snapshot)
         }
     }
 
@@ -536,7 +535,6 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
             }
             let currentHandle = activeHandle
             let deactivate = isAudioSessionActive
-            isAudioSessionActive = false
             if cancelTask {
                 activeHandle = nil
             }
@@ -551,16 +549,13 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
         }
     }
 
-    private static func executeCleanup(
-        snapshot: CaptureCleanupSnapshot,
-        controller: any VoiceAudioSessionControlling
-    ) {
+    private func executeCleanup(snapshot: CaptureCleanupSnapshot) {
         snapshot.handle?.stopAudioAndEndInput()
         if snapshot.cancelTask {
             snapshot.handle?.cancelRecognitionTask()
         }
         if snapshot.shouldDeactivateSession {
-            controller.deactivateAfterDictation()
+            deactivateAudioSessionIfOwnedOffMain()
         }
     }
 
@@ -568,10 +563,9 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
         guard let snapshot = takeCaptureSnapshot(cancelTask: cancelTask) else {
             return
         }
-        let controller = audioSessionController
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            audioSessionQueue.async {
-                Self.executeCleanup(snapshot: snapshot, controller: controller)
+            audioSessionQueue.async { [self] in
+                self.executeCleanup(snapshot: snapshot)
                 continuation.resume()
             }
         }

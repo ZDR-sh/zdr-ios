@@ -298,6 +298,9 @@ struct RootAgentView: View {
             canvasState.resetTransientOverlays()
             isComposerFocused = false
         }
+        .background {
+            keyboardShortcutBridges
+        }
         .onChange(of: coordinator.activeSheet) { oldSheet, newSheet in
             if newSheet != nil {
                 isComposerFocused = false
@@ -337,6 +340,51 @@ struct RootAgentView: View {
         }
         .onDisappear {
             canvasState.cancelCopyReset()
+        }
+    }
+
+    @ViewBuilder
+    private var keyboardShortcutBridges: some View {
+        if !isShowingOnboarding {
+            Group {
+                Button("New conversation") {
+                    isComposerFocused = false
+                    coordinator.startNewSession()
+                }
+                .keyboardShortcut("n", modifiers: .command)
+
+                Button("Targets") {
+                    isComposerFocused = false
+                    coordinator.activeSheet = .harnessSwitcher
+                }
+                .keyboardShortcut("k", modifiers: .command)
+
+                Button("Find in conversation") {
+                    guard canvasState.hasMessages else { return }
+                    isComposerFocused = false
+                    canvasState.requestFindInConversation()
+                }
+                .keyboardShortcut("f", modifiers: .command)
+
+                Button("Settings") {
+                    isComposerFocused = false
+                    coordinator.activeSheet = .settings
+                }
+                .keyboardShortcut(",", modifiers: .command)
+
+                Button("Toggle sessions") {
+                    if isSidebarOpen {
+                        closeSidebar()
+                    } else {
+                        openSidebar()
+                    }
+                }
+                .keyboardShortcut("s", modifiers: [.command, .shift])
+            }
+            .frame(width: 0, height: 0)
+            .opacity(0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
         }
     }
 
@@ -640,7 +688,10 @@ struct RootAgentView: View {
         }
     }
 
-    nonisolated static func availableSlashCommands(isHarnessTarget: Bool) -> [ZDRSlashCommandItem] {
+    nonisolated static func availableSlashCommands(
+        isHarnessTarget: Bool,
+        hasMessages: Bool = false
+    ) -> [ZDRSlashCommandItem] {
         var items: [ZDRSlashCommandItem] = [
             ZDRSlashCommandItem(
                 id: "image",
@@ -657,6 +708,17 @@ struct RootAgentView: View {
                 systemImage: "square.and.pencil"
             )
         ]
+        if hasMessages {
+            items.append(
+                ZDRSlashCommandItem(
+                    id: "find",
+                    command: "/find",
+                    title: "Find in conversation",
+                    subtitle: "Search messages in this chat",
+                    systemImage: "magnifyingglass"
+                )
+            )
+        }
         if isHarnessTarget {
             items.append(
                 ZDRSlashCommandItem(
@@ -704,6 +766,34 @@ struct RootAgentView: View {
         return trimmed.dropFirst(command.count).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// Resolves a direct slash command entered into the composer when the user taps Send
+    /// instead of tapping a row in `ZDRSlashCommandBar`, preventing literal `/burn` or `/models`
+    /// commands from ever being transmitted to an LLM.
+    nonisolated static func resolveDirectSlashCommand(
+        for draft: String,
+        isHarnessTarget: Bool,
+        hasMessages: Bool
+    ) -> ZDRSlashCommandItem? {
+        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("/") else { return nil }
+        let firstToken = trimmed.split(maxSplits: 1, whereSeparator: { $0.isWhitespace || $0.isNewline }).first.map(String.init) ?? trimmed
+        let normalized = firstToken.lowercased()
+        let available = availableSlashCommands(isHarnessTarget: isHarnessTarget, hasMessages: hasMessages)
+        guard let matched = available.first(where: { $0.command.lowercased() == normalized }) else {
+            return nil
+        }
+        let remainder = slashCommandRemainder(from: trimmed, command: matched.command)
+        switch matched.id {
+        case "find":
+            return matched
+        case "image":
+            // Bare `/image` switches into image mode; `/image <prompt>` goes straight to generation.
+            return remainder.isEmpty ? matched : nil
+        default:
+            return remainder.isEmpty ? matched : nil
+        }
+    }
+
     /// Executes a composer slash command and returns `true` when the composer should stay focused.
     @MainActor
     @discardableResult
@@ -711,14 +801,21 @@ struct RootAgentView: View {
         _ item: ZDRSlashCommandItem,
         on coordinator: HarnessCoordinator,
         onOpenTargetSwitcher: () -> Void,
-        onRequestBurnConfirmation: () -> Void
+        onRequestBurnConfirmation: () -> Void,
+        onRequestFindInConversation: (String) -> Void = { _ in }
     ) -> Bool {
         let draft = coordinator.composerDraft
         switch item.id {
         case "image":
+            coordinator.cancelEditingMessage()
             coordinator.composerDraft = slashCommandRemainder(from: draft, command: "/image")
             coordinator.isImageCreationMode = true
             return true
+        case "find":
+            let query = slashCommandRemainder(from: draft, command: "/find")
+            coordinator.composerDraft = ""
+            onRequestFindInConversation(query)
+            return false
         case "new":
             coordinator.composerDraft = ""
             coordinator.startNewSession()
@@ -900,6 +997,22 @@ struct IsolatedTopBarView: View {
         }
         .buttonStyle(.plain)
         .zdrGlassChrome(in: Capsule(), interactive: true)
+        .contextMenu {
+            if canvasState.hasMessages {
+                Button {
+                    selectionHapticTick += 1
+                    canvasState.requestFindInConversation()
+                } label: {
+                    Label("Find in conversation", systemImage: "magnifyingglass")
+                }
+            }
+            Button {
+                selectionHapticTick += 1
+                onSelectTarget()
+            } label: {
+                Label("Switch model or computer", systemImage: "cpu")
+            }
+        }
         .animation(ZDRMotion.morph(reduceMotion: reduceMotion), value: topPillPrimaryTitle)
         .animation(ZDRMotion.morph(reduceMotion: reduceMotion), value: coordinator.activeGitBranch)
         .accessibilityIdentifier("topBar.targetPill")
@@ -940,8 +1053,11 @@ struct IsolatedComposerBarView: View {
     @State private var burnHapticTick = 0
 
     private var matchedSlashCommands: [ZDRSlashCommandItem] {
-        guard !coordinator.isDictating else { return [] }
-        let available = RootAgentView.availableSlashCommands(isHarnessTarget: coordinator.activeTarget.isHarness)
+        guard !coordinator.isDictating, !coordinator.isEditingMessage else { return [] }
+        let available = RootAgentView.availableSlashCommands(
+            isHarnessTarget: coordinator.activeTarget.isHarness,
+            hasMessages: canvasState.hasMessages
+        )
         return ZDRSlashCommandMatcher.filter(draft: coordinator.composerDraft, commands: available)
     }
 
@@ -984,6 +1100,15 @@ struct IsolatedComposerBarView: View {
                     .padding(.horizontal, ZDRSpacing.screenMargin)
                 }
                 .transition(.opacity)
+            } else if coordinator.isEditingMessage {
+                GlassEffectContainer(spacing: ZDRSpacing.xs) {
+                    HStack(spacing: 0) {
+                        editingMessagePill
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, ZDRSpacing.screenMargin)
+                }
+                .transition(.opacity)
             }
 
             if !coordinator.pendingPhotos.isEmpty {
@@ -1005,6 +1130,9 @@ struct IsolatedComposerBarView: View {
                             onOpenTargetSwitcher: onOpenTargetSwitcher,
                             onRequestBurnConfirmation: {
                                 showSlashBurnConfirmation = true
+                            },
+                            onRequestFindInConversation: { initialQuery in
+                                canvasState.requestFindInConversation(initialQuery: initialQuery)
                             }
                         )
                     }
@@ -1267,12 +1395,49 @@ struct IsolatedComposerBarView: View {
         .accessibilityIdentifier("composer.imageModePill")
     }
 
+    private var editingMessagePill: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "pencil.line")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(ZDRColor.inkPrimary)
+                .accessibilityHidden(true)
+
+            Text("Editing message")
+                .font(ZDRTypography.metadata.weight(.semibold))
+                .foregroundStyle(ZDRColor.inkPrimary)
+
+            Button {
+                selectionHapticTick += 1
+                withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+                    coordinator.cancelEditingMessage()
+                }
+                isComposerFocused.wrappedValue = false
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(ZDRColor.inkSecondary)
+                    .frame(minWidth: 36, minHeight: 36)
+                    .contentShape(Rectangle().inset(by: -6))
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("composer.cancelEditButton")
+            .accessibilityLabel(Text("Cancel editing message"))
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, 6)
+        .frame(minHeight: 36)
+        .zdrGlassChrome(in: Capsule(), interactive: true)
+        .zdrGlassTransition(.materialize, reduceMotion: reduceMotion)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("composer.editingPill")
+    }
+
     private var pendingPhotosStrip: some View {
         let thumbShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: ZDRSpacing.xs) {
                 ForEach(coordinator.pendingPhotos) { photo in
-                    if let uiImage = UIImage(data: photo.jpegData) {
+                    if let uiImage = ZDRDecodedImageCache.shared.image(for: photo.jpegData) {
                         ZStack(alignment: .topTrailing) {
                             Image(uiImage: uiImage)
                                 .resizable()
@@ -1497,10 +1662,34 @@ struct IsolatedComposerBarView: View {
             .accessibilityLabel(Text("Stop generating"))
         } else if canSend {
             Button {
-                sendHapticTick += 1
-                isComposerFocused.wrappedValue = false
-                canvasState.requestScrollToBottom()
-                Task { await coordinator.sendDraft() }
+                if !coordinator.isImageCreationMode,
+                   !coordinator.isEditingMessage,
+                   let directCommand = RootAgentView.resolveDirectSlashCommand(
+                       for: coordinator.composerDraft,
+                       isHarnessTarget: coordinator.activeTarget.isHarness,
+                       hasMessages: canvasState.hasMessages
+                   ) {
+                    selectionHapticTick += 1
+                    let keepFocus = withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+                        RootAgentView.executeSlashCommand(
+                            directCommand,
+                            on: coordinator,
+                            onOpenTargetSwitcher: onOpenTargetSwitcher,
+                            onRequestBurnConfirmation: {
+                                showSlashBurnConfirmation = true
+                            },
+                            onRequestFindInConversation: { initialQuery in
+                                canvasState.requestFindInConversation(initialQuery: initialQuery)
+                            }
+                        )
+                    }
+                    isComposerFocused.wrappedValue = keepFocus
+                } else {
+                    sendHapticTick += 1
+                    isComposerFocused.wrappedValue = false
+                    canvasState.requestScrollToBottom()
+                    Task { await coordinator.sendDraft() }
+                }
             } label: {
                 Image(systemName: "arrow.up")
                     .font(.body.weight(.semibold))
@@ -1551,6 +1740,7 @@ struct IsolatedConversationStreamView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
 
+    @FocusState private var isFindFieldFocused: Bool
     @State private var scrollPosition = ScrollPosition(edge: .bottom)
     @State private var autoFollow: StreamAutoFollowState
     @State private var latestMetrics = StreamScrollMetrics.zero
@@ -1594,6 +1784,37 @@ struct IsolatedConversationStreamView: View {
             }
         }
         .animation(ZDRMotion.snappy(reduceMotion: reduceMotion), value: isEmpty)
+        .overlay(alignment: .top) {
+            if canvasState.findState.isPresented && !isEmpty {
+                ZDRConversationFindBar(
+                    query: Binding(
+                        get: { canvasState.findState.query },
+                        set: { newValue in
+                            canvasState.findState.updateQuery(newValue, in: searchableMessages)
+                        }
+                    ),
+                    matchCounterLabel: canvasState.findState.matchCounterLabel,
+                    hasMatches: !canvasState.findState.matchedMessageIDs.isEmpty,
+                    disableKeyboardLearning: coordinator.disableKeyboardLearning,
+                    isFocused: $isFindFieldFocused,
+                    onPrevious: {
+                        canvasState.findState.stepPrevious()
+                    },
+                    onNext: {
+                        canvasState.findState.stepNext()
+                    },
+                    onClose: {
+                        isFindFieldFocused = false
+                        withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+                            canvasState.findState.closeAndWipe()
+                        }
+                    }
+                )
+                .padding(.horizontal, ZDRSpacing.screenMargin)
+                .padding(.top, ZDRSpacing.xs)
+                .transition(.opacity)
+            }
+        }
         .overlay(alignment: .bottom) {
             StreamFloatingOverlayView(
                 coordinator: coordinator,
@@ -1624,6 +1845,25 @@ struct IsolatedConversationStreamView: View {
         }
         .onChange(of: canvasState.scrollToBottomToken) { _, _ in
             scrollToBottom(duration: nil)
+        }
+        .onChange(of: canvasState.pendingFindOpenToken) { _, _ in
+            guard !coordinator.messages.isEmpty else { return }
+            let query = canvasState.pendingFindQuery
+            canvasState.pendingFindQuery = ""
+            withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+                canvasState.findState.open(initialQuery: query, in: searchableMessages)
+            }
+            isFindFieldFocused = true
+        }
+        .onChange(of: coordinator.messages.count) { _, _ in
+            if canvasState.findState.isPresented {
+                if coordinator.messages.isEmpty {
+                    isFindFieldFocused = false
+                    canvasState.findState.closeAndWipe()
+                } else {
+                    canvasState.findState.recomputeMatches(in: searchableMessages)
+                }
+            }
         }
         .sensoryFeedback(trigger: sendHapticTick) {
             hapticsEnabled ? .impact(weight: .light, intensity: 0.65) : nil
@@ -1665,6 +1905,13 @@ struct IsolatedConversationStreamView: View {
         }
     }
 
+    private var searchableMessages: [ZDRSearchableMessage] {
+        coordinator.messages.compactMap { msg in
+            guard msg.role != .notice else { return nil }
+            return ZDRSearchableMessage(id: msg.id, text: msg.text, reasoning: msg.reasoning)
+        }
+    }
+
     private var conversationScrollView: some View {
         let messages = coordinator.messages
         let lastMessage = messages.last
@@ -1676,33 +1923,50 @@ struct IsolatedConversationStreamView: View {
         let hasLiveReasoningBox = lastMessage.map {
             $0.role == .assistant && $0.isStreaming && $0.text.isEmpty && !($0.reasoning?.isEmpty ?? true)
         } == true
+        let activeFindMatchID = canvasState.findState.isPresented ? canvasState.findState.activeMatchMessageID : nil
 
-        return ScrollView {
-            LazyVStack(alignment: .leading, spacing: ZDRSpacing.turnGap) {
-                ForEach(messages) { message in
-                    messageRow(message)
+        return ScrollViewReader { scrollProxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: ZDRSpacing.turnGap) {
+                    ForEach(messages) { message in
+                        messageRow(
+                            message,
+                            isActiveFindMatch: activeFindMatchID == message.id,
+                            isBeingEdited: coordinator.editingUserMessageID == message.id
+                        )
                         .id(message.id)
-                }
+                    }
 
-                if coordinator.isGenerating && !hasLiveImageGenerating && !hasLiveReasoningBox {
-                    IsolatedThinkingRowView(coordinator: coordinator)
-                        .id("thinking-row")
-                }
+                    if coordinator.isGenerating && !hasLiveImageGenerating && !hasLiveReasoningBox {
+                        IsolatedThinkingRowView(coordinator: coordinator)
+                            .id("thinking-row")
+                    }
 
-                Color.clear
-                    .frame(height: ZDRSpacing.md)
-                    .id("stream-bottom-anchor")
+                    Color.clear
+                        .frame(height: ZDRSpacing.md)
+                        .id("stream-bottom-anchor")
+                }
+                .frame(maxWidth: ZDRSpacing.proseMaxWidth, alignment: .leading)
+                .padding(.horizontal, ZDRSpacing.screenMargin)
+                .padding(.top, canvasState.findState.isPresented ? (ZDRSpacing.minTouchTarget + ZDRSpacing.md) : ZDRSpacing.sm)
+                .frame(maxWidth: .infinity)
             }
-            .frame(maxWidth: ZDRSpacing.proseMaxWidth, alignment: .leading)
-            .padding(.horizontal, ZDRSpacing.screenMargin)
-            .padding(.top, ZDRSpacing.sm)
-            .frame(maxWidth: .infinity)
-        }
-        .defaultScrollAnchor(.bottom)
-        .scrollPosition($scrollPosition)
-        .zdrSoftScrollEdge()
-        .scrollDismissesKeyboard(.interactively)
-        .onScrollPhaseChange { _, newPhase in
+            .defaultScrollAnchor(.bottom)
+            .scrollPosition($scrollPosition)
+            .zdrSoftScrollEdge()
+            .scrollDismissesKeyboard(.interactively)
+            .onChange(of: activeFindMatchID) { _, matchID in
+                guard let matchID else { return }
+                autoFollow.isAutoFollowing = false
+                if reduceMotion {
+                    scrollProxy.scrollTo(matchID, anchor: .center)
+                } else {
+                    withAnimation(ZDRMotion.smooth(reduceMotion: false)) {
+                        scrollProxy.scrollTo(matchID, anchor: .center)
+                    }
+                }
+            }
+            .onScrollPhaseChange { _, newPhase in
             let wasShowingOrb = autoFollow.showScrollToBottomOrb
             var updated = autoFollow
             updated.handleScrollPhaseChange(
@@ -1752,6 +2016,7 @@ struct IsolatedConversationStreamView: View {
                 isGenerating: nowGenerating
             )
         }
+        }
     }
 
     private func applyAutoFollowUpdate(_ updated: StreamAutoFollowState, animateOrbChange: Bool) {
@@ -1772,37 +2037,51 @@ struct IsolatedConversationStreamView: View {
     }
 
     @ViewBuilder
-    private func messageRow(_ message: ChatMessage) -> some View {
+    private func messageRow(
+        _ message: ChatMessage,
+        isActiveFindMatch: Bool = false,
+        isBeingEdited: Bool = false
+    ) -> some View {
         let animateEntrance = shouldAnimateEntrance(for: message)
-        switch message.role {
-        case .user:
-            ZDRUserMessageBubble(
-                text: message.text,
-                attachmentNames: message.attachments,
-                photoDataList: message.attachedPhotos.map(\.jpegData),
-                onTapPhoto: { index in
-                    if canvasState.presentAttachedPhoto(at: index, in: message.attachedPhotos) {
+        let highlightShape = RoundedRectangle(cornerRadius: ZDRRadius.card, style: .continuous)
+        let showUserHighlight = message.role == .user && (isActiveFindMatch || isBeingEdited)
+        let showAssistantHighlight = message.role != .user && isActiveFindMatch
+
+        Group {
+            switch message.role {
+            case .user:
+                ZDRUserMessageBubble(
+                    text: message.text,
+                    attachmentNames: message.attachments,
+                    photoDataList: message.attachedPhotos.map(\.jpegData),
+                    isHighlighted: showUserHighlight,
+                    onTapPhoto: { index in
+                        if canvasState.presentAttachedPhoto(at: index, in: message.attachedPhotos) {
+                            selectionHapticTick += 1
+                        }
+                    }
+                )
+                .zdrMessageEntrance(isUserMessage: true, shouldAnimateEntrance: animateEntrance)
+                .contextMenu {
+                    Button {
                         selectionHapticTick += 1
+                        SafePasteboard.copySensitive(message.text)
+                    } label: {
+                        Label("Copy message", systemImage: "doc.on.doc")
+                    }
+
+                    if !coordinator.isGenerating {
+                        Button {
+                            selectionHapticTick += 1
+                            withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+                                coordinator.beginEditingMessage(id: message.id)
+                            }
+                            isComposerFocused.wrappedValue = true
+                        } label: {
+                            Label("Edit and resend", systemImage: "pencil.line")
+                        }
                     }
                 }
-            )
-            .zdrMessageEntrance(isUserMessage: true, shouldAnimateEntrance: animateEntrance)
-            .contextMenu {
-                Button {
-                    selectionHapticTick += 1
-                    SafePasteboard.copySensitive(message.text)
-                } label: {
-                    Label("Copy message", systemImage: "doc.on.doc")
-                }
-
-                Button {
-                    selectionHapticTick += 1
-                    coordinator.composerDraft = message.text
-                    isComposerFocused.wrappedValue = true
-                } label: {
-                    Label("Edit and resend", systemImage: "pencil.line")
-                }
-            }
 
         case .assistant:
             VStack(alignment: .leading, spacing: ZDRSpacing.sm) {
@@ -1898,7 +2177,7 @@ struct IsolatedConversationStreamView: View {
                             Label("Copy response", systemImage: "doc.on.doc")
                         }
 
-                        ShareLink(item: message.text) {
+                        ShareLink(item: coordinator.redactedShareText(message.text)) {
                             Label("Share response", systemImage: "square.and.arrow.up")
                         }
 
@@ -1933,6 +2212,15 @@ struct IsolatedConversationStreamView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        }
+        .padding(showAssistantHighlight ? 6 : 0)
+        .overlay {
+            if showAssistantHighlight {
+                highlightShape
+                    .strokeBorder(ZDRColor.brandAccent.opacity(0.65), lineWidth: 1.5)
+                    .allowsHitTesting(false)
+            }
         }
     }
 
@@ -2022,7 +2310,7 @@ struct IsolatedConversationStreamView: View {
                 .accessibilityLabel(Text("Regenerate response"))
             }
 
-            ShareLink(item: message.text) {
+            ShareLink(item: coordinator.redactedShareText(message.text)) {
                 HStack(spacing: 4) {
                     Image(systemName: "square.and.arrow.up")
                         .font(.caption)
@@ -2740,6 +3028,9 @@ final class RootCanvasUIState {
     var hasComposerDraft: Bool
     var hasLaunched: Bool
     var scrollToBottomToken: UInt64 = 0
+    var findState = ZDRConversationFindState()
+    var pendingFindOpenToken: UInt64 = 0
+    var pendingFindQuery: String = ""
     private var copyFeedbackResetTask: Task<Void, Never>?
 
     init(
@@ -2778,6 +3069,11 @@ final class RootCanvasUIState {
 
     func requestScrollToBottom() {
         scrollToBottomToken &+= 1
+    }
+
+    func requestFindInConversation(initialQuery: String = "") {
+        pendingFindQuery = initialQuery
+        pendingFindOpenToken &+= 1
     }
 
     static func modalSheet(from activeSheet: ActiveCoordinatorSheet?) -> ActiveCoordinatorSheet? {
@@ -2898,6 +3194,8 @@ final class RootCanvasUIState {
         expandedDiff = nil
         lightboxImage = nil
         pendingExternalURL = nil
+        pendingFindQuery = ""
+        findState.closeAndWipe()
     }
 }
 

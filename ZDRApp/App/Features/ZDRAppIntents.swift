@@ -87,6 +87,7 @@ final class ZDRIntentRouter {
 
     static func wipeVolatileCaches() {
         ZDRMarkdownCache.shared.clearAll()
+        ZDRDecodedImageCache.shared.clearAll()
         URLCache.shared.removeAllCachedResponses()
     }
 

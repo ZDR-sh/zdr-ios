@@ -854,4 +854,90 @@ final class ZDRAppUITests: XCTestCase {
             cancelBtn.tap()
         }
     }
+
+    @MainActor
+    private func saveOptionalCapture(named filename: String) {
+        guard let dir = ProcessInfo.processInfo.environment["ZDR_SHOTS_DIR"], !dir.isEmpty else {
+            return
+        }
+        let prefix = ProcessInfo.processInfo.environment["ZDR_SHOTS_PREFIX"] ?? "b11"
+        let folder = URL(fileURLWithPath: dir, isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let target = folder.appendingPathComponent("\(prefix)-\(filename).png")
+        try? XCUIScreen.main.screenshot().pngRepresentation.write(to: target)
+    }
+
+    @MainActor
+    func testConversationFindDirectSlashAndSetupGuideReplay() throws {
+        let appearanceArg = ProcessInfo.processInfo.environment["ZDR_APPEARANCE"] ?? "dark"
+        let app = XCUIApplication()
+        app.launchArguments = ["--qa-scene", "canvas-streaming-tools", "--appearance", appearanceArg]
+        app.launch()
+
+        // Stop live QA generation so direct Send button and Edit & Resend become active
+        let actionBtn = app.buttons["composer.actionButton"]
+        XCTAssertTrue(actionBtn.waitForExistence(timeout: 8))
+        actionBtn.tap()
+
+        // Type `/find RelayClient` and tap Send directly -> opens floating Find bar with live matches
+        let textField = app.textViews["composer.textField"].exists
+            ? app.textViews["composer.textField"]
+            : app.textFields["composer.textField"]
+        XCTAssertTrue(textField.waitForExistence(timeout: 5))
+        textField.tap()
+        textField.typeText("/find RelayClient")
+        XCTAssertTrue(actionBtn.waitForExistence(timeout: 4))
+        actionBtn.tap()
+
+        let findClose = app.buttons["canvas.findCloseButton"]
+        XCTAssertTrue(findClose.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["canvas.findCounterLabel"].waitForExistence(timeout: 4))
+        saveOptionalCapture(named: "find-bar-\(appearanceArg)")
+
+        let prevBtn = app.buttons["canvas.findPreviousButton"]
+        let nextBtn = app.buttons["canvas.findNextButton"]
+        if prevBtn.exists && prevBtn.isEnabled {
+            prevBtn.tap()
+        }
+        if nextBtn.exists && nextBtn.isEnabled {
+            nextBtn.tap()
+        }
+        findClose.tap()
+        XCTAssertTrue(findClose.waitForNonExistence(timeout: 5))
+
+        // Long-press user bubble -> tap "Edit and resend" -> verifies Editing message pill & cancel
+        let userBubbleText = app.staticTexts["Fix the reconnect timeout when returning from sleep on Wi-Fi."].firstMatch
+        if userBubbleText.waitForExistence(timeout: 4) {
+            userBubbleText.press(forDuration: 0.9)
+            let editAction = app.buttons["Edit and resend"].firstMatch
+            if editAction.waitForExistence(timeout: 4) {
+                editAction.tap()
+                let cancelEdit = app.buttons["composer.cancelEditButton"]
+                XCTAssertTrue(cancelEdit.waitForExistence(timeout: 5))
+                saveOptionalCapture(named: "edit-resend-pill-\(appearanceArg)")
+                cancelEdit.tap()
+                XCTAssertTrue(cancelEdit.waitForNonExistence(timeout: 5))
+            }
+        }
+
+        // Open Settings -> tap Setup guide -> replays animated onboarding flow cleanly
+        app.terminate()
+        app.launchArguments = ["--qa-scene", "settings", "--appearance", appearanceArg]
+        app.launch()
+
+        XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 8))
+        let setupGuide = app.buttons["settings.setupGuideButton"]
+        for _ in 0..<4 where !setupGuide.isHittable {
+            app.swipeUp()
+        }
+        XCTAssertTrue(setupGuide.waitForExistence(timeout: 6))
+        saveOptionalCapture(named: "settings-setup-guide-\(appearanceArg)")
+        setupGuide.tap()
+
+        XCTAssertTrue(app.staticTexts["Fast AI. Zero retention."].waitForExistence(timeout: 6))
+        let skipForNow = app.buttons["onboarding.skipForNowButton"]
+        XCTAssertTrue(skipForNow.waitForExistence(timeout: 5))
+        skipForNow.tap()
+        XCTAssertTrue(app.buttons["topBar.sessionsButton"].waitForExistence(timeout: 6))
+    }
 }

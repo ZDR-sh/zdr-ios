@@ -256,10 +256,12 @@ struct ZDRAppIntentsTests {
         #expect(controller.overlayMode(for: .inactive) == .privacyVeil)
         #expect(controller.overlayMode(for: .active) == .locked(errorMessage: nil))
 
-        // Defer pairing URL and AppIntent while locked
+        // Defer pairing URL and AppIntent while locked; reject oversized DoS deep links (> 512 bytes)
         let pairURL = URL(string: "zdr://pair/v1?pt=testtoken")!
+        let oversizedPairURL = URL(string: "zdr://pair/v1?pt=" + String(repeating: "a", count: 520))!
         let ignoredURL = URL(string: "https://zdr.sh/privacy")!
         controller.handleIncomingURL(ignoredURL)
+        controller.handleIncomingURL(oversizedPairURL)
         #expect(controller.pendingIncomingURL == nil)
 
         controller.handleIncomingURL(pairURL)
@@ -269,15 +271,15 @@ struct ZDRAppIntentsTests {
         await controller.drainPendingIntentIfUnlocked()
         #expect(localRouter.pendingAction == .newPrivateChat)
 
-        // Failed Face ID unlock stores error message
+        // Failed Face ID unlock stores error message and MUST NOT decrypt vault / bootstrap while locked
         await controller.performInitialTask(scenePhase: .active)
         #expect(controller.isAppLocked == true)
         #expect(controller.lockErrorMessage == "Face ID verification failed.")
-        #expect(controller.hasBootstrapped == true)
+        #expect(controller.hasBootstrapped == false)
 
-        // Second performInitialTask skips duplicate bootstrap
+        // Repeated performInitialTask while still locked keeps vault sealed
         await controller.performInitialTask(scenePhase: .active)
-        #expect(controller.hasBootstrapped == true)
+        #expect(controller.hasBootstrapped == false)
 
         // Trigger overlay unlock closure
         capturedUnlockCallback?()
@@ -314,12 +316,14 @@ struct ZDRAppIntentsTests {
         successRouter.enqueue(.createPicture(prompt: nil))
         await controller2.unlockApp(scenePhase: .active)
         #expect(controller2.isAppLocked == false)
+        #expect(controller2.hasBootstrapped == true)
         #expect(controller2.pendingIncomingURL == nil)
         #expect(successRouter.pendingAction == nil)
         #expect(coord2.isImageCreationMode == true)
         #expect(controller2.overlayMode(for: .active) == .hidden)
 
-        // Calling unlockApp when already unlocked is a no-op
+        // Calling performInitialTask / unlockApp when already unlocked skips duplicate bootstrap
+        await controller2.performInitialTask(scenePhase: .active)
         await controller2.unlockApp(scenePhase: .active)
 
         // Scene phase transitions

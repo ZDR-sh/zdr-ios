@@ -95,16 +95,20 @@ final class ZDRAppSessionController {
         if isAppLocked {
             await unlockApp(scenePhase: scenePhase)
         }
-        if !hasBootstrapped {
-            hasBootstrapped = true
-            await coordinator.bootstrap()
-        }
+        await bootstrapIfUnlocked()
         await drainPendingIntentIfUnlocked()
+    }
+
+    func bootstrapIfUnlocked() async {
+        guard !isAppLocked, !hasBootstrapped else { return }
+        hasBootstrapped = true
+        await coordinator.bootstrap()
     }
 
     func handleIncomingURL(_ url: URL) {
         guard url.scheme?.lowercased() == "zdr",
-              url.host()?.lowercased() == "pair" else {
+              url.host()?.lowercased() == "pair",
+              url.absoluteString.utf8.count <= 512 else {
             return
         }
         // Defer pairing links while Face ID locked so locked sessions cannot present sheets.
@@ -162,6 +166,7 @@ final class ZDRAppSessionController {
             if unlocked {
                 isAppLocked = false
                 syncPrivacyOverlay(scenePhase: scenePhase)
+                await bootstrapIfUnlocked()
                 if let deferredURL = pendingIncomingURL {
                     pendingIncomingURL = nil
                     handleIncomingURL(deferredURL)

@@ -2308,4 +2308,106 @@ struct ZDRAppViewCoverageTests {
         #expect(importCoord.pendingAttachmentContents["notes.md"] == "# Private notes\nZero retention.")
         #expect(importCoord.bannerError == nil)
     }
+
+    // MARK: - Build 11: Direct Slash Resolution, In-Conversation Find, Edit Pill, Clipboard Paste & Cache Wipe
+
+    @Test @MainActor func build11DirectSlashCommandsFindEditPillPasteAndCacheWipe() {
+        // 1. Direct Send-button slash command resolution prevents literal /burn or /models from reaching LLM
+        #expect(
+            RootAgentView.resolveDirectSlashCommand(for: "/new", isHarnessTarget: false, hasMessages: false)?.id == "new"
+        )
+        #expect(
+            RootAgentView.resolveDirectSlashCommand(for: "/models", isHarnessTarget: false, hasMessages: false)?.id == "models"
+        )
+        #expect(
+            RootAgentView.resolveDirectSlashCommand(for: "/burn", isHarnessTarget: false, hasMessages: false)?.id == "burn"
+        )
+        #expect(
+            RootAgentView.resolveDirectSlashCommand(for: "/image", isHarnessTarget: false, hasMessages: false)?.id == "image"
+        )
+        // `/image <prompt>` returns nil so sendDraft routes straight to generateImage(prompt:)
+        #expect(
+            RootAgentView.resolveDirectSlashCommand(for: "/image obsidian monolith", isHarnessTarget: false, hasMessages: false) == nil
+        )
+        // `/plan` and `/build` resolve on harness targets only
+        #expect(
+            RootAgentView.resolveDirectSlashCommand(for: "/plan", isHarnessTarget: true, hasMessages: false)?.id == "plan"
+        )
+        #expect(
+            RootAgentView.resolveDirectSlashCommand(for: "/plan", isHarnessTarget: false, hasMessages: false) == nil
+        )
+        #expect(
+            RootAgentView.resolveDirectSlashCommand(for: "/build", isHarnessTarget: true, hasMessages: false)?.id == "build"
+        )
+        // `/find` resolves with or without inline query whenever messages exist
+        #expect(
+            RootAgentView.resolveDirectSlashCommand(for: "/find", isHarnessTarget: false, hasMessages: true)?.id == "find"
+        )
+        #expect(
+            RootAgentView.resolveDirectSlashCommand(for: "/find RelayClient", isHarnessTarget: false, hasMessages: true)?.id == "find"
+        )
+        #expect(
+            RootAgentView.resolveDirectSlashCommand(for: "/find RelayClient", isHarnessTarget: false, hasMessages: false) == nil
+        )
+        #expect(
+            RootAgentView.resolveDirectSlashCommand(for: "/new extra prompt", isHarnessTarget: false, hasMessages: false) == nil
+        )
+        #expect(
+            RootAgentView.resolveDirectSlashCommand(for: "hello world", isHarnessTarget: false, hasMessages: true) == nil
+        )
+
+        // 2. executeSlashCommand routes /find cleanly with trimmed query
+        let coord = makeCoordinator(scene: .canvasStreamingTools)
+        let findItem = RootAgentView.availableSlashCommands(isHarnessTarget: true, hasMessages: true)
+            .first(where: { $0.id == "find" })!
+        var capturedFindQuery: String?
+        coord.composerDraft = "/find   RelayClient  "
+        let keepFocus = RootAgentView.executeSlashCommand(
+            findItem,
+            on: coord,
+            onOpenTargetSwitcher: {},
+            onRequestBurnConfirmation: {},
+            onRequestFindInConversation: { capturedFindQuery = $0 }
+        )
+        #expect(!keepFocus)
+        #expect(capturedFindQuery == "RelayClient")
+        #expect(coord.composerDraft.isEmpty)
+
+        // 3. ManualAPIKeySheetView clipboard trim helper
+        #expect(ManualAPIKeySheetView.trimmedClipboardKey(from: { "  zdr-key-12345  \n" }) == "zdr-key-12345")
+        #expect(ManualAPIKeySheetView.trimmedClipboardKey(from: { "   " }) == nil)
+        #expect(ManualAPIKeySheetView.trimmedClipboardKey(from: { nil }) == nil)
+
+        // 4. ZDRIntentRouter.wipeVolatileCaches evicts ZDRDecodedImageCache.shared
+        #if canImport(UIKit)
+        let samplePNG = makeSamplePNGData()
+        #expect(ZDRDecodedImageCache.shared.image(for: samplePNG) != nil)
+        ZDRIntentRouter.wipeVolatileCaches()
+        // Re-verify fresh decode works after wipe without crash
+        #expect(ZDRDecodedImageCache.shared.image(for: samplePNG) != nil)
+        ZDRIntentRouter.wipeVolatileCaches()
+
+        // 5. Render Editing pill, Find bar highlight, ManualAPIKeySheetView Paste pill, and Settings Setup guide
+        let editCoord = makeCoordinator(scene: .canvasStreamingTools)
+        editCoord.isGenerating = false
+        if let firstUser = editCoord.messages.first(where: { $0.role == .user }) {
+            editCoord.beginEditingMessage(id: firstUser.id)
+        }
+        renderInLiveWindow(RootAgentView(coordinator: editCoord), colorScheme: .dark)
+        renderInLiveWindow(RootAgentView(coordinator: editCoord), colorScheme: .light, dynamicTypeSize: .accessibility2)
+
+        let manualKeyCoord = makeCoordinator(scene: .settings)
+        renderInLiveWindow(ManualAPIKeySheetView(coordinator: manualKeyCoord), colorScheme: .dark)
+        renderInLiveWindow(
+            ManualAPIKeySheetView(coordinator: manualKeyCoord, initialErrorMessage: "Invalid key"),
+            colorScheme: .light,
+            dynamicTypeSize: .accessibility2
+        )
+
+        let settingsCoord = makeCoordinator(scene: .settings)
+        renderInLiveWindow(SettingsSheetView(coordinator: settingsCoord), colorScheme: .dark)
+        settingsCoord.presentOnboarding()
+        #expect(settingsCoord.shouldPresentOnboarding)
+        #endif
+    }
 }

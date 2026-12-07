@@ -547,7 +547,12 @@ public final class HarnessCoordinator {
     public var isImageCreationMode: Bool = false
     public var selectedImageStyle: ZDRImageStyle = .illustration
     public var pendingPhotos: [AttachedPhotoItem] = []
+    public var editingUserMessageID: String?
     public private(set) var isVaultHardwareProtected: Bool = false
+
+    public var isEditingMessage: Bool {
+        editingUserMessageID != nil
+    }
 
     // On-device private voice dictation state
     public var isDictating: Bool = false
@@ -975,6 +980,7 @@ public final class HarnessCoordinator {
         await disconnectCurrentHarness()
 
         activeTarget = target
+        editingUserMessageID = nil
         bannerError = nil
         pendingApproval = nil
         isApprovalMinimized = false
@@ -1178,6 +1184,26 @@ public final class HarnessCoordinator {
 
     // MARK: - Messaging, Picture Creation & Streaming
 
+    public func beginEditingMessage(id messageID: String) {
+        guard !isGenerating,
+              let message = messages.first(where: { $0.id == messageID && $0.role == .user }) else {
+            return
+        }
+        if isDictating {
+            stopVoiceDictation()
+        }
+        isImageCreationMode = false
+        editingUserMessageID = message.id
+        composerDraft = message.text
+        bannerError = nil
+    }
+
+    public func cancelEditingMessage() {
+        guard editingUserMessageID != nil else { return }
+        editingUserMessageID = nil
+        composerDraft = ""
+    }
+
     public func sendDraft() async {
         if isDictating {
             stopVoiceDictation()
@@ -1186,13 +1212,40 @@ public final class HarnessCoordinator {
         let prompt = composerDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         if isImageCreationMode {
             guard !prompt.isEmpty else { return }
+            editingUserMessageID = nil
             composerDraft = ""
             await generateImage(prompt: prompt, style: selectedImageStyle)
             return
         }
+        let editMessageID = editingUserMessageID
         let attachments = pendingAttachments
         let attachmentContents = pendingAttachmentContents
         let photos = pendingPhotos
+
+        if let editMessageID,
+           let editIndex = messages.firstIndex(where: { $0.id == editMessageID && $0.role == .user }) {
+            let original = messages[editIndex]
+            let mergedAttachments = attachments.isEmpty ? original.attachments : attachments
+            let mergedPhotos = photos.isEmpty ? original.attachedPhotos : photos
+            guard !prompt.isEmpty || !mergedPhotos.isEmpty else { return }
+            let effectivePrompt = prompt.isEmpty ? "Describe this photo." : prompt
+            editingUserMessageID = nil
+            composerDraft = ""
+            pendingAttachments = []
+            pendingAttachmentContents = [:]
+            pendingPhotos = []
+            messages.removeSubrange(editIndex...)
+            saveCurrentSessionSnapshot()
+            await sendPrompt(
+                effectivePrompt,
+                attachments: mergedAttachments,
+                attachmentContents: attachmentContents,
+                photos: mergedPhotos
+            )
+            return
+        }
+
+        editingUserMessageID = nil
         guard !prompt.isEmpty || !photos.isEmpty else { return }
         let effectivePrompt = prompt.isEmpty ? "Describe this photo." : prompt
         composerDraft = ""
@@ -2884,6 +2937,7 @@ public final class HarnessCoordinator {
         let newID = ZDRBrandedID.makeSessionID()
         activeSessionID = newID
         messages = []
+        editingUserMessageID = nil
         setComposerDraftSilently("")
         pendingAttachments = []
         pendingAttachmentContents = [:]
@@ -2920,6 +2974,7 @@ public final class HarnessCoordinator {
         activeSessionID = latest.id
         messages = latest.messages
         selectedModelID = latest.modelID
+        editingUserMessageID = nil
         setComposerDraftSilently(draftsBySessionID[latest.id] ?? "")
         pendingAttachments = []
         pendingAttachmentContents = [:]
@@ -3010,6 +3065,15 @@ public final class HarnessCoordinator {
         if historyPolicy != .ephemeralRAMOnly {
             await persistSessionRecordIfPermitted(updated)
         }
+    }
+
+    /// Redacts detected secrets and the active ZDR Cloud API key before sharing text externally.
+    public func redactedShareText(_ rawText: String) -> String {
+        var cleaned = SecretScanner.redact(rawText).redacted
+        if let key = loadCloudAPIKey(), !key.isEmpty {
+            cleaned = cleaned.replacingOccurrences(of: key, with: "[REDACTED:zdr-key]")
+        }
+        return cleaned
     }
 
     /// Exports a clean, readable Markdown transcript of user prompts, assistant replies, and code blocks.
@@ -3124,6 +3188,7 @@ public final class HarnessCoordinator {
             streamingReportedOutputTokens = nil
             activeSessionID = ZDRBrandedID.makeSessionID()
             messages = []
+            editingUserMessageID = nil
             setComposerDraftSilently("")
             pendingAttachments = []
             pendingAttachmentContents = [:]
@@ -3167,6 +3232,7 @@ public final class HarnessCoordinator {
         pendingTextBuffer.removeAll(keepingCapacity: false)
         pendingReasoningBuffer.removeAll(keepingCapacity: false)
         draftsBySessionID.removeAll()
+        editingUserMessageID = nil
         setComposerDraftSilently("")
         pendingAttachments = []
         pendingAttachmentContents = [:]
@@ -3752,6 +3818,7 @@ public final class HarnessCoordinator {
         isImageCreationMode = false
         selectedImageStyle = .illustration
         pendingPhotos = []
+        editingUserMessageID = nil
         isDictating = false
         dictationAudioLevel = 0.0
         dictationError = nil
