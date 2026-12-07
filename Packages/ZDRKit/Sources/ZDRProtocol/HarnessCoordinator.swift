@@ -294,6 +294,7 @@ public enum PairingFlowState: Sendable, Equatable {
 
 public struct CanvasBannerError: Sendable, Equatable, Identifiable {
     public enum Kind: Sendable, Equatable {
+        case unauthorized
         case offline
         case zdrBlocked
         case insufficientBalance
@@ -391,6 +392,70 @@ public final class HarnessCoordinator {
     public var messages: [ChatMessage] = []
     public var composerDraft: String = ""
     public var pendingAttachments: [String] = []
+    public var pendingAttachmentContents: [String: String] = [:]
+
+    public var isCloudSignedIn: Bool {
+        if case .signedIn = cloudAuthState { return true }
+        return false
+    }
+
+    public var activeModelInfo: ZdrModelInfo? {
+        models.first(where: { $0.id == selectedModelID })
+            ?? ZDRModelCatalog.builtinModels.first(where: { $0.id == selectedModelID })
+    }
+
+    public var activeModelSupportedReasoningEfforts: [ReasoningEffort] {
+        let supported = Set((activeModelInfo?.supportedReasoningEfforts ?? []).map { $0.lowercased() })
+        guard !supported.isEmpty else { return [] }
+        return [.off, .low, .medium, .high, .max].filter { $0 == .off || supported.contains($0.rawValue) }
+    }
+
+    public func effectiveCloudReasoningEffort(for modelID: String) -> ReasoningEffort {
+        let info = models.first(where: { $0.id == modelID })
+            ?? ZDRModelCatalog.builtinModels.first(where: { $0.id == modelID })
+        let supported = Set((info?.supportedReasoningEfforts ?? []).map { $0.lowercased() })
+        guard !supported.isEmpty else { return .off }
+        if reasoningEffort == .off { return .off }
+        if supported.contains(reasoningEffort.rawValue) { return reasoningEffort }
+        if reasoningEffort == .medium && supported.contains("high") { return .high }
+        if supported.contains("low") { return .low }
+        return .off
+    }
+
+    public func addAttachment(name: String, textContent: String? = nil) {
+        guard !name.isEmpty, pendingAttachments.count < 8 else { return }
+        if !pendingAttachments.contains(name) {
+            pendingAttachments.append(name)
+        }
+        if let textContent, !textContent.isEmpty {
+            pendingAttachmentContents[name] = textContent
+        }
+    }
+
+    public func removeAttachment(_ name: String) {
+        pendingAttachments.removeAll { $0 == name }
+        pendingAttachmentContents.removeValue(forKey: name)
+    }
+
+    public func clearAttachments() {
+        pendingAttachments.removeAll()
+        pendingAttachmentContents.removeAll()
+    }
+
+    public func setReasoningEffort(_ effort: ReasoningEffort) async {
+        reasoningEffort = effort
+        guard let transport = activeHarnessTransport,
+              let sessionID = activeHarnessSessionID else { return }
+        do {
+            let reply = try await transport.send(
+                .setModel(sessionID: sessionID, model: selectedModelID, effort: effort),
+                requestID: ZDRBrandedID.makeRequestID()
+            )
+            handleServerEvent(reply)
+        } catch {
+            handleTransportError(error)
+        }
+    }
     public var isGenerating: Bool = false
     public var activeStatusVerb: String?
     public var thinkingElapsedSeconds: Int = 0
@@ -770,19 +835,25 @@ public final class HarnessCoordinator {
         let prompt = composerDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { return }
         let attachments = pendingAttachments
+        let attachmentContents = pendingAttachmentContents
         composerDraft = ""
         pendingAttachments = []
-        await sendPrompt(prompt, attachments: attachments)
+        pendingAttachmentContents = [:]
+        await sendPrompt(prompt, attachments: attachments, attachmentContents: attachmentContents)
     }
 
-    public func sendPrompt(_ prompt: String, attachments: [String] = []) async {
+    public func sendPrompt(
+        _ prompt: String,
+        attachments: [String] = [],
+        attachmentContents: [String: String] = [:]
+    ) async {
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         bannerError = nil
 
         switch activeTarget {
         case .zdrCloud:
-            await sendCloudPrompt(trimmed, attachments: attachments)
+            await sendCloudPrompt(trimmed, attachments: attachments, attachmentContents: attachmentContents)
         case .pairedHarness, .loopback:
             await sendHarnessPrompt(trimmed, attachments: attachments)
         }
@@ -866,7 +937,20 @@ public final class HarnessCoordinator {
         messages[mIdx].toolCalls[tIdx].isExpanded.toggle()
     }
 
-    private func sendCloudPrompt(_ prompt: String, attachments: [String]) async {
+    private func sendCloudPrompt(
+        _ prompt: String,
+        attachments: [String],
+        attachmentContents: [String: String] = [:]
+    ) async {
+        guard isCloudSignedIn else {
+            bannerError = CanvasBannerError(
+                kind: .unauthorized,
+                message: "Sign in to ZDR Cloud to send messages.",
+                retryable: false
+            )
+            return
+        }
+
         let userMsg = ChatMessage(
             role: .user,
             text: prompt,
@@ -890,10 +974,22 @@ public final class HarnessCoordinator {
         activeStatusVerb = "Thinking"
         startThinkingTimer()
 
-        let historyMessages: [CloudChatMessage] = messages.compactMap { msg in
+        var historyMessages: [CloudChatMessage] = messages.compactMap { msg in
             guard msg.id != assistantMsg.id else { return nil }
             switch msg.role {
             case .user:
+                if msg.id == userMsg.id && !attachmentContents.isEmpty {
+                    let blocks = attachments.compactMap { name -> String? in
+                        guard let content = attachmentContents[name], !content.isEmpty else { return nil }
+                        return "Attached file `\(name)`:\n```\n\(content)\n```"
+                    }
+                    if !blocks.isEmpty {
+                        return CloudChatMessage(
+                            role: .user,
+                            content: "\(msg.text)\n\n\(blocks.joined(separator: "\n\n"))"
+                        )
+                    }
+                }
                 return CloudChatMessage(role: .user, content: msg.text)
             case .assistant:
                 guard !msg.text.isEmpty else { return nil }
@@ -902,11 +998,14 @@ public final class HarnessCoordinator {
                 return nil
             }
         }
+        if historyMessages.isEmpty {
+            historyMessages.append(CloudChatMessage(role: .user, content: prompt))
+        }
 
         let request = CloudChatRequest(
             model: selectedModelID,
             messages: historyMessages,
-            effort: reasoningEffort
+            effort: effectiveCloudReasoningEffort(for: selectedModelID)
         )
 
         streamingTask?.cancel()
@@ -1607,6 +1706,7 @@ public final class HarnessCoordinator {
               !trimmed.contains(where: { $0.isWhitespace || $0.isNewline }) else {
             throw ZDRTransportError.unauthorized
         }
+        try await cloudTransport.verifyAPIKey(trimmed)
         try await completeCloudSignIn(apiKey: trimmed, fallbackName: "zdr.sh")
     }
 
@@ -1898,6 +1998,12 @@ public final class HarnessCoordinator {
     private func handleTransportError(_ error: Error) {
         if let transportError = error as? ZDRTransportError {
             switch transportError {
+            case .unauthorized:
+                bannerError = CanvasBannerError(
+                    kind: .unauthorized,
+                    message: transportError.localizedDescription,
+                    retryable: false
+                )
             case .zdrRetentionUnverified, .zdrRouteUnavailable:
                 bannerError = CanvasBannerError(
                     kind: .zdrBlocked,

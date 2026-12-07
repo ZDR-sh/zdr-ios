@@ -21,6 +21,8 @@ struct RootAgentView: View {
 
     @State private var isNearBottom = true
     @State private var isImportingFile = false
+    @State private var showDeviceLogin = false
+    @State private var lastAutoScrollAt = Date.distantPast
     @State private var expandedDiff: ExpandedDiffPayload?
     @State private var pendingExternalURL: ValidatedExternalURL?
     @State private var copiedMessageID: String?
@@ -71,17 +73,20 @@ struct RootAgentView: View {
         .sheet(item: $expandedDiff) { payload in
             FullScreenDiffSheet(payload: payload)
         }
+        .sheet(isPresented: $showDeviceLogin) {
+            DeviceLoginSheetView(coordinator: coordinator)
+        }
         .fileImporter(
             isPresented: $isImportingFile,
             allowedContentTypes: [.item],
             allowsMultipleSelection: true
         ) { result in
             if case .success(let urls) = result {
-                let names = urls.map(\.lastPathComponent).filter { !$0.isEmpty }
-                for name in names where !coordinator.pendingAttachments.contains(name) {
-                    if coordinator.pendingAttachments.count < 8 {
-                        coordinator.pendingAttachments.append(name)
-                    }
+                for url in urls {
+                    let name = url.lastPathComponent
+                    guard !name.isEmpty else { continue }
+                    let textContent = Self.readBoundedUTF8Text(from: url, maxBytes: 48 * 1024)
+                    coordinator.addAttachment(name: name, textContent: textContent)
                 }
             }
         }
@@ -271,7 +276,21 @@ struct RootAgentView: View {
                     .padding(.horizontal, ZDRSpacing.lg)
                 }
 
-                if coordinator.composerDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if !coordinator.activeTarget.isHarness && !coordinator.isCloudSignedIn {
+                    Button {
+                        selectionHapticTick += 1
+                        isComposerFocused = false
+                        showDeviceLogin = true
+                    } label: {
+                        Text("Sign in to zdr.sh")
+                            .font(ZDRTypography.control)
+                            .padding(.horizontal, ZDRSpacing.lg)
+                            .frame(minHeight: ZDRSpacing.minTouchTarget)
+                    }
+                    .zdrPrimaryGlassButton()
+                    .padding(.top, ZDRSpacing.xs)
+                    .accessibilityIdentifier("canvas.signInButton")
+                } else if coordinator.composerDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     VStack(spacing: ZDRSpacing.xs) {
                         ForEach(coordinator.starterPrompts.prefix(3), id: \.self) { prompt in
                             Button {
@@ -356,6 +375,9 @@ struct RootAgentView: View {
         }
         .onChange(of: coordinator.messages.last?.text.count ?? 0) { _, _ in
             guard isNearBottom else { return }
+            let now = Date()
+            guard now.timeIntervalSince(lastAutoScrollAt) >= 0.12 else { return }
+            lastAutoScrollAt = now
             proxy.scrollTo("stream-bottom-anchor", anchor: .bottom)
         }
     }
@@ -591,7 +613,7 @@ struct RootAgentView: View {
                                     .font(ZDRTypography.micro.monospaced())
                                     .lineLimit(1)
                                 Button {
-                                    coordinator.pendingAttachments.removeAll { $0 == filename }
+                                    coordinator.removeAttachment(filename)
                                 } label: {
                                     Image(systemName: "xmark")
                                         .font(.caption2.weight(.semibold))
@@ -621,6 +643,19 @@ struct RootAgentView: View {
     @ViewBuilder
     private func bannerNoticeView(_ banner: CanvasBannerError) -> some View {
         switch banner.kind {
+        case .unauthorized:
+            ZDRSectionNotice(
+                systemImage: "person.crop.circle.badge.exclamationmark",
+                message: banner.message,
+                tone: .warning,
+                actionTitle: "Sign in",
+                onAction: {
+                    coordinator.bannerError = nil
+                    showDeviceLogin = true
+                }
+            )
+            .accessibilityIdentifier("canvas.unauthorizedBanner")
+
         case .offline:
             ZDRSectionNotice(
                 systemImage: "wifi.slash",
@@ -707,9 +742,31 @@ struct RootAgentView: View {
                         }
                     }
 
+                    if !coordinator.activeTarget.isHarness {
+                        let efforts = coordinator.activeModelSupportedReasoningEfforts
+                        if !efforts.isEmpty {
+                            Menu {
+                                ForEach(efforts, id: \.self) { effort in
+                                    Button {
+                                        selectionHapticTick += 1
+                                        Task { await coordinator.setReasoningEffort(effort) }
+                                    } label: {
+                                        if coordinator.effectiveCloudReasoningEffort(for: coordinator.selectedModelID) == effort {
+                                            Label(effortLabel(effort), systemImage: "checkmark")
+                                        } else {
+                                            Text(effortLabel(effort))
+                                        }
+                                    }
+                                }
+                            } label: {
+                                Label("Reasoning", systemImage: "brain")
+                            }
+                        }
+                    }
+
                     if !coordinator.pendingAttachments.isEmpty {
                         Button(role: .destructive) {
-                            coordinator.pendingAttachments.removeAll()
+                            coordinator.clearAttachments()
                         } label: {
                             Label("Clear attachments", systemImage: "trash")
                         }
@@ -812,6 +869,36 @@ struct RootAgentView: View {
                 .accessibilityIdentifier("composer.actionButton")
                 .accessibilityLabel(Text("Send message disabled"))
         }
+    }
+
+    private func effortLabel(_ effort: ReasoningEffort) -> String {
+        switch effort {
+        case .off: return "Off"
+        case .low: return "Low"
+        case .medium: return "Medium"
+        case .high: return "High"
+        case .max: return "Max"
+        }
+    }
+
+    private static func readBoundedUTF8Text(from url: URL, maxBytes: Int) -> String? {
+        let didStart = url.startAccessingSecurityScopedResource()
+        defer {
+            if didStart {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+        guard let handle = try? FileHandle(forReadingFrom: url) else {
+            return nil
+        }
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: maxBytes),
+              !data.isEmpty,
+              !data.contains(0),
+              let text = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        return text
     }
 }
 

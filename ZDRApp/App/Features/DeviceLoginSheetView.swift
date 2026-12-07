@@ -12,6 +12,7 @@ struct DeviceLoginSheetView: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var isStarting = false
+    @State private var showManualAPIKey = false
     @State private var errorMessage: String?
     @State private var authSessionPresenter = WebAuthSessionPresenter()
 
@@ -111,6 +112,17 @@ struct DeviceLoginSheetView: View {
                         }
                         .zdrPrimaryGlassButton()
                         .disabled(isStarting)
+
+                        Button {
+                            showManualAPIKey = true
+                        } label: {
+                            Text("Enter API key")
+                                .font(ZDRTypography.control)
+                                .frame(maxWidth: .infinity, minHeight: 46)
+                        }
+                        .zdrSecondaryGlassButton()
+                        .disabled(isStarting)
+                        .accessibilityIdentifier("deviceLogin.manualKeyButton")
                     } else if case .signedIn = coordinator.cloudAuthState {
                         Button {
                             dismiss()
@@ -127,11 +139,15 @@ struct DeviceLoginSheetView: View {
             }
             .onChange(of: coordinator.cloudAuthState) { _, state in
                 if case .signedIn = state {
+                    authSessionPresenter.close()
                     Task {
-                        try? await Task.sleep(for: .milliseconds(600))
+                        try? await Task.sleep(for: .milliseconds(500))
                         dismiss()
                     }
                 }
+            }
+            .sheet(isPresented: $showManualAPIKey) {
+                ManualAPIKeySheetView(coordinator: coordinator)
             }
         }
         .presentationDetents([.medium, .large])
@@ -254,6 +270,11 @@ private final class WebAuthSessionPresenter: NSObject, ASWebAuthenticationPresen
         authSession.prefersEphemeralWebBrowserSession = false
         self.session = authSession
         authSession.start()
+    }
+
+    func close() {
+        session?.cancel()
+        session = nil
     }
 
     func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {

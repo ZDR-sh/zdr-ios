@@ -367,6 +367,48 @@ struct CloudAndDiscoveryTransportTests {
         #expect(models[0].maxOutputTokens == 393_216)
     }
 
+    @Test("verifyAPIKey rejects 401 and accepts 200; reasoning effort normalizes cleanly per model")
+    @MainActor
+    func apiKeyVerificationAndReasoningEffortNormalization() async throws {
+        let host = "zdr-verifykey-\(UUID().uuidString.lowercased()).test"
+        defer { MockCloudURLProtocol.unregister(id: host) }
+
+        let transport = try makeMockedTransport(hostID: host) { req in
+            let auth = req.value(forHTTPHeaderField: "Authorization") ?? ""
+            if auth == "Bearer zdr_valid_key_1234567890" {
+                return (
+                    HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!,
+                    Data("{\"data\":[]}".utf8)
+                )
+            }
+            return (
+                HTTPURLResponse(url: req.url!, statusCode: 401, httpVersion: "HTTP/1.1", headerFields: nil)!,
+                Data("{\"error\":\"unauthorized\"}".utf8)
+            )
+        }
+
+        do {
+            try await transport.verifyAPIKey("zdr_invalid_key_00000000")
+            Issue.record("Expected unauthorized for invalid API key")
+        } catch let err as ZDRTransportError {
+            #expect(err == .unauthorized)
+        }
+
+        try await transport.verifyAPIKey("zdr_valid_key_1234567890")
+
+        let coordinator = HarnessCoordinator(
+            keychain: InMemoryKeychainStorage(),
+            cloudTransport: transport
+        )
+        coordinator.reasoningEffort = .medium
+        #expect(coordinator.effectiveCloudReasoningEffort(for: "deepseek-dgx") == .high)
+        #expect(coordinator.effectiveCloudReasoningEffort(for: "glm-5.3-flash") == .off)
+        coordinator.reasoningEffort = .low
+        #expect(coordinator.effectiveCloudReasoningEffort(for: "deepseek-dgx") == .low)
+        coordinator.reasoningEffort = .off
+        #expect(coordinator.effectiveCloudReasoningEffort(for: "deepseek-dgx") == .off)
+    }
+
     @Test("503 zdr_unavailable fails closed immediately without retrying")
     func status503ZdrUnavailableNeverRetries() async throws {
         let counter = CounterBox()

@@ -2677,6 +2677,7 @@ public struct ZdrModelInfo: Codable, Sendable, Equatable, Hashable, Identifiable
     public let routeDescription: String
     public let isEmbedding: Bool
     public let zeroDataRetention: Bool
+    public let supportedReasoningEfforts: [String]
 
     private enum CodingKeys: String, CodingKey {
         case id
@@ -2689,6 +2690,7 @@ public struct ZdrModelInfo: Codable, Sendable, Equatable, Hashable, Identifiable
         case routeDescription = "route_description"
         case isEmbedding = "is_embedding"
         case zeroDataRetention = "zero_data_retention"
+        case supportedReasoningEfforts = "supported_reasoning_efforts"
     }
 
     public init(
@@ -2701,7 +2703,8 @@ public struct ZdrModelInfo: Codable, Sendable, Equatable, Hashable, Identifiable
         outputEurPer1m: Double,
         routeDescription: String,
         isEmbedding: Bool = false,
-        zeroDataRetention: Bool = true
+        zeroDataRetention: Bool = true,
+        supportedReasoningEfforts: [String] = []
     ) {
         self.id = id
         self.displayName = displayName
@@ -2713,6 +2716,22 @@ public struct ZdrModelInfo: Codable, Sendable, Equatable, Hashable, Identifiable
         self.routeDescription = routeDescription
         self.isEmbedding = isEmbedding
         self.zeroDataRetention = zeroDataRetention
+        self.supportedReasoningEfforts = supportedReasoningEfforts
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        displayName = try c.decode(String.self, forKey: .displayName)
+        seriesColorHex = try c.decode(String.self, forKey: .seriesColorHex)
+        contextWindow = try c.decode(UInt64.self, forKey: .contextWindow)
+        maxOutputTokens = try c.decode(UInt64.self, forKey: .maxOutputTokens)
+        inputEurPer1m = try c.decode(Double.self, forKey: .inputEurPer1m)
+        outputEurPer1m = try c.decode(Double.self, forKey: .outputEurPer1m)
+        routeDescription = try c.decode(String.self, forKey: .routeDescription)
+        isEmbedding = try c.decodeIfPresent(Bool.self, forKey: .isEmbedding) ?? false
+        zeroDataRetention = try c.decodeIfPresent(Bool.self, forKey: .zeroDataRetention) ?? true
+        supportedReasoningEfforts = try c.decodeIfPresent([String].self, forKey: .supportedReasoningEfforts) ?? []
     }
 }
 
@@ -2729,7 +2748,8 @@ public enum ZDRModelCatalog: Sendable {
             maxOutputTokens: 393_216,
             inputEurPer1m: 0.18,
             outputEurPer1m: 0.52,
-            routeDescription: "Fast everyday coding, reasoning, and tool use"
+            routeDescription: "Fast everyday coding, reasoning, and tool use",
+            supportedReasoningEfforts: ["low", "high", "max"]
         ),
         ZdrModelInfo(
             id: "deepseek-dgx",
@@ -2739,7 +2759,8 @@ public enum ZDRModelCatalog: Sendable {
             maxOutputTokens: 393_216,
             inputEurPer1m: 0.06,
             outputEurPer1m: 0.24,
-            routeDescription: "Dedicated self-hosted operator GPUs"
+            routeDescription: "Dedicated self-hosted operator GPUs",
+            supportedReasoningEfforts: ["low", "high", "max"]
         ),
         ZdrModelInfo(
             id: "glm-5.3",
@@ -2749,7 +2770,8 @@ public enum ZDRModelCatalog: Sendable {
             maxOutputTokens: 131_072,
             inputEurPer1m: 0.42,
             outputEurPer1m: 1.30,
-            routeDescription: "Long-horizon reasoning, architecture, and tool use"
+            routeDescription: "Long-horizon reasoning, architecture, and tool use",
+            supportedReasoningEfforts: ["low", "high", "max"]
         ),
         ZdrModelInfo(
             id: "glm-5.3-flash",
@@ -2759,7 +2781,8 @@ public enum ZDRModelCatalog: Sendable {
             maxOutputTokens: 131_072,
             inputEurPer1m: 0.09,
             outputEurPer1m: 0.28,
-            routeDescription: "Low-latency subagent and multimodal tasks"
+            routeDescription: "Low-latency subagent and multimodal tasks",
+            supportedReasoningEfforts: []
         ),
         ZdrModelInfo(
             id: "deepseek-v4.1-flash-abliterated",
@@ -2769,7 +2792,8 @@ public enum ZDRModelCatalog: Sendable {
             maxOutputTokens: 131_072,
             inputEurPer1m: 0.12,
             outputEurPer1m: 0.48,
-            routeDescription: "DeepSeek V4.1 Flash with refusals removed"
+            routeDescription: "DeepSeek V4.1 Flash with refusals removed",
+            supportedReasoningEfforts: ["low", "high", "max"]
         ),
         ZdrModelInfo(
             id: "glm-5.3-abliterated",
@@ -2779,7 +2803,8 @@ public enum ZDRModelCatalog: Sendable {
             maxOutputTokens: 131_072,
             inputEurPer1m: 0.54,
             outputEurPer1m: 1.85,
-            routeDescription: "GLM 5.3 with refusals removed"
+            routeDescription: "GLM 5.3 with refusals removed",
+            supportedReasoningEfforts: ["low", "high", "max"]
         ),
         ZdrModelInfo(
             id: "glm-5.3-flash-abliterated",
@@ -2789,7 +2814,8 @@ public enum ZDRModelCatalog: Sendable {
             maxOutputTokens: 131_072,
             inputEurPer1m: 0.09,
             outputEurPer1m: 0.48,
-            routeDescription: "Fast GLM 5.3 Flash with refusals removed"
+            routeDescription: "Fast GLM 5.3 Flash with refusals removed",
+            supportedReasoningEfforts: []
         )
     ]
 

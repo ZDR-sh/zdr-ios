@@ -489,6 +489,27 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
 
     // MARK: - Models, Account & Usage
 
+    /// Validates a candidate API key live against `/v1/models` before persisting it.
+    public func verifyAPIKey(_ candidateKey: String) async throws {
+        let trimmed = candidateKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw ZDRTransportError.unauthorized
+        }
+        let url = apiOrigin.appendingPathComponent("v1/models")
+        try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
+        let req = makeAuthorizedRequest(url: url, method: "GET", apiKey: trimmed, isWrite: false)
+        let (_, response) = try await performDataRequest(req)
+        guard let http = response as? HTTPURLResponse else {
+            throw ZDRTransportError.protocolViolation
+        }
+        if http.statusCode == 401 || http.statusCode == 403 {
+            throw ZDRTransportError.unauthorized
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw mapSimpleHTTPStatus(http.statusCode, headers: http)
+        }
+    }
+
     public func fetchModels() async throws -> [ZdrModelInfo] {
         guard let key = apiKey, !key.isEmpty else {
             return ZDRModelCatalog.builtinModels
@@ -525,6 +546,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
                 let outputModalities: [String]?
                 let inputEurPer1m: Double?
                 let outputEurPer1m: Double?
+                let supportedReasoningEfforts: [String]?
 
                 private enum CodingKeys: String, CodingKey {
                     case id
@@ -535,6 +557,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
                     case outputModalities = "output_modalities"
                     case inputEurPer1m = "input_eur_per_1m"
                     case outputEurPer1m = "output_eur_per_1m"
+                    case supportedReasoningEfforts = "supported_reasoning_efforts"
                 }
             }
             let data: [RawModel]?
@@ -580,7 +603,10 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
                     outputEurPer1m: item.outputEurPer1m ?? existing?.outputEurPer1m ?? 0.75,
                     routeDescription: existing?.routeDescription ?? "Zero-retention cloud model",
                     isEmbedding: false,
-                    zeroDataRetention: true
+                    zeroDataRetention: true,
+                    supportedReasoningEfforts: item.supportedReasoningEfforts
+                        ?? existing?.supportedReasoningEfforts
+                        ?? []
                 )
             )
         }
