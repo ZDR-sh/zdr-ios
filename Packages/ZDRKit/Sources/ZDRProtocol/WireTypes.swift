@@ -2719,14 +2719,14 @@ public struct ZdrModelInfo: Codable, Sendable, Equatable, Hashable, Identifiable
 public enum ZDRModelCatalog: Sendable {
     public static let defaultModelID = "deepseek-v4.1-flash"
 
-    /// Canonical 5-model ZDR.sh catalog matching `zdr-platform::builtin_zdr_catalog()`.
+    /// Canonical ZDR.sh chat model catalog (live `/v1/models` overrides these defaults on sign-in).
     public static let builtinModels: [ZdrModelInfo] = [
         ZdrModelInfo(
             id: "deepseek-v4.1-flash",
             displayName: "DeepSeek V4.1 Flash",
             seriesColorHex: "#a855f7",
-            contextWindow: 262_144,
-            maxOutputTokens: 65_536,
+            contextWindow: 1_048_576,
+            maxOutputTokens: 393_216,
             inputEurPer1m: 0.18,
             outputEurPer1m: 0.52,
             routeDescription: "Fast everyday coding, reasoning, and tool use"
@@ -2735,18 +2735,18 @@ public enum ZDRModelCatalog: Sendable {
             id: "deepseek-dgx",
             displayName: "DeepSeek DGX",
             seriesColorHex: "#4fc3b4",
-            contextWindow: 262_144,
-            maxOutputTokens: 65_536,
-            inputEurPer1m: 0.35,
-            outputEurPer1m: 0.95,
+            contextWindow: 1_048_576,
+            maxOutputTokens: 393_216,
+            inputEurPer1m: 0.06,
+            outputEurPer1m: 0.24,
             routeDescription: "Dedicated self-hosted operator GPUs"
         ),
         ZdrModelInfo(
             id: "glm-5.3",
             displayName: "GLM 5.3",
             seriesColorHex: "#5d8fe8",
-            contextWindow: 200_000,
-            maxOutputTokens: 65_536,
+            contextWindow: 1_048_576,
+            maxOutputTokens: 131_072,
             inputEurPer1m: 0.42,
             outputEurPer1m: 1.30,
             routeDescription: "Long-horizon reasoning, architecture, and tool use"
@@ -2755,8 +2755,8 @@ public enum ZDRModelCatalog: Sendable {
             id: "glm-5.3-flash",
             displayName: "GLM 5.3 Flash",
             seriesColorHex: "#d9a55c",
-            contextWindow: 200_000,
-            maxOutputTokens: 32_768,
+            contextWindow: 1_048_576,
+            maxOutputTokens: 131_072,
             inputEurPer1m: 0.09,
             outputEurPer1m: 0.28,
             routeDescription: "Low-latency subagent and multimodal tasks"
@@ -2765,11 +2765,31 @@ public enum ZDRModelCatalog: Sendable {
             id: "deepseek-v4.1-flash-abliterated",
             displayName: "DeepSeek V4.1 Flash Abliterated",
             seriesColorHex: "#e85d9e",
-            contextWindow: 262_144,
-            maxOutputTokens: 65_536,
-            inputEurPer1m: 0.24,
-            outputEurPer1m: 0.68,
+            contextWindow: 1_048_576,
+            maxOutputTokens: 131_072,
+            inputEurPer1m: 0.12,
+            outputEurPer1m: 0.48,
             routeDescription: "DeepSeek V4.1 Flash with refusals removed"
+        ),
+        ZdrModelInfo(
+            id: "glm-5.3-abliterated",
+            displayName: "GLM 5.3 Abliterated",
+            seriesColorHex: "#5d8fe8",
+            contextWindow: 1_048_576,
+            maxOutputTokens: 131_072,
+            inputEurPer1m: 0.54,
+            outputEurPer1m: 1.85,
+            routeDescription: "GLM 5.3 with refusals removed"
+        ),
+        ZdrModelInfo(
+            id: "glm-5.3-flash-abliterated",
+            displayName: "GLM 5.3 Flash Abliterated",
+            seriesColorHex: "#d9a55c",
+            contextWindow: 1_048_576,
+            maxOutputTokens: 131_072,
+            inputEurPer1m: 0.09,
+            outputEurPer1m: 0.48,
+            routeDescription: "Fast GLM 5.3 Flash with refusals removed"
         )
     ]
 

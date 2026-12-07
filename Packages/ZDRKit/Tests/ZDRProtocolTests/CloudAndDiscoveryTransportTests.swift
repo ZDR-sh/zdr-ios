@@ -231,6 +231,142 @@ struct CloudAndDiscoveryTransportTests {
         }
     }
 
+    @Test("Streaming SSE accepts Trailer-declared X-Token-Retention and canonical api.zdr.sh no-store SSE while failing closed on non-ZDR or non-SSE")
+    func streamingTrailerAndCanonicalGatewayRetention() async throws {
+        let sseBody = Data(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Streamed cleanly\"}}]}\n\ndata: [DONE]\n\n".utf8
+        )
+
+        // 1. Streaming SSE with Trailer: X-Token-Retention (matches rackduckai Go gateway relay.go)
+        let hostTrailer = "zdr-trailer-\(UUID().uuidString.lowercased()).test"
+        defer { MockCloudURLProtocol.unregister(id: hostTrailer) }
+        let transportTrailer = try makeMockedTransport(hostID: hostTrailer) { req in
+            let resp = HTTPURLResponse(
+                url: req.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: [
+                    "Content-Type": "text/event-stream",
+                    "Cache-Control": "no-store",
+                    "Trailer": "X-Token-Cost, X-Token-Units, X-Token-Retention, X-Token-Model"
+                ]
+            )!
+            return (resp, sseBody)
+        }
+
+        var trailerText = ""
+        var trailerVerified = false
+        for try await ev in transportTrailer.streamChatCompletion(
+            CloudChatRequest(messages: [CloudChatMessage(role: .user, content: "Hi")])
+        ) {
+            if case .meta(let m) = ev, m.isVerifiedZDR { trailerVerified = true }
+            if case .chunk(.textDelta(_, let d)) = ev { trailerText.append(d) }
+        }
+        #expect(trailerVerified)
+        #expect(trailerText == "Streamed cleanly")
+
+        // 2. Canonical https://api.zdr.sh SSE with Cache-Control: no-store (HTTP/2 Caddy stripped Trailer)
+        let canonicalOrigin = URL(string: "https://api.zdr.sh")!
+        let canonicalOKResp = HTTPURLResponse(
+            url: canonicalOrigin.appendingPathComponent("v1/chat/completions"),
+            statusCode: 200,
+            httpVersion: "HTTP/2",
+            headerFields: [
+                "Content-Type": "text/event-stream",
+                "Cache-Control": "no-store"
+            ]
+        )!
+        let verifiedCanonical = ZDRCloudTransport.verifyStreamingZDRHeaders(
+            canonicalOKResp,
+            parsedMeta: ZDRCloudTransport.parseZDRHeaders(canonicalOKResp),
+            apiOrigin: canonicalOrigin
+        )
+        #expect(verifiedCanonical?.isVerifiedZDR == true)
+
+        // 3. Canonical https://api.zdr.sh with explicit non-ZDR header STILL fails closed
+        let canonicalBadHeaderResp = HTTPURLResponse(
+            url: canonicalOrigin.appendingPathComponent("v1/chat/completions"),
+            statusCode: 200,
+            httpVersion: "HTTP/2",
+            headerFields: [
+                "Content-Type": "text/event-stream",
+                "Cache-Control": "no-store",
+                "X-Token-Retention": "standard"
+            ]
+        )!
+        #expect(
+            ZDRCloudTransport.verifyStreamingZDRHeaders(
+                canonicalBadHeaderResp,
+                parsedMeta: ZDRCloudTransport.parseZDRHeaders(canonicalBadHeaderResp),
+                apiOrigin: canonicalOrigin
+            ) == nil
+        )
+
+        // 4. Canonical https://api.zdr.sh non-SSE JSON response missing X-Token-Retention STILL fails closed
+        let canonicalJSONResp = HTTPURLResponse(
+            url: canonicalOrigin.appendingPathComponent("v1/chat/completions"),
+            statusCode: 200,
+            httpVersion: "HTTP/2",
+            headerFields: [
+                "Content-Type": "application/json",
+                "Cache-Control": "no-store"
+            ]
+        )!
+        #expect(
+            ZDRCloudTransport.verifyStreamingZDRHeaders(
+                canonicalJSONResp,
+                parsedMeta: ZDRCloudTransport.parseZDRHeaders(canonicalJSONResp),
+                apiOrigin: canonicalOrigin
+            ) == nil
+        )
+    }
+
+    @Test("fetchModels parses live 1M context_window and filters embedding models")
+    func fetchModelsParsesLiveContextWindow() async throws {
+        let host = "zdr-models-\(UUID().uuidString.lowercased()).test"
+        defer { MockCloudURLProtocol.unregister(id: host) }
+
+        let json = """
+        {
+          "object": "list",
+          "data": [
+            {
+              "id": "deepseek-dgx",
+              "name": "DeepSeek DGX",
+              "context_window": 1048576,
+              "context_length": 1048576,
+              "max_output_tokens": 393216,
+              "output_modalities": [],
+              "input_eur_per_1m": 0.06,
+              "output_eur_per_1m": 0.24
+            },
+            {
+              "id": "text-embedding-3-small",
+              "name": "Text Embedding 3 Small",
+              "context_window": 8191,
+              "output_modalities": ["embedding"]
+            }
+          ]
+        }
+        """
+        let transport = try makeMockedTransport(hostID: host) { req in
+            let resp = HTTPURLResponse(
+                url: req.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (resp, Data(json.utf8))
+        }
+
+        let models = try await transport.fetchModels()
+        #expect(models.count == 1)
+        #expect(models[0].id == "deepseek-dgx")
+        #expect(models[0].displayName == "DeepSeek DGX")
+        #expect(models[0].contextWindow == 1_048_576)
+        #expect(models[0].maxOutputTokens == 393_216)
+    }
+
     @Test("503 zdr_unavailable fails closed immediately without retrying")
     func status503ZdrUnavailableNeverRetries() async throws {
         let counter = CounterBox()

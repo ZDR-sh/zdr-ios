@@ -1653,11 +1653,11 @@ public final class HarnessCoordinator {
                 accountName: profile.name.isEmpty ? email : profile.name,
                 balanceEur: profile.balanceEur
             )
-            if let fetched = try? await cloudTransport.fetchModels(), !fetched.isEmpty {
-                models = fetched
-            }
         } else {
             cloudAuthState = .signedIn(email: "Signed in", accountName: "zdr.sh", balanceEur: nil)
+        }
+        if let fetched = try? await cloudTransport.fetchModels(), !fetched.isEmpty {
+            models = fetched
         }
     }
 

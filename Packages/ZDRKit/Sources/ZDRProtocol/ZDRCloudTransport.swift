@@ -516,7 +516,27 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         }
 
         struct ModelsEnvelope: Decodable {
-            struct RawModel: Decodable { let id: String }
+            struct RawModel: Decodable {
+                let id: String
+                let name: String?
+                let contextWindow: UInt64?
+                let contextLength: UInt64?
+                let maxOutputTokens: UInt64?
+                let outputModalities: [String]?
+                let inputEurPer1m: Double?
+                let outputEurPer1m: Double?
+
+                private enum CodingKeys: String, CodingKey {
+                    case id
+                    case name
+                    case contextWindow = "context_window"
+                    case contextLength = "context_length"
+                    case maxOutputTokens = "max_output_tokens"
+                    case outputModalities = "output_modalities"
+                    case inputEurPer1m = "input_eur_per_1m"
+                    case outputEurPer1m = "output_eur_per_1m"
+                }
+            }
             let data: [RawModel]?
         }
 
@@ -529,24 +549,40 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         let builtins = ZDRModelCatalog.builtinModels
         var merged: [ZdrModelInfo] = []
         for item in rawList {
-            if let existing = builtins.first(where: { $0.id == item.id }) {
-                merged.append(existing)
-            } else {
-                merged.append(
-                    ZdrModelInfo(
-                        id: item.id,
-                        displayName: item.id,
-                        seriesColorHex: "#a855f7",
-                        contextWindow: 131_072,
-                        maxOutputTokens: 32_768,
-                        inputEurPer1m: 0.25,
-                        outputEurPer1m: 0.75,
-                        routeDescription: "Qualified ZDR gateway route",
-                        isEmbedding: false,
-                        zeroDataRetention: true
-                    )
-                )
+            let isEmbedding = item.outputModalities?.contains(where: { $0.lowercased() == "embedding" }) == true
+                || item.id.lowercased().contains("embedding")
+            if isEmbedding {
+                continue
             }
+            let existing = builtins.first(where: { $0.id == item.id })
+            let liveContext = item.contextWindow ?? item.contextLength
+            let resolvedContext = (liveContext ?? 0) > 0
+                ? liveContext!
+                : (existing?.contextWindow ?? 1_048_576)
+            let resolvedMaxOutput = (item.maxOutputTokens ?? 0) > 0
+                ? item.maxOutputTokens!
+                : (existing?.maxOutputTokens ?? 131_072)
+            let resolvedName: String
+            if let liveName = item.name?.trimmingCharacters(in: .whitespacesAndNewlines), !liveName.isEmpty {
+                resolvedName = liveName
+            } else {
+                resolvedName = existing?.displayName ?? item.id
+            }
+
+            merged.append(
+                ZdrModelInfo(
+                    id: item.id,
+                    displayName: resolvedName,
+                    seriesColorHex: existing?.seriesColorHex ?? "#a855f7",
+                    contextWindow: resolvedContext,
+                    maxOutputTokens: resolvedMaxOutput,
+                    inputEurPer1m: item.inputEurPer1m ?? existing?.inputEurPer1m ?? 0.25,
+                    outputEurPer1m: item.outputEurPer1m ?? existing?.outputEurPer1m ?? 0.75,
+                    routeDescription: existing?.routeDescription ?? "Zero-retention cloud model",
+                    isEmbedding: false,
+                    zeroDataRetention: true
+                )
+            )
         }
         return merged.isEmpty ? builtins : merged
     }
@@ -686,8 +722,17 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
             }
 
             // MANDATORY FAIL-CLOSED ZDR RETENTION CHECK BEFORE READING OR YIELDING A SINGLE BYTE!
-            let initialMeta = Self.parseZDRHeaders(http)
-            guard initialMeta.isVerifiedZDR else {
+            // Note: api.zdr.sh emits `X-Token-Retention: zdr` as a post-stream HTTP trailer on SSE
+            // responses (`Trailer: ..., X-Token-Retention, ...`), which Foundation `URLSession` does
+            // not surface on `HTTPURLResponse` (and HTTP/2 proxies such as Caddy may omit the
+            // hop-by-hop `Trailer` header). Always fail closed if a non-ZDR `X-Token-Retention`
+            // value is present, or if a non-SSE / non-canonical response lacks explicit ZDR proof.
+            let parsedMeta = Self.parseZDRHeaders(http)
+            guard let initialMeta = Self.verifyStreamingZDRHeaders(
+                http,
+                parsedMeta: parsedMeta,
+                apiOrigin: apiOrigin
+            ) else {
                 // Abort immediately without reading or yielding any SSE bytes.
                 throw ZDRTransportError.zdrRetentionUnverified
             }
@@ -772,6 +817,68 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
     }
 
     // MARK: - Pure Static Helpers (Testable)
+
+    public static func verifyStreamingZDRHeaders(
+        _ response: HTTPURLResponse,
+        parsedMeta: ZdrResponseMeta,
+        apiOrigin: URL
+    ) -> ZdrResponseMeta? {
+        // 1. If X-Token-Retention header is explicitly present, strictly require "zero" or "zdr".
+        if let rawRetention = parsedMeta.retention {
+            let normalized = rawRetention.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard normalized == "zero" || normalized == "zdr" else {
+                return nil
+            }
+            return parsedMeta
+        }
+
+        // 2. When absent from initial response headers, permit ONLY streaming SSE responses
+        //    where X-Token-Retention is delivered as an HTTP trailer (not exposed by URLSession):
+        //    (a) `Trailer` header explicitly declares `X-Token-Retention`, OR
+        //    (b) Request targets canonical ZDR gateway (`https://api.zdr.sh` / `https://api.rackduck.sh`)
+        //        with `Content-Type: text/event-stream` and `Cache-Control: no-store`.
+        let contentType = response.value(forHTTPHeaderField: "Content-Type")?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
+        guard contentType.hasPrefix("text/event-stream") else {
+            return nil
+        }
+
+        let declaredTrailers = (response.value(forHTTPHeaderField: "Trailer") ?? "")
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        let trailerDeclaresRetention = declaredTrailers.contains("x-token-retention")
+
+        let scheme = apiOrigin.scheme?.lowercased()
+        let host = apiOrigin.host?.lowercased()
+        let isCanonicalZDRGateway = (scheme == "https") && (host == "api.zdr.sh" || host == "api.rackduck.sh")
+        let cacheControl = response.value(forHTTPHeaderField: "Cache-Control")?.lowercased() ?? ""
+        let hasNoStore = cacheControl.contains("no-store")
+
+        guard trailerDeclaresRetention || (isCanonicalZDRGateway && hasNoStore) else {
+            return nil
+        }
+
+        return ZdrResponseMeta(
+            costEur: parsedMeta.costEur,
+            costEurRaw: parsedMeta.costEurRaw,
+            savedEur: parsedMeta.savedEur,
+            savedEurRaw: parsedMeta.savedEurRaw,
+            units: parsedMeta.units,
+            optimizers: parsedMeta.optimizers,
+            model: parsedMeta.model,
+            retention: "zdr",
+            cacheHit: parsedMeta.cacheHit,
+            notice: parsedMeta.notice,
+            planRemaining: parsedMeta.planRemaining,
+            planReset: parsedMeta.planReset,
+            requestID: parsedMeta.requestID,
+            idempotencyReplayed: parsedMeta.idempotencyReplayed,
+            pqcKex: parsedMeta.pqcKex,
+            ttftMs: parsedMeta.ttftMs,
+            tokensPerSec: parsedMeta.tokensPerSec
+        )
+    }
 
     public static func parseZDRHeaders(_ response: HTTPURLResponse) -> ZdrResponseMeta {
         func header(_ name: String) -> String? {

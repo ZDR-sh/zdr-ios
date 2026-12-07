@@ -444,7 +444,19 @@ struct CloudModelPickerView: View {
     }
 
     private func modelSubtitle(_ model: ZdrModelInfo) -> String {
-        let kTokens = model.contextWindow / 1000
-        return "\(kTokens)k context · Zero retention"
+        let contextText: String
+        if model.contextWindow >= 1_000_000 {
+            let millions = Double(model.contextWindow) / 1_048_576.0
+            let rounded = (millions * 10).rounded() / 10
+            if abs(rounded - rounded.rounded()) < 0.05 {
+                contextText = "\(Int(rounded.rounded()))M context"
+            } else {
+                contextText = String(format: "%.1fM context", rounded)
+            }
+        } else {
+            let kTokens = max(1, model.contextWindow / 1000)
+            contextText = "\(kTokens)k context"
+        }
+        return "\(contextText) · Zero retention"
     }
 }
