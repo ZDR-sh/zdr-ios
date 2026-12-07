@@ -1,33 +1,80 @@
 import CryptoKit
 import Foundation
+import Security
 
 /// On-device Zero-Data-Retention storage mode.
-/// Defaults to `.ephemeralInMemory` (zero bytes written to disk).
+/// Defaults to `.encryptedOnDevice` using per-record post-quantum key encapsulation.
 public enum ZDRStorageMode: String, Codable, Sendable, Equatable {
     case ephemeralInMemory = "ephemeral-in-memory"
     case encryptedOnDevice = "encrypted-on-device"
 }
 
-/// Zero-Data-Retention local store supporting RAM-only ephemeral operation by default
-/// and opt-in authenticated on-device encryption excluded from iCloud backups.
+/// Recorded protection tier for the on-device encrypted vault's key encapsulation private key.
+/// Once provisioned as `.secureEnclave`, loading fails closed and never downgrades silently.
+public enum LocalVaultProtectionTier: String, Codable, Sendable, Equatable {
+    case secureEnclave = "secure-enclave"
+    case keychainSoftware = "keychain-software"
+}
+
+/// Zero-Data-Retention local vault storing conversations encrypted on-device by default
+/// using Vault Format v2 (`"ZDV2"`) with device-bound ML-KEM-768 encapsulation
+/// (`SecureEnclave.MLKEM768.PrivateKey` on hardware, Keychain-sealed `MLKEM768.PrivateKey` fallback),
+/// per-record HKDF-SHA3-256 + ChaCha20-Poly1305 AEAD, `NSFileProtectionComplete`,
+/// iCloud backup exclusion, and O(1) cryptographic Burn.
 public actor EphemeralLocalVault {
-    private static let masterKeyAccount = "vault-master-key"
+    private static let v2Magic = Data("ZDV2".utf8)
+    private static let v1Magic = Data("ZDV1".utf8)
+    private static let v2InfoPrefix = Data("zdr-vault-v2-record\0".utf8)
+    private static let mlkem768CiphertextLength = 1_088
+    private static let minChaChaCombinedLength = 12 + 16
     private static let fileExtension = "zdrbox"
+
+    private enum VaultKEMKey: Sendable {
+        case secureEnclave(SecureEnclave.MLKEM768.PrivateKey)
+        case software(MLKEM768.PrivateKey)
+
+        var tier: LocalVaultProtectionTier {
+            switch self {
+            case .secureEnclave: return .secureEnclave
+            case .software: return .keychainSoftware
+            }
+        }
+
+        var publicKey: MLKEM768.PublicKey {
+            switch self {
+            case .secureEnclave(let key): return key.publicKey
+            case .software(let key): return key.publicKey
+            }
+        }
+
+        func decapsulate(_ encapsulated: Data) throws -> SymmetricKey {
+            switch self {
+            case .secureEnclave(let key):
+                return try key.decapsulate(encapsulated)
+            case .software(let key):
+                return try key.decapsulate(encapsulated)
+            }
+        }
+    }
 
     public private(set) var mode: ZDRStorageMode
     private let keychain: any KeychainStorage
     private let vaultDirectoryURL: URL
     private let fileManager: FileManager
+    private let allowSecureEnclave: Bool
     private var memoryRecords: [String: Data] = [:]
+    private var cachedKEMKey: VaultKEMKey?
 
     public init(
-        mode: ZDRStorageMode = .ephemeralInMemory,
+        mode: ZDRStorageMode = .encryptedOnDevice,
         keychain: any KeychainStorage = SystemKeychainStorage(),
-        vaultDirectoryURL: URL? = nil
+        vaultDirectoryURL: URL? = nil,
+        allowSecureEnclave: Bool = true
     ) {
         self.mode = mode
         self.keychain = keychain
         self.fileManager = FileManager.default
+        self.allowSecureEnclave = allowSecureEnclave
         if let vaultDirectoryURL {
             self.vaultDirectoryURL = vaultDirectoryURL
         } else {
@@ -39,7 +86,32 @@ public actor EphemeralLocalVault {
         }
     }
 
-    /// Switches storage mode. Moving back to `.ephemeralInMemory` immediately burns on-disk data and key.
+    /// True when the active vault key protection tier is backed by iPhone Secure Enclave hardware.
+    public var isHardwareProtected: Bool {
+        if let cachedKEMKey {
+            return cachedKEMKey.tier == .secureEnclave
+        }
+        if let tier = recordedProtectionTier() {
+            return tier == .secureEnclave && allowSecureEnclave && SecureEnclave.isAvailable
+        }
+        return false
+    }
+
+    /// Active or recorded protection tier for the local encrypted vault, if provisioned.
+    public var activeProtectionTier: LocalVaultProtectionTier? {
+        if let cachedKEMKey {
+            return cachedKEMKey.tier
+        }
+        return recordedProtectionTier()
+    }
+
+    /// Ensures the vault's ML-KEM-768 keypair is provisioned or loaded when operating on disk.
+    public func prepareKeyIfNeeded() throws {
+        guard mode == .encryptedOnDevice else { return }
+        _ = try loadOrCreateKEMKey()
+    }
+
+    /// Switches storage mode. Moving back to `.ephemeralInMemory` immediately burns on-disk data and keys.
     public func setMode(_ newMode: ZDRStorageMode) throws {
         guard newMode != mode else { return }
         if newMode == .ephemeralInMemory {
@@ -55,19 +127,7 @@ public actor EphemeralLocalVault {
             memoryRecords[id] = plaintext
 
         case .encryptedOnDevice:
-            try ensureProtectedDirectory()
-            var keyData = try loadOrCreateMasterKey()
-            defer { zeroize(&keyData) }
-
-            let aad = Data("zdr-vault-v1\0\(id)".utf8)
-            let sealed = try ChaChaPoly.seal(
-                plaintext,
-                using: SymmetricKey(data: keyData),
-                authenticating: aad
-            )
-            let fileURL = recordFileURL(for: id)
-            try sealed.combined.write(to: fileURL, options: [.atomic, .completeFileProtection])
-            try excludeFromBackup(fileURL)
+            try saveV2(id: id, plaintext: plaintext)
         }
     }
 
@@ -82,27 +142,11 @@ public actor EphemeralLocalVault {
             guard fileManager.fileExists(atPath: fileURL.path) else {
                 return nil
             }
-            guard var keyData = try keychain.load(
-                service: ZDRKeychainService.localVault,
-                account: Self.masterKeyAccount
-            ) else {
-                // Master key was burned -> ciphertext is cryptographically erased.
-                return nil
+            let fileData = try Data(contentsOf: fileURL)
+            if fileData.starts(with: Self.v2Magic) {
+                return try openV2Record(id: id, fileData: fileData)
             }
-            defer { zeroize(&keyData) }
-
-            let combined = try Data(contentsOf: fileURL)
-            let box = try ChaChaPoly.SealedBox(combined: combined)
-            let aad = Data("zdr-vault-v1\0\(id)".utf8)
-            do {
-                return try ChaChaPoly.open(
-                    box,
-                    using: SymmetricKey(data: keyData),
-                    authenticating: aad
-                )
-            } catch {
-                throw ZDRCryptoError.authenticationFailed
-            }
+            return try openAndMigrateV1Record(id: id, fileData: fileData)
         }
     }
 
@@ -137,10 +181,10 @@ public actor EphemeralLocalVault {
         }
     }
 
-    /// Instant one-tap Burn / Clear All:
+    /// Instant O(1) cryptographic Burn:
     /// 1. Zeroes all in-memory buffers.
-    /// 2. Deletes Keychain master key FIRST (instant cryptographic erasure).
-    /// 3. Removes on-disk directory.
+    /// 2. Deletes ML-KEM-768 Keychain blobs, tier lock, and legacy v1 master key FIRST.
+    /// 3. Removes on-disk encrypted vault directory.
     /// 4. Flushes `URLCache.shared`.
     public func burnAll() throws {
         for key in Array(memoryRecords.keys) {
@@ -164,30 +208,337 @@ public actor EphemeralLocalVault {
         recordFileURL(for: id)
     }
 
-    // MARK: - Helpers
+    // MARK: - Vault Format v2 ("ZDV2") Per-Record PQC Encapsulation
 
-    private func burnOnDiskVaultOnly() throws {
-        // Cryptographic erasure FIRST: destroy master key before removing files.
-        try keychain.delete(service: ZDRKeychainService.localVault, account: Self.masterKeyAccount)
-        if fileManager.fileExists(atPath: vaultDirectoryURL.path) {
-            try fileManager.removeItem(at: vaultDirectoryURL)
+    private func saveV2(id: String, plaintext: Data) throws {
+        try ensureProtectedDirectory()
+        let kemKey = try loadOrCreateKEMKey()
+
+        let encap = try kemKey.publicKey.encapsulate()
+        guard encap.encapsulated.count == Self.mlkem768CiphertextLength else {
+            throw ZDRCryptoError.invalidKeyLength
+        }
+
+        let idHash = Data(SHA3_256.hash(data: Data(id.utf8)))
+        let aeadKey = Self.deriveRecordAEADKey(
+            sharedSecret: encap.sharedSecret,
+            id: id,
+            idHash: idHash
+        )
+
+        var encapLenBE = UInt16(encap.encapsulated.count).bigEndian
+        var header = Data(capacity: 4 + 2 + encap.encapsulated.count)
+        header.append(Self.v2Magic)
+        withUnsafeBytes(of: &encapLenBE) { header.append(contentsOf: $0) }
+        header.append(encap.encapsulated)
+
+        var aad = Data(capacity: header.count + idHash.count)
+        aad.append(header)
+        aad.append(idHash)
+
+        let sealed = try ChaChaPoly.seal(
+            plaintext,
+            using: aeadKey,
+            authenticating: aad
+        )
+
+        var wire = Data(capacity: header.count + sealed.combined.count)
+        wire.append(header)
+        wire.append(sealed.combined)
+
+        let fileURL = recordFileURL(for: id)
+        try wire.write(to: fileURL, options: [.atomic, .completeFileProtection])
+        try excludeFromBackup(fileURL)
+    }
+
+    private func openV2Record(id: String, fileData: Data) throws -> Data? {
+        guard fileData.count >= 6 + Self.mlkem768CiphertextLength + Self.minChaChaCombinedLength else {
+            throw ZDRCryptoError.authenticationFailed
+        }
+        guard fileData.starts(with: Self.v2Magic) else {
+            throw ZDRCryptoError.authenticationFailed
+        }
+
+        let encapLen = Int(UInt16(fileData[4]) << 8 | UInt16(fileData[5]))
+        guard encapLen == Self.mlkem768CiphertextLength,
+              fileData.count >= 6 + encapLen + Self.minChaChaCombinedLength else {
+            throw ZDRCryptoError.authenticationFailed
+        }
+
+        guard let kemKey = try loadExistingKEMKey() else {
+            // Vault key was burned -> ciphertext is cryptographically erased.
+            return nil
+        }
+
+        let headerEnd = 6 + encapLen
+        let header = Data(fileData[0..<headerEnd])
+        let encapsulated = Data(fileData[6..<headerEnd])
+        let combined = Data(fileData[headerEnd...])
+
+        let sharedSecret: SymmetricKey
+        do {
+            sharedSecret = try kemKey.decapsulate(encapsulated)
+        } catch {
+            throw ZDRCryptoError.authenticationFailed
+        }
+
+        let idHash = Data(SHA3_256.hash(data: Data(id.utf8)))
+        let aeadKey = Self.deriveRecordAEADKey(
+            sharedSecret: sharedSecret,
+            id: id,
+            idHash: idHash
+        )
+
+        var aad = Data(capacity: header.count + idHash.count)
+        aad.append(header)
+        aad.append(idHash)
+
+        do {
+            let box = try ChaChaPoly.SealedBox(combined: combined)
+            return try ChaChaPoly.open(box, using: aeadKey, authenticating: aad)
+        } catch {
+            throw ZDRCryptoError.authenticationFailed
         }
     }
 
-    private func loadOrCreateMasterKey() throws -> Data {
-        if let existing = try keychain.load(
+    private static func deriveRecordAEADKey(
+        sharedSecret: SymmetricKey,
+        id: String,
+        idHash: Data
+    ) -> SymmetricKey {
+        var info = Data(capacity: v2InfoPrefix.count + id.utf8.count)
+        info.append(v2InfoPrefix)
+        info.append(Data(id.utf8))
+        return HKDF<SHA3_256>.deriveKey(
+            inputKeyMaterial: sharedSecret,
+            salt: idHash,
+            info: info,
+            outputByteCount: 32
+        )
+    }
+
+    // MARK: - Legacy Vault Format v1 Backwards-Compatible Migration
+
+    private func openAndMigrateV1Record(id: String, fileData: Data) throws -> Data? {
+        guard var legacyKey = try keychain.load(
             service: ZDRKeychainService.localVault,
-            account: Self.masterKeyAccount
-        ), existing.count == 32 {
+            account: ZDRVaultKeychainAccount.legacyV1MasterKey
+        ) else {
+            // Legacy v1 master key was burned -> ciphertext is cryptographically erased.
+            return nil
+        }
+        defer { zeroize(&legacyKey) }
+
+        guard legacyKey.count == 32 else {
+            throw ZDRCryptoError.invalidKeyLength
+        }
+
+        let combined: Data
+        if fileData.starts(with: Self.v1Magic) {
+            combined = Data(fileData.dropFirst(Self.v1Magic.count))
+        } else {
+            combined = fileData
+        }
+
+        let aad = Data("zdr-vault-v1\0\(id)".utf8)
+        let plaintext: Data
+        do {
+            let box = try ChaChaPoly.SealedBox(combined: combined)
+            plaintext = try ChaChaPoly.open(
+                box,
+                using: SymmetricKey(data: legacyKey),
+                authenticating: aad
+            )
+        } catch {
+            throw ZDRCryptoError.authenticationFailed
+        }
+
+        // Transparently re-encrypt record into Vault Format v2 ("ZDV2").
+        try saveV2(id: id, plaintext: plaintext)
+        cleanupLegacyKeyIfMigrationComplete()
+        return plaintext
+    }
+
+    private func cleanupLegacyKeyIfMigrationComplete() {
+        guard fileManager.fileExists(atPath: vaultDirectoryURL.path),
+              let items = try? fileManager.contentsOfDirectory(
+                  at: vaultDirectoryURL,
+                  includingPropertiesForKeys: nil
+              ) else {
+            return
+        }
+        let hasRemainingV1 = items.contains { url in
+            guard url.pathExtension == Self.fileExtension,
+                  let handle = try? FileHandle(forReadingFrom: url) else {
+                return false
+            }
+            defer { try? handle.close() }
+            let prefix = (try? handle.read(upToCount: Self.v2Magic.count)) ?? Data()
+            return prefix != Self.v2Magic
+        }
+        if !hasRemainingV1 {
+            try? keychain.delete(
+                service: ZDRKeychainService.localVault,
+                account: ZDRVaultKeychainAccount.legacyV1MasterKey
+            )
+        }
+    }
+
+    // MARK: - Persistent Device-Bound ML-KEM-768 Key Provisioning & Anti-Downgrade Lock
+
+    private func recordedProtectionTier() -> LocalVaultProtectionTier? {
+        guard let tierData = try? keychain.load(
+            service: ZDRKeychainService.localVault,
+            account: ZDRVaultKeychainAccount.mlkem768Tier
+        ),
+              let raw = String(data: tierData, encoding: .utf8) else {
+            return nil
+        }
+        return LocalVaultProtectionTier(rawValue: raw)
+    }
+
+    private func loadExistingKEMKey() throws -> VaultKEMKey? {
+        if let cachedKEMKey {
+            // Confirm tier lock still exists in Keychain (guards against external burn).
+            if try keychain.load(
+                service: ZDRKeychainService.localVault,
+                account: ZDRVaultKeychainAccount.mlkem768Tier
+            ) != nil {
+                return cachedKEMKey
+            }
+            self.cachedKEMKey = nil
+        }
+
+        guard let tierData = try keychain.load(
+            service: ZDRKeychainService.localVault,
+            account: ZDRVaultKeychainAccount.mlkem768Tier
+        ) else {
+            return nil
+        }
+
+        guard let tierRaw = String(data: tierData, encoding: .utf8),
+              let recordedTier = LocalVaultProtectionTier(rawValue: tierRaw) else {
+            throw ZDRCryptoError.invalidEncoding
+        }
+
+        switch recordedTier {
+        case .secureEnclave:
+            // Fail-closed anti-downgrade invariant: once provisioned on Secure Enclave,
+            // NEVER silently downgrade to software on hardware unavailability or load failure.
+            guard allowSecureEnclave && SecureEnclave.isAvailable else {
+                throw ZDRCryptoError.hardwareKeyUnavailable
+            }
+            guard let blob = try keychain.load(
+                service: ZDRKeychainService.localVault,
+                account: ZDRVaultKeychainAccount.mlkem768SecureEnclaveBlob
+            ) else {
+                throw ZDRCryptoError.hardwareKeyUnavailable
+            }
+            do {
+                let seKey = try SecureEnclave.MLKEM768.PrivateKey(dataRepresentation: blob)
+                let loaded = VaultKEMKey.secureEnclave(seKey)
+                cachedKEMKey = loaded
+                return loaded
+            } catch {
+                throw ZDRCryptoError.hardwareKeyUnavailable
+            }
+
+        case .keychainSoftware:
+            guard var icBlob = try keychain.load(
+                service: ZDRKeychainService.localVault,
+                account: ZDRVaultKeychainAccount.mlkem768SoftwareIC
+            ) else {
+                throw ZDRCryptoError.invalidKeyLength
+            }
+            defer { zeroize(&icBlob) }
+            do {
+                let swKey = try MLKEM768.PrivateKey(integrityCheckedRepresentation: icBlob)
+                let loaded = VaultKEMKey.software(swKey)
+                cachedKEMKey = loaded
+                return loaded
+            } catch {
+                throw ZDRCryptoError.authenticationFailed
+            }
+        }
+    }
+
+    private func loadOrCreateKEMKey() throws -> VaultKEMKey {
+        if let existing = try loadExistingKEMKey() {
             return existing
         }
-        let key = try zdrRandomBytes(count: 32)
+
+        // Initial provisioning: prefer hardware Secure Enclave ML-KEM-768.
+        if allowSecureEnclave && SecureEnclave.isAvailable {
+            var cfError: Unmanaged<CFError>?
+            if let acl = SecAccessControlCreateWithFlags(
+                kCFAllocatorDefault,
+                kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+                [],
+                &cfError
+            ),
+               let seKey = try? SecureEnclave.MLKEM768.PrivateKey(accessControl: acl) {
+                try keychain.save(
+                    seKey.dataRepresentation,
+                    service: ZDRKeychainService.localVault,
+                    account: ZDRVaultKeychainAccount.mlkem768SecureEnclaveBlob
+                )
+                try keychain.save(
+                    Data(LocalVaultProtectionTier.secureEnclave.rawValue.utf8),
+                    service: ZDRKeychainService.localVault,
+                    account: ZDRVaultKeychainAccount.mlkem768Tier
+                )
+                let provisioned = VaultKEMKey.secureEnclave(seKey)
+                cachedKEMKey = provisioned
+                return provisioned
+            }
+        }
+
+        // Simulator or non-SEP fallback: Keychain-sealed ML-KEM-768 integrityCheckedRepresentation.
+        let swKey = try MLKEM768.PrivateKey()
+        var icBlob = swKey.integrityCheckedRepresentation
+        defer { zeroize(&icBlob) }
         try keychain.save(
-            key,
+            icBlob,
             service: ZDRKeychainService.localVault,
-            account: Self.masterKeyAccount
+            account: ZDRVaultKeychainAccount.mlkem768SoftwareIC
         )
-        return key
+        try keychain.save(
+            Data(LocalVaultProtectionTier.keychainSoftware.rawValue.utf8),
+            service: ZDRKeychainService.localVault,
+            account: ZDRVaultKeychainAccount.mlkem768Tier
+        )
+        let provisioned = VaultKEMKey.software(swKey)
+        cachedKEMKey = provisioned
+        return provisioned
+    }
+
+    // MARK: - Helpers
+
+    private func burnOnDiskVaultOnly() throws {
+        cachedKEMKey = nil
+        // Cryptographic erasure FIRST: destroy ML-KEM-768 blobs, tier lock, and legacy v1 key
+        // BEFORE removing any files from disk.
+        try keychain.delete(
+            service: ZDRKeychainService.localVault,
+            account: ZDRVaultKeychainAccount.mlkem768SecureEnclaveBlob
+        )
+        try keychain.delete(
+            service: ZDRKeychainService.localVault,
+            account: ZDRVaultKeychainAccount.mlkem768SoftwareIC
+        )
+        try keychain.delete(
+            service: ZDRKeychainService.localVault,
+            account: ZDRVaultKeychainAccount.mlkem768Tier
+        )
+        try keychain.delete(
+            service: ZDRKeychainService.localVault,
+            account: ZDRVaultKeychainAccount.legacyV1MasterKey
+        )
+        try keychain.deleteAll(service: ZDRKeychainService.localVault)
+
+        if fileManager.fileExists(atPath: vaultDirectoryURL.path) {
+            try fileManager.removeItem(at: vaultDirectoryURL)
+        }
     }
 
     private func ensureProtectedDirectory() throws {

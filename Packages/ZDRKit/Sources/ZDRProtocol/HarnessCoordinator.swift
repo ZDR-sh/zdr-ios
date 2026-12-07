@@ -53,9 +53,9 @@ public enum SessionHistoryPolicy: String, Codable, Sendable, CaseIterable, Hasha
 
     public var postureSummary: String {
         switch self {
-        case .encryptedOnDevice: "Stored only on this iPhone"
-        case .autoBurn24Hours: "Stored only on this iPhone · Auto-burns after 24h"
-        case .ephemeralRAMOnly: "Temporary session · Cleared on quit"
+        case .encryptedOnDevice: "Encrypted on this iPhone"
+        case .autoBurn24Hours: "Auto-burns after 24 hours"
+        case .ephemeralRAMOnly: "Temporary · Cleared on quit"
         }
     }
 
@@ -204,11 +204,30 @@ public struct ChatMessage: Identifiable, Sendable, Equatable, Codable {
     public var reasoningDurationSeconds: Int?
     public var attachments: [String]
     public var toolCalls: [ToolCallItem]
+    public var generatedImages: [GeneratedImageItem]
+    public var attachedPhotos: [AttachedPhotoItem]
     public var modelID: String?
     public var isStreaming: Bool
     public var zdrVerified: Bool
     public var timestamp: Date
     public var noticeTitle: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case role
+        case text
+        case reasoning
+        case reasoningDurationSeconds
+        case attachments
+        case toolCalls
+        case generatedImages
+        case attachedPhotos
+        case modelID
+        case isStreaming
+        case zdrVerified
+        case timestamp
+        case noticeTitle
+    }
 
     public init(
         id: String = UUID().uuidString.lowercased(),
@@ -218,6 +237,8 @@ public struct ChatMessage: Identifiable, Sendable, Equatable, Codable {
         reasoningDurationSeconds: Int? = nil,
         attachments: [String] = [],
         toolCalls: [ToolCallItem] = [],
+        generatedImages: [GeneratedImageItem] = [],
+        attachedPhotos: [AttachedPhotoItem] = [],
         modelID: String? = nil,
         isStreaming: Bool = false,
         zdrVerified: Bool = true,
@@ -231,11 +252,31 @@ public struct ChatMessage: Identifiable, Sendable, Equatable, Codable {
         self.reasoningDurationSeconds = reasoningDurationSeconds
         self.attachments = attachments
         self.toolCalls = toolCalls
+        self.generatedImages = generatedImages
+        self.attachedPhotos = attachedPhotos
         self.modelID = modelID
         self.isStreaming = isStreaming
         self.zdrVerified = zdrVerified
         self.timestamp = timestamp
         self.noticeTitle = noticeTitle
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(String.self, forKey: .id)
+        self.role = try container.decode(ChatMessageRole.self, forKey: .role)
+        self.text = try container.decode(String.self, forKey: .text)
+        self.reasoning = try container.decodeIfPresent(String.self, forKey: .reasoning)
+        self.reasoningDurationSeconds = try container.decodeIfPresent(Int.self, forKey: .reasoningDurationSeconds)
+        self.attachments = try container.decodeIfPresent([String].self, forKey: .attachments) ?? []
+        self.toolCalls = try container.decodeIfPresent([ToolCallItem].self, forKey: .toolCalls) ?? []
+        self.generatedImages = try container.decodeIfPresent([GeneratedImageItem].self, forKey: .generatedImages) ?? []
+        self.attachedPhotos = try container.decodeIfPresent([AttachedPhotoItem].self, forKey: .attachedPhotos) ?? []
+        self.modelID = try container.decodeIfPresent(String.self, forKey: .modelID)
+        self.isStreaming = try container.decodeIfPresent(Bool.self, forKey: .isStreaming) ?? false
+        self.zdrVerified = try container.decodeIfPresent(Bool.self, forKey: .zdrVerified) ?? true
+        self.timestamp = try container.decodeIfPresent(Date.self, forKey: .timestamp) ?? Date()
+        self.noticeTitle = try container.decodeIfPresent(String.self, forKey: .noticeTitle)
     }
 }
 
@@ -274,26 +315,33 @@ public struct ConversationSession: Identifiable, Sendable, Equatable, Codable {
 
     /// Clean single-line preview snippet of the latest conversation message.
     public var previewSnippet: String {
-        guard let latest = messages.last(where: {
+        if let latest = messages.last(where: {
             $0.role != .notice && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }) else {
-            return ""
+        }) {
+            var cleaned = latest.text
+                .replacingOccurrences(of: "```", with: " ")
+                .replacingOccurrences(of: "`", with: "")
+                .replacingOccurrences(of: "### ", with: "")
+                .replacingOccurrences(of: "## ", with: "")
+                .replacingOccurrences(of: "# ", with: "")
+                .replacingOccurrences(of: "**", with: "")
+                .replacingOccurrences(of: "\r\n", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+            while cleaned.contains("  ") {
+                cleaned = cleaned.replacingOccurrences(of: "  ", with: " ")
+            }
+            let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.count > 120 else { return trimmed }
+            return String(trimmed.prefix(120)).trimmingCharacters(in: .whitespaces)
         }
-        var cleaned = latest.text
-            .replacingOccurrences(of: "```", with: " ")
-            .replacingOccurrences(of: "`", with: "")
-            .replacingOccurrences(of: "### ", with: "")
-            .replacingOccurrences(of: "## ", with: "")
-            .replacingOccurrences(of: "# ", with: "")
-            .replacingOccurrences(of: "**", with: "")
-            .replacingOccurrences(of: "\r\n", with: " ")
-            .replacingOccurrences(of: "\n", with: " ")
-        while cleaned.contains("  ") {
-            cleaned = cleaned.replacingOccurrences(of: "  ", with: " ")
+        if let latestImage = messages.last(where: { !$0.generatedImages.isEmpty })?.generatedImages.last {
+            let prompt = latestImage.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            return prompt.isEmpty ? "Generated picture" : String(prompt.prefix(120))
         }
-        let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count > 120 else { return trimmed }
-        return String(trimmed.prefix(120)).trimmingCharacters(in: .whitespaces)
+        if messages.contains(where: { !$0.attachedPhotos.isEmpty }) {
+            return "Photo message"
+        }
+        return ""
     }
 }
 
@@ -361,6 +409,7 @@ public enum ZDRQAScene: String, Sendable, CaseIterable {
     case settings = "settings"
     case canvasErrorZdr = "canvas-error-zdr"
     case canvasOffline = "canvas-offline"
+    case canvasImageGen = "canvas-image-gen"
 
     public static func fromArguments(_ arguments: [String] = ProcessInfo.processInfo.arguments) -> ZDRQAScene? {
         #if DEBUG
@@ -417,6 +466,10 @@ public final class HarnessCoordinator {
     public var composerDraft: String = ""
     public var pendingAttachments: [String] = []
     public var pendingAttachmentContents: [String: String] = [:]
+    public var isImageCreationMode: Bool = false
+    public var selectedImageStyle: ZDRImageStyle = .illustration
+    public var pendingPhotos: [AttachedPhotoItem] = []
+    public private(set) var isVaultHardwareProtected: Bool = false
 
     public var isCloudSignedIn: Bool {
         if case .signedIn = cloudAuthState { return true }
@@ -466,6 +519,29 @@ public final class HarnessCoordinator {
         pendingAttachmentContents.removeAll()
     }
 
+    public func addPhoto(filename: String, jpegData: Data) {
+        guard pendingPhotos.count < 4 else { return }
+        guard let bounded = AttachedPhotoItem.boundedJPEGData(from: jpegData) else {
+            bannerError = CanvasBannerError(
+                kind: .general,
+                message: "This photo is too large to attach. Choose a smaller image.",
+                retryable: false
+            )
+            return
+        }
+        let trimmedName = filename.trimmingCharacters(in: .whitespacesAndNewlines)
+        let safeName = trimmedName.isEmpty ? "photo.jpg" : trimmedName
+        pendingPhotos.append(AttachedPhotoItem(filename: safeName, jpegData: bounded))
+    }
+
+    public func removePhoto(id: String) {
+        pendingPhotos.removeAll { $0.id == id }
+    }
+
+    public func clearPhotos() {
+        pendingPhotos.removeAll()
+    }
+
     public func setReasoningEffort(_ effort: ReasoningEffort) async {
         reasoningEffort = effort
         guard let transport = activeHarnessTransport,
@@ -499,7 +575,7 @@ public final class HarnessCoordinator {
     public var activeSheet: ActiveCoordinatorSheet?
 
     // Non-sensitive UI & privacy preferences
-    public var historyPolicy: SessionHistoryPolicy = .ephemeralRAMOnly {
+    public var historyPolicy: SessionHistoryPolicy = .encryptedOnDevice {
         didSet {
             guard !suppressPreferencePersistence else { return }
             savePreferences()
@@ -548,7 +624,10 @@ public final class HarnessCoordinator {
     }
 
     public var composerPlaceholder: String {
-        "Message \(targetDisplayName)"
+        if isImageCreationMode {
+            return "Describe a picture to create"
+        }
+        return "Message \(targetDisplayName)"
     }
 
     public var starterPrompts: [String] {
@@ -611,6 +690,7 @@ public final class HarnessCoordinator {
     private let bonjourDiscovery: BonjourHarnessDiscovery
     private let networkPathMonitor: any RemoteNetworkPathMonitoring
     private let cloudTransport: ZDRCloudTransport
+    private let imageGenerator: any OnDeviceImageGenerating
     private let pairingClient: RemotePairingClient
     private let wsConnector: any RemoteWebSocketConnector
     private let allowLoopbackForTesting: Bool
@@ -645,7 +725,9 @@ public final class HarnessCoordinator {
         cloudTransport: ZDRCloudTransport? = nil,
         wsConnector: any RemoteWebSocketConnector = URLSessionRemoteWebSocketConnector(),
         networkPathMonitor: any RemoteNetworkPathMonitoring = NWRemoteNetworkPathMonitor(),
-        allowLoopbackForTesting: Bool = false
+        allowLoopbackForTesting: Bool = false,
+        vaultDirectoryURL: URL? = nil,
+        imageGenerator: any OnDeviceImageGenerating = OnDeviceImageGenerator()
     ) {
         self.keychain = keychain
         self.userDefaults = userDefaults
@@ -653,9 +735,14 @@ public final class HarnessCoordinator {
         self.wsConnector = wsConnector
         self.networkPathMonitor = networkPathMonitor
         self.allowLoopbackForTesting = allowLoopbackForTesting
+        self.imageGenerator = imageGenerator
         self.identityStore = DeviceIdentityStore(keychain: keychain)
         self.pairedStore = PairedHarnessStore(keychain: keychain)
-        self.localVault = EphemeralLocalVault(mode: .ephemeralInMemory, keychain: keychain)
+        self.localVault = EphemeralLocalVault(
+            mode: .encryptedOnDevice,
+            keychain: keychain,
+            vaultDirectoryURL: vaultDirectoryURL
+        )
         self.burnService = VaultBurnService(vault: self.localVault, keychain: keychain)
         self.bonjourDiscovery = BonjourHarnessDiscovery()
         self.pairingClient = RemotePairingClient(
@@ -769,6 +856,7 @@ public final class HarnessCoordinator {
                 composerDraft = ""
                 pendingAttachments = []
                 pendingAttachmentContents = [:]
+                pendingPhotos = []
                 lastResponseMeta = nil
             } else {
                 startNewSession()
@@ -939,29 +1027,57 @@ public final class HarnessCoordinator {
         handleServerEvent(reply)
     }
 
-    // MARK: - Messaging & Streaming
+    // MARK: - Messaging, Picture Creation & Streaming
 
     public func sendDraft() async {
         guard !isGenerating else { return }
         let prompt = composerDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !prompt.isEmpty else { return }
+        if isImageCreationMode {
+            guard !prompt.isEmpty else { return }
+            composerDraft = ""
+            await generateImage(prompt: prompt, style: selectedImageStyle)
+            return
+        }
         let attachments = pendingAttachments
         let attachmentContents = pendingAttachmentContents
+        let photos = pendingPhotos
+        guard !prompt.isEmpty || !photos.isEmpty else { return }
+        let effectivePrompt = prompt.isEmpty ? "Describe this photo." : prompt
         composerDraft = ""
         pendingAttachments = []
         pendingAttachmentContents = [:]
-        await sendPrompt(prompt, attachments: attachments, attachmentContents: attachmentContents)
+        pendingPhotos = []
+        await sendPrompt(
+            effectivePrompt,
+            attachments: attachments,
+            attachmentContents: attachmentContents,
+            photos: photos
+        )
     }
 
     public func sendPrompt(
         _ prompt: String,
         attachments: [String] = [],
-        attachmentContents: [String: String] = [:]
+        attachmentContents: [String: String] = [:],
+        photos: [AttachedPhotoItem] = []
     ) async {
         guard !isGenerating else { return }
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty || !photos.isEmpty else { return }
         bannerError = nil
+
+        if let imageCommand = Self.parseImageSlashCommand(trimmed) {
+            guard !imageCommand.isEmpty else {
+                bannerError = CanvasBannerError(
+                    kind: .general,
+                    message: ZDRImageGenerationError.emptyPrompt.localizedDescription,
+                    retryable: false
+                )
+                return
+            }
+            await generateImage(prompt: imageCommand, style: selectedImageStyle)
+            return
+        }
 
         switch activeTarget {
         case .zdrCloud:
@@ -969,6 +1085,7 @@ public final class HarnessCoordinator {
                 trimmed,
                 attachments: attachments,
                 attachmentContents: attachmentContents,
+                photos: photos,
                 appendUserMessage: true
             )
         case .pairedHarness, .loopback:
@@ -978,6 +1095,188 @@ public final class HarnessCoordinator {
                 appendUserMessage: true
             )
         }
+    }
+
+    /// Generates an on-device zero-retention picture in the active conversation and saves to the local vault.
+    public func generateImage(prompt: String, style: ZDRImageStyle? = nil) async {
+        guard !isGenerating else { return }
+        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            bannerError = CanvasBannerError(
+                kind: .general,
+                message: ZDRImageGenerationError.emptyPrompt.localizedDescription,
+                retryable: false
+            )
+            return
+        }
+
+        let resolvedStyle = style ?? selectedImageStyle
+        bannerError = nil
+
+        let userMsg = ChatMessage(
+            role: .user,
+            text: trimmed,
+            zdrVerified: true
+        )
+        messages.append(userMsg)
+        saveCurrentSessionSnapshot(firstPromptHint: trimmed, pruneEmptyAssistantPlaceholders: false)
+
+        let imageItem = GeneratedImageItem(
+            prompt: trimmed,
+            style: resolvedStyle,
+            pngData: nil,
+            isGenerating: true,
+            errorMessage: nil,
+            createdAt: Date()
+        )
+        let assistantMsg = ChatMessage(
+            role: .assistant,
+            text: "",
+            generatedImages: [imageItem],
+            modelID: nil,
+            isStreaming: true,
+            zdrVerified: true
+        )
+        messages.append(assistantMsg)
+
+        runImageGenerationTask(
+            messageID: assistantMsg.id,
+            imageID: imageItem.id,
+            prompt: trimmed,
+            style: resolvedStyle
+        )
+    }
+
+    /// Regenerates an existing generated picture in place without duplicating the user message.
+    public func regenerateImage(messageID: String, imageID: String) async {
+        if isGenerating {
+            cancelActiveGeneration()
+        }
+        guard let mIdx = messages.firstIndex(where: { $0.id == messageID }),
+              let iIdx = messages[mIdx].generatedImages.firstIndex(where: { $0.id == imageID }) else {
+            return
+        }
+
+        let prompt = messages[mIdx].generatedImages[iIdx].prompt
+        let style = messages[mIdx].generatedImages[iIdx].style
+        bannerError = nil
+
+        messages[mIdx].generatedImages[iIdx].pngData = nil
+        messages[mIdx].generatedImages[iIdx].isGenerating = true
+        messages[mIdx].generatedImages[iIdx].errorMessage = nil
+        messages[mIdx].generatedImages[iIdx].generationDurationSeconds = nil
+        messages[mIdx].generatedImages[iIdx].createdAt = Date()
+        messages[mIdx].isStreaming = true
+
+        runImageGenerationTask(
+            messageID: messageID,
+            imageID: imageID,
+            prompt: prompt,
+            style: style
+        )
+    }
+
+    private func runImageGenerationTask(
+        messageID: String,
+        imageID: String,
+        prompt: String,
+        style: ZDRImageStyle
+    ) {
+        activeStreamGeneration &+= 1
+        let streamGeneration = activeStreamGeneration
+        let targetSessionID = activeSessionID
+        streamingMessageID = messageID
+        isGenerating = true
+        activeStatusVerb = "Creating image"
+        startThinkingTimer()
+        let startedAt = ContinuousClock.now
+
+        streamingTask?.cancel()
+        streamingTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let pngData = try await self.imageGenerator.generatePNG(prompt: prompt, style: style)
+                try Task.checkCancellation()
+                guard self.activeSessionID == targetSessionID,
+                      self.activeStreamGeneration == streamGeneration else {
+                    return
+                }
+                let elapsed = ContinuousClock.now - startedAt
+                let elapsedSeconds = max(Int(elapsed.components.seconds), 1)
+                if let mIdx = self.messages.firstIndex(where: { $0.id == messageID }),
+                   let iIdx = self.messages[mIdx].generatedImages.firstIndex(where: { $0.id == imageID }) {
+                    self.messages[mIdx].generatedImages[iIdx].pngData = pngData
+                    self.messages[mIdx].generatedImages[iIdx].isGenerating = false
+                    self.messages[mIdx].generatedImages[iIdx].errorMessage = nil
+                    self.messages[mIdx].generatedImages[iIdx].generationDurationSeconds = elapsedSeconds
+                    self.messages[mIdx].isStreaming = false
+                }
+                self.stopThinkingTimer()
+                self.activeStatusVerb = nil
+                self.streamingMessageID = nil
+                self.saveCurrentSessionSnapshot(
+                    firstPromptHint: nil,
+                    pruneEmptyAssistantPlaceholders: true,
+                    persistInBackground: false
+                )
+                await self.persistCurrentSessionIfPermitted()
+                self.isGenerating = false
+            } catch is CancellationError {
+                guard self.activeSessionID == targetSessionID,
+                      self.activeStreamGeneration == streamGeneration else {
+                    return
+                }
+                if let mIdx = self.messages.firstIndex(where: { $0.id == messageID }),
+                   let iIdx = self.messages[mIdx].generatedImages.firstIndex(where: { $0.id == imageID }) {
+                    self.messages[mIdx].generatedImages[iIdx].isGenerating = false
+                    if self.messages[mIdx].generatedImages[iIdx].pngData == nil {
+                        self.messages[mIdx].generatedImages[iIdx].errorMessage = ZDRImageGenerationError.cancelled.localizedDescription
+                    }
+                    self.messages[mIdx].isStreaming = false
+                }
+                self.stopThinkingTimer()
+                self.isGenerating = false
+                self.activeStatusVerb = nil
+                self.streamingMessageID = nil
+                self.saveCurrentSessionSnapshot()
+            } catch {
+                guard self.activeSessionID == targetSessionID,
+                      self.activeStreamGeneration == streamGeneration else {
+                    return
+                }
+                let message: String
+                if let genErr = error as? ZDRImageGenerationError {
+                    message = genErr.localizedDescription
+                } else {
+                    let clean = SecretScanner.redact(error.localizedDescription).redacted
+                    message = clean.isEmpty
+                        ? ZDRImageGenerationError.creationFailed.localizedDescription
+                        : clean
+                }
+                if let mIdx = self.messages.firstIndex(where: { $0.id == messageID }),
+                   let iIdx = self.messages[mIdx].generatedImages.firstIndex(where: { $0.id == imageID }) {
+                    self.messages[mIdx].generatedImages[iIdx].isGenerating = false
+                    self.messages[mIdx].generatedImages[iIdx].errorMessage = message
+                    self.messages[mIdx].isStreaming = false
+                }
+                self.stopThinkingTimer()
+                self.isGenerating = false
+                self.activeStatusVerb = nil
+                self.streamingMessageID = nil
+                self.saveCurrentSessionSnapshot()
+            }
+        }
+    }
+
+    private static func parseImageSlashCommand(_ trimmed: String) -> String? {
+        let lower = trimmed.lowercased()
+        if lower == "/image" {
+            return ""
+        }
+        if lower.hasPrefix("/image ") || lower.hasPrefix("/image\n") || lower.hasPrefix("/image\t") {
+            return String(trimmed.dropFirst(6)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return nil
     }
 
     /// Regenerates an assistant reply in place without duplicating the preceding user message.
@@ -1080,6 +1379,15 @@ public final class HarnessCoordinator {
         if let msgID = streamingMessageID,
            let idx = messages.firstIndex(where: { $0.id == msgID }) {
             messages[idx].isStreaming = false
+            for iIdx in messages[idx].generatedImages.indices {
+                if messages[idx].generatedImages[iIdx].isGenerating {
+                    messages[idx].generatedImages[iIdx].isGenerating = false
+                    if messages[idx].generatedImages[iIdx].pngData == nil,
+                       messages[idx].generatedImages[iIdx].errorMessage == nil {
+                        messages[idx].generatedImages[iIdx].errorMessage = ZDRImageGenerationError.cancelled.localizedDescription
+                    }
+                }
+            }
             if Self.isEmptyGhostAssistantMessage(messages[idx]) {
                 messages.remove(at: idx)
             } else if messages[idx].reasoning != nil, messages[idx].reasoningDurationSeconds == nil {
@@ -1172,6 +1480,7 @@ public final class HarnessCoordinator {
         _ prompt: String,
         attachments: [String],
         attachmentContents: [String: String] = [:],
+        photos: [AttachedPhotoItem] = [],
         appendUserMessage: Bool = true
     ) async {
         guard isCloudSignedIn else {
@@ -1189,6 +1498,7 @@ public final class HarnessCoordinator {
                 role: .user,
                 text: prompt,
                 attachments: attachments,
+                attachedPhotos: photos,
                 zdrVerified: true
             )
             messages.append(userMsg)
@@ -1219,6 +1529,7 @@ public final class HarnessCoordinator {
             guard msg.id != assistantMsg.id else { return nil }
             switch msg.role {
             case .user:
+                let photoURLs = msg.attachedPhotos.map(\.dataURL)
                 if msg.id == latestUserMessageID && !attachmentContents.isEmpty {
                     let blocks = attachments.compactMap { name -> String? in
                         guard let content = attachmentContents[name], !content.isEmpty else { return nil }
@@ -1227,11 +1538,16 @@ public final class HarnessCoordinator {
                     if !blocks.isEmpty {
                         return CloudChatMessage(
                             role: .user,
-                            content: "\(msg.text)\n\n\(blocks.joined(separator: "\n\n"))"
+                            content: "\(msg.text)\n\n\(blocks.joined(separator: "\n\n"))",
+                            imageDataURLs: photoURLs
                         )
                     }
                 }
-                return CloudChatMessage(role: .user, content: msg.text)
+                return CloudChatMessage(
+                    role: .user,
+                    content: msg.text,
+                    imageDataURLs: photoURLs
+                )
             case .assistant:
                 guard !msg.text.isEmpty else { return nil }
                 return CloudChatMessage(role: .assistant, content: msg.text)
@@ -1240,7 +1556,13 @@ public final class HarnessCoordinator {
             }
         }
         if historyMessages.isEmpty {
-            historyMessages.append(CloudChatMessage(role: .user, content: prompt))
+            historyMessages.append(
+                CloudChatMessage(
+                    role: .user,
+                    content: prompt,
+                    imageDataURLs: photos.map(\.dataURL)
+                )
+            )
         }
 
         let request = CloudChatRequest(
@@ -2088,7 +2410,8 @@ public final class HarnessCoordinator {
 
     private func saveCurrentSessionSnapshot(
         firstPromptHint: String?,
-        pruneEmptyAssistantPlaceholders: Bool
+        pruneEmptyAssistantPlaceholders: Bool,
+        persistInBackground: Bool = true
     ) {
         flushStreamingBuffersNow()
 
@@ -2104,6 +2427,9 @@ public final class HarnessCoordinator {
                     msg.reasoningDurationSeconds = max(thinkingElapsedSeconds, 1)
                 }
             }
+            for iIdx in msg.generatedImages.indices where msg.generatedImages[iIdx].isGenerating {
+                msg.generatedImages[iIdx].isGenerating = false
+            }
             snapshotMessages.append(msg)
         }
 
@@ -2118,7 +2444,7 @@ public final class HarnessCoordinator {
             return
         }
 
-        if historyPolicy != .ephemeralRAMOnly {
+        if persistInBackground && historyPolicy != .ephemeralRAMOnly {
             Task { [weak self] in
                 await self?.persistSessionRecordIfPermitted(savedSession)
             }
@@ -2129,7 +2455,7 @@ public final class HarnessCoordinator {
         guard msg.role == .assistant else { return false }
         let textEmpty = msg.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let reasoningEmpty = (msg.reasoning ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        return textEmpty && reasoningEmpty && msg.toolCalls.isEmpty
+        return textEmpty && reasoningEmpty && msg.toolCalls.isEmpty && msg.generatedImages.isEmpty
     }
 
     public func startNewSession() {
@@ -2144,6 +2470,7 @@ public final class HarnessCoordinator {
         composerDraft = ""
         pendingAttachments = []
         pendingAttachmentContents = [:]
+        pendingPhotos = []
         bannerError = nil
         lastResponseMeta = nil
 
@@ -2176,6 +2503,7 @@ public final class HarnessCoordinator {
         composerDraft = ""
         pendingAttachments = []
         pendingAttachmentContents = [:]
+        pendingPhotos = []
         bannerError = nil
         lastResponseMeta = nil
         if activeSheet == .sessionDrawer {
@@ -2269,6 +2597,7 @@ public final class HarnessCoordinator {
             composerDraft = ""
             pendingAttachments = []
             pendingAttachmentContents = [:]
+            pendingPhotos = []
             bannerError = nil
             lastResponseMeta = nil
             if activeTarget.isHarness {
@@ -2293,6 +2622,8 @@ public final class HarnessCoordinator {
         composerDraft = ""
         pendingAttachments = []
         pendingAttachmentContents = [:]
+        pendingPhotos = []
+        isImageCreationMode = false
         messages = []
         sessions = []
         lastResponseMeta = nil
@@ -2300,6 +2631,7 @@ public final class HarnessCoordinator {
         clearApprovalState()
 
         try? await burnService.burnLocalSessions()
+        isVaultHardwareProtected = await localVault.isHardwareProtected
         activeSessionID = ZDRBrandedID.makeSessionID()
     }
 
@@ -2383,11 +2715,19 @@ public final class HarnessCoordinator {
         return nil
     }
 
+    public func refreshVaultProtectionStatus() async {
+        isVaultHardwareProtected = await localVault.isHardwareProtected
+    }
+
     internal func syncVaultMode() async {
         if !messages.isEmpty {
             saveCurrentSessionSnapshot(firstPromptHint: nil, pruneEmptyAssistantPlaceholders: !isGenerating)
         }
         try? await localVault.setMode(historyPolicy.vaultMode)
+        if historyPolicy != .ephemeralRAMOnly {
+            try? await localVault.prepareKeyIfNeeded()
+        }
+        isVaultHardwareProtected = await localVault.isHardwareProtected
         if historyPolicy == .autoBurn24Hours {
             await pruneExpiredSessions()
         }
@@ -2814,6 +3154,9 @@ public final class HarnessCoordinator {
         activeSheet = nil
         isGenerating = false
         activeStatusVerb = nil
+        isImageCreationMode = false
+        selectedImageStyle = .illustration
+        pendingPhotos = []
 
         let sampleDiff = FileDiffRecord(
             path: "RelayClient.swift",
@@ -3146,6 +3489,71 @@ public final class HarnessCoordinator {
                 macHex: String(repeating: "f", count: 64)
             )
             isApprovalMinimized = true
+
+        case .canvasImageGen:
+            activeTarget = .zdrCloud
+            connectionState = .disconnected
+            isImageCreationMode = true
+            selectedImageStyle = .illustration
+            let samplePNG = OnDeviceImageGenerator.makeSampleArchitecturalLandscapePNG()
+            messages = [
+                ChatMessage(
+                    id: "qa-img-u1",
+                    role: .user,
+                    text: "A quiet glass pavilion beside a mountain lake at dusk, architectural illustration",
+                    timestamp: now.addingTimeInterval(-38)
+                ),
+                ChatMessage(
+                    id: "qa-img-a1",
+                    role: .assistant,
+                    text: "",
+                    generatedImages: [
+                        GeneratedImageItem(
+                            id: "qa-gen-complete",
+                            prompt: "A quiet glass pavilion beside a mountain lake at dusk, architectural illustration",
+                            style: .illustration,
+                            pngData: samplePNG,
+                            isGenerating: false,
+                            errorMessage: nil,
+                            createdAt: now.addingTimeInterval(-32),
+                            generationDurationSeconds: 4
+                        )
+                    ],
+                    modelID: nil,
+                    isStreaming: false,
+                    zdrVerified: true,
+                    timestamp: now.addingTimeInterval(-32)
+                ),
+                ChatMessage(
+                    id: "qa-img-u2",
+                    role: .user,
+                    text: "A minimalist timber studio in morning mist, ink sketch",
+                    timestamp: now.addingTimeInterval(-6)
+                ),
+                ChatMessage(
+                    id: "qa-img-a2",
+                    role: .assistant,
+                    text: "",
+                    generatedImages: [
+                        GeneratedImageItem(
+                            id: "qa-gen-live",
+                            prompt: "A minimalist timber studio in morning mist, ink sketch",
+                            style: .sketch,
+                            pngData: nil,
+                            isGenerating: true,
+                            errorMessage: nil,
+                            createdAt: now.addingTimeInterval(-3)
+                        )
+                    ],
+                    modelID: nil,
+                    isStreaming: true,
+                    zdrVerified: true,
+                    timestamp: now.addingTimeInterval(-3)
+                )
+            ]
+            isGenerating = true
+            activeStatusVerb = "Creating image"
+            thinkingElapsedSeconds = 3
         }
     }
 }

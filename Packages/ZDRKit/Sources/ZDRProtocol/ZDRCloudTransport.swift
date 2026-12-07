@@ -988,12 +988,32 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
 
     // MARK: - Private Request Helpers
 
-    private func buildChatBody(_ chatRequest: CloudChatRequest) throws -> Data {
+    /// Encodes a `CloudChatRequest` into OpenAI-compatible JSON bytes, automatically switching
+    /// any message carrying `imageDataURLs` to a multimodal `content` array.
+    public static func buildChatBody(_ chatRequest: CloudChatRequest) throws -> Data {
         let encodedMessages: [[String: Any]] = chatRequest.messages.map { msg in
             var dict: [String: Any] = [
-                "role": msg.role.rawValue,
-                "content": msg.content
+                "role": msg.role.rawValue
             ]
+            if msg.imageDataURLs.isEmpty {
+                dict["content"] = msg.content
+            } else {
+                var parts: [[String: Any]] = [
+                    [
+                        "type": "text",
+                        "text": msg.content
+                    ]
+                ]
+                for dataURL in msg.imageDataURLs {
+                    parts.append([
+                        "type": "image_url",
+                        "image_url": [
+                            "url": dataURL
+                        ]
+                    ])
+                }
+                dict["content"] = parts
+            }
             if let toolCallID = msg.toolCallID {
                 dict["tool_call_id"] = toolCallID
             }
@@ -1030,6 +1050,10 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         }
 
         return try JSONSerialization.data(withJSONObject: body)
+    }
+
+    private func buildChatBody(_ chatRequest: CloudChatRequest) throws -> Data {
+        try Self.buildChatBody(chatRequest)
     }
 
     private func makeAuthorizedRequest(

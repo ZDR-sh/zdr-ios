@@ -1,3 +1,4 @@
+import PhotosUI
 import SwiftUI
 import UniformTypeIdentifiers
 import ZDRCrypto
@@ -23,12 +24,17 @@ struct RootAgentView: View {
 
     @State private var isNearBottom = true
     @State private var isImportingFile = false
+    @State private var isPickingPhotos = false
+    @State private var selectedPhotoItems: [PhotosPickerItem] = []
     @State private var showDeviceLogin = false
     @State private var lastAutoScrollAt = Date.distantPast
     @State private var expandedDiff: ExpandedDiffPayload?
+    @State private var lightboxImage: LightboxImagePayload?
     @State private var pendingExternalURL: ValidatedExternalURL?
     @State private var copiedMessageID: String?
     @State private var copyFeedbackResetTask: Task<Void, Never>?
+    @State private var baselineMessageIDs: Set<String> = []
+    @State private var isScrollOrbPulseBright = false
 
     // Interactive slide-over sidebar state
     @State private var sidebarDragTranslation: CGFloat = 0
@@ -244,11 +250,26 @@ struct RootAgentView: View {
                     DeviceLoginSheetView(coordinator: coordinator)
                 }
         }
+        .fullScreenCover(item: $lightboxImage) { payload in
+            ImageLightboxView(
+                payload: payload,
+                onRegenerate: (payload.messageID != nil && payload.imageItemID != nil) ? {
+                    guard let messageID = payload.messageID, let imageID = payload.imageItemID else { return }
+                    sendHapticTick += 1
+                    isNearBottom = true
+                    Task { await coordinator.regenerateImage(messageID: messageID, imageID: imageID) }
+                } : nil
+            )
+        }
+        .onAppear {
+            baselineMessageIDs = Set(coordinator.messages.map(\.id))
+        }
         .onChange(of: coordinator.activeSessionID) { _, _ in
             isNearBottom = true
             lastAutoScrollAt = .distantPast
             copiedMessageID = nil
             isComposerFocused = false
+            baselineMessageIDs = Set(coordinator.messages.map(\.id))
         }
         .alert(
             "Open external link?",
@@ -692,6 +713,7 @@ struct RootAgentView: View {
                     Button {
                         sendHapticTick += 1
                         isComposerFocused = false
+                        isNearBottom = true
                         Task { await coordinator.sendPrompt(card.prompt) }
                     } label: {
                         VStack(alignment: .leading, spacing: ZDRSpacing.xs) {
@@ -739,7 +761,14 @@ struct RootAgentView: View {
                         .id(message.id)
                 }
 
+                let hasLiveImageGenerating = coordinator.messages.last?.generatedImages.contains(where: \.isGenerating) == true
+                let hasLiveReasoningBox = coordinator.messages.last.map {
+                    $0.role == .assistant && $0.isStreaming && $0.text.isEmpty && !($0.reasoning?.isEmpty ?? true)
+                } == true
+
                 if coordinator.isGenerating,
+                   !hasLiveImageGenerating,
+                   !hasLiveReasoningBox,
                    let verb = coordinator.activeStatusVerb,
                    !verb.isEmpty {
                     QuietThinkingRow(
@@ -762,11 +791,6 @@ struct RootAgentView: View {
         .defaultScrollAnchor(.bottom)
         .zdrSoftScrollEdge()
         .scrollDismissesKeyboard(.interactively)
-        .onAppear {
-            if !coordinator.messages.isEmpty {
-                proxy.scrollTo("stream-bottom-anchor", anchor: .bottom)
-            }
-        }
         .onScrollGeometryChange(for: Bool.self) { geometry in
             let distanceFromBottom = geometry.contentSize.height - geometry.visibleRect.maxY
             return distanceFromBottom <= 240
@@ -777,7 +801,10 @@ struct RootAgentView: View {
                 }
             }
         }
-        .onChange(of: coordinator.messages.count) { _, _ in
+        .onChange(of: coordinator.messages.count) { oldCount, newCount in
+            if newCount > oldCount && coordinator.messages.last?.role == .user {
+                isNearBottom = true
+            }
             guard isNearBottom else { return }
             withAnimation(ZDRMotion.smooth(reduceMotion: reduceMotion)) {
                 proxy.scrollTo("stream-bottom-anchor", anchor: .bottom)
@@ -786,20 +813,48 @@ struct RootAgentView: View {
         .onChange(of: coordinator.messages.last?.text.count ?? 0) { _, _ in
             guard isNearBottom else { return }
             let now = Date()
-            guard now.timeIntervalSince(lastAutoScrollAt) >= 0.12 else { return }
+            guard now.timeIntervalSince(lastAutoScrollAt) >= 0.10 else { return }
+            lastAutoScrollAt = now
+            proxy.scrollTo("stream-bottom-anchor", anchor: .bottom)
+        }
+        .onChange(of: coordinator.messages.last?.reasoning?.count ?? 0) { _, _ in
+            guard isNearBottom else { return }
+            let now = Date()
+            guard now.timeIntervalSince(lastAutoScrollAt) >= 0.14 else { return }
             lastAutoScrollAt = now
             proxy.scrollTo("stream-bottom-anchor", anchor: .bottom)
         }
     }
 
+    private func shouldAnimateEntrance(for message: ChatMessage) -> Bool {
+        guard !baselineMessageIDs.contains(message.id) else { return false }
+        return Date().timeIntervalSince(message.timestamp) < 2.0
+    }
+
     @ViewBuilder
     private func messageRow(_ message: ChatMessage) -> some View {
+        let animateEntrance = shouldAnimateEntrance(for: message)
         switch message.role {
         case .user:
             ZDRUserMessageBubble(
                 text: message.text,
-                attachmentNames: message.attachments
+                attachmentNames: message.attachments,
+                photoDataList: message.attachedPhotos.map(\.jpegData),
+                onTapPhoto: { index in
+                    guard index >= 0, index < message.attachedPhotos.count else { return }
+                    let photo = message.attachedPhotos[index]
+                    selectionHapticTick += 1
+                    lightboxImage = LightboxImagePayload(
+                        id: photo.id,
+                        prompt: photo.filename,
+                        styleLabel: "Photo",
+                        imageData: photo.jpegData,
+                        messageID: nil,
+                        imageItemID: nil
+                    )
+                }
             )
+            .zdrMessageEntrance(isUserMessage: true, shouldAnimateEntrance: animateEntrance)
             .contextMenu {
                 Button {
                     selectionHapticTick += 1
@@ -813,7 +868,7 @@ struct RootAgentView: View {
                     coordinator.composerDraft = message.text
                     isComposerFocused = true
                 } label: {
-                    Label("Reuse in composer", systemImage: "arrow.uturn.left")
+                    Label("Edit and resend", systemImage: "pencil.line")
                 }
             }
 
@@ -823,7 +878,10 @@ struct RootAgentView: View {
                     ZDRReasoningDisclosure(
                         durationSeconds: message.reasoningDurationSeconds,
                         reasoningText: reasoning,
-                        isStreaming: message.isStreaming && message.text.isEmpty
+                        isStreaming: message.isStreaming && message.text.isEmpty,
+                        onCopy: { value in
+                            SafePasteboard.copySensitive(value)
+                        }
                     )
                 }
 
@@ -856,9 +914,63 @@ struct RootAgentView: View {
                     }
                 }
 
+                if !message.generatedImages.isEmpty {
+                    VStack(alignment: .leading, spacing: ZDRSpacing.sm) {
+                        ForEach(message.generatedImages) { item in
+                            ZDRGeneratedImageCard(
+                                prompt: item.prompt,
+                                styleLabel: item.style.displayName,
+                                pngData: item.pngData,
+                                isGenerating: item.isGenerating,
+                                errorMessage: item.errorMessage,
+                                createdAt: item.createdAt,
+                                onTapImage: {
+                                    guard let data = item.pngData else { return }
+                                    selectionHapticTick += 1
+                                    lightboxImage = LightboxImagePayload(
+                                        id: item.id,
+                                        prompt: item.prompt,
+                                        styleLabel: item.style.displayName,
+                                        imageData: data,
+                                        messageID: message.id,
+                                        imageItemID: item.id
+                                    )
+                                },
+                                onSave: {
+                                    guard let data = item.pngData else { return }
+                                    Task {
+                                        let result = await ZDRPhotoLibrarySaver.saveImageData(data)
+                                        if result == .permissionDenied {
+                                            coordinator.bannerError = CanvasBannerError(
+                                                kind: .general,
+                                                message: "Allow photo library access in Settings to save pictures.",
+                                                retryable: true
+                                            )
+                                        } else if result == .failed {
+                                            coordinator.bannerError = CanvasBannerError(
+                                                kind: .general,
+                                                message: "Could not save picture to Photos.",
+                                                retryable: true
+                                            )
+                                        }
+                                    }
+                                },
+                                onRegenerate: !coordinator.isGenerating ? {
+                                    sendHapticTick += 1
+                                    isNearBottom = true
+                                    Task {
+                                        await coordinator.regenerateImage(messageID: message.id, imageID: item.id)
+                                    }
+                                } : nil
+                            )
+                        }
+                    }
+                }
+
                 if !message.text.isEmpty {
                     EditorialMarkdownView(
                         markdown: message.text,
+                        isStreaming: message.isStreaming,
                         onCopyCode: { code in
                             SafePasteboard.copySensitive(code)
                         },
@@ -891,6 +1003,7 @@ struct RootAgentView: View {
                     assistantActionRow(for: message)
                 }
             }
+            .zdrMessageEntrance(isUserMessage: false, shouldAnimateEntrance: animateEntrance)
 
         case .notice:
             HStack(spacing: ZDRSpacing.xs) {
@@ -1052,20 +1165,43 @@ struct RootAgentView: View {
                         if !isNearBottom && !coordinator.messages.isEmpty {
                             Button {
                                 selectionHapticTick += 1
+                                isNearBottom = true
                                 withAnimation(ZDRMotion.smooth(reduceMotion: reduceMotion)) {
                                     proxy.scrollTo("stream-bottom-anchor", anchor: .bottom)
                                 }
                             } label: {
-                                Image(systemName: "arrow.down")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(ZDRColor.inkPrimary)
-                                    .frame(width: ZDRSpacing.minTouchTarget, height: ZDRSpacing.minTouchTarget)
-                                    .contentShape(Circle())
+                                HStack(spacing: 6) {
+                                    if coordinator.isGenerating {
+                                        Circle()
+                                            .fill(ZDRColor.positive)
+                                            .frame(width: 6, height: 6)
+                                            .opacity(reduceMotion ? 0.9 : (isScrollOrbPulseBright ? 1.0 : 0.35))
+                                            .accessibilityHidden(true)
+                                    }
+                                    Image(systemName: "arrow.down")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(ZDRColor.inkPrimary)
+                                }
+                                .padding(.horizontal, coordinator.isGenerating ? 14 : 0)
+                                .frame(
+                                    minWidth: ZDRSpacing.minTouchTarget,
+                                    minHeight: ZDRSpacing.minTouchTarget
+                                )
+                                .contentShape(Capsule())
                             }
                             .buttonStyle(.plain)
-                            .zdrGlassChrome(in: Circle(), interactive: true)
+                            .zdrGlassChrome(in: Capsule(), interactive: true)
                             .zdrGlassTransition(.materialize, reduceMotion: reduceMotion)
-                            .accessibilityLabel(Text("Scroll to latest message"))
+                            .animation(ZDRMotion.morph(reduceMotion: reduceMotion), value: coordinator.isGenerating)
+                            .onAppear {
+                                guard !reduceMotion else { return }
+                                withAnimation(ZDRMotion.breathe) {
+                                    isScrollOrbPulseBright = true
+                                }
+                            }
+                            .accessibilityLabel(
+                                Text(coordinator.isGenerating ? "Scroll to live response" : "Scroll to latest message")
+                            )
                         }
                     }
                     .padding(.horizontal, ZDRSpacing.screenMargin)
@@ -1075,6 +1211,22 @@ struct RootAgentView: View {
             if let banner = coordinator.bannerError {
                 bannerNoticeView(banner)
                     .padding(.horizontal, ZDRSpacing.screenMargin)
+                    .transition(.opacity)
+            }
+
+            if coordinator.isImageCreationMode {
+                GlassEffectContainer(spacing: ZDRSpacing.xs) {
+                    HStack(spacing: 0) {
+                        imageCreationModePill
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, ZDRSpacing.screenMargin)
+                }
+                .transition(.opacity)
+            }
+
+            if !coordinator.pendingPhotos.isEmpty {
+                pendingPhotosStrip
                     .transition(.opacity)
             }
 
@@ -1185,15 +1337,152 @@ struct RootAgentView: View {
         }
     }
 
+    private var imageCreationModePill: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "wand.and.stars")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(ZDRColor.inkPrimary)
+                .accessibilityHidden(true)
+
+            Text("Image")
+                .font(ZDRTypography.metadata.weight(.semibold))
+                .foregroundStyle(ZDRColor.inkPrimary)
+
+            Text("·")
+                .font(ZDRTypography.metadata)
+                .foregroundStyle(ZDRColor.inkTertiary)
+                .accessibilityHidden(true)
+
+            Menu {
+                ForEach(ZDRImageStyle.allCases) { style in
+                    Button {
+                        selectionHapticTick += 1
+                        coordinator.selectedImageStyle = style
+                    } label: {
+                        if coordinator.selectedImageStyle == style {
+                            Label(style.displayName, systemImage: "checkmark")
+                        } else {
+                            Label(style.displayName, systemImage: style.sfSymbolName)
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Text(coordinator.selectedImageStyle.displayName)
+                        .font(ZDRTypography.metadata.weight(.medium))
+                        .foregroundStyle(ZDRColor.inkSecondary)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(ZDRColor.inkTertiary)
+                }
+                .frame(minHeight: 34)
+                .contentShape(Rectangle())
+            }
+            .accessibilityLabel(Text("Image style: \(coordinator.selectedImageStyle.displayName)"))
+
+            Button {
+                selectionHapticTick += 1
+                withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+                    coordinator.isImageCreationMode = false
+                }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(ZDRColor.inkSecondary)
+                    .frame(minWidth: 36, minHeight: 36)
+                    .contentShape(Rectangle().inset(by: -6))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text("Exit image creation mode"))
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, 6)
+        .frame(minHeight: 36)
+        .zdrGlassChrome(in: Capsule(), interactive: true)
+        .zdrGlassTransition(.materialize, reduceMotion: reduceMotion)
+        .accessibilityIdentifier("composer.imageModePill")
+    }
+
+    private var pendingPhotosStrip: some View {
+        let thumbShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: ZDRSpacing.xs) {
+                ForEach(coordinator.pendingPhotos) { photo in
+                    if let uiImage = UIImage(data: photo.jpegData) {
+                        ZStack(alignment: .topTrailing) {
+                            Image(uiImage: uiImage)
+                                .resizable()
+                                .scaledToFill()
+                                .frame(width: 48, height: 48)
+                                .clipShape(thumbShape)
+                                .zdrHairlineBorder(in: thumbShape)
+
+                            Button {
+                                selectionHapticTick += 1
+                                withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+                                    coordinator.removePhoto(id: photo.id)
+                                }
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .symbolRenderingMode(.palette)
+                                    .foregroundStyle(ZDRColor.primaryActionInk, ZDRColor.primaryActionFill)
+                                    .frame(width: 24, height: 24)
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .offset(x: 6, y: -6)
+                            .accessibilityLabel(Text("Remove \(photo.filename)"))
+                        }
+                        .padding(.top, 6)
+                        .padding(.trailing, 6)
+                    }
+                }
+            }
+            .padding(.horizontal, ZDRSpacing.screenMargin)
+        }
+    }
+
+    private var resolvedComposerPlaceholder: String {
+        if dynamicTypeSize.isAccessibilitySize {
+            return coordinator.isImageCreationMode ? "Describe picture" : "Message"
+        }
+        return coordinator.composerPlaceholder
+    }
+
     private var composerBar: some View {
         let isPlanMode = coordinator.activeTarget.isHarness && coordinator.executionMode == .plan
         let hasDraft = !coordinator.composerDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let canSend = hasDraft && !coordinator.isHarnessOffline
+        let hasPendingPhotos = !coordinator.isImageCreationMode && !coordinator.pendingPhotos.isEmpty
+        let canSend = (hasDraft || hasPendingPhotos) && (coordinator.isImageCreationMode || !coordinator.isHarnessOffline)
         let inputShape = RoundedRectangle(cornerRadius: ZDRRadius.composer, style: .continuous)
 
         return GlassEffectContainer(spacing: 10) {
             HStack(alignment: .bottom, spacing: 10) {
                 Menu {
+                    Button {
+                        selectionHapticTick += 1
+                        withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+                            coordinator.isImageCreationMode.toggle()
+                        }
+                        if coordinator.isImageCreationMode {
+                            isComposerFocused = true
+                        }
+                    } label: {
+                        Label(
+                            coordinator.isImageCreationMode ? "Exit image mode" : "Create image",
+                            systemImage: "wand.and.stars"
+                        )
+                    }
+
+                    Button {
+                        selectionHapticTick += 1
+                        isComposerFocused = false
+                        isPickingPhotos = true
+                    } label: {
+                        Label("Attach photo", systemImage: "photo")
+                    }
+
                     Button {
                         isComposerFocused = false
                         isImportingFile = true
@@ -1236,9 +1525,10 @@ struct RootAgentView: View {
                         }
                     }
 
-                    if !coordinator.pendingAttachments.isEmpty {
+                    if !coordinator.pendingAttachments.isEmpty || !coordinator.pendingPhotos.isEmpty {
                         Button(role: .destructive) {
                             coordinator.clearAttachments()
+                            coordinator.clearPhotos()
                         } label: {
                             Label("Clear attachments", systemImage: "trash")
                         }
@@ -1256,7 +1546,7 @@ struct RootAgentView: View {
 
                 HStack(alignment: .bottom, spacing: ZDRSpacing.xs) {
                     TextField(
-                        coordinator.composerPlaceholder,
+                        resolvedComposerPlaceholder,
                         text: $coordinator.composerDraft,
                         axis: .vertical
                     )
@@ -1291,6 +1581,33 @@ struct RootAgentView: View {
                 composerActionButton(canSend: canSend)
             }
             .padding(.horizontal, ZDRSpacing.screenMargin)
+        }
+        .photosPicker(
+            isPresented: $isPickingPhotos,
+            selection: $selectedPhotoItems,
+            maxSelectionCount: 4,
+            matching: .images
+        )
+        .onChange(of: selectedPhotoItems) { _, items in
+            guard !items.isEmpty else { return }
+            let picked = items
+            selectedPhotoItems = []
+            Task { @MainActor in
+                for (offset, item) in picked.enumerated() {
+                    guard let rawData = try? await item.loadTransferable(type: Data.self) else {
+                        continue
+                    }
+                    let jpegData: Data
+                    if let uiImage = UIImage(data: rawData),
+                       let encoded = uiImage.jpegData(compressionQuality: 0.82) {
+                        jpegData = encoded
+                    } else {
+                        jpegData = rawData
+                    }
+                    let filename = "photo-\(offset + 1).jpg"
+                    coordinator.addPhoto(filename: filename, jpegData: jpegData)
+                }
+            }
         }
         .fileImporter(
             isPresented: $isImportingFile,
@@ -1331,6 +1648,7 @@ struct RootAgentView: View {
             Button {
                 sendHapticTick += 1
                 isComposerFocused = false
+                isNearBottom = true
                 Task { await coordinator.sendDraft() }
             } label: {
                 Image(systemName: "arrow.up")
@@ -1344,7 +1662,7 @@ struct RootAgentView: View {
             .glassEffectID("composerAction", in: composerNamespace)
             .contentTransition(.symbolEffect(.replace))
             .accessibilityIdentifier("composer.actionButton")
-            .accessibilityLabel(Text("Send message"))
+            .accessibilityLabel(Text(coordinator.isImageCreationMode ? "Create image" : "Send message"))
         } else {
             Image(systemName: "arrow.up")
                 .font(.body.weight(.medium))

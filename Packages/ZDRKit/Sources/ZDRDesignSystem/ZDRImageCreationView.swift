@@ -1,0 +1,394 @@
+import SwiftUI
+import UniformTypeIdentifiers
+#if canImport(UIKit)
+import UIKit
+#endif
+
+// MARK: - Transferable PNG Wrapper for Native ShareLink
+
+public struct ZDRTransferableImage: Transferable, Sendable {
+    public let pngData: Data
+    public let caption: String
+
+    public init(pngData: Data, caption: String) {
+        self.pngData = pngData
+        self.caption = caption
+    }
+
+    public static var transferRepresentation: some TransferRepresentation {
+        DataRepresentation(exportedContentType: .png) { item in
+            item.pngData
+        }
+    }
+}
+
+// MARK: - Hypnotic Monochrome Liquid-Lattice Generating Canvas
+
+/// Exact 1:1 square image generation stage featuring a calm monochrome
+/// liquid-lattice harmonic dot field and a centered frosted Liquid Glass status pill.
+/// Under `accessibilityReduceMotion`, displays a tranquil static lattice and timer.
+public struct ZDRImageGeneratingCanvas: View {
+    public let createdAt: Date
+    public let prompt: String
+    public let styleLabel: String?
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+
+    @State private var isDotBright = false
+
+    public init(
+        createdAt: Date = Date(),
+        prompt: String = "",
+        styleLabel: String? = nil
+    ) {
+        self.createdAt = createdAt
+        self.prompt = prompt
+        self.styleLabel = styleLabel
+    }
+
+    public var body: some View {
+        let shape = RoundedRectangle(cornerRadius: ZDRRadius.sheetCard, style: .continuous)
+
+        VStack(alignment: .leading, spacing: ZDRSpacing.xs) {
+            ZStack {
+                ZDRColor.codeWell
+
+                TimelineView(.animation(minimumInterval: nil, paused: reduceMotion)) { timeline in
+                    let time = reduceMotion ? 0.0 : timeline.date.timeIntervalSince(createdAt)
+                    Canvas { context, size in
+                        drawLiquidLattice(in: &context, size: size, time: time)
+                    }
+                    .accessibilityHidden(true)
+                }
+
+                // Centered frosted Liquid Glass status pill (Layer 2 overlay control)
+                TimelineView(.periodic(from: createdAt, by: 1.0)) { tick in
+                    let elapsed = max(0, Int(tick.date.timeIntervalSince(createdAt)))
+                    HStack(spacing: ZDRSpacing.xs) {
+                        Circle()
+                            .fill(ZDRColor.positive.opacity(0.9))
+                            .frame(width: 6, height: 6)
+                            .opacity(reduceMotion ? 0.85 : (isDotBright ? 1.0 : 0.32))
+                            .accessibilityHidden(true)
+
+                        Text(elapsed > 0 ? "Creating image · \(elapsed)s" : "Creating image")
+                            .font(ZDRTypography.metadata.weight(.medium).monospacedDigit())
+                            .foregroundStyle(ZDRColor.inkPrimary)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .zdrGlassChrome(in: Capsule(), interactive: false)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel(Text(elapsed > 0 ? "Creating image, \(elapsed) seconds elapsed" : "Creating image"))
+                }
+            }
+            .aspectRatio(1, contentMode: .fit)
+            .frame(maxWidth: 300)
+            .clipShape(shape)
+            .zdrHairlineBorder(in: shape)
+
+            if !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                HStack(spacing: 6) {
+                    if let styleLabel, !styleLabel.isEmpty {
+                        Text(styleLabel)
+                            .font(ZDRTypography.micro.weight(.medium))
+                            .foregroundStyle(ZDRColor.inkTertiary)
+                        Text("·")
+                            .font(ZDRTypography.micro)
+                            .foregroundStyle(ZDRColor.inkTertiary)
+                            .accessibilityHidden(true)
+                    }
+                    Text(prompt)
+                        .font(ZDRTypography.metadata)
+                        .foregroundStyle(ZDRColor.inkSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .frame(maxWidth: 300, alignment: .leading)
+            }
+        }
+        .onAppear {
+            guard !reduceMotion else { return }
+            withAnimation(ZDRMotion.breathe) {
+                isDotBright = true
+            }
+        }
+    }
+
+    private func drawLiquidLattice(in context: inout GraphicsContext, size: CGSize, time: TimeInterval) {
+        let columns = 15
+        let rows = 15
+        let inset: CGFloat = 18
+        let usableWidth = max(1, size.width - inset * 2)
+        let usableHeight = max(1, size.height - inset * 2)
+        let stepX = usableWidth / CGFloat(columns - 1)
+        let stepY = usableHeight / CGFloat(rows - 1)
+
+        let baseOpacity: Double = colorScheme == .dark ? 0.11 : 0.13
+        let peakOpacity: Double = colorScheme == .dark ? 0.44 : 0.40
+        let ink = ZDRColor.inkPrimary
+
+        for row in 0..<rows {
+            let ny = (Double(row) / Double(rows - 1)) * 2.0 - 1.0
+            for col in 0..<columns {
+                let nx = (Double(col) / Double(columns - 1)) * 2.0 - 1.0
+                let radiusFromCenter = hypot(nx, ny)
+
+                let radialWave = sin(radiusFromCenter * 4.35 - time * 1.85)
+                let diagonalWave = cos((nx * 2.15 - ny * 1.95) + time * 1.25)
+                let energy = (radialWave * 0.62 + diagonalWave * 0.38 + 1.0) * 0.5
+
+                let vignette = max(0.16, 1.0 - pow(min(1.0, radiusFromCenter / 1.32), 2.1) * 0.72)
+                let dotRadius = CGFloat(1.15 + energy * 2.35) * CGFloat(0.75 + 0.25 * vignette)
+                let driftX = reduceMotion ? 0 : CGFloat(cos(time * 1.05 + ny * 2.8) * 1.35 * vignette)
+                let driftY = reduceMotion ? 0 : CGFloat(sin(time * 1.05 + nx * 2.8) * 1.35 * vignette)
+
+                let cx = inset + CGFloat(col) * stepX + driftX
+                let cy = inset + CGFloat(row) * stepY + driftY
+                let alpha = (baseOpacity + energy * peakOpacity) * vignette
+
+                let rect = CGRect(
+                    x: cx - dotRadius,
+                    y: cy - dotRadius,
+                    width: dotRadius * 2,
+                    height: dotRadius * 2
+                )
+                context.fill(Path(ellipseIn: rect), with: .color(ink.opacity(alpha)))
+            }
+        }
+    }
+}
+
+// MARK: - Iris Blur-to-Sharp Generated Image Card
+
+/// Displays an in-chat generated image with an iris blur-to-sharp reveal when
+/// creation completes, quiet 1-line caption, and understated Save/Share/Regenerate controls.
+public struct ZDRGeneratedImageCard: View {
+    public let prompt: String
+    public let styleLabel: String
+    public let pngData: Data?
+    public let isGenerating: Bool
+    public let errorMessage: String?
+    public let createdAt: Date
+    public let onTapImage: (() -> Void)?
+    public let onSave: (() -> Void)?
+    public let onRegenerate: (() -> Void)?
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
+
+    @State private var isRevealed: Bool
+    @State private var saved = false
+    @State private var saveResetTask: Task<Void, Never>?
+    @State private var revealSuccessTick = 0
+
+    public init(
+        prompt: String,
+        styleLabel: String,
+        pngData: Data?,
+        isGenerating: Bool,
+        errorMessage: String? = nil,
+        createdAt: Date = Date(),
+        onTapImage: (() -> Void)? = nil,
+        onSave: (() -> Void)? = nil,
+        onRegenerate: (() -> Void)? = nil
+    ) {
+        self.prompt = prompt
+        self.styleLabel = styleLabel
+        self.pngData = pngData
+        self.isGenerating = isGenerating
+        self.errorMessage = errorMessage
+        self.createdAt = createdAt
+        self.onTapImage = onTapImage
+        self.onSave = onSave
+        self.onRegenerate = onRegenerate
+
+        // Existing images from saved sessions render crisp immediately;
+        // newly generated images animate from iris blur to full sharpness.
+        let isFreshlyFinished = pngData != nil && !isGenerating && Date().timeIntervalSince(createdAt) < 4.0
+        self._isRevealed = State(initialValue: pngData != nil && !isGenerating && !isFreshlyFinished)
+    }
+
+    public var body: some View {
+        Group {
+            if isGenerating {
+                ZDRImageGeneratingCanvas(
+                    createdAt: createdAt,
+                    prompt: prompt,
+                    styleLabel: styleLabel
+                )
+                .transition(.opacity)
+            } else if let pngData, let renderedImage = makePlatformImage(from: pngData) {
+                completedCard(pngData: pngData, image: renderedImage)
+            } else if let errorMessage, !errorMessage.isEmpty {
+                ZDRSectionNotice(
+                    systemImage: "photo.badge.exclamationmark",
+                    message: errorMessage,
+                    tone: .warning,
+                    actionTitle: onRegenerate != nil ? "Try again" : nil,
+                    onAction: onRegenerate
+                )
+                .frame(maxWidth: 320, alignment: .leading)
+            }
+        }
+        .onAppear {
+            if !isGenerating && pngData != nil && !isRevealed {
+                triggerIrisReveal()
+            }
+        }
+        .onChange(of: isGenerating) { wasGenerating, nowGenerating in
+            if nowGenerating {
+                isRevealed = false
+            } else if wasGenerating && pngData != nil {
+                triggerIrisReveal()
+            }
+        }
+        .onChange(of: pngData != nil) { hadData, hasData in
+            if !hadData && hasData && !isGenerating {
+                triggerIrisReveal()
+            }
+        }
+        .sensoryFeedback(trigger: revealSuccessTick) {
+            hapticsEnabled ? .success : nil
+        }
+        .sensoryFeedback(trigger: saved) {
+            (hapticsEnabled && saved) ? .selection : nil
+        }
+        .onDisappear {
+            saveResetTask?.cancel()
+        }
+    }
+
+    private func completedCard(pngData: Data, image: Image) -> some View {
+        let shape = RoundedRectangle(cornerRadius: ZDRRadius.sheetCard, style: .continuous)
+        let revealBlur: CGFloat = (isRevealed || reduceMotion) ? 0 : 22
+        let revealScale: CGFloat = (isRevealed || reduceMotion) ? 1.0 : 0.96
+        let revealOpacity: Double = isRevealed ? 1.0 : 0.15
+
+        return VStack(alignment: .leading, spacing: ZDRSpacing.xs) {
+            Button {
+                onTapImage?()
+            } label: {
+                ZStack {
+                    ZDRColor.codeWell
+                    image
+                        .resizable()
+                        .scaledToFill()
+                        .blur(radius: revealBlur)
+                        .scaleEffect(revealScale)
+                        .opacity(revealOpacity)
+                }
+                .aspectRatio(1, contentMode: .fit)
+                .frame(maxWidth: 300)
+                .clipShape(shape)
+                .zdrHairlineBorder(in: shape)
+                .contentShape(shape)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text("Generated \(styleLabel.lowercased()) image: \(prompt)"))
+            .accessibilityHint(Text("Double tap to inspect full screen and zoom."))
+
+            VStack(alignment: .leading, spacing: 4) {
+                if !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text(prompt)
+                        .font(ZDRTypography.metadata)
+                        .foregroundStyle(ZDRColor.inkSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: 300, alignment: .leading)
+                }
+
+                HStack(spacing: ZDRSpacing.md) {
+                    if onSave != nil {
+                        Button {
+                            triggerSave()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: saved ? "checkmark" : "square.and.arrow.down")
+                                    .font(.caption.weight(.medium))
+                                    .contentTransition(.symbolEffect(.replace))
+                                Text(saved ? "Saved" : "Save")
+                                    .font(ZDRTypography.micro.weight(.medium))
+                            }
+                            .foregroundStyle(saved ? ZDRColor.positive : ZDRColor.inkSecondary)
+                            .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: 28, alignment: .leading)
+                            .contentShape(Rectangle().inset(by: -8))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(Text(saved ? "Saved image" : "Save image"))
+                    }
+
+                    ShareLink(
+                        item: ZDRTransferableImage(pngData: pngData, caption: prompt),
+                        preview: SharePreview(prompt.isEmpty ? "Generated image" : prompt, image: image)
+                    ) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "square.and.arrow.up")
+                                .font(.caption.weight(.medium))
+                            Text("Share")
+                                .font(ZDRTypography.micro.weight(.medium))
+                        }
+                        .foregroundStyle(ZDRColor.inkSecondary)
+                        .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: 28, alignment: .leading)
+                        .contentShape(Rectangle().inset(by: -8))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(Text("Share image"))
+
+                    if let onRegenerate {
+                        Button {
+                            onRegenerate()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.caption.weight(.medium))
+                                Text("Regenerate")
+                                    .font(ZDRTypography.micro.weight(.medium))
+                            }
+                            .foregroundStyle(ZDRColor.inkSecondary)
+                            .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: 28, alignment: .leading)
+                            .contentShape(Rectangle().inset(by: -8))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(Text("Regenerate image"))
+                    }
+
+                    Spacer(minLength: 0)
+                }
+                .frame(maxWidth: 300, alignment: .leading)
+            }
+        }
+    }
+
+    private func triggerIrisReveal() {
+        let animation: Animation = reduceMotion
+            ? .easeOut(duration: 0.18)
+            : .spring(duration: 0.55, bounce: 0.0)
+        revealSuccessTick += 1
+        withAnimation(animation) {
+            isRevealed = true
+        }
+    }
+
+    private func triggerSave() {
+        onSave?()
+        saved = true
+        saveResetTask?.cancel()
+        saveResetTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.8))
+            guard !Task.isCancelled else { return }
+            saved = false
+        }
+    }
+
+    private func makePlatformImage(from data: Data) -> Image? {
+        #if canImport(UIKit)
+        guard let uiImage = UIImage(data: data) else { return nil }
+        return Image(uiImage: uiImage)
+        #else
+        return nil
+        #endif
+    }
+}

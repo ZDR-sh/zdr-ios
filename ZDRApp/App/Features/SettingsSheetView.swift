@@ -3,16 +3,19 @@ import ZDRCrypto
 import ZDRDesignSystem
 import ZDRProtocol
 
-/// Screen 6: Handcrafted 5-Section Curated Settings Experience.
-/// Uses custom hairline-grouped surfaces on `ZDRColor.rail`, uniform icon badges,
-/// inline segmented appearance switching, biometric safety gates, and App Store legal links.
+/// Screen 6: Authentic Native iOS Settings Experience.
+/// Uses native `List(.insetGrouped)` with adaptive elevation, borderless SF Symbols,
+/// single-line scannable rows, plain-English section footers, and biometric safety gates.
 struct SettingsSheetView: View {
     @Bindable var coordinator: HarnessCoordinator
 
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.openURL) private var openURL
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
+
+    @ScaledMetric(relativeTo: .body) private var iconColumnWidth: CGFloat = 24
 
     private enum SettingsAuthModal: Identifiable {
         case deviceLogin
@@ -39,27 +42,35 @@ struct SettingsSheetView: View {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
     }
 
+    private var groupedListBackground: Color {
+        colorScheme == .dark ? ZDRColor.canvas : ZDRColor.rail
+    }
+
+    private var groupedRowBackground: Color {
+        colorScheme == .dark ? ZDRColor.surfaceElevated : ZDRColor.surface
+    }
+
+    private var avatarSurfaceFill: Color {
+        colorScheme == .dark ? ZDRColor.hairline : ZDRColor.rail
+    }
+
+    private var iconSeparatorInset: CGFloat {
+        iconColumnWidth + ZDRSpacing.sm
+    }
+
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: ZDRSpacing.xl) {
-                    accountAndModelSection
-                    pairedDevicesSection
-                    privacyAndSecuritySection
-                    appearanceAndFeelSection
-                    aboutAndLegalSection
-
-                    Text("zdr.sh · Version \(appShortVersion)")
-                        .font(ZDRTypography.micro.monospacedDigit())
-                        .foregroundStyle(ZDRColor.inkTertiary)
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .padding(.top, ZDRSpacing.xxs)
-                        .padding(.bottom, ZDRSpacing.lg)
-                }
-                .padding(.horizontal, ZDRSpacing.screenMargin)
-                .padding(.top, ZDRSpacing.md)
+            List {
+                accountAndModelSection
+                pairedDevicesSection
+                privacyAndSecuritySection
+                appearanceSection
+                aboutSection
             }
-            .background(ZDRColor.rail)
+            .listStyle(.insetGrouped)
+            .listSectionSpacing(ZDRSpacing.lg)
+            .scrollContentBackground(.hidden)
+            .background(groupedListBackground)
             .zdrSoftScrollEdge()
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
@@ -97,6 +108,12 @@ struct SettingsSheetView: View {
         }
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
+        .task {
+            await coordinator.refreshVaultProtectionStatus()
+        }
+        .onChange(of: coordinator.appearance) { _, _ in
+            selectionHapticTick += 1
+        }
         .sensoryFeedback(trigger: burnHapticTick) {
             hapticsEnabled ? .impact(weight: .heavy, intensity: 0.78) : nil
         }
@@ -105,200 +122,255 @@ struct SettingsSheetView: View {
         }
     }
 
-    // MARK: - Section 1: Account & Model
+    // MARK: - Section 1: Account & Model (Headerless Apple-ID Style Hero Card)
 
     private var accountAndModelSection: some View {
-        VStack(alignment: .leading, spacing: ZDRSpacing.xs) {
-            Text("Account and model")
-                .font(ZDRTypography.metadata.weight(.medium))
-                .foregroundStyle(ZDRColor.inkSecondary)
-                .padding(.leading, ZDRSpacing.xxs)
-                .accessibilityAddTraits(.isHeader)
+        Section {
+            switch coordinator.cloudAuthState {
+            case .signedIn(let email, let accountName, _):
+                signedInHeroRow(email: email, accountName: accountName)
+                    .settingsIconSeparatorInset(iconSeparatorInset)
 
-            ZDRGroupedCard {
-                switch coordinator.cloudAuthState {
-                case .signedIn(let email, let accountName, _):
-                    let seed = accountName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        || accountName.lowercased() == "zdr.sh"
-                        ? email
-                        : accountName
-                    if dynamicTypeSize.isAccessibilitySize {
-                        VStack(alignment: .leading, spacing: ZDRSpacing.sm) {
-                            ZDRMonogramAvatar(text: seed, size: 48)
-                            Text(email)
-                                .font(.body.weight(.semibold))
-                                .foregroundStyle(ZDRColor.inkPrimary)
-                                .lineLimit(2)
-                                .fixedSize(horizontal: false, vertical: true)
-                            StatusPillBadge(
-                                systemImage: "lock.shield.fill",
-                                label: "Zero retention active",
-                                tone: .positive
-                            )
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(14)
-                    } else {
-                        HStack(spacing: ZDRSpacing.sm) {
-                            ZDRMonogramAvatar(text: seed, size: 48)
+            case .authorizing(let userCode, _, _):
+                authorizingHeroRow(userCode: userCode)
+                    .settingsIconSeparatorInset(iconSeparatorInset)
 
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text(email)
-                                    .font(.body.weight(.semibold))
-                                    .foregroundStyle(ZDRColor.inkPrimary)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-
-                                StatusPillBadge(
-                                    systemImage: "lock.shield.fill",
-                                    label: "Zero retention active",
-                                    tone: .positive
-                                )
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .padding(14)
-                    }
-
-                case .authorizing(let userCode, _, _):
-                    VStack(alignment: .leading, spacing: ZDRSpacing.sm) {
-                        HStack(spacing: ZDRSpacing.sm) {
-                            ZDRSettingIcon(systemImage: "person.badge.clock", size: 44, cornerRadius: 22)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Waiting for browser confirmation")
-                                    .font(ZDRTypography.listTitle)
-                                    .foregroundStyle(ZDRColor.inkPrimary)
-                                Text("Code: \(userCode)")
-                                    .font(ZDRTypography.metadata.monospaced())
-                                    .foregroundStyle(ZDRColor.inkSecondary)
-                            }
-                            Spacer(minLength: ZDRSpacing.xs)
-                            ProgressView()
-                                .tint(ZDRColor.inkSecondary)
-                        }
-
-                        Button {
-                            selectionHapticTick += 1
-                            coordinator.cancelCloudDeviceLogin()
-                        } label: {
-                            Text("Cancel sign-in")
-                                .font(ZDRTypography.control)
-                                .foregroundStyle(ZDRColor.dangerText)
-                                .frame(maxWidth: .infinity, minHeight: 44)
-                                .background(ZDRColor.dangerTint, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                .zdrHairlineBorder(
-                                    in: RoundedRectangle(cornerRadius: 12, style: .continuous),
-                                    color: ZDRColor.danger.opacity(0.28),
-                                    strongColor: ZDRColor.danger
-                                )
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    .padding(14)
-
-                case .signedOut:
-                    VStack(alignment: .leading, spacing: ZDRSpacing.sm) {
-                        HStack(spacing: ZDRSpacing.sm) {
-                            ZDRSettingIcon(systemImage: "cloud", size: 48, cornerRadius: 24)
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("ZDR Cloud")
-                                    .font(.body.weight(.semibold))
-                                    .foregroundStyle(ZDRColor.inkPrimary)
-                                Text("Sign in for zero-retention cloud chat")
-                                    .font(ZDRTypography.metadata)
-                                    .foregroundStyle(ZDRColor.inkSecondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                        }
-
-                        HStack(spacing: ZDRSpacing.xs) {
-                            Button {
-                                selectionHapticTick += 1
-                                activeAuthModal = .deviceLogin
-                            } label: {
-                                Text("Sign in")
-                                    .font(ZDRTypography.control)
-                                    .foregroundStyle(ZDRColor.primaryActionInk)
-                                    .frame(maxWidth: .infinity, minHeight: 44)
-                                    .background(ZDRColor.primaryActionFill, in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityIdentifier("settings.signInButton")
-
-                            Button {
-                                selectionHapticTick += 1
-                                activeAuthModal = .apiKey
-                            } label: {
-                                Text("Enter API key")
-                                    .font(ZDRTypography.control)
-                                    .foregroundStyle(ZDRColor.inkPrimary)
-                                    .frame(maxWidth: .infinity, minHeight: 44)
-                                    .background(ZDRColor.surfaceElevated, in: Capsule())
-                                    .zdrHairlineBorder(in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityIdentifier("settings.apiKeyButton")
-                        }
-                    }
-                    .padding(14)
-                }
-            }
-
-            ZDRGroupedCard {
-                NavigationLink {
-                    CloudModelPickerView(coordinator: coordinator)
+                Button(role: .destructive) {
+                    selectionHapticTick += 1
+                    coordinator.cancelCloudDeviceLogin()
                 } label: {
-                    settingsValueRowLayout(
-                        icon: "cpu",
-                        title: "Default model",
-                        subtitle: modelEffortSubtitle,
-                        value: coordinator.activeModelDisplayName,
-                        indicatorSymbol: "chevron.right"
-                    )
+                    HStack(spacing: ZDRSpacing.sm) {
+                        rowIcon("xmark.circle", color: ZDRColor.danger)
+                        Text("Cancel sign-in")
+                            .font(.body)
+                            .foregroundStyle(ZDRColor.dangerText)
+                    }
                 }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("settings.defaultModelRow")
+                .settingsIconSeparatorInset(iconSeparatorInset)
+
+            case .signedOut:
+                signedOutHeroRow
+                    .settingsIconSeparatorInset(iconSeparatorInset)
+
+                Button {
+                    selectionHapticTick += 1
+                    activeAuthModal = .deviceLogin
+                } label: {
+                    HStack(spacing: ZDRSpacing.sm) {
+                        rowIcon("person.crop.circle.badge.plus", color: ZDRColor.inkPrimary)
+                        Text("Sign in with zdr.sh")
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(ZDRColor.inkPrimary)
+                    }
+                }
+                .settingsIconSeparatorInset(iconSeparatorInset)
+                .accessibilityIdentifier("settings.signInButton")
+
+                Button {
+                    selectionHapticTick += 1
+                    activeAuthModal = .apiKey
+                } label: {
+                    HStack(spacing: ZDRSpacing.sm) {
+                        rowIcon("key")
+                        Text("Enter API key")
+                            .font(.body)
+                            .foregroundStyle(ZDRColor.inkPrimary)
+                    }
+                }
+                .settingsIconSeparatorInset(iconSeparatorInset)
+                .accessibilityIdentifier("settings.apiKeyButton")
             }
-            .padding(.top, 2)
+
+            NavigationLink {
+                CloudModelPickerView(coordinator: coordinator)
+            } label: {
+                modelNavigationRowLabel
+            }
+            .settingsIconSeparatorInset(iconSeparatorInset)
+            .accessibilityIdentifier("settings.defaultModelRow")
+
+            let supportedEfforts = coordinator.activeModelSupportedReasoningEfforts
+            if !supportedEfforts.isEmpty {
+                reasoningPickerRow(supportedEfforts: supportedEfforts)
+                    .settingsIconSeparatorInset(iconSeparatorInset)
+            }
+        }
+        .listRowBackground(groupedRowBackground)
+        .listRowSeparatorTint(ZDRColor.hairline)
+    }
+
+    @ViewBuilder
+    private func signedInHeroRow(email: String, accountName: String) -> some View {
+        let seed = accountName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || accountName.lowercased() == "zdr.sh"
+            ? email
+            : accountName
+
+        Group {
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: ZDRSpacing.xs) {
+                    accountAvatar(seed: seed)
+                    Text(email)
+                        .font(.headline)
+                        .foregroundStyle(ZDRColor.inkPrimary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("Zero retention active")
+                        .font(.footnote)
+                        .foregroundStyle(ZDRColor.positive)
+                }
+            } else {
+                HStack(spacing: ZDRSpacing.sm) {
+                    accountAvatar(seed: seed)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(email)
+                            .font(.headline)
+                            .foregroundStyle(ZDRColor.inkPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+
+                        Text("Zero retention active")
+                            .font(.footnote)
+                            .foregroundStyle(ZDRColor.positive)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
+        .padding(.vertical, 4)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("settings.accountHeroRow")
+    }
+
+    private func authorizingHeroRow(userCode: String) -> some View {
+        HStack(spacing: ZDRSpacing.sm) {
+            ZStack {
+                Circle()
+                    .fill(avatarSurfaceFill)
+                Image(systemName: "person.badge.clock")
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(ZDRColor.inkPrimary)
+            }
+            .frame(width: 44, height: 44)
+            .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Waiting for browser confirmation")
+                    .font(.headline)
+                    .foregroundStyle(ZDRColor.inkPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("Code: \(userCode)")
+                    .font(.footnote.monospaced())
+                    .foregroundStyle(ZDRColor.inkSecondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            ProgressView()
+                .tint(ZDRColor.inkSecondary)
+        }
+        .padding(.vertical, 4)
+    }
+
+    private var signedOutHeroRow: some View {
+        HStack(spacing: ZDRSpacing.sm) {
+            ZStack {
+                Circle()
+                    .fill(avatarSurfaceFill)
+                Image(systemName: "cloud")
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(ZDRColor.inkPrimary)
+            }
+            .frame(width: 44, height: 44)
+            .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("ZDR Cloud")
+                    .font(.headline)
+                    .foregroundStyle(ZDRColor.inkPrimary)
+                Text("Sign in for zero-retention chat")
+                    .font(.footnote)
+                    .foregroundStyle(ZDRColor.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.vertical, 4)
+        .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder
+    private var modelNavigationRowLabel: some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            HStack(alignment: .top, spacing: ZDRSpacing.sm) {
+                rowIcon("cpu")
+                    .padding(.top, 2)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Model")
+                        .font(.body)
+                        .foregroundStyle(ZDRColor.inkPrimary)
+                    Text(coordinator.activeModelDisplayName)
+                        .font(.subheadline)
+                        .foregroundStyle(ZDRColor.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        } else {
+            HStack(spacing: ZDRSpacing.xs) {
+                HStack(spacing: ZDRSpacing.sm) {
+                    rowIcon("cpu")
+                    Text("Model")
+                        .font(.body)
+                        .foregroundStyle(ZDRColor.inkPrimary)
+                        .lineLimit(1)
+                }
+                .layoutPriority(1)
+                Spacer(minLength: 0)
+                Text(coordinator.activeModelDisplayName)
+                    .font(.subheadline)
+                    .foregroundStyle(ZDRColor.inkSecondary)
+                    .lineLimit(1)
+            }
         }
     }
 
-    private var modelEffortSubtitle: String {
-        let supported = coordinator.activeModelSupportedReasoningEfforts
-        if !supported.isEmpty {
-            let effective = coordinator.effectiveCloudReasoningEffort(for: coordinator.selectedModelID)
-            return "Reasoning: \(effective.displayName)"
+    private func reasoningPickerRow(supportedEfforts: [ReasoningEffort]) -> some View {
+        let currentEffort = coordinator.effectiveCloudReasoningEffort(for: coordinator.selectedModelID)
+        return Menu {
+            ForEach(supportedEfforts, id: \.self) { effort in
+                Button {
+                    selectionHapticTick += 1
+                    Task { await coordinator.setReasoningEffort(effort) }
+                } label: {
+                    if currentEffort == effort {
+                        Label(effort.displayName, systemImage: "checkmark")
+                    } else {
+                        Text(effort.displayName)
+                    }
+                }
+            }
+        } label: {
+            menuValueRowLabel(
+                icon: "lightbulb",
+                title: "Reasoning",
+                value: currentEffort.displayName
+            )
         }
-        return "Zero retention on every route"
+        .accessibilityIdentifier("settings.reasoningPicker")
     }
 
     // MARK: - Section 2: Paired Devices
 
     private var pairedDevicesSection: some View {
-        ZDRGroupedSection("Paired devices") {
-            ForEach(Array(coordinator.pairedHarnesses.enumerated()), id: \.element.id) { index, harness in
-                if index > 0 {
-                    ZDRHairlineDivider(leadingInset: 54)
-                }
-
+        Section {
+            ForEach(coordinator.pairedHarnesses) { harness in
                 NavigationLink {
                     PairedDeviceDetailView(coordinator: coordinator, harnessID: harness.id)
                 } label: {
-                    settingsRowLayout(
-                        icon: harness.kind == .desktop ? "desktopcomputer" : "terminal",
-                        iconTone: harness.isOnline ? .positive : .neutral,
-                        title: harness.displayName,
-                        subtitle: harness.connectionLabel,
-                        subtitleColor: harness.isOnline ? ZDRColor.positive : ZDRColor.inkSecondary
-                    ) {
-                        Image(systemName: "chevron.right")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(ZDRColor.inkTertiary)
-                            .accessibilityHidden(true)
-                    }
+                    pairedDeviceRowLabel(harness)
                 }
-                .buttonStyle(.plain)
+                .settingsIconSeparatorInset(iconSeparatorInset)
                 .contextMenu {
                     Button(role: .destructive) {
                         Task { await coordinator.revokePairedHarness(id: harness.id) }
@@ -308,35 +380,71 @@ struct SettingsSheetView: View {
                 }
             }
 
-            if !coordinator.pairedHarnesses.isEmpty {
-                ZDRHairlineDivider(leadingInset: 54)
-            }
-
             Button {
                 selectionHapticTick += 1
                 coordinator.beginPairingSheet()
             } label: {
-                settingsRowLayout(
-                    icon: "qrcode.viewfinder",
-                    title: "Pair new device",
-                    subtitle: "Connect a Mac or Linux terminal"
-                ) {
-                    Image(systemName: "chevron.right")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(ZDRColor.inkTertiary)
-                        .accessibilityHidden(true)
+                HStack(spacing: ZDRSpacing.sm) {
+                    rowIcon("qrcode.viewfinder")
+                    Text("Pair new device")
+                        .font(.body)
+                        .foregroundStyle(ZDRColor.inkPrimary)
                 }
             }
-            .buttonStyle(.plain)
+            .settingsIconSeparatorInset(iconSeparatorInset)
             .accessibilityIdentifier("settings.pairNewDeviceButton")
+        } header: {
+            sectionHeader("Paired devices")
+        } footer: {
+            sectionFooter("Control ZDR on your Mac or Linux computer over an end-to-end encrypted connection.")
+        }
+        .listRowBackground(groupedRowBackground)
+        .listRowSeparatorTint(ZDRColor.hairline)
+    }
+
+    @ViewBuilder
+    private func pairedDeviceRowLabel(_ harness: PairedHarnessStatus) -> some View {
+        let iconName = harness.kind == .desktop ? "desktopcomputer" : "terminal"
+        let iconColor = harness.isOnline ? ZDRColor.positive : ZDRColor.inkSecondary
+        let statusColor = harness.isOnline ? ZDRColor.positive : ZDRColor.inkTertiary
+
+        if dynamicTypeSize.isAccessibilitySize {
+            HStack(alignment: .top, spacing: ZDRSpacing.sm) {
+                rowIcon(iconName, color: iconColor)
+                    .padding(.top, 2)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(harness.displayName)
+                        .font(.body)
+                        .foregroundStyle(ZDRColor.inkPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(harness.connectionLabel)
+                        .font(.subheadline)
+                        .foregroundStyle(statusColor)
+                }
+            }
+        } else {
+            HStack(spacing: ZDRSpacing.xs) {
+                HStack(spacing: ZDRSpacing.sm) {
+                    rowIcon(iconName, color: iconColor)
+                    Text(harness.displayName)
+                        .font(.body)
+                        .foregroundStyle(ZDRColor.inkPrimary)
+                        .lineLimit(1)
+                }
+                .layoutPriority(1)
+                Spacer(minLength: 0)
+                Text(harness.connectionLabel)
+                    .font(.subheadline)
+                    .foregroundStyle(statusColor)
+                    .lineLimit(1)
+            }
         }
     }
 
     // MARK: - Section 3: Privacy & Security
 
     private var privacyAndSecuritySection: some View {
-        ZDRGroupedSection("Privacy and security") {
-            // Session history mode
+        Section {
             Menu {
                 ForEach(SessionHistoryPolicy.allCases, id: \.self) { policy in
                     Button {
@@ -344,31 +452,24 @@ struct SettingsSheetView: View {
                         coordinator.historyPolicy = policy
                     } label: {
                         if coordinator.historyPolicy == policy {
-                            Label(policy.displayName, systemImage: "checkmark")
+                            Label(historyPolicyMenuLabel(policy), systemImage: "checkmark")
                         } else {
-                            Text(policy.displayName)
+                            Text(historyPolicyMenuLabel(policy))
                         }
                     }
                 }
             } label: {
-                settingsValueRowLayout(
+                menuValueRowLabel(
                     icon: "clock.arrow.circlepath",
                     title: "Session history",
-                    subtitle: coordinator.historyPolicy.postureSummary,
-                    value: coordinator.historyPolicy.displayName,
-                    indicatorSymbol: "chevron.up.chevron.down"
+                    value: historyPolicyCompactValue(coordinator.historyPolicy)
                 )
             }
-            .buttonStyle(.plain)
+            .settingsIconSeparatorInset(iconSeparatorInset)
             .accessibilityIdentifier("settings.historyPolicyPicker")
 
-            ZDRHairlineDivider(leadingInset: 54)
-
             // Lock with Face ID (preserves F-07 biometric gate when disabling)
-            settingsToggleRow(
-                icon: "faceid",
-                title: "Lock with Face ID",
-                subtitle: "Require Face ID when reopening",
+            Toggle(
                 isOn: Binding(
                     get: { coordinator.lockWithFaceID },
                     set: { newValue in
@@ -385,17 +486,21 @@ struct SettingsSheetView: View {
                             }
                         }
                     }
-                ),
-                disabled: isAuthenticatingToggle
-            )
+                )
+            ) {
+                HStack(spacing: ZDRSpacing.sm) {
+                    rowIcon("faceid")
+                    Text("Lock with Face ID")
+                        .font(.body)
+                        .foregroundStyle(ZDRColor.inkPrimary)
+                }
+            }
+            .tint(ZDRColor.positive)
+            .disabled(isAuthenticatingToggle)
+            .settingsIconSeparatorInset(iconSeparatorInset)
 
-            ZDRHairlineDivider(leadingInset: 54)
-
-            // Face ID for high-risk approvals (preserves F-07 biometric gate when disabling)
-            settingsToggleRow(
-                icon: "checkmark.shield",
-                title: "Approve with Face ID",
-                subtitle: "Verify destructive remote commands",
+            // Approve with Face ID (preserves F-07 biometric gate when disabling)
+            Toggle(
                 isOn: Binding(
                     get: { coordinator.requireBiometricsForHighRisk },
                     set: { newValue in
@@ -412,282 +517,311 @@ struct SettingsSheetView: View {
                             }
                         }
                     }
-                ),
-                disabled: isAuthenticatingToggle
-            )
+                )
+            ) {
+                HStack(spacing: ZDRSpacing.sm) {
+                    rowIcon("checkmark.shield")
+                    Text("Approve with Face ID")
+                        .font(.body)
+                        .foregroundStyle(ZDRColor.inkPrimary)
+                }
+            }
+            .tint(ZDRColor.positive)
+            .disabled(isAuthenticatingToggle)
+            .settingsIconSeparatorInset(iconSeparatorInset)
 
             if let securityAuthError, !securityAuthError.isEmpty {
-                ZDRHairlineDivider(leadingInset: 54)
-                Text(securityAuthError)
-                    .font(ZDRTypography.micro)
-                    .foregroundStyle(ZDRColor.dangerText)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.leading, 54)
-                    .padding(.trailing, 14)
-                    .padding(.vertical, 10)
+                HStack(alignment: .top, spacing: ZDRSpacing.sm) {
+                    rowIcon("exclamationmark.triangle", color: ZDRColor.danger)
+                    Text(securityAuthError)
+                        .font(.footnote)
+                        .foregroundStyle(ZDRColor.dangerText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .settingsIconSeparatorInset(iconSeparatorInset)
             }
 
-            ZDRHairlineDivider(leadingInset: 54)
+            Toggle(isOn: $coordinator.disableKeyboardLearning) {
+                HStack(spacing: ZDRSpacing.sm) {
+                    rowIcon("keyboard")
+                    Text("Private keyboard")
+                        .font(.body)
+                        .foregroundStyle(ZDRColor.inkPrimary)
+                }
+            }
+            .tint(ZDRColor.positive)
+            .settingsIconSeparatorInset(iconSeparatorInset)
 
-            // Private keyboard input
-            settingsToggleRow(
-                icon: "keyboard",
-                title: "Private keyboard input",
-                subtitle: "Disable predictive keyboard learning",
-                isOn: $coordinator.disableKeyboardLearning
-            )
-
-            ZDRHairlineDivider(leadingInset: 54)
-
-            // Burn all local data
             Button(role: .destructive) {
                 selectionHapticTick += 1
                 showBurnLocalConfirmation = true
             } label: {
-                settingsRowLayout(
-                    icon: "flame",
-                    iconTone: .danger,
-                    title: "Burn all local data",
-                    titleColor: ZDRColor.dangerText,
-                    subtitle: "Erase local sessions and memory buffers"
-                ) {
-                    EmptyView()
+                HStack(spacing: ZDRSpacing.sm) {
+                    rowIcon("flame", color: ZDRColor.danger)
+                    Text("Burn all local data")
+                        .font(.body)
+                        .foregroundStyle(ZDRColor.dangerText)
                 }
             }
-            .buttonStyle(.plain)
+            .settingsIconSeparatorInset(iconSeparatorInset)
             .accessibilityIdentifier("settings.burnAllDataButton")
+        } header: {
+            sectionHeader("Privacy and security")
+        } footer: {
+            sectionFooter(privacyFooterCopy)
+        }
+        .listRowBackground(groupedRowBackground)
+        .listRowSeparatorTint(ZDRColor.hairline)
+    }
+
+    private func historyPolicyMenuLabel(_ policy: SessionHistoryPolicy) -> String {
+        switch policy {
+        case .encryptedOnDevice:
+            return "On-device encrypted"
+        case .autoBurn24Hours:
+            return "Auto-burn after 24 hours"
+        case .ephemeralRAMOnly:
+            return "Temporary (RAM only)"
         }
     }
 
-    // MARK: - Section 4: Appearance & Feel
+    private func historyPolicyCompactValue(_ policy: SessionHistoryPolicy) -> String {
+        switch policy {
+        case .encryptedOnDevice:
+            return "Encrypted"
+        case .autoBurn24Hours:
+            return "24 hours"
+        case .ephemeralRAMOnly:
+            return "Temporary"
+        }
+    }
 
-    private var appearanceAndFeelSection: some View {
-        ZDRGroupedSection("Appearance and feel") {
-            VStack(alignment: .leading, spacing: ZDRSpacing.sm) {
-                HStack(spacing: 10) {
-                    ZDRSettingIcon(systemImage: "circle.lefthalf.filled")
-                    Text("Appearance")
-                        .font(ZDRTypography.listTitle)
+    private var privacyFooterCopy: String {
+        switch coordinator.historyPolicy {
+        case .encryptedOnDevice:
+            if coordinator.isVaultHardwareProtected {
+                return "Conversations are encrypted on this iPhone using hardware security and never backed up to iCloud."
+            }
+            return "Conversations are encrypted on this iPhone and never backed up to iCloud."
+        case .autoBurn24Hours:
+            if coordinator.isVaultHardwareProtected {
+                return "Conversations are encrypted on this iPhone using hardware security, never backed up to iCloud, and erased after 24 hours."
+            }
+            return "Conversations are encrypted on this iPhone, never backed up to iCloud, and erased after 24 hours."
+        case .ephemeralRAMOnly:
+            return "Conversations stay in temporary memory only and are erased when you close ZDR."
+        }
+    }
+
+    // MARK: - Section 4: Appearance
+
+    private var appearanceSection: some View {
+        Section {
+            Picker("Appearance", selection: $coordinator.appearance) {
+                ForEach(AppAppearancePreference.allCases, id: \.self) { pref in
+                    Text(pref.displayName).tag(pref)
+                }
+            }
+            .pickerStyle(.segmented)
+            .padding(.vertical, 2)
+            .accessibilityIdentifier("settings.appearancePicker")
+
+            Toggle(isOn: $coordinator.hapticsEnabled) {
+                HStack(spacing: ZDRSpacing.sm) {
+                    rowIcon("waveform")
+                    Text("Haptic feedback")
+                        .font(.body)
                         .foregroundStyle(ZDRColor.inkPrimary)
                 }
-
-                Picker("Appearance", selection: $coordinator.appearance) {
-                    ForEach(AppAppearancePreference.allCases, id: \.self) { pref in
-                        Text(pref.displayName).tag(pref)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .accessibilityIdentifier("settings.appearancePicker")
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 12)
-
-            ZDRHairlineDivider(leadingInset: 54)
-
-            settingsToggleRow(
-                icon: "waveform",
-                title: "Haptic feedback",
-                subtitle: "Tactile cues for actions and approvals",
-                isOn: $coordinator.hapticsEnabled
-            )
+            .tint(ZDRColor.positive)
+            .settingsIconSeparatorInset(iconSeparatorInset)
+        } header: {
+            sectionHeader("Appearance")
         }
+        .listRowBackground(groupedRowBackground)
+        .listRowSeparatorTint(ZDRColor.hairline)
     }
 
-    // MARK: - Section 5: About & Legal (App Store Guidelines 5.1.1 & 5.1.1(v))
+    // MARK: - Section 5: About (App Store Guidelines 5.1.1 & 5.1.1(v))
 
-    private var aboutAndLegalSection: some View {
-        ZDRGroupedSection("About and legal") {
-            legalLinkRow(
+    private var aboutSection: some View {
+        Section {
+            externalLinkRow(
                 icon: "hand.raised",
                 title: "Privacy policy",
                 urlString: "https://zdr.sh/privacy"
             )
 
-            ZDRHairlineDivider(leadingInset: 54)
-
-            legalLinkRow(
+            externalLinkRow(
                 icon: "doc.text",
                 title: "Terms of service",
                 urlString: "https://zdr.sh/terms"
             )
 
-            ZDRHairlineDivider(leadingInset: 54)
-
-            legalLinkRow(
+            externalLinkRow(
                 icon: "questionmark.circle",
                 title: "Support",
                 urlString: "https://zdr.sh"
             )
 
             if coordinator.isCloudSignedIn {
-                ZDRHairlineDivider(leadingInset: 54)
-
-                legalLinkRow(
+                externalLinkRow(
                     icon: "person.crop.circle",
                     title: "Manage or delete account",
                     urlString: "https://zdr.sh/app/settings"
                 )
 
-                ZDRHairlineDivider(leadingInset: 54)
-
                 Button(role: .destructive) {
                     selectionHapticTick += 1
                     Task { await coordinator.signOutCloud() }
                 } label: {
-                    settingsRowLayout(
-                        icon: "rectangle.portrait.and.arrow.right",
-                        iconTone: .danger,
-                        title: "Sign out",
-                        titleColor: ZDRColor.dangerText
-                    ) {
-                        EmptyView()
+                    HStack(spacing: ZDRSpacing.sm) {
+                        rowIcon("rectangle.portrait.and.arrow.right", color: ZDRColor.danger)
+                        Text("Sign out")
+                            .font(.body)
+                            .foregroundStyle(ZDRColor.dangerText)
                     }
                 }
-                .buttonStyle(.plain)
+                .settingsIconSeparatorInset(iconSeparatorInset)
                 .accessibilityIdentifier("settings.signOutButton")
             }
+        } header: {
+            sectionHeader("About")
+        } footer: {
+            Text("zdr.sh · Version \(appShortVersion)")
+                .font(.footnote.monospacedDigit())
+                .foregroundStyle(ZDRColor.inkTertiary)
+                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(.top, ZDRSpacing.sm)
+                .padding(.bottom, ZDRSpacing.md)
         }
+        .listRowBackground(groupedRowBackground)
+        .listRowSeparatorTint(ZDRColor.hairline)
     }
 
-    // MARK: - Precision Row Builders (54 pt Text Leading Margin)
+    // MARK: - Native Row Helpers
 
-    private func settingsValueRowLayout(
-        icon: String,
-        title: String,
-        subtitle: String? = nil,
-        value: String,
-        indicatorSymbol: String
-    ) -> some View {
-        HStack(spacing: 10) {
-            ZDRSettingIcon(systemImage: icon)
+    private func sectionHeader(_ title: String) -> some View {
+        Text(title)
+            .font(.footnote.weight(.medium))
+            .foregroundStyle(ZDRColor.inkSecondary)
+            .textCase(nil)
+    }
 
+    private func sectionFooter(_ text: String) -> some View {
+        Text(text)
+            .font(.footnote)
+            .foregroundStyle(ZDRColor.inkTertiary)
+    }
+
+    @ViewBuilder
+    private func menuValueRowLabel(icon: String, title: String, value: String) -> some View {
+        let stacked = HStack(alignment: .top, spacing: ZDRSpacing.sm) {
+            rowIcon(icon)
+                .padding(.top, 2)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .font(ZDRTypography.listTitle)
+                    .font(.body)
                     .foregroundStyle(ZDRColor.inkPrimary)
                     .fixedSize(horizontal: false, vertical: true)
-
-                if let subtitle, !subtitle.isEmpty {
-                    Text(subtitle)
-                        .font(ZDRTypography.micro)
-                        .foregroundStyle(ZDRColor.inkSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                if dynamicTypeSize.isAccessibilitySize {
+                HStack(spacing: 4) {
                     Text(value)
-                        .font(ZDRTypography.metadata.weight(.medium))
-                        .foregroundStyle(ZDRColor.inkPrimary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.top, 2)
+                        .font(.subheadline)
+                        .foregroundStyle(ZDRColor.inkSecondary)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(ZDRColor.inkTertiary)
+                        .accessibilityHidden(true)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .contentShape(Rectangle())
 
-            HStack(spacing: 5) {
-                if !dynamicTypeSize.isAccessibilitySize {
-                    Text(value)
-                        .font(ZDRTypography.metadata)
-                        .foregroundStyle(ZDRColor.inkSecondary)
-                        .lineLimit(1)
+        if dynamicTypeSize.isAccessibilitySize {
+            stacked
+        } else {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: ZDRSpacing.xs) {
+                    HStack(spacing: ZDRSpacing.sm) {
+                        rowIcon(icon)
+                        Text(title)
+                            .font(.body)
+                            .foregroundStyle(ZDRColor.inkPrimary)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    Spacer(minLength: ZDRSpacing.md)
+                    HStack(spacing: 4) {
+                        Text(value)
+                            .font(.subheadline)
+                            .foregroundStyle(ZDRColor.inkSecondary)
+                            .fixedSize(horizontal: true, vertical: false)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(ZDRColor.inkTertiary)
+                            .accessibilityHidden(true)
+                    }
                 }
-                Image(systemName: indicatorSymbol)
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(ZDRColor.inkTertiary)
-                    .accessibilityHidden(true)
+                .contentShape(Rectangle())
+
+                stacked
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 11)
-        .frame(minHeight: 52)
-        .contentShape(Rectangle())
     }
 
-    private func settingsRowLayout<Trailing: View>(
-        icon: String,
-        iconTone: ZDRStatusTone = .neutral,
-        title: String,
-        titleColor: Color = ZDRColor.inkPrimary,
-        subtitle: String? = nil,
-        subtitleColor: Color = ZDRColor.inkSecondary,
-        @ViewBuilder trailing: () -> Trailing
-    ) -> some View {
-        HStack(spacing: 10) {
-            ZDRSettingIcon(systemImage: icon, tone: iconTone)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(ZDRTypography.listTitle)
-                    .foregroundStyle(titleColor)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                if let subtitle, !subtitle.isEmpty {
-                    Text(subtitle)
-                        .font(ZDRTypography.micro)
-                        .foregroundStyle(subtitleColor)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            trailing()
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 11)
-        .frame(minHeight: 52)
-        .contentShape(Rectangle())
+    private func rowIcon(_ systemName: String, color: Color = ZDRColor.inkSecondary) -> some View {
+        Image(systemName: systemName)
+            .font(.body)
+            .foregroundStyle(color)
+            .frame(width: iconColumnWidth, alignment: .center)
+            .accessibilityHidden(true)
     }
 
-    private func settingsToggleRow(
-        icon: String,
-        title: String,
-        subtitle: String? = nil,
-        isOn: Binding<Bool>,
-        disabled: Bool = false
-    ) -> some View {
-        HStack(spacing: 10) {
-            ZDRSettingIcon(systemImage: icon)
+    private func accountAvatar(seed: String) -> some View {
+        let initial: String? = {
+            let trimmed = seed.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let first = trimmed.first, first.isLetter || first.isNumber else { return nil }
+            return String(first).uppercased()
+        }()
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(ZDRTypography.listTitle)
+        return ZStack {
+            Circle()
+                .fill(avatarSurfaceFill)
+            if let initial {
+                Text(initial)
+                    .font(.headline)
                     .foregroundStyle(ZDRColor.inkPrimary)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                if let subtitle, !subtitle.isEmpty {
-                    Text(subtitle)
-                        .font(ZDRTypography.micro)
-                        .foregroundStyle(ZDRColor.inkSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+            } else {
+                Image(systemName: "person.fill")
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(ZDRColor.inkSecondary)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            Toggle(title, isOn: isOn)
-                .labelsHidden()
-                .tint(ZDRColor.positive)
-                .disabled(disabled)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .frame(minHeight: 52)
+        .frame(width: 44, height: 44)
+        .accessibilityHidden(true)
     }
 
-    private func legalLinkRow(icon: String, title: String, urlString: String) -> some View {
+    private func externalLinkRow(icon: String, title: String, urlString: String) -> some View {
         Button {
             selectionHapticTick += 1
             if let validated = SafeURLValidator.validateExternalLink(urlString) {
                 openURL(validated.url)
             }
         } label: {
-            settingsRowLayout(icon: icon, title: title) {
+            HStack(spacing: ZDRSpacing.sm) {
+                rowIcon(icon)
+                Text(title)
+                    .font(.body)
+                    .foregroundStyle(ZDRColor.inkPrimary)
+                Spacer(minLength: ZDRSpacing.xs)
                 Image(systemName: "arrow.up.right")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(ZDRColor.inkTertiary)
                     .accessibilityHidden(true)
             }
         }
-        .buttonStyle(.plain)
+        .settingsIconSeparatorInset(iconSeparatorInset)
     }
 
     @MainActor
@@ -717,6 +851,7 @@ struct PairedDeviceDetailView: View {
     @Bindable var coordinator: HarnessCoordinator
     let harnessID: String
 
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
     @State private var showRevokeConfirmation = false
 
@@ -724,95 +859,114 @@ struct PairedDeviceDetailView: View {
         coordinator.pairedHarnesses.first(where: { $0.id == harnessID })
     }
 
+    private var groupedListBackground: Color {
+        colorScheme == .dark ? ZDRColor.canvas : ZDRColor.rail
+    }
+
+    private var groupedRowBackground: Color {
+        colorScheme == .dark ? ZDRColor.surfaceElevated : ZDRColor.surface
+    }
+
     var body: some View {
-        ScrollView {
+        List {
             if let harness {
-                VStack(alignment: .leading, spacing: ZDRSpacing.xl) {
-                    ZDRGroupedSection("Device") {
-                        detailRow(label: "Name") {
-                            Text(harness.displayName)
-                                .font(ZDRTypography.metadata)
-                                .foregroundStyle(ZDRColor.inkPrimary)
+                Section {
+                    LabeledContent("Name") {
+                        Text(harness.displayName)
+                            .foregroundStyle(ZDRColor.inkSecondary)
+                    }
+
+                    LabeledContent("Status") {
+                        HStack(spacing: 5) {
+                            Image(systemName: harness.isOnline ? "checkmark.circle.fill" : "wifi.slash")
+                                .font(.footnote)
+                                .accessibilityHidden(true)
+                            Text(harness.connectionLabel)
                         }
+                        .foregroundStyle(harness.isOnline ? ZDRColor.positive : ZDRColor.inkSecondary)
+                    }
 
-                        ZDRHairlineDivider(leadingInset: 14)
-
-                        detailRow(label: "Status") {
-                            StatusPillBadge(
-                                systemImage: harness.isOnline ? "lock.shield.fill" : "wifi.slash",
-                                label: harness.connectionLabel,
-                                tone: harness.isOnline ? .positive : .neutral
-                            )
-                        }
-
-                        if let location = harness.locationLine {
-                            ZDRHairlineDivider(leadingInset: 14)
-                            detailRow(label: "Workspace") {
-                                Text(location)
-                                    .font(ZDRTypography.metadata.monospaced())
-                                    .foregroundStyle(ZDRColor.inkSecondary)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                            }
-                        }
-
-                        if let lastSeen = harness.lastSeenAt {
-                            ZDRHairlineDivider(leadingInset: 14)
-                            detailRow(label: "Last seen") {
-                                Text(lastSeen, style: .relative)
-                                    .font(ZDRTypography.metadata.monospacedDigit())
-                                    .foregroundStyle(ZDRColor.inkSecondary)
-                            }
+                    if let location = harness.locationLine {
+                        LabeledContent("Workspace") {
+                            Text(location)
+                                .font(.footnote.monospaced())
+                                .foregroundStyle(ZDRColor.inkSecondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
                         }
                     }
 
-                    ZDRGroupedSection("Connection") {
-                        VStack(alignment: .leading, spacing: ZDRSpacing.sm) {
-                            Text("Connection preference")
-                                .font(ZDRTypography.listTitle)
-                                .foregroundStyle(ZDRColor.inkPrimary)
-
-                            Picker(
-                                "Preference",
-                                selection: Binding(
-                                    get: { harness.connectionPreference },
-                                    set: { coordinator.setConnectionPreference($0, forHarnessID: harness.id) }
-                                )
-                            ) {
-                                ForEach(RemoteConnectionPreference.allCases, id: \.self) { pref in
-                                    Text(pref.displayName).tag(pref)
-                                }
-                            }
-                            .pickerStyle(.segmented)
+                    if let lastSeen = harness.lastSeenAt {
+                        LabeledContent("Last seen") {
+                            Text(lastSeen, style: .relative)
+                                .font(.footnote.monospacedDigit())
+                                .foregroundStyle(ZDRColor.inkSecondary)
                         }
-                        .padding(14)
                     }
-
-                    ZDRGroupedSection(
-                        footer: "Revoking removes this device from your iPhone and terminates its remote access immediately."
-                    ) {
-                        Button(role: .destructive) {
-                            showRevokeConfirmation = true
-                        } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: "trash")
-                                    .font(.subheadline.weight(.medium))
-                                Text("Revoke device")
-                                    .font(ZDRTypography.control)
-                            }
-                            .foregroundStyle(ZDRColor.dangerText)
-                            .frame(maxWidth: .infinity, minHeight: 50)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                    }
+                } header: {
+                    Text("Device")
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(ZDRColor.inkSecondary)
+                        .textCase(nil)
                 }
-                .padding(.horizontal, ZDRSpacing.screenMargin)
-                .padding(.top, ZDRSpacing.md)
-                .padding(.bottom, ZDRSpacing.xl)
+                .listRowBackground(groupedRowBackground)
+                .listRowSeparatorTint(ZDRColor.hairline)
+
+                Section {
+                    Picker(
+                        "Connection preference",
+                        selection: Binding(
+                            get: { harness.connectionPreference },
+                            set: { coordinator.setConnectionPreference($0, forHarnessID: harness.id) }
+                        )
+                    ) {
+                        ForEach(RemoteConnectionPreference.allCases, id: \.self) { pref in
+                            Text(pref.displayName).tag(pref)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(.vertical, 2)
+                } header: {
+                    Text("Connection")
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(ZDRColor.inkSecondary)
+                        .textCase(nil)
+                } footer: {
+                    Text("Choose how your iPhone connects when this computer is reachable.")
+                        .font(.footnote)
+                        .foregroundStyle(ZDRColor.inkTertiary)
+                }
+                .listRowBackground(groupedRowBackground)
+                .listRowSeparatorTint(ZDRColor.hairline)
+
+                Section {
+                    Button(role: .destructive) {
+                        showRevokeConfirmation = true
+                    } label: {
+                        HStack(spacing: ZDRSpacing.sm) {
+                            Image(systemName: "trash")
+                                .font(.body)
+                                .foregroundStyle(ZDRColor.danger)
+                                .frame(width: 24, alignment: .center)
+                                .accessibilityHidden(true)
+                            Text("Revoke device")
+                                .font(.body)
+                                .foregroundStyle(ZDRColor.dangerText)
+                        }
+                    }
+                } footer: {
+                    Text("Revoking removes this device from your iPhone and terminates its remote access immediately.")
+                        .font(.footnote)
+                        .foregroundStyle(ZDRColor.inkTertiary)
+                }
+                .listRowBackground(groupedRowBackground)
+                .listRowSeparatorTint(ZDRColor.hairline)
             }
         }
-        .background(ZDRColor.rail)
+        .listStyle(.insetGrouped)
+        .listSectionSpacing(ZDRSpacing.lg)
+        .scrollContentBackground(.hidden)
+        .background(groupedListBackground)
         .zdrSoftScrollEdge()
         .navigationTitle(harness?.displayName ?? "Device")
         .navigationBarTitleDisplayMode(.inline)
@@ -830,19 +984,6 @@ struct PairedDeviceDetailView: View {
             Button("Cancel", role: .cancel) {}
         }
     }
-
-    private func detailRow<Value: View>(label: String, @ViewBuilder value: () -> Value) -> some View {
-        HStack(spacing: ZDRSpacing.sm) {
-            Text(label)
-                .font(ZDRTypography.listTitle)
-                .foregroundStyle(ZDRColor.inkPrimary)
-            Spacer(minLength: ZDRSpacing.xs)
-            value()
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .frame(minHeight: 48)
-    }
 }
 
 // MARK: - Curated Model & Reasoning Picker
@@ -850,7 +991,9 @@ struct PairedDeviceDetailView: View {
 struct CloudModelPickerView: View {
     @Bindable var coordinator: HarnessCoordinator
 
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
     @State private var selectionHapticTick = 0
 
@@ -858,53 +1001,70 @@ struct CloudModelPickerView: View {
         coordinator.models.filter { !$0.isEmbedding }
     }
 
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: ZDRSpacing.xl) {
-                let supportedEfforts = coordinator.activeModelSupportedReasoningEfforts
-                if !supportedEfforts.isEmpty {
-                    ZDRGroupedSection(
-                        "Reasoning effort",
-                        footer: "Controls how much time the model spends thinking before answering."
-                    ) {
-                        VStack(alignment: .leading, spacing: ZDRSpacing.xs) {
-                            Picker(
-                                "Reasoning effort",
-                                selection: Binding(
-                                    get: { coordinator.effectiveCloudReasoningEffort(for: coordinator.selectedModelID) },
-                                    set: { newEffort in
-                                        selectionHapticTick += 1
-                                        Task { await coordinator.setReasoningEffort(newEffort) }
-                                    }
-                                )
-                            ) {
-                                ForEach(supportedEfforts, id: \.self) { effort in
-                                    Text(effort.displayName).tag(effort)
-                                }
-                            }
-                            .pickerStyle(.segmented)
-                        }
-                        .padding(14)
-                    }
-                }
+    private var groupedListBackground: Color {
+        colorScheme == .dark ? ZDRColor.canvas : ZDRColor.rail
+    }
 
-                ZDRGroupedSection(
-                    "ZDR Cloud models",
-                    footer: "Every route enforces zero data retention unconditionally."
-                ) {
-                    ForEach(Array(chatModels.enumerated()), id: \.element.id) { index, model in
-                        if index > 0 {
-                            ZDRHairlineDivider(leadingInset: 14)
+    private var groupedRowBackground: Color {
+        colorScheme == .dark ? ZDRColor.surfaceElevated : ZDRColor.surface
+    }
+
+    var body: some View {
+        List {
+            let supportedEfforts = coordinator.activeModelSupportedReasoningEfforts
+            if !supportedEfforts.isEmpty {
+                Section {
+                    Picker(
+                        "Reasoning effort",
+                        selection: Binding(
+                            get: { coordinator.effectiveCloudReasoningEffort(for: coordinator.selectedModelID) },
+                            set: { newEffort in
+                                selectionHapticTick += 1
+                                Task { await coordinator.setReasoningEffort(newEffort) }
+                            }
+                        )
+                    ) {
+                        ForEach(supportedEfforts, id: \.self) { effort in
+                            Text(effort.displayName).tag(effort)
                         }
-                        modelRow(model)
                     }
+                    .pickerStyle(.segmented)
+                    .padding(.vertical, 2)
+                } header: {
+                    Text("Reasoning effort")
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(ZDRColor.inkSecondary)
+                        .textCase(nil)
+                } footer: {
+                    Text("Controls how long the model thinks before answering.")
+                        .font(.footnote)
+                        .foregroundStyle(ZDRColor.inkTertiary)
                 }
+                .listRowBackground(groupedRowBackground)
+                .listRowSeparatorTint(ZDRColor.hairline)
             }
-            .padding(.horizontal, ZDRSpacing.screenMargin)
-            .padding(.top, ZDRSpacing.md)
-            .padding(.bottom, ZDRSpacing.xl)
+
+            Section {
+                ForEach(chatModels) { model in
+                    modelRow(model)
+                }
+            } header: {
+                Text("ZDR Cloud models")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(ZDRColor.inkSecondary)
+                    .textCase(nil)
+            } footer: {
+                Text("Zero data retention is enforced on every route.")
+                    .font(.footnote)
+                    .foregroundStyle(ZDRColor.inkTertiary)
+            }
+            .listRowBackground(groupedRowBackground)
+            .listRowSeparatorTint(ZDRColor.hairline)
         }
-        .background(ZDRColor.rail)
+        .listStyle(.insetGrouped)
+        .listSectionSpacing(ZDRSpacing.lg)
+        .scrollContentBackground(.hidden)
+        .background(groupedListBackground)
         .zdrSoftScrollEdge()
         .navigationTitle("Models")
         .navigationBarTitleDisplayMode(.inline)
@@ -924,35 +1084,37 @@ struct CloudModelPickerView: View {
             dismiss()
         } label: {
             HStack(alignment: .center, spacing: ZDRSpacing.sm) {
-                VStack(alignment: .leading, spacing: 5) {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 6) {
+                VStack(alignment: .leading, spacing: 4) {
+                    if dynamicTypeSize.isAccessibilitySize {
+                        VStack(alignment: .leading, spacing: 2) {
                             Text(model.displayName)
-                                .font(ZDRTypography.listTitle)
-                                .foregroundStyle(ZDRColor.inkPrimary)
-                                .lineLimit(1)
-                            ZDRMicroBadge(contextLabel)
-                            if supportsReasoning {
-                                ZDRMicroBadge("Reasoning", tone: .positive)
-                            }
-                        }
-
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(model.displayName)
-                                .font(ZDRTypography.listTitle)
+                                .font(.body.weight(isSelected ? .medium : .regular))
                                 .foregroundStyle(ZDRColor.inkPrimary)
                                 .fixedSize(horizontal: false, vertical: true)
-                            HStack(spacing: 6) {
-                                ZDRMicroBadge(contextLabel)
-                                if supportsReasoning {
-                                    ZDRMicroBadge("Reasoning", tone: .positive)
-                                }
+                            modelMetadataLine(contextLabel: contextLabel, supportsReasoning: supportsReasoning)
+                        }
+                    } else {
+                        ViewThatFits(in: .horizontal) {
+                            HStack(alignment: .firstTextBaseline, spacing: ZDRSpacing.xs) {
+                                Text(model.displayName)
+                                    .font(.body.weight(isSelected ? .medium : .regular))
+                                    .foregroundStyle(ZDRColor.inkPrimary)
+                                    .lineLimit(1)
+                                modelMetadataLine(contextLabel: contextLabel, supportsReasoning: supportsReasoning)
+                            }
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(model.displayName)
+                                    .font(.body.weight(isSelected ? .medium : .regular))
+                                    .foregroundStyle(ZDRColor.inkPrimary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                modelMetadataLine(contextLabel: contextLabel, supportsReasoning: supportsReasoning)
                             }
                         }
                     }
 
                     Text(model.routeDescription)
-                        .font(ZDRTypography.metadata)
+                        .font(.footnote)
                         .foregroundStyle(ZDRColor.inkSecondary)
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
@@ -962,19 +1124,32 @@ struct CloudModelPickerView: View {
                 if isSelected {
                     Image(systemName: "checkmark")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(ZDRColor.inkPrimary)
+                        .foregroundStyle(ZDRColor.positive)
                         .accessibilityLabel(Text("Selected"))
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 12)
-            .frame(minHeight: 62)
+            .padding(.vertical, 2)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .accessibilityIdentifier("settings.model.\(model.id)")
     }
 
-    static func compactContextLabel(_ tokens: UInt64) -> String {
+    private func modelMetadataLine(contextLabel: String, supportsReasoning: Bool) -> some View {
+        HStack(spacing: 5) {
+            Text(contextLabel)
+                .foregroundStyle(ZDRColor.inkTertiary)
+            if supportsReasoning {
+                Text("·")
+                    .foregroundStyle(ZDRColor.inkTertiary)
+                Text("Reasoning")
+                    .foregroundStyle(ZDRColor.inkSecondary)
+            }
+        }
+        .font(.caption.monospacedDigit())
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    nonisolated static func compactContextLabel(_ tokens: UInt64) -> String {
         if tokens >= 1_000_000 {
             let millions = Double(tokens) / 1_048_576.0
             let rounded = (millions * 10).rounded() / 10
@@ -985,5 +1160,13 @@ struct CloudModelPickerView: View {
         }
         let kTokens = max(1, tokens / 1000)
         return "\(kTokens)k"
+    }
+}
+
+private extension View {
+    func settingsIconSeparatorInset(_ inset: CGFloat) -> some View {
+        alignmentGuide(.listRowSeparatorLeading) { dimensions in
+            dimensions[.leading] + inset
+        }
     }
 }

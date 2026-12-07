@@ -103,6 +103,51 @@ struct UITextComplianceTests {
         #expect(!componentsSrc.contains(".zdrGlassChrome"))
     }
 
+    @Test func settingsSheetUsesNativeInsetGroupedListWithoutBoxyIconBadges() throws {
+        let repoRoot = try resolveRepoRoot()
+        let settingsFile = repoRoot.appendingPathComponent(
+            "ZDRApp/App/Features/SettingsSheetView.swift"
+        )
+        let src = try String(contentsOf: settingsFile, encoding: .utf8)
+        #expect(src.contains(".listStyle(.insetGrouped)"))
+        #expect(!src.contains("ZDRSettingIcon("))
+        #expect(!src.contains("ZDRGroupedCard"))
+        #expect(!src.contains("ZDRGroupedSection"))
+        #expect(!src.contains("StatusPillBadge"))
+
+        let targetsFile = repoRoot.appendingPathComponent(
+            "ZDRApp/App/Features/TargetsSheetView.swift"
+        )
+        let targetsSrc = try String(contentsOf: targetsFile, encoding: .utf8)
+        #expect(targetsSrc.contains(".listStyle(.insetGrouped)"))
+        #expect(!targetsSrc.contains("ZDRSettingIcon("))
+        #expect(!targetsSrc.contains("ZDRGroupedCard"))
+        #expect(!targetsSrc.contains("ZDRGroupedSection"))
+        #expect(!targetsSrc.contains("StatusPillBadge"))
+
+        let sidebarFile = repoRoot.appendingPathComponent(
+            "ZDRApp/App/Features/SessionDrawerSheetView.swift"
+        )
+        let sidebarSrc = try String(contentsOf: sidebarFile, encoding: .utf8)
+        #expect(!sidebarSrc.contains("ZDRSettingIcon("))
+
+        #expect(CloudModelPickerView.compactContextLabel(1_048_576) == "1M")
+        #expect(CloudModelPickerView.compactContextLabel(262_144) == "262k")
+    }
+
+    @Test @MainActor func defaultSessionHistoryIsEncryptedOnDevice() {
+        let suite = "zdr.test.defaultHistory.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite) ?? .standard
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let coordinator = HarnessCoordinator(
+            keychain: InMemoryKeychainStorage(),
+            userDefaults: defaults,
+            allowLoopbackForTesting: true
+        )
+        #expect(coordinator.historyPolicy == .encryptedOnDevice)
+    }
+
     @Test @MainActor func runtimeStringsAndQAScenesObeyCopyHygiene() {
         var violations: [String] = []
 
@@ -133,6 +178,10 @@ struct UITextComplianceTests {
                     strings.append(tool.title)
                     strings.append(tool.summary)
                 }
+                for image in msg.generatedImages {
+                    strings.append(image.prompt)
+                    if let err = image.errorMessage { strings.append(err) }
+                }
             }
             for harness in coordinator.pairedHarnesses {
                 strings.append(harness.displayName)
@@ -161,6 +210,9 @@ struct UITextComplianceTests {
         for pref in RemoteConnectionPreference.allCases {
             violations.append(contentsOf: auditUserText(pref.displayName, context: "RemoteConnectionPreference"))
         }
+        for style in ZDRImageStyle.allCases {
+            violations.append(contentsOf: auditUserText(style.displayName, context: "ZDRImageStyle"))
+        }
 
         let errors: [any LocalizedError] = [
             ZDRTransportError.notConnected,
@@ -179,7 +231,15 @@ struct UITextComplianceTests {
             ZDRCryptoError.pairingExpired,
             ZDRCryptoError.invalidPairingQR,
             ZDRCryptoError.fingerprintMismatch,
-            ZDRCryptoError.deviceRevoked
+            ZDRCryptoError.deviceRevoked,
+            ZDRImageGenerationError.emptyPrompt,
+            ZDRImageGenerationError.unavailableOnDevice,
+            ZDRImageGenerationError.cancelled,
+            ZDRImageGenerationError.unsupportedLanguage,
+            ZDRImageGenerationError.backgroundForbidden,
+            ZDRImageGenerationError.unsupportedPromptContent,
+            ZDRImageGenerationError.encodingFailed,
+            ZDRImageGenerationError.creationFailed
         ]
         for err in errors {
             if let desc = err.errorDescription {

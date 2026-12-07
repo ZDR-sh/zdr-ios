@@ -1,4 +1,7 @@
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 // MARK: - Quiet Thinking Row (Shimmerless)
 
@@ -771,95 +774,291 @@ public struct VerificationCodeDisplay: View {
     }
 }
 
-// MARK: - Borderless Reasoning Disclosure
+// MARK: - Curated Live Thinking Box (Opaque Layer 1 Content)
 
-/// Quiet, borderless reasoning disclosure ("Thought for 6s") matching zdr-desktop
-/// and uistacks editorial discipline.
+/// Tactile, living reasoning container that streams live thoughts inside a compact
+/// auto-scrolling viewport while thinking, then smoothly folds into an understated
+/// summary row ("Thought for 8s") once prose starts or thinking completes.
 public struct ZDRReasoningDisclosure: View {
     public let durationSeconds: Int?
     public let reasoningText: String
     public let isStreaming: Bool
+    public let onCopy: ((String) -> Void)?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
+
     @State private var isExpanded = false
+    @State private var isDotBright = false
+    @State private var copied = false
+    @State private var copyResetTask: Task<Void, Never>?
 
     public init(
         durationSeconds: Int? = nil,
         reasoningText: String,
-        isStreaming: Bool = false
+        isStreaming: Bool = false,
+        onCopy: ((String) -> Void)? = nil
     ) {
         self.durationSeconds = durationSeconds
         self.reasoningText = reasoningText
         self.isStreaming = isStreaming
+        self.onCopy = onCopy
     }
 
-    private var summaryLabel: String {
-        if isStreaming {
-            if let durationSeconds, durationSeconds > 0 {
-                return "Thinking · \(durationSeconds)s"
-            }
-            return "Thinking"
-        }
+    private var completedTitle: String {
         if let durationSeconds, durationSeconds > 0 {
             return "Thought for \(durationSeconds)s"
         }
         return "Reasoning"
     }
 
+    private var wordCount: Int {
+        reasoningText.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).count
+    }
+
+    private var containerRadius: CGFloat {
+        (isStreaming || isExpanded) ? ZDRRadius.card : 12
+    }
+
     public var body: some View {
-        VStack(alignment: .leading, spacing: ZDRSpacing.xs) {
-            Button {
-                withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
-                    isExpanded.toggle()
-                }
-            } label: {
-                HStack(spacing: ZDRSpacing.xxs) {
-                    Image(systemName: "chevron.right")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(ZDRColor.inkTertiary)
-                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
-                        .accessibilityHidden(true)
+        let shape = RoundedRectangle(cornerRadius: containerRadius, style: .continuous)
 
-                    Text(summaryLabel)
-                        .font(ZDRTypography.metadata.monospacedDigit())
-                        .foregroundStyle(ZDRColor.inkSecondary)
-                }
-                .frame(minHeight: ZDRSpacing.minTouchTarget, alignment: .leading)
-                .contentShape(Rectangle())
+        VStack(alignment: .leading, spacing: 0) {
+            if isStreaming {
+                streamingHeader
+            } else {
+                completedHeader
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(Text(summaryLabel))
-            .accessibilityValue(Text(isExpanded ? "Expanded" : "Collapsed"))
 
-            if isExpanded {
-                Text(reasoningText)
-                    .font(ZDRTypography.metadata)
-                    .lineSpacing(3)
-                    .foregroundStyle(ZDRColor.inkSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.leading, ZDRSpacing.md)
-                    .textSelection(.enabled)
-                    .transition(.opacity)
+            if isStreaming {
+                ZDRHairlineDivider()
+                liveThoughtViewport
+            } else if isExpanded {
+                ZDRHairlineDivider()
+                expandedCompletedBody
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
             }
+        }
+        .background(ZDRColor.surface, in: shape)
+        .clipShape(shape)
+        .zdrHairlineBorder(in: shape)
+        .animation(ZDRMotion.smooth(reduceMotion: reduceMotion), value: isStreaming)
+        .animation(ZDRMotion.smooth(reduceMotion: reduceMotion), value: isExpanded)
+        .onAppear {
+            startBreathIfNeeded()
+        }
+        .onChange(of: isStreaming) { wasStreaming, nowStreaming in
+            if wasStreaming && !nowStreaming {
+                withAnimation(ZDRMotion.smooth(reduceMotion: reduceMotion)) {
+                    isExpanded = false
+                }
+            }
+            startBreathIfNeeded()
         }
         .sensoryFeedback(trigger: isExpanded) {
             hapticsEnabled ? .selection : nil
+        }
+        .sensoryFeedback(trigger: copied) {
+            (hapticsEnabled && copied) ? .selection : nil
+        }
+        .onDisappear {
+            copyResetTask?.cancel()
+        }
+    }
+
+    private var streamingHeader: some View {
+        Button {
+            withAnimation(ZDRMotion.smooth(reduceMotion: reduceMotion)) {
+                isExpanded.toggle()
+            }
+        } label: {
+            HStack(spacing: ZDRSpacing.xs) {
+                Circle()
+                    .fill(ZDRColor.positive.opacity(0.9))
+                    .frame(width: 7, height: 7)
+                    .opacity(reduceMotion ? 0.85 : (isDotBright ? 1.0 : 0.32))
+                    .accessibilityHidden(true)
+
+                Text("Thinking")
+                    .font(ZDRTypography.metadata.weight(.medium))
+                    .foregroundStyle(ZDRColor.inkPrimary)
+
+                if let durationSeconds, durationSeconds > 0 {
+                    Text("\(durationSeconds)s")
+                        .font(ZDRTypography.metadata.monospacedDigit())
+                        .foregroundStyle(ZDRColor.inkTertiary)
+                }
+
+                Spacer(minLength: ZDRSpacing.xs)
+
+                Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(ZDRColor.inkTertiary)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, ZDRSpacing.sm)
+            .frame(minHeight: ZDRSpacing.minTouchTarget)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(durationSeconds.map { "Thinking, \($0) seconds" } ?? "Thinking"))
+        .accessibilityValue(Text(isExpanded ? "Expanded" : "Compact preview"))
+    }
+
+    private var liveThoughtViewport: some View {
+        let compactHeight: CGFloat = dynamicTypeSize.isAccessibilitySize ? 112 : 74
+        let maxHeight: CGFloat = isExpanded ? 320 : compactHeight
+
+        return ScrollViewReader { scrollProxy in
+            ScrollView(.vertical, showsIndicators: isExpanded) {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(reasoningText)
+                        .font(ZDRTypography.metadata)
+                        .lineSpacing(3)
+                        .foregroundStyle(ZDRColor.inkSecondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+
+                    Color.clear
+                        .frame(height: 1)
+                        .id("live-thought-bottom")
+                }
+                .padding(.horizontal, ZDRSpacing.sm)
+                .padding(.vertical, ZDRSpacing.xs)
+            }
+            .zdrSoftScrollEdge()
+            .frame(maxHeight: maxHeight)
+            .onAppear {
+                scrollProxy.scrollTo("live-thought-bottom", anchor: .bottom)
+            }
+            .onChange(of: reasoningText.count) { _, _ in
+                guard !isExpanded else { return }
+                scrollProxy.scrollTo("live-thought-bottom", anchor: .bottom)
+            }
+        }
+    }
+
+    private var completedHeader: some View {
+        Button {
+            withAnimation(ZDRMotion.smooth(reduceMotion: reduceMotion)) {
+                isExpanded.toggle()
+            }
+        } label: {
+            HStack(spacing: ZDRSpacing.xs) {
+                Image(systemName: "sparkle")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(ZDRColor.inkSecondary)
+                    .accessibilityHidden(true)
+
+                Text(completedTitle)
+                    .font(ZDRTypography.metadata.weight(.medium).monospacedDigit())
+                    .foregroundStyle(ZDRColor.inkSecondary)
+                    .lineLimit(1)
+
+                if !dynamicTypeSize.isAccessibilitySize && wordCount > 0 {
+                    Text("· \(wordCount) \(wordCount == 1 ? "word" : "words")")
+                        .font(ZDRTypography.micro.monospacedDigit())
+                        .foregroundStyle(ZDRColor.inkTertiary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: ZDRSpacing.xs)
+
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(ZDRColor.inkTertiary)
+                    .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, ZDRSpacing.sm)
+            .frame(minHeight: ZDRSpacing.minTouchTarget)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(completedTitle))
+        .accessibilityValue(Text(isExpanded ? "Expanded" : "Collapsed"))
+    }
+
+    private var expandedCompletedBody: some View {
+        VStack(alignment: .leading, spacing: ZDRSpacing.xs) {
+            Text(reasoningText)
+                .font(ZDRTypography.metadata)
+                .lineSpacing(3)
+                .foregroundStyle(ZDRColor.inkSecondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+                .padding(.horizontal, ZDRSpacing.sm)
+                .padding(.top, ZDRSpacing.sm)
+
+            HStack {
+                Spacer(minLength: 0)
+                Button {
+                    copyReasoning()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                            .font(.caption.weight(.medium))
+                            .contentTransition(.symbolEffect(.replace))
+                        Text(copied ? "Copied" : "Copy")
+                            .font(ZDRTypography.micro.weight(.medium))
+                    }
+                    .foregroundStyle(copied ? ZDRColor.positive : ZDRColor.inkTertiary)
+                    .padding(.horizontal, ZDRSpacing.sm)
+                    .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: ZDRSpacing.minTouchTarget)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text(copied ? "Copied reasoning" : "Copy reasoning"))
+            }
+        }
+    }
+
+    private func startBreathIfNeeded() {
+        guard isStreaming, !reduceMotion else {
+            isDotBright = false
+            return
+        }
+        withAnimation(ZDRMotion.breathe) {
+            isDotBright = true
+        }
+    }
+
+    private func copyReasoning() {
+        if let onCopy {
+            onCopy(reasoningText)
+        }
+        copied = true
+        copyResetTask?.cancel()
+        copyResetTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.5))
+            guard !Task.isCancelled else { return }
+            copied = false
         }
     }
 }
 
 // MARK: - User Message Bubble (Opaque Layer 1 Content)
 
-/// Right-aligned tailored asymmetric iOS user bubble (`ZDRColor.surfaceElevated` + 1px hairline, ZERO glass).
+/// Right-aligned tailored asymmetric iOS user bubble (`ZDRColor.surfaceElevated` + 1px hairline).
 public struct ZDRUserMessageBubble: View {
     public let text: String
     public let attachmentNames: [String]
+    public let photoDataList: [Data]
+    public let onTapPhoto: ((Int) -> Void)?
 
-    public init(text: String, attachmentNames: [String] = []) {
+    public init(
+        text: String,
+        attachmentNames: [String] = [],
+        photoDataList: [Data] = [],
+        onTapPhoto: ((Int) -> Void)? = nil
+    ) {
         self.text = text
         self.attachmentNames = attachmentNames
+        self.photoDataList = photoDataList
+        self.onTapPhoto = onTapPhoto
     }
 
     private var bubbleShape: UnevenRoundedRectangle {
@@ -877,6 +1076,10 @@ public struct ZDRUserMessageBubble: View {
             Spacer(minLength: ZDRSpacing.xxl)
 
             VStack(alignment: .leading, spacing: ZDRSpacing.xs) {
+                if !photoDataList.isEmpty {
+                    photoStrip
+                }
+
                 if !attachmentNames.isEmpty {
                     HStack(spacing: ZDRSpacing.xxs) {
                         ForEach(attachmentNames.prefix(3), id: \.self) { name in
@@ -911,6 +1114,33 @@ public struct ZDRUserMessageBubble: View {
             .background(ZDRColor.surfaceElevated, in: bubbleShape)
             .zdrHairlineBorder(in: bubbleShape)
         }
+    }
+
+    @ViewBuilder
+    private var photoStrip: some View {
+        #if canImport(UIKit)
+        let thumbShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        HStack(spacing: ZDRSpacing.xs) {
+            ForEach(Array(photoDataList.prefix(4).enumerated()), id: \.offset) { index, data in
+                if let uiImage = UIImage(data: data) {
+                    Button {
+                        onTapPhoto?(index)
+                    } label: {
+                        Image(uiImage: uiImage)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 72, height: 72)
+                            .clipShape(thumbShape)
+                            .zdrHairlineBorder(in: thumbShape)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(Text("Attached photo \(index + 1)"))
+                }
+            }
+        }
+        #else
+        EmptyView()
+        #endif
     }
 }
 

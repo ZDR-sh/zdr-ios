@@ -16,6 +16,7 @@ struct SessionSidebarView: View {
     let onCloseDragEnded: (CGFloat, CGFloat) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.displayScale) private var displayScale
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
@@ -289,18 +290,17 @@ struct SessionSidebarView: View {
                 onSelectSession(session)
             } label: {
                 let rowShape = RoundedRectangle(cornerRadius: ZDRRadius.tool, style: .continuous)
-                HStack(spacing: ZDRSpacing.sm) {
-                    ZDRSettingIcon(
-                        systemImage: iconName,
-                        tone: .neutral,
-                        size: 32,
-                        cornerRadius: 9,
-                        elevatedOnSurface: false
-                    )
+                let activeFill: Color = colorScheme == .dark ? ZDRColor.surfaceElevated : ZDRColor.surface
+                HStack(spacing: 10) {
+                    Image(systemName: iconName)
+                        .font(.callout)
+                        .foregroundStyle(isActive ? ZDRColor.inkPrimary : ZDRColor.inkSecondary)
+                        .frame(width: 22, alignment: .center)
+                        .accessibilityHidden(true)
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text(session.title)
-                            .font(.subheadline.weight(.medium))
+                            .font(.subheadline.weight(isActive ? .medium : .regular))
                             .foregroundStyle(ZDRColor.inkPrimary)
                             .lineLimit(1)
 
@@ -318,17 +318,14 @@ struct SessionSidebarView: View {
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 9)
-                .frame(minHeight: 54)
+                .frame(minHeight: 52)
                 .background(
-                    isActive ? ZDRColor.surfaceElevated : Color.clear,
+                    isActive ? activeFill : Color.clear,
                     in: rowShape
                 )
                 .overlay {
-                    if isActive {
-                        rowShape.strokeBorder(
-                            contrast == .increased ? ZDRColor.hairlineStrong : ZDRColor.hairline,
-                            lineWidth: contrast == .increased ? 1.0 : (1.0 / max(displayScale, 1.0))
-                        )
+                    if isActive && contrast == .increased {
+                        rowShape.strokeBorder(ZDRColor.hairlineStrong, lineWidth: 1.0)
                     }
                 }
                 .contentShape(rowShape)
@@ -389,7 +386,10 @@ struct SessionSidebarView: View {
     private var emptySessionsView: some View {
         VStack(spacing: ZDRSpacing.sm) {
             Spacer()
-            ZDRSettingIcon(systemImage: "bubble.left", size: 42, cornerRadius: 12)
+            Image(systemName: "bubble.left")
+                .font(.title2.weight(.light))
+                .foregroundStyle(ZDRColor.inkTertiary)
+                .accessibilityHidden(true)
             Text("No saved conversations")
                 .font(ZDRTypography.listTitle)
                 .foregroundStyle(ZDRColor.inkPrimary)

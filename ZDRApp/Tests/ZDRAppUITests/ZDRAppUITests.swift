@@ -46,11 +46,59 @@ final class ZDRAppUITests: XCTestCase {
         settingsButton.tap()
 
         XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.staticTexts["Account and model"].waitForExistence(timeout: 5))
+        XCTAssertTrue(
+            app.buttons["settings.defaultModelRow"].waitForExistence(timeout: 5)
+                || app.staticTexts["Model"].waitForExistence(timeout: 5)
+        )
         XCTAssertTrue(app.staticTexts["Paired devices"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Privacy and security"].waitForExistence(timeout: 5))
+
+        // Scroll native insetGrouped list to materialize lower sections
+        let settingsList = app.collectionViews.firstMatch
+        if settingsList.exists {
+            settingsList.swipeUp()
+        } else {
+            app.swipeUp()
+        }
+        XCTAssertTrue(app.staticTexts["Appearance"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["About"].waitForExistence(timeout: 5))
+    }
+
+    @MainActor
+    func testSettingsNativeLayoutAndModelNavigation() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--qa-scene", "settings"]
+        app.launch()
+
+        XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["alessandro@zdr.sh"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Zero retention active"].exists)
+        XCTAssertTrue(app.staticTexts["Paired devices"].exists)
         XCTAssertTrue(app.staticTexts["Privacy and security"].exists)
-        XCTAssertTrue(app.staticTexts["Appearance and feel"].exists)
-        XCTAssertTrue(app.staticTexts["About and legal"].exists)
+
+        // Push into redesigned native Models screen and return
+        let modelRow = app.buttons["settings.defaultModelRow"].exists
+            ? app.buttons["settings.defaultModelRow"]
+            : app.staticTexts["Model"]
+        XCTAssertTrue(modelRow.waitForExistence(timeout: 5))
+        modelRow.tap()
+
+        XCTAssertTrue(app.navigationBars["Models"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["ZDR Cloud models"].waitForExistence(timeout: 5))
+        app.navigationBars.buttons.firstMatch.tap()
+
+        XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5))
+
+        // Scroll to verify Appearance, About, and Burn action
+        let settingsList = app.collectionViews.firstMatch
+        if settingsList.exists {
+            settingsList.swipeUp()
+        } else {
+            app.swipeUp()
+        }
+        XCTAssertTrue(app.buttons["settings.burnAllDataButton"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Appearance"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["About"].waitForExistence(timeout: 5))
     }
 
     @MainActor

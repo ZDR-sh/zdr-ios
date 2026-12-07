@@ -150,6 +150,21 @@ public enum ZDRColor: Sendable {
         light: 0x9A6008, lightHC: 0x7A4B04,
         dark: 0xD8A968, darkHC: 0xEAC084
     )
+    public static let codeType = adaptive(
+        "zdrCodeType",
+        light: 0x1E5F74, lightHC: 0x104354,
+        dark: 0x89C4D8, darkHC: 0xABDDF0
+    )
+    public static let codeAttribute = adaptive(
+        "zdrCodeAttribute",
+        light: 0x9D4432, lightHC: 0x7C2D1E,
+        dark: 0xDFA08E, darkHC: 0xF0BFB0
+    )
+    public static let codeFunction = adaptive(
+        "zdrCodeFunction",
+        light: 0x2F528F, lightHC: 0x1D3A6D,
+        dark: 0x9BB8E8, darkHC: 0xB8D0F5
+    )
     public static let codeComment = inkTertiary
 
     /// Fixed deep obsidian surface used for app-switcher privacy redaction.

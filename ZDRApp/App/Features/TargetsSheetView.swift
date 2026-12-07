@@ -2,17 +2,34 @@ import SwiftUI
 import ZDRDesignSystem
 import ZDRProtocol
 
-/// Screen 2: Curated 1-Tap Models & Paired Computers Sheet.
-/// Switches between ZDR Cloud models in one tap or paired CLI/Desktop computers with zero truncation.
+/// Screen 2: Native 1-Tap Models & Paired Computers Sheet.
+/// Uses the same authentic `List(.insetGrouped)` elevation and borderless SF Symbols
+/// as `SettingsSheetView` and `CloudModelPickerView`.
 struct TargetsSheetView: View {
     @Bindable var coordinator: HarnessCoordinator
 
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
 
+    @ScaledMetric(relativeTo: .body) private var iconColumnWidth: CGFloat = 24
+
     @State private var selectionTick = 0
     @State private var showAllModels = false
+
+    private var groupedListBackground: Color {
+        colorScheme == .dark ? ZDRColor.canvas : ZDRColor.rail
+    }
+
+    private var groupedRowBackground: Color {
+        colorScheme == .dark ? ZDRColor.surfaceElevated : ZDRColor.surface
+    }
+
+    private var iconSeparatorInset: CGFloat {
+        iconColumnWidth + ZDRSpacing.sm
+    }
 
     private var chatModels: [ZdrModelInfo] {
         coordinator.models.filter { !$0.isEmbedding }
@@ -39,19 +56,17 @@ struct TargetsSheetView: View {
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: ZDRSpacing.xl) {
-                    cloudModelsSection
-                    pairedComputersSection
-                    if !unpairedPeers.isEmpty {
-                        nearbyPeersSection
-                    }
+            List {
+                cloudModelsSection
+                pairedComputersSection
+                if !unpairedPeers.isEmpty {
+                    nearbyPeersSection
                 }
-                .padding(.horizontal, ZDRSpacing.screenMargin)
-                .padding(.top, ZDRSpacing.md)
-                .padding(.bottom, ZDRSpacing.xl)
             }
-            .background(ZDRColor.rail)
+            .listStyle(.insetGrouped)
+            .listSectionSpacing(ZDRSpacing.lg)
+            .scrollContentBackground(.hidden)
+            .background(groupedListBackground)
             .zdrSoftScrollEdge()
             .navigationTitle("Targets")
             .navigationBarTitleDisplayMode(.inline)
@@ -82,7 +97,7 @@ struct TargetsSheetView: View {
                     .padding(.top, ZDRSpacing.sm)
                     .padding(.bottom, ZDRSpacing.sm)
                 }
-                .background(ZDRColor.rail)
+                .background(groupedListBackground)
             }
         }
         .presentationDetents([.large])
@@ -95,19 +110,13 @@ struct TargetsSheetView: View {
     // MARK: - Section 1: ZDR Cloud Models (1-Tap Selection)
 
     private var cloudModelsSection: some View {
-        ZDRGroupedSection(
-            "ZDR Cloud models",
-            footer: "Zero data retention enforced on every cloud route."
-        ) {
+        Section {
             ForEach(Array(displayedModels.enumerated()), id: \.element.id) { index, model in
-                if index > 0 {
-                    ZDRHairlineDivider(leadingInset: 58)
-                }
                 cloudModelRow(model, isFirst: index == 0)
+                    .targetsIconSeparatorInset(iconSeparatorInset)
             }
 
             if chatModels.count > 4 {
-                ZDRHairlineDivider(leadingInset: 58)
                 Button {
                     selectionTick += 1
                     withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
@@ -115,33 +124,28 @@ struct TargetsSheetView: View {
                     }
                 } label: {
                     HStack(spacing: ZDRSpacing.sm) {
-                        ZDRSettingIcon(
-                            systemImage: showAllModels ? "chevron.up" : "chevron.down",
-                            size: 32,
-                            cornerRadius: 9
-                        )
-
+                        rowIcon(showAllModels ? "chevron.up" : "chevron.down")
                         Text(showAllModels ? "Show fewer models" : "Show all models")
-                            .font(ZDRTypography.control)
+                            .font(.body)
                             .foregroundStyle(ZDRColor.inkSecondary)
-
                         Spacer(minLength: ZDRSpacing.xs)
-
                         if !showAllModels {
                             Text("+\(chatModels.count - displayedModels.count)")
-                                .font(ZDRTypography.micro.monospacedDigit())
+                                .font(.footnote.monospacedDigit())
                                 .foregroundStyle(ZDRColor.inkTertiary)
                         }
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .frame(minHeight: 48)
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .targetsIconSeparatorInset(iconSeparatorInset)
                 .accessibilityIdentifier("targets.toggleAllModelsButton")
             }
+        } header: {
+            sectionHeader("ZDR Cloud models")
+        } footer: {
+            sectionFooter("Zero data retention enforced on every cloud route.")
         }
+        .listRowBackground(groupedRowBackground)
+        .listRowSeparatorTint(ZDRColor.hairline)
     }
 
     private func cloudModelRow(_ model: ZdrModelInfo, isFirst: Bool) -> some View {
@@ -158,43 +162,40 @@ struct TargetsSheetView: View {
             }
             dismiss()
         } label: {
-            HStack(alignment: .center, spacing: 12) {
-                ZDRSettingIcon(
-                    systemImage: "cloud",
-                    tone: isSelected ? .positive : .neutral,
-                    size: 32,
-                    cornerRadius: 9
-                )
+            HStack(alignment: .center, spacing: ZDRSpacing.sm) {
+                rowIcon("cloud", color: isSelected ? ZDRColor.positive : ZDRColor.inkSecondary)
 
-                VStack(alignment: .leading, spacing: 4) {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 6) {
+                VStack(alignment: .leading, spacing: 3) {
+                    if dynamicTypeSize.isAccessibilitySize {
+                        VStack(alignment: .leading, spacing: 2) {
                             Text(model.displayName)
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(ZDRColor.inkPrimary)
-                                .lineLimit(1)
-                            ZDRMicroBadge(contextLabel)
-                            if supportsReasoning {
-                                ZDRMicroBadge("Reasoning", tone: .positive)
-                            }
-                        }
-
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(model.displayName)
-                                .font(.subheadline.weight(.medium))
+                                .font(.body.weight(isSelected ? .medium : .regular))
                                 .foregroundStyle(ZDRColor.inkPrimary)
                                 .fixedSize(horizontal: false, vertical: true)
-                            HStack(spacing: 6) {
-                                ZDRMicroBadge(contextLabel)
-                                if supportsReasoning {
-                                    ZDRMicroBadge("Reasoning", tone: .positive)
-                                }
+                            modelMetadataLine(contextLabel: contextLabel, supportsReasoning: supportsReasoning)
+                        }
+                    } else {
+                        ViewThatFits(in: .horizontal) {
+                            HStack(alignment: .firstTextBaseline, spacing: ZDRSpacing.xs) {
+                                Text(model.displayName)
+                                    .font(.body.weight(isSelected ? .medium : .regular))
+                                    .foregroundStyle(ZDRColor.inkPrimary)
+                                    .lineLimit(1)
+                                modelMetadataLine(contextLabel: contextLabel, supportsReasoning: supportsReasoning)
+                            }
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(model.displayName)
+                                    .font(.body.weight(isSelected ? .medium : .regular))
+                                    .foregroundStyle(ZDRColor.inkPrimary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                modelMetadataLine(contextLabel: contextLabel, supportsReasoning: supportsReasoning)
                             }
                         }
                     }
 
                     Text(model.routeDescription)
-                        .font(.caption)
+                        .font(.footnote)
                         .foregroundStyle(ZDRColor.inkSecondary)
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
@@ -204,41 +205,56 @@ struct TargetsSheetView: View {
                 if isSelected {
                     Image(systemName: "checkmark")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(ZDRColor.inkPrimary)
+                        .foregroundStyle(ZDRColor.positive)
                         .accessibilityLabel(Text("Selected"))
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 11)
-            .frame(minHeight: 58)
+            .padding(.vertical, 2)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
         .accessibilityIdentifier(isFirst ? "targets.zdrCloudRow" : "targets.model.\(model.id)")
     }
 
-    // MARK: - Section 2: Paired Computers (Zero Truncation)
+    private func modelMetadataLine(contextLabel: String, supportsReasoning: Bool) -> some View {
+        HStack(spacing: 5) {
+            Text(contextLabel)
+                .foregroundStyle(ZDRColor.inkTertiary)
+            if supportsReasoning {
+                Text("·")
+                    .foregroundStyle(ZDRColor.inkTertiary)
+                Text("Reasoning")
+                    .foregroundStyle(ZDRColor.inkSecondary)
+            }
+        }
+        .font(.caption.monospacedDigit())
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    // MARK: - Section 2: Paired Computers
 
     private var pairedComputersSection: some View {
-        ZDRGroupedSection("Paired computers") {
+        Section {
             if coordinator.pairedHarnesses.isEmpty {
-                HStack(spacing: 12) {
-                    ZDRSettingIcon(systemImage: "desktopcomputer", size: 34, cornerRadius: 9)
+                HStack(alignment: .top, spacing: ZDRSpacing.sm) {
+                    rowIcon("desktopcomputer")
+                        .padding(.top, 2)
                     Text("Pair your Mac or Linux terminal to run local tasks privately from your iPhone.")
-                        .font(ZDRTypography.metadata)
+                        .font(.footnote)
                         .foregroundStyle(ZDRColor.inkSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                .padding(14)
+                .padding(.vertical, 2)
             } else {
-                ForEach(Array(coordinator.pairedHarnesses.enumerated()), id: \.element.id) { index, harness in
-                    if index > 0 {
-                        ZDRHairlineDivider(leadingInset: 60)
-                    }
+                ForEach(coordinator.pairedHarnesses) { harness in
                     harnessRow(harness)
+                        .targetsIconSeparatorInset(iconSeparatorInset)
                 }
             }
+        } header: {
+            sectionHeader("Paired computers")
         }
+        .listRowBackground(groupedRowBackground)
+        .listRowSeparatorTint(ZDRColor.hairline)
     }
 
     private func harnessRow(_ harness: PairedHarnessStatus) -> some View {
@@ -248,25 +264,23 @@ struct TargetsSheetView: View {
             }
             return false
         }()
+        let iconName = harness.kind == .desktop ? "desktopcomputer" : "terminal"
+        let iconColor = harness.isOnline ? ZDRColor.positive : ZDRColor.inkSecondary
+        let statusColor = harness.isOnline ? ZDRColor.positive : ZDRColor.inkTertiary
 
         return Button {
             selectionTick += 1
             Task { await coordinator.selectTarget(.pairedHarness(id: harness.id)) }
             dismiss()
         } label: {
-            HStack(alignment: .top, spacing: 12) {
-                ZDRSettingIcon(
-                    systemImage: harness.kind == .desktop ? "desktopcomputer" : "terminal",
-                    tone: harness.isOnline ? .positive : .neutral,
-                    size: 34,
-                    cornerRadius: 9
-                )
-                .padding(.top, 2)
+            HStack(alignment: .top, spacing: ZDRSpacing.sm) {
+                rowIcon(iconName, color: iconColor)
+                    .padding(.top, 2)
 
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(alignment: .center, spacing: ZDRSpacing.xs) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(alignment: .firstTextBaseline, spacing: ZDRSpacing.xs) {
                         Text(harness.displayName)
-                            .font(ZDRTypography.listTitle)
+                            .font(.body.weight(isSelected ? .medium : .regular))
                             .foregroundStyle(ZDRColor.inkPrimary)
                             .fixedSize(horizontal: false, vertical: true)
 
@@ -275,37 +289,16 @@ struct TargetsSheetView: View {
                         if isSelected {
                             Image(systemName: "checkmark")
                                 .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(ZDRColor.inkPrimary)
+                                .foregroundStyle(ZDRColor.positive)
                                 .accessibilityLabel(Text("Selected"))
                         }
                     }
 
-                    // Full-width status row guarantees StatusPillBadge is never truncated.
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: ZDRSpacing.xs) {
-                            StatusPillBadge(
-                                systemImage: harness.isOnline ? "lock.shield.fill" : "wifi.slash",
-                                label: harness.connectionLabel,
-                                tone: harness.isOnline ? .positive : .neutral
-                            )
-
-                            harnessSecondaryStatus(harness)
-                        }
-
-                        VStack(alignment: .leading, spacing: 4) {
-                            StatusPillBadge(
-                                systemImage: harness.isOnline ? "lock.shield.fill" : "wifi.slash",
-                                label: harness.connectionLabel,
-                                tone: harness.isOnline ? .positive : .neutral
-                            )
-
-                            harnessSecondaryStatus(harness)
-                        }
-                    }
+                    harnessStatusLine(harness, statusColor: statusColor)
 
                     if let location = harness.locationLine {
                         Text(location)
-                            .font(ZDRTypography.metadata.monospaced())
+                            .font(.caption.monospaced())
                             .foregroundStyle(ZDRColor.inkSecondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -313,74 +306,119 @@ struct TargetsSheetView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 12)
-            .frame(minHeight: 68)
+            .padding(.vertical, 2)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
         .accessibilityIdentifier("targets.harness.\(harness.displayName)")
     }
 
     @ViewBuilder
-    private func harnessSecondaryStatus(_ harness: PairedHarnessStatus) -> some View {
-        if harness.hasPendingApproval {
-            HStack(spacing: 4) {
-                Image(systemName: "hand.raised.fill")
-                    .font(.caption2)
-                Text("Approval waiting")
-                    .font(ZDRTypography.micro.weight(.medium))
+    private func harnessStatusLine(_ harness: PairedHarnessStatus, statusColor: Color) -> some View {
+        let secondaryLabel: (text: String, color: Color)? = {
+            if harness.hasPendingApproval {
+                return ("Approval waiting", ZDRColor.warning)
             }
-            .foregroundStyle(ZDRColor.warning)
-        } else if let activeStatus = harness.activeStatusText, !activeStatus.isEmpty {
-            Text(activeStatus)
-                .font(ZDRTypography.micro.monospacedDigit())
-                .foregroundStyle(ZDRColor.inkSecondary)
-                .lineLimit(1)
+            if let activeStatus = harness.activeStatusText, !activeStatus.isEmpty {
+                return (activeStatus, ZDRColor.inkSecondary)
+            }
+            return nil
+        }()
+
+        if dynamicTypeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(harness.connectionLabel)
+                    .font(.footnote)
+                    .foregroundStyle(statusColor)
+                if let secondary = secondaryLabel {
+                    Text(secondary.text)
+                        .font(.footnote.monospacedDigit())
+                        .foregroundStyle(secondary.color)
+                }
+            }
+        } else {
+            HStack(spacing: 5) {
+                Text(harness.connectionLabel)
+                    .foregroundStyle(statusColor)
+                    .lineLimit(1)
+                if let secondary = secondaryLabel {
+                    Text("·")
+                        .foregroundStyle(ZDRColor.inkTertiary)
+                    Text(secondary.text)
+                        .foregroundStyle(secondary.color)
+                        .lineLimit(1)
+                }
+            }
+            .font(.footnote.monospacedDigit())
         }
     }
 
     // MARK: - Section 3: Nearby on Wi-Fi
 
     private var nearbyPeersSection: some View {
-        ZDRGroupedSection("Nearby on Wi-Fi") {
-            ForEach(Array(unpairedPeers.enumerated()), id: \.element.id) { index, peer in
-                if index > 0 {
-                    ZDRHairlineDivider(leadingInset: 60)
-                }
+        Section {
+            ForEach(unpairedPeers) { peer in
                 Button {
                     selectionTick += 1
                     coordinator.beginPairingSheet()
                 } label: {
-                    HStack(spacing: 12) {
-                        ZDRSettingIcon(
-                            systemImage: peer.kind == .desktop ? "desktopcomputer" : "terminal",
-                            size: 34,
-                            cornerRadius: 9
-                        )
+                    HStack(spacing: ZDRSpacing.sm) {
+                        rowIcon(peer.kind == .desktop ? "desktopcomputer" : "terminal")
 
                         VStack(alignment: .leading, spacing: 2) {
                             Text(peer.displayName)
-                                .font(ZDRTypography.listTitle)
+                                .font(.body)
                                 .foregroundStyle(ZDRColor.inkPrimary)
                             Text("Available to pair")
-                                .font(ZDRTypography.metadata)
+                                .font(.footnote)
                                 .foregroundStyle(ZDRColor.inkSecondary)
                         }
-
-                        Spacer(minLength: ZDRSpacing.xs)
+                        .frame(maxWidth: .infinity, alignment: .leading)
 
                         Image(systemName: "qrcode.viewfinder")
                             .font(.subheadline)
                             .foregroundStyle(ZDRColor.inkSecondary)
+                            .accessibilityHidden(true)
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 11)
-                    .frame(minHeight: 56)
+                    .padding(.vertical, 2)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .targetsIconSeparatorInset(iconSeparatorInset)
             }
+        } header: {
+            sectionHeader("Nearby on Wi-Fi")
+        }
+        .listRowBackground(groupedRowBackground)
+        .listRowSeparatorTint(ZDRColor.hairline)
+    }
+
+    // MARK: - Helpers
+
+    private func sectionHeader(_ title: String) -> some View {
+        Text(title)
+            .font(.footnote.weight(.medium))
+            .foregroundStyle(ZDRColor.inkSecondary)
+            .textCase(nil)
+    }
+
+    private func sectionFooter(_ text: String) -> some View {
+        Text(text)
+            .font(.footnote)
+            .foregroundStyle(ZDRColor.inkTertiary)
+    }
+
+    private func rowIcon(_ systemName: String, color: Color = ZDRColor.inkSecondary) -> some View {
+        Image(systemName: systemName)
+            .font(.body)
+            .foregroundStyle(color)
+            .frame(width: iconColumnWidth, alignment: .center)
+            .accessibilityHidden(true)
+    }
+}
+
+private extension View {
+    func targetsIconSeparatorInset(_ inset: CGFloat) -> some View {
+        alignmentGuide(.listRowSeparatorLeading) { dimensions in
+            dimensions[.leading] + inset
         }
     }
 }

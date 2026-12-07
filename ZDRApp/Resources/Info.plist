@@ -54,6 +54,8 @@
 	<string>Confirm sensitive actions on your paired computer.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Find and connect to your paired ZDR computer on the local network.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>Save generated pictures to your photo library.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

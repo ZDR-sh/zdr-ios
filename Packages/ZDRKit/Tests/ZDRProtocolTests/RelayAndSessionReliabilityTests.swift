@@ -888,6 +888,7 @@ struct HarnessCoordinatorSessionReliabilityTests {
         hostID: String,
         keychain: InMemoryKeychainStorage,
         defaults: UserDefaults,
+        vaultDirectoryURL: URL? = nil,
         handler: @escaping SessionMockCloudRegistry.Handler
     ) async throws -> HarnessCoordinator {
         SessionMockCloudURLProtocol.register(host: hostID, handler: handler)
@@ -903,7 +904,8 @@ struct HarnessCoordinatorSessionReliabilityTests {
         let coord = HarnessCoordinator(
             keychain: keychain,
             userDefaults: defaults,
-            cloudTransport: cloud
+            cloudTransport: cloud,
+            vaultDirectoryURL: vaultDirectoryURL
         )
         try await coord.signInWithAPIKey("zdr_test_session_key_1234567890")
         return coord
@@ -1112,7 +1114,7 @@ struct HarnessCoordinatorSessionReliabilityTests {
         coord.isGenerating = false
     }
 
-    @Test("Switching historyPolicy to .encryptedOnDevice persists existing in-memory sessions and restores them on relaunch")
+    @Test("Default historyPolicy is .encryptedOnDevice, persists sessions automatically across relaunch, and honors explicit opt-out")
     @MainActor
     func historyPolicySwitchPersistsAndRestoresSessions() async throws {
         let hostID = "persist-\(UUID().uuidString.lowercased()).test"
@@ -1121,9 +1123,19 @@ struct HarnessCoordinatorSessionReliabilityTests {
         let keychain = InMemoryKeychainStorage()
         let suiteName = "sh.zdr.tests.persist.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let vaultDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("zdr-persist-test-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: vaultDir)
+        }
 
-        let coord = try await makeSignedInCoordinator(hostID: hostID, keychain: keychain, defaults: defaults) { req in
+        let coord = try await makeSignedInCoordinator(
+            hostID: hostID,
+            keychain: keychain,
+            defaults: defaults,
+            vaultDirectoryURL: vaultDir
+        ) { req in
             let url = req.url!
             if url.path.contains("/v1/chat/completions") {
                 return (makeOKResponse(url: url, contentType: "text/event-stream"), makeMockCloudSSEData(replyText: "Persisted reply"))
@@ -1134,10 +1146,10 @@ struct HarnessCoordinatorSessionReliabilityTests {
             return (makeOKResponse(url: url), Data("{\"data\":[]}".utf8))
         }
 
-        // Starts in .ephemeralRAMOnly by default
-        #expect(coord.historyPolicy == .ephemeralRAMOnly)
+        // Starts in .encryptedOnDevice by default
+        #expect(coord.historyPolicy == .encryptedOnDevice)
 
-        // Create Chat 1 & Chat 2 in RAM
+        // Create Chat 1 & Chat 2 (automatically encrypted on-device with ZDV2)
         let chat1ID = coord.activeSessionID
         await coord.sendPrompt("First persisted prompt")
         await waitUntilNotGenerating(coord)
@@ -1147,12 +1159,9 @@ struct HarnessCoordinatorSessionReliabilityTests {
         await coord.sendPrompt("Second persisted prompt")
         await waitUntilNotGenerating(coord)
         #expect(coord.sessions.count == 2)
-
-        // Switch retention policy to .encryptedOnDevice and await syncVaultMode()
-        coord.historyPolicy = .encryptedOnDevice
         await coord.syncVaultMode()
 
-        // Relaunch a fresh HarnessCoordinator sharing the same Keychain & UserDefaults
+        // Relaunch a fresh HarnessCoordinator sharing the same Keychain, UserDefaults, and vaultDir
         let freshOrigin = URL(string: "https://\(hostID)")!
         let freshSession = ZDRURLSessionFactory.makeEphemeralTLS13Session(
             protocolClasses: [SessionMockCloudURLProtocol.self]
@@ -1165,7 +1174,8 @@ struct HarnessCoordinatorSessionReliabilityTests {
         let relaunched = HarnessCoordinator(
             keychain: keychain,
             userDefaults: defaults,
-            cloudTransport: freshCloud
+            cloudTransport: freshCloud,
+            vaultDirectoryURL: vaultDir
         )
         await relaunched.bootstrap()
         relaunched.shutdownDiscovery()
@@ -1179,5 +1189,17 @@ struct HarnessCoordinatorSessionReliabilityTests {
         #expect(restored1.messages[1].text == "Persisted reply")
         #expect(restored2.messages.count == 2)
         #expect(restored2.messages[0].text == "Second persisted prompt")
+
+        // Explicit switch to .ephemeralRAMOnly burns disk vault and persists preference
+        relaunched.historyPolicy = .ephemeralRAMOnly
+        await relaunched.syncVaultMode()
+        #expect(!FileManager.default.fileExists(atPath: vaultDir.path))
+        let optedOut = HarnessCoordinator(
+            keychain: keychain,
+            userDefaults: defaults,
+            cloudTransport: freshCloud,
+            vaultDirectoryURL: vaultDir
+        )
+        #expect(optedOut.historyPolicy == .ephemeralRAMOnly)
     }
 }

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Testing
 @testable import ZDRCrypto
@@ -5,12 +6,16 @@ import Testing
 @Suite("ZDRCrypto Vault, Approval Security, Secret Scanner & Compliance Gates")
 struct ZDRCryptoVaultAndSecurityTests {
 
-    @Test("EphemeralLocalVault defaults to RAM-only and encrypts/excludes-from-backup/burns cleanly when opted in")
+    @Test("EphemeralLocalVault defaults to encryptedOnDevice, honors RAM-only mode, excludes from backup, and burns cleanly")
     func ephemeralAndEncryptedLocalVault() async throws {
         let keychain = InMemoryKeychainStorage()
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("zdr-vault-test-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // Default storage mode is encrypted on-device
+        let defaultVault = EphemeralLocalVault(keychain: keychain, vaultDirectoryURL: tempDir)
+        #expect(await defaultVault.mode == .encryptedOnDevice)
 
         let vault = EphemeralLocalVault(
             mode: .ephemeralInMemory,
@@ -18,7 +23,7 @@ struct ZDRCryptoVaultAndSecurityTests {
             vaultDirectoryURL: tempDir
         )
 
-        // Default ephemeral mode NEVER creates disk directory
+        // Explicit ephemeral mode NEVER creates disk directory
         let secretPayload = Data("Zero-data-retention secret transcript".utf8)
         try await vault.save(id: "thread-1", plaintext: secretPayload)
         #expect(try await vault.load(id: "thread-1") == secretPayload)
@@ -29,13 +34,14 @@ struct ZDRCryptoVaultAndSecurityTests {
             try await vault.save(id: "../escape", plaintext: secretPayload)
         }
 
-        // Opt-in encrypted on-device vault
+        // Encrypted on-device vault (Vault Format v2 "ZDV2")
         try await vault.setMode(.encryptedOnDevice)
         try await vault.save(id: "thread-2", plaintext: secretPayload)
         #expect(await vault.isDirectoryExcludedFromBackup())
 
         let fileURL = await vault.recordURLForTesting(id: "thread-2")
         let onDiskBytes = try Data(contentsOf: fileURL)
+        #expect(onDiskBytes.starts(with: Data("ZDV2".utf8)))
         #expect(onDiskBytes != secretPayload)
         #expect(!String(decoding: onDiskBytes, as: UTF8.self).contains("Zero-data-retention"))
 
@@ -50,12 +56,263 @@ struct ZDRCryptoVaultAndSecurityTests {
             _ = try await vault.load(id: "thread-2")
         }
 
-        // Burn destroys Keychain master key FIRST and removes directory
+        // Burn destroys Keychain ML-KEM-768 keys FIRST and removes directory
         try await vault.burnAll()
         #expect(!FileManager.default.fileExists(atPath: tempDir.path))
         #expect(try keychain.listAccounts(service: ZDRKeychainService.localVault).isEmpty)
         #expect(try await vault.load(id: "thread-1") == nil)
         #expect(try await vault.load(id: "thread-2") == nil)
+    }
+
+    @Test("Vault v2 ML-KEM-768 uses fresh per-record encapsulation so identical plaintexts produce distinct ciphertexts")
+    func vaultV2MLKEM768PerRecordEncapsulation() async throws {
+        let keychain = InMemoryKeychainStorage()
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("zdr-vault-v2-encap-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let vault = EphemeralLocalVault(
+            mode: .encryptedOnDevice,
+            keychain: keychain,
+            vaultDirectoryURL: tempDir
+        )
+
+        let payload = Data("Identical confidential message payload".utf8)
+        try await vault.save(id: "session-a", plaintext: payload)
+        let urlA = await vault.recordURLForTesting(id: "session-a")
+        let firstBytes = try Data(contentsOf: urlA)
+
+        // Save identical plaintext a second time under the exact same ID
+        try await vault.save(id: "session-a", plaintext: payload)
+        let secondBytes = try Data(contentsOf: urlA)
+
+        // Wire format: "ZDV2" (4B) || u16_be(1088) (2B) || encap (1088B) || nonce (12B) || CT || tag (16B)
+        let expectedLen = 4 + 2 + 1_088 + 12 + payload.count + 16
+        #expect(firstBytes.count == expectedLen)
+        #expect(secondBytes.count == expectedLen)
+        #expect(firstBytes.starts(with: Data("ZDV2".utf8)))
+        #expect(firstBytes[4] == 0x04 && firstBytes[5] == 0x40) // 1088 big-endian
+
+        // Fresh ML-KEM-768 encapsulation + fresh ChaChaPoly nonce -> completely distinct bytes
+        let encap1 = Data(firstBytes[6..<1094])
+        let encap2 = Data(secondBytes[6..<1094])
+        #expect(encap1 != encap2)
+        #expect(firstBytes != secondBytes)
+
+        // File is excluded from iCloud backup
+        let fileValues = try urlA.resourceValues(forKeys: [.isExcludedFromBackupKey])
+        #expect(fileValues.isExcludedFromBackup == true)
+
+        // Tier lock is recorded in Keychain
+        let accounts = try keychain.listAccounts(service: ZDRKeychainService.localVault)
+        #expect(accounts.contains(ZDRVaultKeychainAccount.mlkem768Tier))
+
+        // Reload with a brand-new vault actor instance sharing Keychain
+        let reopened = EphemeralLocalVault(
+            mode: .encryptedOnDevice,
+            keychain: keychain,
+            vaultDirectoryURL: tempDir
+        )
+        #expect(try await reopened.load(id: "session-a") == payload)
+    }
+
+    @Test("Vault v2 rejects encapsulated KEM tampering, header tampering, and cross-ID record swapping via AAD")
+    func vaultV2TamperAndRecordSwapRejection() async throws {
+        let keychain = InMemoryKeychainStorage()
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("zdr-vault-v2-aad-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let vault = EphemeralLocalVault(
+            mode: .encryptedOnDevice,
+            keychain: keychain,
+            vaultDirectoryURL: tempDir
+        )
+
+        let payload = Data("Authenticated record content".utf8)
+        try await vault.save(id: "record-one", plaintext: payload)
+        let urlOne = await vault.recordURLForTesting(id: "record-one")
+        let validBytes = try Data(contentsOf: urlOne)
+
+        // 1. Copy record-one ciphertext to record-two -> AAD / HKDF ID binding MUST reject!
+        let urlTwo = await vault.recordURLForTesting(id: "record-two")
+        try validBytes.write(to: urlTwo)
+        await #expect(throws: ZDRCryptoError.authenticationFailed) {
+            _ = try await vault.load(id: "record-two")
+        }
+
+        // 2. Flip a bit inside the 1,088-byte ML-KEM-768 encapsulated ciphertext -> MUST reject!
+        var flippedKEM = validBytes
+        flippedKEM[100] ^= 0x01
+        try flippedKEM.write(to: urlOne)
+        await #expect(throws: ZDRCryptoError.authenticationFailed) {
+            _ = try await vault.load(id: "record-one")
+        }
+
+        // 3. Corrupt u16_be encapsulated length header -> MUST reject!
+        var badLen = validBytes
+        badLen[5] ^= 0x01
+        try badLen.write(to: urlOne)
+        await #expect(throws: ZDRCryptoError.authenticationFailed) {
+            _ = try await vault.load(id: "record-one")
+        }
+
+        // 4. Truncated v2 file -> MUST reject!
+        try Data(validBytes.prefix(128)).write(to: urlOne)
+        await #expect(throws: ZDRCryptoError.authenticationFailed) {
+            _ = try await vault.load(id: "record-one")
+        }
+    }
+
+    @Test("Vault v1 records (both Build 4 raw and ZDV1-prefixed) transparently decrypt and migrate to ZDV2")
+    func vaultV1ToV2TransparentMigration() async throws {
+        let keychain = InMemoryKeychainStorage()
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("zdr-vault-v1-mig-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+        // Seed legacy v1 symmetric master key and two v1 records (headerless Build 4 + "ZDV1"-prefixed)
+        let v1MasterKey = try zdrRandomBytes(count: 32)
+        try keychain.save(
+            v1MasterKey,
+            service: ZDRKeychainService.localVault,
+            account: ZDRVaultKeychainAccount.legacyV1MasterKey
+        )
+
+        let secret1 = Data("Legacy Build 4 session transcript".utf8)
+        let sealed1 = try ChaChaPoly.seal(
+            secret1,
+            using: SymmetricKey(data: v1MasterKey),
+            authenticating: Data("zdr-vault-v1\0legacy-raw".utf8)
+        )
+        let url1 = tempDir.appendingPathComponent("legacy-raw.zdrbox")
+        try sealed1.combined.write(to: url1)
+
+        let secret2 = Data("Explicit ZDV1 prefixed transcript".utf8)
+        let sealed2 = try ChaChaPoly.seal(
+            secret2,
+            using: SymmetricKey(data: v1MasterKey),
+            authenticating: Data("zdr-vault-v1\0legacy-zdv1".utf8)
+        )
+        var prefixed = Data("ZDV1".utf8)
+        prefixed.append(sealed2.combined)
+        let url2 = tempDir.appendingPathComponent("legacy-zdv1.zdrbox")
+        try prefixed.write(to: url2)
+
+        let vault = EphemeralLocalVault(
+            mode: .encryptedOnDevice,
+            keychain: keychain,
+            vaultDirectoryURL: tempDir
+        )
+
+        // Loading first v1 record returns exact plaintext and upgrades it to ZDV2 on disk
+        #expect(try await vault.load(id: "legacy-raw") == secret1)
+        let migrated1 = try Data(contentsOf: url1)
+        #expect(migrated1.starts(with: Data("ZDV2".utf8)))
+        // Legacy key still present while second v1 record awaits migration
+        #expect(try keychain.load(service: ZDRKeychainService.localVault, account: ZDRVaultKeychainAccount.legacyV1MasterKey) != nil)
+
+        // Loading second v1 record migrates it to ZDV2 and retires the legacy v1 symmetric key
+        #expect(try await vault.load(id: "legacy-zdv1") == secret2)
+        let migrated2 = try Data(contentsOf: url2)
+        #expect(migrated2.starts(with: Data("ZDV2".utf8)))
+        #expect(try keychain.load(service: ZDRKeychainService.localVault, account: ZDRVaultKeychainAccount.legacyV1MasterKey) == nil)
+
+        // Fresh vault loads both migrated ZDV2 records cleanly without legacy key
+        let freshVault = EphemeralLocalVault(
+            mode: .encryptedOnDevice,
+            keychain: keychain,
+            vaultDirectoryURL: tempDir
+        )
+        #expect(try await freshVault.load(id: "legacy-raw") == secret1)
+        #expect(try await freshVault.load(id: "legacy-zdv1") == secret2)
+    }
+
+    @Test("Vault v2 anti-downgrade tier lock fails closed and NEVER downgrades secure-enclave to software")
+    func vaultV2AntiDowngradeLockFailsClosed() async throws {
+        let keychain = InMemoryKeychainStorage()
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("zdr-vault-antidowngrade-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+        // Record hardware Secure Enclave tier lock in Keychain with missing/unusable SE blob
+        try keychain.save(
+            Data(LocalVaultProtectionTier.secureEnclave.rawValue.utf8),
+            service: ZDRKeychainService.localVault,
+            account: ZDRVaultKeychainAccount.mlkem768Tier
+        )
+
+        let lockedVault = EphemeralLocalVault(
+            mode: .encryptedOnDevice,
+            keychain: keychain,
+            vaultDirectoryURL: tempDir,
+            allowSecureEnclave: false
+        )
+
+        await #expect(throws: ZDRCryptoError.hardwareKeyUnavailable) {
+            try await lockedVault.prepareKeyIfNeeded()
+        }
+        await #expect(throws: ZDRCryptoError.hardwareKeyUnavailable) {
+            try await lockedVault.save(id: "locked-rec", plaintext: Data("secret".utf8))
+        }
+
+        // Write a dummy ZDV2-framed file and confirm load ALSO fails closed (never silent software fallback)
+        var fakeV2 = Data("ZDV2".utf8)
+        fakeV2.append(contentsOf: [0x04, 0x40]) // 1088
+        fakeV2.append(Data(repeating: 0xAA, count: 1_088 + 40))
+        try fakeV2.write(to: tempDir.appendingPathComponent("locked-rec.zdrbox"))
+
+        await #expect(throws: ZDRCryptoError.hardwareKeyUnavailable) {
+            _ = try await lockedVault.load(id: "locked-rec")
+        }
+
+        // Confirm software key was NEVER provisioned and tier lock remains secure-enclave
+        #expect(try keychain.load(service: ZDRKeychainService.localVault, account: ZDRVaultKeychainAccount.mlkem768SoftwareIC) == nil)
+        let tierBytes = try #require(
+            try keychain.load(service: ZDRKeychainService.localVault, account: ZDRVaultKeychainAccount.mlkem768Tier)
+        )
+        #expect(String(data: tierBytes, encoding: .utf8) == LocalVaultProtectionTier.secureEnclave.rawValue)
+    }
+
+    @Test("O(1) Cryptographic Burn permanently shreds pre-burn ZDV2 ciphertexts even if disk bytes are recovered")
+    func vaultV2CryptographicBurnIrreversibility() async throws {
+        let keychain = InMemoryKeychainStorage()
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("zdr-vault-burn-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let vault = EphemeralLocalVault(
+            mode: .encryptedOnDevice,
+            keychain: keychain,
+            vaultDirectoryURL: tempDir
+        )
+        let burnService = VaultBurnService(vault: vault, keychain: keychain)
+
+        let secret = Data("Top-secret conversation destroyed by Burn".utf8)
+        try await vault.save(id: "burned-thread", plaintext: secret)
+        let recordURL = await vault.recordURLForTesting(id: "burned-thread")
+        let recoveredCiphertext = try Data(contentsOf: recordURL)
+        #expect(recoveredCiphertext.starts(with: Data("ZDV2".utf8)))
+
+        // Trigger O(1) cryptographic Burn
+        try await burnService.burnLocalSessions()
+        #expect(try keychain.listAccounts(service: ZDRKeychainService.localVault).isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: tempDir.path))
+
+        // Simulate forensic recovery of raw ciphertext file back onto disk
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        try recoveredCiphertext.write(to: recordURL)
+
+        // 1. With key erased, load returns nil (cryptographically shredded)
+        #expect(try await vault.load(id: "burned-thread") == nil)
+
+        // 2. Provisioning a brand-new ML-KEM-768 key cannot decrypt the pre-burn ciphertext
+        try await vault.save(id: "post-burn-thread", plaintext: Data("new".utf8))
+        await #expect(throws: ZDRCryptoError.authenticationFailed) {
+            _ = try await vault.load(id: "burned-thread")
+        }
     }
 
     @Test("VaultBurnService wipes local sessions and credentials cleanly")

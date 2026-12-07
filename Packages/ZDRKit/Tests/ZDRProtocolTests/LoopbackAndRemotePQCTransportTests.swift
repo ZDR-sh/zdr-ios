@@ -580,28 +580,36 @@ struct LoopbackAndRemotePQCTransportTests {
         #expect(coord.pendingApproval == nil)
     }
 
-    @Test("F-06 hardening: QA scene does not persist encryptedOnDevice, Critical forces biometrics, post-auth expiry fails closed, headline sanitized")
+    @Test("F-06 hardening: defaults to encryptedOnDevice, QA scene does not pollute UserDefaults, Critical forces biometrics, post-auth expiry fails closed")
     @MainActor
     func coordinatorSecurityHardeningF06() async {
         let keychain = InMemoryKeychainStorage()
         let suiteName = "sh.zdr.tests.f06.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let tempVault = FileManager.default.temporaryDirectory
+            .appendingPathComponent("zdr-f06-vault-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: tempVault)
+        }
 
-        // 1. applyQAScene must NEVER overwrite UserDefaults historyPolicy
+        // 1. Default policy is .encryptedOnDevice, explicit user opt-out persists, and applyQAScene NEVER overwrites UserDefaults
         let qaCoord = HarnessCoordinator(
             keychain: keychain,
             userDefaults: defaults,
-            biometricGate: MockBiometricGate(shouldApprove: true)
+            biometricGate: MockBiometricGate(shouldApprove: true),
+            vaultDirectoryURL: tempVault
         )
-        #expect(qaCoord.historyPolicy == .ephemeralRAMOnly)
+        #expect(qaCoord.historyPolicy == .encryptedOnDevice)
+        qaCoord.historyPolicy = .ephemeralRAMOnly
         qaCoord.applyQAScene(.sessionDrawer)
         #expect(qaCoord.historyPolicy == .encryptedOnDevice)
 
         let freshCoord = HarnessCoordinator(
             keychain: keychain,
             userDefaults: defaults,
-            biometricGate: MockBiometricGate(shouldApprove: false)
+            biometricGate: MockBiometricGate(shouldApprove: false),
+            vaultDirectoryURL: tempVault
         )
         #expect(freshCoord.historyPolicy == .ephemeralRAMOnly)
 

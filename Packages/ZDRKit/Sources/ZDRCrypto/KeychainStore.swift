@@ -10,6 +10,14 @@ public enum ZDRKeychainService: Sendable {
     public static let loopbackCredentials = "sh.zdr.ios.loopback"
 }
 
+/// Canonical Keychain account names inside `ZDRKeychainService.localVault`.
+public enum ZDRVaultKeychainAccount: Sendable {
+    public static let mlkem768Tier = "vault-mlkem768-tier"
+    public static let mlkem768SecureEnclaveBlob = "vault-mlkem768-se-blob"
+    public static let mlkem768SoftwareIC = "vault-mlkem768-sw-ic"
+    public static let legacyV1MasterKey = "vault-master-key"
+}
+
 /// Abstraction over device-local, non-synced Keychain storage for testability.
 public protocol KeychainStorage: Sendable {
     func save(_ data: Data, service: String, account: String) throws
