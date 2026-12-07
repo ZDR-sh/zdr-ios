@@ -1,0 +1,913 @@
+import SwiftUI
+
+// MARK: - Quiet Thinking Row (Shimmerless)
+
+/// Calm, shimmerless progress indicator: a single breathing 6 pt dot paired
+/// with a concise real status verb and optional tabular elapsed seconds.
+public struct QuietThinkingRow: View {
+    public let status: String
+    public let elapsedSeconds: Int?
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isBright = false
+
+    public init(status: String = "Thinking", elapsedSeconds: Int? = nil) {
+        self.status = status
+        self.elapsedSeconds = elapsedSeconds
+    }
+
+    public var body: some View {
+        HStack(spacing: ZDRSpacing.xs) {
+            Circle()
+                .fill(ZDRColor.inkSecondary)
+                .frame(width: 6, height: 6)
+                .opacity(reduceMotion ? 0.65 : (isBright ? 1.0 : 0.30))
+                .accessibilityHidden(true)
+
+            Text(status)
+                .font(ZDRTypography.metadata)
+                .foregroundStyle(ZDRColor.inkSecondary)
+                .lineLimit(1)
+
+            if let elapsedSeconds, elapsedSeconds > 0 {
+                Text("\(elapsedSeconds)s")
+                    .font(ZDRTypography.metadata.monospacedDigit())
+                    .foregroundStyle(ZDRColor.inkTertiary)
+            }
+        }
+        .onAppear {
+            guard !reduceMotion else { return }
+            withAnimation(ZDRMotion.breathe) {
+                isBright = true
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+// MARK: - Semantic Status Pill Badge (Non-Color-Only)
+
+public enum ZDRStatusTone: Sendable {
+    case neutral
+    case positive
+    case warning
+    case danger
+
+    var foreground: Color {
+        switch self {
+        case .neutral: return ZDRColor.inkSecondary
+        case .positive: return ZDRColor.positive
+        case .warning: return ZDRColor.warning
+        case .danger: return ZDRColor.dangerText
+        }
+    }
+
+    var background: Color {
+        switch self {
+        case .neutral: return ZDRColor.surfaceElevated
+        case .positive: return ZDRColor.positiveTint
+        case .warning: return ZDRColor.warningTint
+        case .danger: return ZDRColor.dangerTint
+        }
+    }
+
+    var border: Color {
+        switch self {
+        case .neutral: return ZDRColor.hairline
+        case .positive: return ZDRColor.positive.opacity(0.28)
+        case .warning: return ZDRColor.warning.opacity(0.32)
+        case .danger: return ZDRColor.danger.opacity(0.35)
+        }
+    }
+}
+
+/// Non-color-only semantic status pill always pairing an SF Symbol and concise text.
+public struct StatusPillBadge: View {
+    public let systemImage: String
+    public let label: String
+    public let tone: ZDRStatusTone
+
+    public init(systemImage: String, label: String, tone: ZDRStatusTone = .neutral) {
+        self.systemImage = systemImage
+        self.label = label
+        self.tone = tone
+    }
+
+    public var body: some View {
+        HStack(spacing: ZDRSpacing.xxs) {
+            Image(systemName: systemImage)
+                .font(.caption2.weight(.medium))
+                .accessibilityHidden(true)
+            Text(label)
+                .font(.caption.weight(.medium))
+                .lineLimit(1)
+        }
+        .foregroundStyle(tone.foreground)
+        .padding(.horizontal, ZDRSpacing.xs)
+        .padding(.vertical, ZDRSpacing.xxs)
+        .background(tone.background, in: Capsule())
+        .zdrHairlineBorder(in: Capsule(), color: tone.border, strongColor: tone.foreground)
+        .fixedSize(horizontal: true, vertical: false)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+// MARK: - Inline Section Notice (Full Border, Zero Left-Edge Accent Bar)
+
+/// Calm notice container for high-risk warnings, offline notices, and recovery prompts.
+/// Uses a full 1px border, subtle semantic tint, and leading SF Symbol (never a left bar).
+public struct ZDRSectionNotice: View {
+    public let systemImage: String
+    public let message: String
+    public let tone: ZDRStatusTone
+    public let actionTitle: String?
+    public let onAction: (() -> Void)?
+    public let secondaryActionTitle: String?
+    public let onSecondaryAction: (() -> Void)?
+
+    public init(
+        systemImage: String,
+        message: String,
+        tone: ZDRStatusTone,
+        actionTitle: String? = nil,
+        onAction: (() -> Void)? = nil,
+        secondaryActionTitle: String? = nil,
+        onSecondaryAction: (() -> Void)? = nil
+    ) {
+        self.systemImage = systemImage
+        self.message = message
+        self.tone = tone
+        self.actionTitle = actionTitle
+        self.onAction = onAction
+        self.secondaryActionTitle = secondaryActionTitle
+        self.onSecondaryAction = onSecondaryAction
+    }
+
+    public var body: some View {
+        let shape = RoundedRectangle(cornerRadius: ZDRRadius.tool, style: .continuous)
+        HStack(alignment: .center, spacing: ZDRSpacing.sm) {
+            Image(systemName: systemImage)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(tone.foreground)
+                .accessibilityHidden(true)
+
+            Text(message)
+                .font(ZDRTypography.metadata)
+                .foregroundStyle(tone == .danger ? ZDRColor.dangerText : ZDRColor.inkPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            HStack(spacing: ZDRSpacing.xs) {
+                if let secondaryActionTitle, let onSecondaryAction {
+                    Button(secondaryActionTitle, action: onSecondaryAction)
+                        .font(ZDRTypography.metadata.weight(.medium))
+                        .foregroundStyle(ZDRColor.inkSecondary)
+                        .frame(minHeight: ZDRSpacing.minTouchTarget)
+                        .contentShape(Rectangle())
+                        .buttonStyle(.plain)
+                }
+
+                if let actionTitle, let onAction {
+                    Button(actionTitle, action: onAction)
+                        .font(ZDRTypography.metadata.weight(.semibold))
+                        .foregroundStyle(ZDRColor.inkPrimary)
+                        .frame(minHeight: ZDRSpacing.minTouchTarget)
+                        .contentShape(Rectangle())
+                        .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(.horizontal, ZDRSpacing.sm)
+        .padding(.vertical, ZDRSpacing.xs)
+        .background(ZDRColor.surface, in: shape)
+        .background(tone.background, in: shape)
+        .zdrHairlineBorder(in: shape, color: tone.border, strongColor: tone.foreground)
+    }
+}
+
+// MARK: - Unified Diff Well (Opaque Layer 1 Content)
+
+/// Recessed monospace unified diff viewer with tabular line numbers, semantic
+/// addition/deletion tints, horizontal scrolling, Copy action, and optional expand trigger.
+public struct UnifiedDiffWell: View {
+    public let filePath: String
+    public let unifiedDiff: String
+    public let addedLines: Int?
+    public let removedLines: Int?
+    public let maxHeight: CGFloat?
+    public let embedded: Bool
+    public let onCopy: ((String) -> Void)?
+    public let onExpand: (() -> Void)?
+
+    @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
+    @State private var copied = false
+    @State private var resetTask: Task<Void, Never>?
+    @State private var wellWidth: CGFloat = 0
+
+    public init(
+        filePath: String,
+        unifiedDiff: String,
+        addedLines: Int? = nil,
+        removedLines: Int? = nil,
+        maxHeight: CGFloat? = 260,
+        embedded: Bool = false,
+        onCopy: ((String) -> Void)? = nil,
+        onExpand: (() -> Void)? = nil
+    ) {
+        self.filePath = filePath
+        self.unifiedDiff = unifiedDiff
+        self.addedLines = addedLines
+        self.removedLines = removedLines
+        self.maxHeight = maxHeight
+        self.embedded = embedded
+        self.onCopy = onCopy
+        self.onExpand = onExpand
+    }
+
+    public var body: some View {
+        let parsed = UnifiedDiffParser.parse(unifiedDiff)
+        let adds = addedLines ?? parsed.addedCount
+        let dels = removedLines ?? parsed.removedCount
+        let shape = RoundedRectangle(cornerRadius: ZDRRadius.tool, style: .continuous)
+
+        let bodyStack = VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: ZDRSpacing.xs) {
+                if embedded {
+                    Text("Diff")
+                        .font(ZDRTypography.micro)
+                        .foregroundStyle(ZDRColor.inkTertiary)
+                } else {
+                    Text(filePath)
+                        .font(ZDRTypography.metadata.monospaced())
+                        .foregroundStyle(ZDRColor.inkPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+
+                Spacer(minLength: ZDRSpacing.xs)
+
+                if !embedded {
+                    HStack(spacing: ZDRSpacing.xxs) {
+                        if adds > 0 {
+                            Text("+\(adds)")
+                                .foregroundStyle(ZDRColor.positive)
+                        }
+                        if dels > 0 {
+                            Text("-\(dels)")
+                                .foregroundStyle(ZDRColor.danger)
+                        }
+                    }
+                    .font(ZDRTypography.micro.monospacedDigit())
+                }
+
+                if let onExpand, parsed.lines.count > 10 {
+                    Button {
+                        onExpand()
+                    } label: {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .font(.caption)
+                            .foregroundStyle(ZDRColor.inkSecondary)
+                            .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: ZDRSpacing.minTouchTarget)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(Text("Expand diff"))
+                }
+
+                Button {
+                    copyDiff()
+                } label: {
+                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                        .font(.caption)
+                        .foregroundStyle(copied ? ZDRColor.positive : ZDRColor.inkSecondary)
+                        .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: ZDRSpacing.minTouchTarget)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text(copied ? "Copied diff" : "Copy diff"))
+            }
+            .padding(.leading, ZDRSpacing.sm)
+            .padding(.trailing, ZDRSpacing.xxs)
+
+            Divider()
+                .overlay(ZDRColor.hairline)
+
+            diffScrollBody(lines: parsed.lines)
+        }
+
+        Group {
+            if embedded {
+                bodyStack
+                    .background(ZDRColor.codeWell)
+            } else {
+                bodyStack
+                    .background(ZDRColor.codeWell, in: shape)
+                    .zdrHairlineBorder(in: shape)
+            }
+        }
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { newWidth in
+            if newWidth > 0 && abs(newWidth - wellWidth) > 0.5 {
+                wellWidth = newWidth
+            }
+        }
+        .sensoryFeedback(trigger: copied) {
+            (hapticsEnabled && copied) ? .selection : nil
+        }
+        .onDisappear {
+            resetTask?.cancel()
+        }
+    }
+
+    @ViewBuilder
+    private func diffScrollBody(lines: [DiffLine]) -> some View {
+        let content = ScrollView(.horizontal, showsIndicators: true) {
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(lines) { line in
+                    HStack(alignment: .top, spacing: ZDRSpacing.xs) {
+                        Text(line.lineNumberLabel)
+                            .font(ZDRTypography.micro.monospacedDigit())
+                            .foregroundStyle(ZDRColor.inkTertiary)
+                            .frame(minWidth: 28, alignment: .trailing)
+                            .accessibilityHidden(true)
+
+                        Text(line.text)
+                            .font(ZDRTypography.codeBlock)
+                            .foregroundStyle(line.foreground)
+                            .fixedSize(horizontal: true, vertical: false)
+
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, ZDRSpacing.sm)
+                    .padding(.vertical, 2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(line.background)
+                }
+            }
+            .frame(minWidth: wellWidth, alignment: .leading)
+            .padding(.vertical, ZDRSpacing.xs)
+        }
+        .textSelection(.enabled)
+
+        if let maxHeight {
+            ScrollView(.vertical, showsIndicators: true) {
+                content
+            }
+            .frame(maxHeight: maxHeight)
+        } else {
+            content
+        }
+    }
+
+    private func copyDiff() {
+        onCopy?(unifiedDiff)
+        copied = true
+        resetTask?.cancel()
+        resetTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.5))
+            guard !Task.isCancelled else { return }
+            copied = false
+        }
+    }
+}
+
+private struct DiffLine: Identifiable {
+    enum Kind {
+        case hunk
+        case addition
+        case deletion
+        case context
+    }
+
+    let id: Int
+    let kind: Kind
+    let oldNumber: Int?
+    let newNumber: Int?
+    let text: String
+
+    var lineNumberLabel: String {
+        switch kind {
+        case .hunk: return ""
+        case .addition: return newNumber.map(String.init) ?? ""
+        case .deletion: return oldNumber.map(String.init) ?? ""
+        case .context: return newNumber.map(String.init) ?? oldNumber.map(String.init) ?? ""
+        }
+    }
+
+    var foreground: Color {
+        switch kind {
+        case .hunk: return ZDRColor.inkTertiary
+        case .addition: return ZDRColor.inkPrimary
+        case .deletion: return ZDRColor.dangerText
+        case .context: return ZDRColor.inkSecondary
+        }
+    }
+
+    var background: Color {
+        switch kind {
+        case .hunk: return Color.clear
+        case .addition: return ZDRColor.positiveTint
+        case .deletion: return ZDRColor.dangerTint
+        case .context: return Color.clear
+        }
+    }
+}
+
+private struct ParsedDiff {
+    let lines: [DiffLine]
+    let addedCount: Int
+    let removedCount: Int
+}
+
+private enum UnifiedDiffParser {
+    static func parse(_ raw: String) -> ParsedDiff {
+        let normalized = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let rawLines = normalized.components(separatedBy: "\n")
+
+        var result: [DiffLine] = []
+        var oldLine = 1
+        var newLine = 1
+        var added = 0
+        var removed = 0
+
+        for (index, line) in rawLines.enumerated() {
+            if line.hasPrefix("@@") {
+                if let (o, n) = parseHunkHeader(line) {
+                    oldLine = o
+                    newLine = n
+                }
+                result.append(DiffLine(id: index, kind: .hunk, oldNumber: nil, newNumber: nil, text: line))
+            } else if line.hasPrefix("+++") || line.hasPrefix("---") {
+                // Skip redundant unified diff file headers; filename is already shown in the well header.
+                continue
+            } else if line.hasPrefix("+") {
+                added += 1
+                result.append(DiffLine(id: index, kind: .addition, oldNumber: nil, newNumber: newLine, text: line))
+                newLine += 1
+            } else if line.hasPrefix("-") {
+                removed += 1
+                result.append(DiffLine(id: index, kind: .deletion, oldNumber: oldLine, newNumber: nil, text: line))
+                oldLine += 1
+            } else {
+                result.append(DiffLine(id: index, kind: .context, oldNumber: oldLine, newNumber: newLine, text: line))
+                oldLine += 1
+                newLine += 1
+            }
+        }
+        return ParsedDiff(lines: result, addedCount: added, removedCount: removed)
+    }
+
+    private static func parseHunkHeader(_ header: String) -> (Int, Int)? {
+        // Parses `@@ -oldStart,count +newStart,count @@`
+        let parts = header.split(separator: " ")
+        guard parts.count >= 3 else { return nil }
+        let oldToken = parts[1].dropFirst().split(separator: ",").first.flatMap { Int($0) }
+        let newToken = parts[2].dropFirst().split(separator: ",").first.flatMap { Int($0) }
+        guard let oldToken, let newToken else { return nil }
+        return (oldToken, newToken)
+    }
+}
+
+// MARK: - Collapsible Tool Trace Row (Opaque Layer 1 Content)
+
+public enum ZDRToolRowStatus: Sendable, Equatable {
+    case running
+    case completed(summary: String?)
+    case failed(summary: String?)
+    case diff(added: Int, removed: Int)
+}
+
+/// Single-line `44 pt` opaque tool disclosure row expanding smoothly into
+/// recessed monospace output or an inline unified diff. Zero glass.
+public struct CollapsibleToolRow: View {
+    public let systemImage: String
+    public let title: String
+    public let status: ZDRToolRowStatus
+    public let output: String?
+    public let diffFilePath: String?
+    public let unifiedDiff: String?
+    public let onCopy: ((String) -> Void)?
+    public let onExpandDiff: (() -> Void)?
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
+    @State private var isExpanded: Bool
+    @State private var copiedOutput = false
+    @State private var copyResetTask: Task<Void, Never>?
+
+    public init(
+        systemImage: String = "terminal",
+        title: String,
+        status: ZDRToolRowStatus = .completed(summary: nil),
+        output: String? = nil,
+        diffFilePath: String? = nil,
+        unifiedDiff: String? = nil,
+        initiallyExpanded: Bool = false,
+        onCopy: ((String) -> Void)? = nil,
+        onExpandDiff: (() -> Void)? = nil
+    ) {
+        self.systemImage = systemImage
+        self.title = title
+        self.status = status
+        self.output = output
+        self.diffFilePath = diffFilePath
+        self.unifiedDiff = unifiedDiff
+        self._isExpanded = State(initialValue: initiallyExpanded)
+        self.onCopy = onCopy
+        self.onExpandDiff = onExpandDiff
+    }
+
+    private var hasDetails: Bool {
+        let hasOut = output.map { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? false
+        let hasDiff = unifiedDiff.map { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? false
+        return hasOut || hasDiff
+    }
+
+    public var body: some View {
+        let shape = RoundedRectangle(cornerRadius: ZDRRadius.tool, style: .continuous)
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                guard hasDetails else { return }
+                withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+                    isExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: ZDRSpacing.xs) {
+                    Image(systemName: systemImage)
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(leadingIconColor)
+                        .frame(width: 18)
+                        .accessibilityHidden(true)
+
+                    if dynamicTypeSize.isAccessibilitySize {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(title)
+                                .font(ZDRTypography.control)
+                                .foregroundStyle(ZDRColor.inkPrimary)
+                                .lineLimit(2)
+                                .fixedSize(horizontal: false, vertical: true)
+                            trailingStatusView
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        Text(title)
+                            .font(ZDRTypography.control)
+                            .foregroundStyle(ZDRColor.inkPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                        trailingStatusView
+                    }
+
+                    if hasDetails {
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(ZDRColor.inkTertiary)
+                            .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                            .accessibilityHidden(true)
+                    }
+                }
+                .padding(.horizontal, ZDRSpacing.sm)
+                .padding(.vertical, dynamicTypeSize.isAccessibilitySize ? ZDRSpacing.xs : 0)
+                .frame(minHeight: ZDRSpacing.minTouchTarget)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!hasDetails)
+            .accessibilityLabel(Text(title))
+            .accessibilityValue(Text(isExpanded ? "Expanded" : "Collapsed"))
+
+            if isExpanded && hasDetails {
+                Divider()
+                    .overlay(ZDRColor.hairline)
+
+                VStack(alignment: .leading, spacing: 0) {
+                    if let unifiedDiff, !unifiedDiff.isEmpty {
+                        UnifiedDiffWell(
+                            filePath: diffFilePath ?? "Changes",
+                            unifiedDiff: unifiedDiff,
+                            maxHeight: 240,
+                            embedded: true,
+                            onCopy: onCopy,
+                            onExpand: onExpandDiff
+                        )
+                    }
+
+                    if let output, !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        if let unifiedDiff, !unifiedDiff.isEmpty {
+                            Divider()
+                                .overlay(ZDRColor.hairline)
+                        }
+                        outputWell(output)
+                    }
+                }
+                .background(ZDRColor.codeWell)
+                .transition(.opacity)
+            }
+        }
+        .background(ZDRColor.surface)
+        .clipShape(shape)
+        .zdrHairlineBorder(in: shape)
+        .sensoryFeedback(trigger: isExpanded) {
+            hapticsEnabled ? .selection : nil
+        }
+        .onDisappear {
+            copyResetTask?.cancel()
+        }
+    }
+
+    private var leadingIconColor: Color {
+        switch status {
+        case .running: return ZDRColor.inkPrimary
+        case .completed: return ZDRColor.inkSecondary
+        case .failed: return ZDRColor.danger
+        case .diff: return ZDRColor.inkSecondary
+        }
+    }
+
+    @ViewBuilder
+    private var trailingStatusView: some View {
+        switch status {
+        case .running:
+            ProgressView()
+                .controlSize(.mini)
+                .tint(ZDRColor.inkSecondary)
+
+        case let .completed(summary):
+            if let summary, !summary.isEmpty {
+                Text(summary)
+                    .font(ZDRTypography.micro.monospacedDigit())
+                    .foregroundStyle(ZDRColor.inkTertiary)
+            }
+
+        case let .failed(summary):
+            HStack(spacing: ZDRSpacing.xxs) {
+                Image(systemName: "exclamationmark.circle.fill")
+                    .font(.caption2)
+                Text(summary ?? "Failed")
+                    .font(ZDRTypography.micro)
+            }
+            .foregroundStyle(ZDRColor.dangerText)
+
+        case let .diff(added, removed):
+            HStack(spacing: ZDRSpacing.xxs) {
+                if added > 0 {
+                    Text("+\(added)")
+                        .foregroundStyle(ZDRColor.positive)
+                }
+                if removed > 0 {
+                    Text("-\(removed)")
+                        .foregroundStyle(ZDRColor.danger)
+                }
+            }
+            .font(ZDRTypography.micro.monospacedDigit())
+        }
+    }
+
+    private func outputWell(_ text: String) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("Output")
+                    .font(ZDRTypography.micro)
+                    .foregroundStyle(ZDRColor.inkTertiary)
+                Spacer()
+                Button {
+                    onCopy?(text)
+                    copiedOutput = true
+                    copyResetTask?.cancel()
+                    copyResetTask = Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(1.5))
+                        guard !Task.isCancelled else { return }
+                        copiedOutput = false
+                    }
+                } label: {
+                    Image(systemName: copiedOutput ? "checkmark" : "doc.on.doc")
+                        .font(.caption)
+                        .foregroundStyle(copiedOutput ? ZDRColor.positive : ZDRColor.inkSecondary)
+                        .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: ZDRSpacing.minTouchTarget)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text(copiedOutput ? "Copied output" : "Copy output"))
+            }
+            .padding(.leading, ZDRSpacing.sm)
+            .padding(.trailing, ZDRSpacing.xxs)
+
+            ScrollView([.horizontal, .vertical], showsIndicators: true) {
+                Text(text)
+                    .font(ZDRTypography.codeBlock)
+                    .lineSpacing(3)
+                    .foregroundStyle(ZDRColor.inkPrimary)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .textSelection(.enabled)
+                    .padding([.horizontal, .bottom], ZDRSpacing.sm)
+            }
+            .frame(maxHeight: 220)
+        }
+        .background(ZDRColor.codeWell)
+    }
+}
+
+// MARK: - Verification Code Display (Pairing)
+
+/// Large tabular monospace 6-digit verification code for device pairing.
+/// Zero cryptographic jargon; VoiceOver announces each digit clearly.
+public struct VerificationCodeDisplay: View {
+    public let code: String
+    public let caption: String
+
+    public init(
+        code: String,
+        caption: String = "Confirm this verification code matches your computer."
+    ) {
+        self.code = code
+        self.caption = caption
+    }
+
+    private var formattedCode: String {
+        let stripped = code.filter { !$0.isWhitespace }
+        guard stripped.count == 6 else { return code }
+        let idx = stripped.index(stripped.startIndex, offsetBy: 3)
+        return "\(stripped[..<idx]) \(stripped[idx...])"
+    }
+
+    private var spokenDigits: String {
+        code.filter { !$0.isWhitespace }.map(String.init).joined(separator: " ")
+    }
+
+    public var body: some View {
+        let shape = RoundedRectangle(cornerRadius: ZDRRadius.card, style: .continuous)
+        VStack(spacing: ZDRSpacing.sm) {
+            Text(formattedCode)
+                .font(ZDRTypography.verificationCode)
+                .monospacedDigit()
+                .tracking(3)
+                .foregroundStyle(ZDRColor.inkPrimary)
+                .padding(.vertical, ZDRSpacing.lg)
+                .padding(.horizontal, ZDRSpacing.xl)
+                .frame(maxWidth: .infinity)
+                .background(ZDRColor.codeWell, in: shape)
+                .zdrHairlineBorder(in: shape, color: ZDRColor.hairlineStrong, strongColor: ZDRColor.hairlineStrong)
+                .accessibilityLabel(Text("Verification code, \(spokenDigits)"))
+
+            Text(caption)
+                .font(ZDRTypography.metadata)
+                .foregroundStyle(ZDRColor.inkSecondary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+// MARK: - Borderless Reasoning Disclosure
+
+/// Quiet, borderless reasoning disclosure ("Thought for 6s") matching zdr-desktop
+/// and uistacks editorial discipline.
+public struct ZDRReasoningDisclosure: View {
+    public let durationSeconds: Int?
+    public let reasoningText: String
+    public let isStreaming: Bool
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
+    @State private var isExpanded = false
+
+    public init(
+        durationSeconds: Int? = nil,
+        reasoningText: String,
+        isStreaming: Bool = false
+    ) {
+        self.durationSeconds = durationSeconds
+        self.reasoningText = reasoningText
+        self.isStreaming = isStreaming
+    }
+
+    private var summaryLabel: String {
+        if isStreaming {
+            if let durationSeconds, durationSeconds > 0 {
+                return "Thinking · \(durationSeconds)s"
+            }
+            return "Thinking"
+        }
+        if let durationSeconds, durationSeconds > 0 {
+            return "Thought for \(durationSeconds)s"
+        }
+        return "Reasoning"
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: ZDRSpacing.xs) {
+            Button {
+                withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+                    isExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: ZDRSpacing.xxs) {
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(ZDRColor.inkTertiary)
+                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                        .accessibilityHidden(true)
+
+                    Text(summaryLabel)
+                        .font(ZDRTypography.metadata.monospacedDigit())
+                        .foregroundStyle(ZDRColor.inkSecondary)
+                }
+                .frame(minHeight: ZDRSpacing.minTouchTarget, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text(summaryLabel))
+            .accessibilityValue(Text(isExpanded ? "Expanded" : "Collapsed"))
+
+            if isExpanded {
+                Text(reasoningText)
+                    .font(ZDRTypography.metadata)
+                    .lineSpacing(3)
+                    .foregroundStyle(ZDRColor.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, ZDRSpacing.md)
+                    .textSelection(.enabled)
+                    .transition(.opacity)
+            }
+        }
+        .sensoryFeedback(trigger: isExpanded) {
+            hapticsEnabled ? .selection : nil
+        }
+    }
+}
+
+// MARK: - User Message Bubble (Opaque Layer 1 Content)
+
+/// Right-aligned opaque user turn bubble (`ZDRColor.surface` + 1px hairline, ZERO glass).
+public struct ZDRUserMessageBubble: View {
+    public let text: String
+    public let attachmentNames: [String]
+
+    public init(text: String, attachmentNames: [String] = []) {
+        self.text = text
+        self.attachmentNames = attachmentNames
+    }
+
+    private var isCompactSingleLine: Bool {
+        attachmentNames.isEmpty && !text.contains("\n") && text.count <= 34
+    }
+
+    public var body: some View {
+        HStack {
+            Spacer(minLength: ZDRSpacing.xxl)
+
+            VStack(alignment: .leading, spacing: ZDRSpacing.xs) {
+                if !attachmentNames.isEmpty {
+                    HStack(spacing: ZDRSpacing.xxs) {
+                        ForEach(attachmentNames.prefix(3), id: \.self) { name in
+                            HStack(spacing: ZDRSpacing.xxs) {
+                                Image(systemName: "paperclip")
+                                    .font(.caption2)
+                                Text(name)
+                                    .font(ZDRTypography.micro.monospaced())
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            .foregroundStyle(ZDRColor.inkSecondary)
+                            .padding(.horizontal, ZDRSpacing.xs)
+                            .padding(.vertical, 3)
+                            .background(ZDRColor.surfaceElevated, in: Capsule())
+                        }
+                    }
+                }
+
+                if !text.isEmpty {
+                    Text(text)
+                        .font(ZDRTypography.userMessage)
+                        .lineSpacing(3)
+                        .foregroundStyle(ZDRColor.inkPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+            }
+            .padding(.horizontal, ZDRSpacing.md)
+            .padding(.vertical, ZDRSpacing.sm)
+            .background(
+                ZDRColor.surface,
+                in: RoundedRectangle(
+                    cornerRadius: isCompactSingleLine ? 22 : ZDRRadius.bubble,
+                    style: .continuous
+                )
+            )
+            .zdrHairlineBorder(
+                in: RoundedRectangle(
+                    cornerRadius: isCompactSingleLine ? 22 : ZDRRadius.bubble,
+                    style: .continuous
+                )
+            )
+        }
+    }
+}
+

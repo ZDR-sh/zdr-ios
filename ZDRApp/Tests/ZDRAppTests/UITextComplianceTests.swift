@@ -1,0 +1,304 @@
+import Foundation
+import Testing
+@testable import ZDRApp
+import ZDRCrypto
+import ZDRDesignSystem
+import ZDRProtocol
+
+/// Automated static and runtime compliance suite enforcing `docs/DESIGN.md` and
+/// `docs/SECURITY.md` anti-slop, non-disclosure, and Liquid Glass layer rules.
+struct UITextComplianceTests {
+    private static let forbiddenTerms: [String] = [
+        "X25519MLKEM768",
+        "ML-DSA-65",
+        "ML-DSA-87",
+        "ML-KEM-768",
+        "ML-KEM",
+        "X25519",
+        "Ed25519",
+        "P-256",
+        "P-384",
+        "P-521",
+        "FIPS 204",
+        "CNSA",
+        "BLAKE3",
+        "ChaCha20",
+        "Shirudo",
+        "DSH v4",
+        "DGX Spark",
+        "Pico v2",
+        "post-quantum"
+    ]
+
+    private static let forbiddenExactWords: [String] = [
+        "PQC",
+        "DSH",
+        "SAS"
+    ]
+
+    private static let forbiddenGradients: [String] = [
+        "LinearGradient",
+        "AngularGradient",
+        "MeshGradient"
+    ]
+
+    @Test func uiSourceFilesContainNoGradientsOrForbiddenCopy() throws {
+        let repoRoot = try resolveRepoRoot()
+        let uiRoots = [
+            repoRoot.appendingPathComponent("ZDRApp/App"),
+            repoRoot.appendingPathComponent("Packages/ZDRKit/Sources/ZDRDesignSystem")
+        ]
+
+        var swiftFiles: [URL] = []
+        for root in uiRoots {
+            swiftFiles.append(contentsOf: collectFiles(under: root, pathExtension: "swift"))
+        }
+        #expect(swiftFiles.count >= 10)
+
+        var violations: [String] = []
+
+        for file in swiftFiles {
+            let source = try String(contentsOf: file, encoding: .utf8)
+            let relative = file.path.replacingOccurrences(of: repoRoot.path + "/", with: "")
+
+            for gradient in Self.forbiddenGradients where source.contains(gradient) {
+                violations.append("\(relative): forbidden gradient \(gradient)")
+            }
+
+            let literals = extractStringLiterals(from: source)
+            for literal in literals {
+                violations.append(contentsOf: auditUserText(literal, context: relative))
+            }
+        }
+
+        // Also scan Info.plist user-facing permission strings.
+        let infoPlistURL = repoRoot.appendingPathComponent("ZDRApp/Resources/Info.plist")
+        let plistData = try Data(contentsOf: infoPlistURL)
+        let plistObj = try PropertyListSerialization.propertyList(from: plistData, format: nil)
+        if let dict = plistObj as? [String: Any] {
+            for (key, value) in dict where key.hasSuffix("UsageDescription") {
+                if let text = value as? String {
+                    violations.append(contentsOf: auditUserText(text, context: "Info.plist[\(key)]"))
+                }
+            }
+        }
+
+        #expect(violations.isEmpty, "UI compliance violations found:\n\(violations.joined(separator: "\n"))")
+    }
+
+    @Test func readingContentFilesNeverApplyLiquidGlass() throws {
+        let repoRoot = try resolveRepoRoot()
+        let markdownFile = repoRoot.appendingPathComponent(
+            "Packages/ZDRKit/Sources/ZDRDesignSystem/ZDREditorialMarkdown.swift"
+        )
+        let markdownSrc = try String(contentsOf: markdownFile, encoding: .utf8)
+        #expect(!markdownSrc.contains(".glassEffect"))
+        #expect(!markdownSrc.contains(".zdrGlassChrome"))
+
+        let componentsFile = repoRoot.appendingPathComponent(
+            "Packages/ZDRKit/Sources/ZDRDesignSystem/ZDRComponents.swift"
+        )
+        let componentsSrc = try String(contentsOf: componentsFile, encoding: .utf8)
+        #expect(!componentsSrc.contains(".glassEffect"))
+        #expect(!componentsSrc.contains(".zdrGlassChrome"))
+    }
+
+    @Test @MainActor func runtimeStringsAndQAScenesObeyCopyHygiene() {
+        var violations: [String] = []
+
+        // Check all QA scenes
+        for scene in ZDRQAScene.allCases {
+            let coordinator = HarnessCoordinator(
+                keychain: InMemoryKeychainStorage(),
+                userDefaults: UserDefaults(suiteName: "zdr.test.compliance.\(scene.rawValue)") ?? .standard,
+                allowLoopbackForTesting: true
+            )
+            coordinator.applyQAScene(scene)
+
+            var strings: [String] = [
+                coordinator.targetDisplayName,
+                coordinator.targetSubtitle,
+                coordinator.composerPlaceholder,
+                coordinator.activeModelDisplayName,
+                coordinator.historyPolicy.displayName,
+                coordinator.historyPolicy.postureSummary
+            ]
+            strings.append(contentsOf: coordinator.starterPrompts)
+            if let verb = coordinator.activeStatusVerb { strings.append(verb) }
+            if let err = coordinator.bannerError?.message { strings.append(err) }
+            for msg in coordinator.messages {
+                strings.append(msg.text)
+                if let r = msg.reasoning { strings.append(r) }
+                for tool in msg.toolCalls {
+                    strings.append(tool.title)
+                    strings.append(tool.summary)
+                }
+            }
+            for harness in coordinator.pairedHarnesses {
+                strings.append(harness.displayName)
+                strings.append(harness.connectionLabel)
+                if let active = harness.activeStatusText { strings.append(active) }
+            }
+            if let approval = coordinator.pendingApproval {
+                strings.append(approval.consequenceHeadline)
+                strings.append(approval.riskTier.displayName)
+                strings.append(approval.sandboxKind.displayName)
+            }
+
+            for s in strings {
+                violations.append(contentsOf: auditUserText(s, context: "QAScene[\(scene.rawValue)]"))
+            }
+        }
+
+        // Check policy/preference labels and errors
+        for policy in SessionHistoryPolicy.allCases {
+            violations.append(contentsOf: auditUserText(policy.displayName, context: "SessionHistoryPolicy"))
+            violations.append(contentsOf: auditUserText(policy.postureSummary, context: "SessionHistoryPolicy"))
+        }
+        for appearance in AppAppearancePreference.allCases {
+            violations.append(contentsOf: auditUserText(appearance.displayName, context: "AppAppearancePreference"))
+        }
+        for pref in RemoteConnectionPreference.allCases {
+            violations.append(contentsOf: auditUserText(pref.displayName, context: "RemoteConnectionPreference"))
+        }
+
+        let errors: [any LocalizedError] = [
+            ZDRTransportError.notConnected,
+            ZDRTransportError.nonLoopbackHostRejected,
+            ZDRTransportError.insecureTransportBlocked,
+            ZDRTransportError.zdrRetentionUnverified,
+            ZDRTransportError.zdrRouteUnavailable,
+            ZDRTransportError.unauthorized,
+            ZDRTransportError.insufficientBalance,
+            ZDRTransportError.rateLimited(retryAfterSeconds: 10),
+            ZDRTransportError.deviceLoginDenied,
+            ZDRTransportError.deviceLoginExpired,
+            ZDRTransportError.deviceKeyLimitReached,
+            ZDRTransportError.timeout,
+            ZDRCryptoError.deviceAuthenticationUnavailable,
+            ZDRCryptoError.pairingExpired,
+            ZDRCryptoError.invalidPairingQR,
+            ZDRCryptoError.fingerprintMismatch,
+            ZDRCryptoError.deviceRevoked
+        ]
+        for err in errors {
+            if let desc = err.errorDescription {
+                violations.append(contentsOf: auditUserText(desc, context: "LocalizedError"))
+            }
+        }
+
+        #expect(violations.isEmpty, "Runtime copy violations:\n\(violations.joined(separator: "\n"))")
+    }
+
+    @Test func editorialMarkdownURLFilterRejectsUnsafeLinks() throws {
+        #expect(EditorialMarkdownView.isSafeExternalURL(try #require(URL(string: "https://zdr.sh/docs"))))
+        #expect(!EditorialMarkdownView.isSafeExternalURL(try #require(URL(string: "https://user:pass@zdr.sh/docs"))))
+        #expect(!EditorialMarkdownView.isSafeExternalURL(try #require(URL(string: "https://user@zdr.sh/docs"))))
+        #expect(!EditorialMarkdownView.isSafeExternalURL(try #require(URL(string: "http://zdr.sh/docs"))))
+        #expect(!EditorialMarkdownView.isSafeExternalURL(try #require(URL(string: "javascript:alert(1)"))))
+        #expect(!EditorialMarkdownView.isSafeExternalURL(try #require(URL(string: "zdr://pair/v1?pt=abc"))))
+        let oversized = "https://zdr.sh/" + String(repeating: "a", count: 2100)
+        #expect(!EditorialMarkdownView.isSafeExternalURL(try #require(URL(string: oversized))))
+        let bidiURL = URL(string: "https://zdr.sh/\u{202E}docs")
+        if let bidiURL {
+            #expect(!EditorialMarkdownView.isSafeExternalURL(bidiURL))
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func auditUserText(_ text: String, context: String) -> [String] {
+        var issues: [String] = []
+        let lowered = text.lowercased()
+
+        for term in Self.forbiddenTerms where lowered.contains(term.lowercased()) {
+            issues.append("\(context): forbidden term '\(term)' in \"\(text)\"")
+        }
+
+        for word in Self.forbiddenExactWords {
+            let pattern = "\\b\(NSRegularExpression.escapedPattern(for: word))\\b"
+            if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+               regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil {
+                issues.append("\(context): forbidden acronym '\(word)' in \"\(text)\"")
+            }
+        }
+
+        if text.contains("\u{2014}") {
+            issues.append("\(context): forbidden em dash in \"\(text)\"")
+        }
+        if text.contains("\u{2192}") {
+            issues.append("\(context): forbidden trailing arrow in \"\(text)\"")
+        }
+        for scalar in text.unicodeScalars {
+            if scalar.properties.isEmojiPresentation || (0x1F300...0x1FAFF).contains(scalar.value) {
+                issues.append("\(context): forbidden emoji scalar U+\(String(scalar.value, radix: 16)) in \"\(text)\"")
+            }
+        }
+
+        return issues
+    }
+
+    private func extractStringLiterals(from source: String) -> [String] {
+        var results: [String] = []
+        var i = source.startIndex
+        while i < source.endIndex {
+            // Skip line comments
+            if source[i] == "/", source.index(after: i) < source.endIndex, source[source.index(after: i)] == "/" {
+                while i < source.endIndex && source[i] != "\n" {
+                    i = source.index(after: i)
+                }
+                continue
+            }
+            if source[i] == "\"" {
+                i = source.index(after: i)
+                var current = ""
+                while i < source.endIndex {
+                    let ch = source[i]
+                    if ch == "\\" {
+                        let next = source.index(after: i)
+                        if next < source.endIndex {
+                            i = source.index(after: next)
+                            continue
+                        }
+                    }
+                    if ch == "\"" {
+                        i = source.index(after: i)
+                        break
+                    }
+                    current.append(ch)
+                    i = source.index(after: i)
+                }
+                if !current.isEmpty {
+                    results.append(current)
+                }
+                continue
+            }
+            i = source.index(after: i)
+        }
+        return results
+    }
+
+    private func resolveRepoRoot() throws -> URL {
+        // #filePath -> <repo>/ZDRApp/Tests/ZDRAppTests/UITextComplianceTests.swift
+        let fileURL = URL(fileURLWithPath: #filePath)
+        return fileURL
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+    }
+
+    private func collectFiles(under root: URL, pathExtension: String) -> [URL] {
+        guard let enumerator = FileManager.default.enumerator(
+            at: root,
+            includingPropertiesForKeys: nil
+        ) else {
+            return []
+        }
+        var urls: [URL] = []
+        for case let url as URL in enumerator where url.pathExtension == pathExtension {
+            urls.append(url)
+        }
+        return urls.sorted { $0.path < $1.path }
+    }
+}

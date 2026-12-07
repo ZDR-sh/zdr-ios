@@ -1,0 +1,2440 @@
+import Foundation
+import Observation
+import ZDRCrypto
+
+// MARK: - App Coordination Models
+
+public enum TargetSelection: Hashable, Sendable, Codable {
+    case zdrCloud
+    case pairedHarness(id: String)
+    case loopback(port: UInt16, token: String)
+
+    public var isHarness: Bool {
+        switch self {
+        case .zdrCloud: return false
+        case .pairedHarness, .loopback: return true
+        }
+    }
+}
+
+public enum ActiveCoordinatorSheet: String, Identifiable, Sendable, Equatable {
+    case harnessSwitcher
+    case pairing
+    case sessionDrawer
+    case settings
+    case approval
+
+    public var id: String { rawValue }
+}
+
+public enum CloudAuthState: Sendable, Equatable {
+    case signedOut
+    case authorizing(userCode: String, verificationURL: URL, expiresAt: Date)
+    case signedIn(email: String, accountName: String, balanceEur: Double?)
+
+    public var isSignedIn: Bool {
+        if case .signedIn = self { return true }
+        return false
+    }
+}
+
+public enum SessionHistoryPolicy: String, Codable, Sendable, CaseIterable, Hashable {
+    case encryptedOnDevice = "encrypted-on-device"
+    case autoBurn24Hours = "auto-burn-24h"
+    case ephemeralRAMOnly = "ephemeral-ram-only"
+
+    public var displayName: String {
+        switch self {
+        case .encryptedOnDevice: "On-device encrypted"
+        case .autoBurn24Hours: "Auto-burn after 24 hours"
+        case .ephemeralRAMOnly: "Temporary (RAM only)"
+        }
+    }
+
+    public var postureSummary: String {
+        switch self {
+        case .encryptedOnDevice: "Stored only on this iPhone"
+        case .autoBurn24Hours: "Stored only on this iPhone · Auto-burns after 24h"
+        case .ephemeralRAMOnly: "Temporary session · Cleared on quit"
+        }
+    }
+
+    var vaultMode: ZDRStorageMode {
+        switch self {
+        case .ephemeralRAMOnly: .ephemeralInMemory
+        case .autoBurn24Hours, .encryptedOnDevice: .encryptedOnDevice
+        }
+    }
+}
+
+public enum AppAppearancePreference: String, Codable, Sendable, CaseIterable, Hashable {
+    case system
+    case light
+    case dark
+
+    public var displayName: String {
+        switch self {
+        case .system: "System"
+        case .light: "Light"
+        case .dark: "Dark"
+        }
+    }
+}
+
+public struct PairedHarnessStatus: Sendable, Equatable, Identifiable {
+    public let id: String
+    public var displayName: String
+    public var kind: DiscoveredHarnessKind
+    public var isOnline: Bool
+    public var connectionLabel: String
+    public var cwd: String?
+    public var gitBranch: String?
+    public var activeStatusText: String?
+    public var hasPendingApproval: Bool
+    public var connectionPreference: RemoteConnectionPreference
+    public var lastSeenAt: Date?
+    public var pairedAt: Date
+
+    public init(
+        id: String,
+        displayName: String,
+        kind: DiscoveredHarnessKind = .cli,
+        isOnline: Bool = false,
+        connectionLabel: String = "Offline",
+        cwd: String? = nil,
+        gitBranch: String? = nil,
+        activeStatusText: String? = nil,
+        hasPendingApproval: Bool = false,
+        connectionPreference: RemoteConnectionPreference = .automatic,
+        lastSeenAt: Date? = nil,
+        pairedAt: Date = Date()
+    ) {
+        self.id = id
+        self.displayName = displayName
+        self.kind = kind
+        self.isOnline = isOnline
+        self.connectionLabel = connectionLabel
+        self.cwd = cwd
+        self.gitBranch = gitBranch
+        self.activeStatusText = activeStatusText
+        self.hasPendingApproval = hasPendingApproval
+        self.connectionPreference = connectionPreference
+        self.lastSeenAt = lastSeenAt
+        self.pairedAt = pairedAt
+    }
+
+    public var locationLine: String? {
+        switch (cwd, gitBranch) {
+        case (let dir?, let branch?) where !dir.isEmpty && !branch.isEmpty:
+            return "\(dir) · \(branch)"
+        case (let dir?, _) where !dir.isEmpty:
+            return dir
+        case (_, let branch?) where !branch.isEmpty:
+            return branch
+        default:
+            return nil
+        }
+    }
+}
+
+public struct ToolCallItem: Identifiable, Sendable, Equatable, Codable {
+    public let id: String
+    public let name: String
+    public var title: String
+    public var summary: String
+    public var argumentsPretty: String
+    public var output: String
+    public var isRunning: Bool
+    public var isError: Bool
+    public var durationMs: UInt64
+    public var diff: FileDiffRecord?
+    public var sandbox: SandboxKind
+    public var isExpanded: Bool
+
+    public init(
+        id: String,
+        name: String,
+        title: String,
+        summary: String,
+        argumentsPretty: String = "{}",
+        output: String = "",
+        isRunning: Bool = false,
+        isError: Bool = false,
+        durationMs: UInt64 = 0,
+        diff: FileDiffRecord? = nil,
+        sandbox: SandboxKind = .seatbeltOrLandlock,
+        isExpanded: Bool = false
+    ) {
+        self.id = id
+        self.name = name
+        self.title = title
+        self.summary = summary
+        self.argumentsPretty = argumentsPretty
+        self.output = output
+        self.isRunning = isRunning
+        self.isError = isError
+        self.durationMs = durationMs
+        self.diff = diff
+        self.sandbox = sandbox
+        self.isExpanded = isExpanded
+    }
+
+    public var sfSymbolName: String {
+        switch name.lowercased() {
+        case "bash", "shell", "exec": return "terminal"
+        case "read", "read_file", "cat": return "doc.text"
+        case "edit", "write", "write_file", "patch": return "pencil"
+        case "glob", "grep", "search", "find": return "magnifyingglass"
+        default: return "wrench"
+        }
+    }
+}
+
+public enum ChatMessageRole: String, Codable, Sendable, Equatable {
+    case user
+    case assistant
+    case notice
+}
+
+public struct ChatMessage: Identifiable, Sendable, Equatable, Codable {
+    public let id: String
+    public let role: ChatMessageRole
+    public var text: String
+    public var reasoning: String?
+    public var reasoningDurationSeconds: Int?
+    public var attachments: [String]
+    public var toolCalls: [ToolCallItem]
+    public var modelID: String?
+    public var isStreaming: Bool
+    public var zdrVerified: Bool
+    public var timestamp: Date
+    public var noticeTitle: String?
+
+    public init(
+        id: String = UUID().uuidString.lowercased(),
+        role: ChatMessageRole,
+        text: String,
+        reasoning: String? = nil,
+        reasoningDurationSeconds: Int? = nil,
+        attachments: [String] = [],
+        toolCalls: [ToolCallItem] = [],
+        modelID: String? = nil,
+        isStreaming: Bool = false,
+        zdrVerified: Bool = true,
+        timestamp: Date = Date(),
+        noticeTitle: String? = nil
+    ) {
+        self.id = id
+        self.role = role
+        self.text = text
+        self.reasoning = reasoning
+        self.reasoningDurationSeconds = reasoningDurationSeconds
+        self.attachments = attachments
+        self.toolCalls = toolCalls
+        self.modelID = modelID
+        self.isStreaming = isStreaming
+        self.zdrVerified = zdrVerified
+        self.timestamp = timestamp
+        self.noticeTitle = noticeTitle
+    }
+}
+
+public struct ConversationSession: Identifiable, Sendable, Equatable, Codable {
+    public let id: String
+    public var title: String
+    public var targetName: String
+    public var targetIsHarness: Bool
+    public var harnessID: String?
+    public var modelID: String
+    public var createdAt: Date
+    public var updatedAt: Date
+    public var messages: [ChatMessage]
+
+    public init(
+        id: String = ZDRBrandedID.makeSessionID(),
+        title: String = "New conversation",
+        targetName: String = "ZDR Cloud",
+        targetIsHarness: Bool = false,
+        harnessID: String? = nil,
+        modelID: String = ZDRModelCatalog.defaultModelID,
+        createdAt: Date = Date(),
+        updatedAt: Date = Date(),
+        messages: [ChatMessage] = []
+    ) {
+        self.id = id
+        self.title = title
+        self.targetName = targetName
+        self.targetIsHarness = targetIsHarness
+        self.harnessID = harnessID
+        self.modelID = modelID
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+        self.messages = messages
+    }
+}
+
+public enum ApprovalResolutionState: Sendable, Equatable {
+    case pending
+    case authenticating
+    case submitting
+    case approved(label: String)
+    case denied
+    case expired
+}
+
+public enum PairingFlowState: Sendable, Equatable {
+    case scanning
+    case manualEntry
+    case connecting
+    case verifying(PendingPairingVerification)
+    case confirming
+    case paired(deviceName: String)
+    case failed(message: String)
+}
+
+public struct CanvasBannerError: Sendable, Equatable, Identifiable {
+    public enum Kind: Sendable, Equatable {
+        case offline
+        case zdrBlocked
+        case insufficientBalance
+        case rateLimited
+        case general
+    }
+
+    public let id: UUID
+    public let kind: Kind
+    public let message: String
+    public let retryable: Bool
+    public let actionURL: URL?
+
+    public init(
+        id: UUID = UUID(),
+        kind: Kind,
+        message: String,
+        retryable: Bool = true,
+        actionURL: URL? = nil
+    ) {
+        self.id = id
+        self.kind = kind
+        self.message = message
+        self.retryable = retryable
+        self.actionURL = actionURL
+    }
+}
+
+// MARK: - Deterministic Visual QA Launch Scenes (`--qa-scene <name>`)
+
+public enum ZDRQAScene: String, Sendable, CaseIterable {
+    case canvasEmpty = "canvas-empty"
+    case canvasEmptyHarness = "canvas-empty-harness"
+    case canvasStreamingTools = "canvas-streaming-tools"
+    case harnessSwitcher = "harness-switcher"
+    case approvalStandard = "approval-standard"
+    case approvalDestructive = "approval-destructive"
+    case pairingVerify = "pairing-verify"
+    case sessionDrawer = "session-drawer"
+    case settings = "settings"
+    case canvasErrorZdr = "canvas-error-zdr"
+    case canvasOffline = "canvas-offline"
+
+    public static func fromArguments(_ arguments: [String] = ProcessInfo.processInfo.arguments) -> ZDRQAScene? {
+        #if DEBUG
+        guard let flagIdx = arguments.firstIndex(of: "--qa-scene"),
+              arguments.indices.contains(flagIdx + 1) else {
+            return nil
+        }
+        return ZDRQAScene(rawValue: arguments[flagIdx + 1].lowercased())
+        #else
+        return nil
+        #endif
+    }
+}
+
+// MARK: - Main App Coordinator (`@MainActor @Observable`)
+
+@MainActor
+@Observable
+public final class HarnessCoordinator {
+    private static let cloudAPIKeyAccount = "zdr-cloud-api-key"
+    private static let autoBurnIntervalSeconds: TimeInterval = 24 * 60 * 60
+    private static let streamCoalesceNanoseconds: UInt64 = 20_000_000 // 50 Hz (30-60 Hz coalescing)
+
+    // MARK: - Observable App State
+
+    public var activeTarget: TargetSelection = .zdrCloud
+    public var connectionState: TransportConnectionState = .disconnected
+    public var activeTransportMode: HarnessTransportMode?
+
+    public var pairedHarnesses: [PairedHarnessStatus] = []
+    public var discoveredPeers: [DiscoveredHarnessPeer] = []
+
+    public var cloudAuthState: CloudAuthState = .signedOut
+    public var models: [ZdrModelInfo] = ZDRModelCatalog.builtinModels
+    public var selectedModelID: String = ZDRModelCatalog.defaultModelID {
+        didSet { savePreferences() }
+    }
+    public var reasoningEffort: ReasoningEffort = .medium {
+        didSet { savePreferences() }
+    }
+
+    // Active harness workspace state
+    public var activeHarnessSessionID: String?
+    public var activeWorkspaceCwd: String?
+    public var activeGitBranch: String?
+    public var activeGitDirty: Bool = false
+    public var executionMode: ExecutionMode = .build
+    public var permissionMode: PermissionMode = .workspaceWrite
+
+    // Sessions & conversation stream
+    public var sessions: [ConversationSession] = []
+    public var activeSessionID: String = ZDRBrandedID.makeSessionID()
+    public var messages: [ChatMessage] = []
+    public var composerDraft: String = ""
+    public var pendingAttachments: [String] = []
+    public var isGenerating: Bool = false
+    public var activeStatusVerb: String?
+    public var thinkingElapsedSeconds: Int = 0
+    public var lastResponseMeta: ZdrResponseMeta?
+    public var bannerError: CanvasBannerError?
+
+    // Approval flow
+    public var pendingApproval: ApprovalChallenge?
+    public var isApprovalMinimized: Bool = false
+    public var approvalState: ApprovalResolutionState = .pending
+    public var approvalErrorMessage: String?
+
+    // Pairing flow
+    public var pairingState: PairingFlowState = .scanning
+
+    // Sheet routing
+    public var activeSheet: ActiveCoordinatorSheet?
+
+    // Non-sensitive UI & privacy preferences
+    public var historyPolicy: SessionHistoryPolicy = .ephemeralRAMOnly {
+        didSet {
+            guard !suppressPreferencePersistence else { return }
+            savePreferences()
+            Task { await syncVaultMode() }
+        }
+    }
+    public var appearance: AppAppearancePreference = .dark {
+        didSet { savePreferences() }
+    }
+    public var hapticsEnabled: Bool = true {
+        didSet { savePreferences() }
+    }
+    public var lockWithFaceID: Bool = false {
+        didSet { savePreferences() }
+    }
+    public var requireBiometricsForHighRisk: Bool = true {
+        didSet { savePreferences() }
+    }
+    public var disableKeyboardLearning: Bool = true {
+        didSet { savePreferences() }
+    }
+
+    // MARK: - Computed Presentation Helpers
+
+    public var targetDisplayName: String {
+        switch activeTarget {
+        case .zdrCloud:
+            return "ZDR Cloud"
+        case .pairedHarness(let id):
+            return pairedHarnesses.first(where: { $0.id == id })?.displayName ?? "Paired computer"
+        case .loopback:
+            return "Local harness"
+        }
+    }
+
+    public var targetSubtitle: String {
+        switch activeTarget {
+        case .zdrCloud:
+            return "Zero-retention chat on ZDR Cloud"
+        case .pairedHarness, .loopback:
+            if let cwd = activeWorkspaceCwd, !cwd.isEmpty {
+                return "Connected to \(targetDisplayName) · \(cwd)"
+            }
+            return "Connected to \(targetDisplayName)"
+        }
+    }
+
+    public var composerPlaceholder: String {
+        "Message \(targetDisplayName)"
+    }
+
+    public var starterPrompts: [String] {
+        switch activeTarget {
+        case .zdrCloud:
+            return [
+                "Review a Swift snippet",
+                "Draft a migration plan",
+                "Explain an error"
+            ]
+        case .pairedHarness, .loopback:
+            return [
+                "Summarize git status",
+                "Run tests",
+                "Review uncommitted changes"
+            ]
+        }
+    }
+
+    public var activeModelDisplayName: String {
+        ZDRModelCatalog.displayName(for: selectedModelID, catalog: models)
+    }
+
+    public var isHarnessConnected: Bool {
+        if case .connected = connectionState { return true }
+        return false
+    }
+
+    public var isHarnessOffline: Bool {
+        guard activeTarget.isHarness else { return false }
+        switch connectionState {
+        case .connected, .connecting, .handshaking:
+            return false
+        case .disconnected, .reconnecting, .failed:
+            return true
+        }
+    }
+
+    public var sanitizedApprovalCommand: SanitizedTextResult? {
+        pendingApproval.map { ApprovalSanitizer.sanitizeForDisplay($0.commandPreview) }
+    }
+
+    public var sanitizedApprovalHeadline: SanitizedTextResult? {
+        pendingApproval.map { ApprovalSanitizer.sanitizeForDisplay($0.consequenceHeadline) }
+    }
+
+    public var sanitizedApprovalCwd: SanitizedTextResult? {
+        pendingApproval.map { ApprovalSanitizer.sanitizeForDisplay($0.cwd) }
+    }
+
+    // MARK: - Private Dependencies & Tasks
+
+    private let keychain: any KeychainStorage
+    private let userDefaults: UserDefaults
+    private let identityStore: DeviceIdentityStore
+    private let pairedStore: PairedHarnessStore
+    private let localVault: EphemeralLocalVault
+    private let burnService: VaultBurnService
+    private let biometricGate: any BiometricAuthenticating
+    private let bonjourDiscovery: BonjourHarnessDiscovery
+    private let cloudTransport: ZDRCloudTransport
+    private let pairingClient: RemotePairingClient
+    private let wsConnector: any RemoteWebSocketConnector
+    private let allowLoopbackForTesting: Bool
+
+    private var activeHarnessTransport: (any HarnessTransport)?
+    private var harnessEventTask: Task<Void, Never>?
+    private var harnessStateTask: Task<Void, Never>?
+    private var bonjourTask: Task<Void, Never>?
+    private var streamingTask: Task<Void, Never>?
+    private var deviceLoginTask: Task<Void, Never>?
+    private var thinkingTimerTask: Task<Void, Never>?
+
+    // Coalesced 50 Hz streaming buffer
+    private var streamingMessageID: String?
+    private var pendingTextBuffer: String = ""
+    private var pendingReasoningBuffer: String = ""
+    private var flushTask: Task<Void, Never>?
+    private var connectionPreferencesByHarness: [String: RemoteConnectionPreference] = [:]
+    private var suppressPreferencePersistence = false
+
+    private let jsonEncoder = JSONEncoder()
+    private let jsonDecoder = JSONDecoder()
+
+    // MARK: - Initialization
+
+    public init(
+        keychain: any KeychainStorage = SystemKeychainStorage(),
+        userDefaults: UserDefaults = .standard,
+        biometricGate: any BiometricAuthenticating = BiometricApprovalGate(),
+        cloudTransport: ZDRCloudTransport? = nil,
+        wsConnector: any RemoteWebSocketConnector = URLSessionRemoteWebSocketConnector(),
+        allowLoopbackForTesting: Bool = false
+    ) {
+        self.keychain = keychain
+        self.userDefaults = userDefaults
+        self.biometricGate = biometricGate
+        self.wsConnector = wsConnector
+        self.allowLoopbackForTesting = allowLoopbackForTesting
+        self.identityStore = DeviceIdentityStore(keychain: keychain)
+        self.pairedStore = PairedHarnessStore(keychain: keychain)
+        self.localVault = EphemeralLocalVault(mode: .ephemeralInMemory, keychain: keychain)
+        self.burnService = VaultBurnService(vault: self.localVault, keychain: keychain)
+        self.bonjourDiscovery = BonjourHarnessDiscovery()
+        self.pairingClient = RemotePairingClient(
+            identityStore: self.identityStore,
+            pairedStore: self.pairedStore,
+            connector: wsConnector,
+            allowLoopbackForTesting: allowLoopbackForTesting
+        )
+        if let cloudTransport {
+            self.cloudTransport = cloudTransport
+        } else {
+            self.cloudTransport = try! ZDRCloudTransport()
+        }
+
+        loadPreferences()
+
+        #if DEBUG
+        if let qaScene = ZDRQAScene.fromArguments() {
+            applyQAScene(qaScene)
+        }
+        #endif
+    }
+
+    // MARK: - Lifecycle Bootstrap
+
+    public func bootstrap() async {
+        #if DEBUG
+        // Skip live network bootstrap when running deterministic Simulator QA fixture scenes.
+        if ZDRQAScene.fromArguments() != nil {
+            return
+        }
+        #endif
+
+        await syncVaultMode()
+        await restoreCloudSessionFromKeychain()
+        await reloadPairedHarnesses()
+        await restoreLocalSessionsIfPermitted()
+        startBonjourDiscovery()
+
+        #if DEBUG
+        // Support automated Simulator live loopback launch via arguments (DEBUG only):
+        // --loopback-port <port> --loopback-token <token>
+        let args = ProcessInfo.processInfo.arguments
+        if let portIdx = args.firstIndex(of: "--loopback-port"),
+           let tokIdx = args.firstIndex(of: "--loopback-token"),
+           args.indices.contains(portIdx + 1),
+           args.indices.contains(tokIdx + 1),
+           let port = UInt16(args[portIdx + 1]) {
+            let token = args[tokIdx + 1]
+            await selectTarget(.loopback(port: port, token: token))
+        }
+        #endif
+    }
+
+    public func shutdownDiscovery() {
+        bonjourTask?.cancel()
+        bonjourTask = nil
+        Task { await bonjourDiscovery.stop() }
+    }
+
+    // MARK: - Target Selection & Connection Management
+
+    public func selectTarget(_ target: TargetSelection) async {
+        guard target != activeTarget || (target.isHarness && !isHarnessConnected) else {
+            return
+        }
+
+        cancelActiveGeneration()
+        await disconnectCurrentHarness()
+
+        activeTarget = target
+        bannerError = nil
+        pendingApproval = nil
+        isApprovalMinimized = false
+        approvalState = .pending
+
+        switch target {
+        case .zdrCloud:
+            activeHarnessSessionID = nil
+            activeWorkspaceCwd = nil
+            activeGitBranch = nil
+            activeGitDirty = false
+            activeTransportMode = nil
+            connectionState = .disconnected
+            startNewSession()
+
+        case .loopback(let port, let token):
+            do {
+                let transport = try LoopbackHarnessTransport(
+                    host: "127.0.0.1",
+                    port: port,
+                    authToken: token
+                )
+                try await attachAndConnect(transport: transport)
+            } catch {
+                handleTransportError(error)
+            }
+
+        case .pairedHarness(let harnessID):
+            await connectPairedHarness(id: harnessID)
+        }
+    }
+
+    public func retryConnection() async {
+        switch activeTarget {
+        case .zdrCloud:
+            bannerError = nil
+        case .pairedHarness(let id):
+            await connectPairedHarness(id: id)
+        case .loopback(let port, let token):
+            await selectTarget(.loopback(port: port, token: token))
+        }
+    }
+
+    private func connectPairedHarness(id harnessID: String) async {
+        do {
+            guard let record = try await pairedStore.load(harnessID: harnessID) else {
+                bannerError = CanvasBannerError(
+                    kind: .offline,
+                    message: "This paired computer could not be found.",
+                    retryable: false
+                )
+                return
+            }
+            let apiKey = loadCloudAPIKey()
+            let pref = connectionPreferencesByHarness[harnessID] ?? .automatic
+            let transport = RemotePQCHarnessTransport(
+                pairedHarness: record,
+                identityStore: identityStore,
+                bonjourEndpointHint: nil,
+                cloudAPIKey: apiKey,
+                connectionPreference: pref,
+                connector: wsConnector,
+                allowLoopbackForTesting: allowLoopbackForTesting
+            )
+            try await attachAndConnect(transport: transport)
+            updatePairedStatus(id: harnessID, isOnline: true, mode: transport.mode)
+        } catch {
+            updatePairedStatus(id: harnessID, isOnline: false, mode: nil)
+            handleTransportError(error)
+        }
+    }
+
+    private func attachAndConnect(transport: any HarnessTransport) async throws {
+        activeHarnessTransport = transport
+        connectionState = .connecting
+
+        harnessStateTask = Task { [weak self] in
+            for await state in transport.stateStream {
+                await MainActor.run {
+                    self?.connectionState = state
+                    if case .connected = state {
+                        self?.activeTransportMode = transport.mode
+                        self?.bannerError = nil
+                    } else if case .failed(let err) = state {
+                        self?.handleTransportError(err)
+                    }
+                }
+            }
+        }
+
+        harnessEventTask = Task { [weak self] in
+            do {
+                for try await event in transport.eventStream {
+                    await MainActor.run {
+                        self?.handleServerEvent(event)
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    self?.handleTransportError(error)
+                }
+            }
+        }
+
+        try await transport.connect()
+        activeTransportMode = transport.mode
+
+        // Hydrate authoritative WorkbenchState immediately after WS Ready.
+        try await refreshWorkbenchState()
+    }
+
+    private func disconnectCurrentHarness() async {
+        harnessEventTask?.cancel()
+        harnessEventTask = nil
+        harnessStateTask?.cancel()
+        harnessStateTask = nil
+        if let transport = activeHarnessTransport {
+            await transport.disconnect()
+            activeHarnessTransport = nil
+        }
+    }
+
+    public func refreshWorkbenchState(sessionID: String? = nil) async throws {
+        guard let transport = activeHarnessTransport else { return }
+        let reply = try await transport.send(
+            .getState(sessionID: sessionID ?? activeHarnessSessionID),
+            requestID: ZDRBrandedID.makeRequestID()
+        )
+        handleServerEvent(reply)
+    }
+
+    // MARK: - Messaging & Streaming
+
+    public func sendDraft() async {
+        let prompt = composerDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prompt.isEmpty else { return }
+        let attachments = pendingAttachments
+        composerDraft = ""
+        pendingAttachments = []
+        await sendPrompt(prompt, attachments: attachments)
+    }
+
+    public func sendPrompt(_ prompt: String, attachments: [String] = []) async {
+        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        bannerError = nil
+
+        switch activeTarget {
+        case .zdrCloud:
+            await sendCloudPrompt(trimmed, attachments: attachments)
+        case .pairedHarness, .loopback:
+            await sendHarnessPrompt(trimmed, attachments: attachments)
+        }
+    }
+
+    public func cancelActiveGeneration() {
+        flushStreamingBuffersNow()
+        streamingTask?.cancel()
+        streamingTask = nil
+        stopThinkingTimer()
+        isGenerating = false
+        activeStatusVerb = nil
+
+        if let msgID = streamingMessageID,
+           let idx = messages.firstIndex(where: { $0.id == msgID }) {
+            messages[idx].isStreaming = false
+        }
+        streamingMessageID = nil
+
+        if let transport = activeHarnessTransport,
+           let sessionID = activeHarnessSessionID {
+            Task {
+                _ = try? await transport.send(
+                    .cancelTurn(sessionID: sessionID),
+                    requestID: ZDRBrandedID.makeRequestID()
+                )
+            }
+        }
+    }
+
+    public func setExecutionMode(_ mode: ExecutionMode) async {
+        executionMode = mode
+        guard let transport = activeHarnessTransport,
+              let sessionID = activeHarnessSessionID else { return }
+        do {
+            let reply = try await transport.send(
+                .setExecutionMode(sessionID: sessionID, mode: mode),
+                requestID: ZDRBrandedID.makeRequestID()
+            )
+            handleServerEvent(reply)
+        } catch {
+            handleTransportError(error)
+        }
+    }
+
+    public func setPermissionMode(_ mode: PermissionMode) async {
+        permissionMode = mode
+        guard let transport = activeHarnessTransport,
+              let sessionID = activeHarnessSessionID else { return }
+        do {
+            let reply = try await transport.send(
+                .setPermissionMode(sessionID: sessionID, mode: mode),
+                requestID: ZDRBrandedID.makeRequestID()
+            )
+            handleServerEvent(reply)
+        } catch {
+            handleTransportError(error)
+        }
+    }
+
+    public func selectModel(_ modelID: String) async {
+        selectedModelID = modelID
+        guard let transport = activeHarnessTransport,
+              let sessionID = activeHarnessSessionID else { return }
+        do {
+            let reply = try await transport.send(
+                .setModel(sessionID: sessionID, model: modelID, effort: reasoningEffort),
+                requestID: ZDRBrandedID.makeRequestID()
+            )
+            handleServerEvent(reply)
+        } catch {
+            handleTransportError(error)
+        }
+    }
+
+    public func toggleToolCallExpanded(messageID: String, toolCallID: String) {
+        guard let mIdx = messages.firstIndex(where: { $0.id == messageID }),
+              let tIdx = messages[mIdx].toolCalls.firstIndex(where: { $0.id == toolCallID }) else {
+            return
+        }
+        messages[mIdx].toolCalls[tIdx].isExpanded.toggle()
+    }
+
+    private func sendCloudPrompt(_ prompt: String, attachments: [String]) async {
+        let userMsg = ChatMessage(
+            role: .user,
+            text: prompt,
+            attachments: attachments,
+            zdrVerified: true
+        )
+        messages.append(userMsg)
+        updateCurrentSessionRecord(firstPromptHint: prompt)
+
+        let assistantMsg = ChatMessage(
+            role: .assistant,
+            text: "",
+            reasoning: nil,
+            modelID: selectedModelID,
+            isStreaming: true,
+            zdrVerified: false
+        )
+        messages.append(assistantMsg)
+        streamingMessageID = assistantMsg.id
+        isGenerating = true
+        activeStatusVerb = "Thinking"
+        startThinkingTimer()
+
+        let historyMessages: [CloudChatMessage] = messages.compactMap { msg in
+            guard msg.id != assistantMsg.id else { return nil }
+            switch msg.role {
+            case .user:
+                return CloudChatMessage(role: .user, content: msg.text)
+            case .assistant:
+                guard !msg.text.isEmpty else { return nil }
+                return CloudChatMessage(role: .assistant, content: msg.text)
+            case .notice:
+                return nil
+            }
+        }
+
+        let request = CloudChatRequest(
+            model: selectedModelID,
+            messages: historyMessages,
+            effort: reasoningEffort
+        )
+
+        streamingTask?.cancel()
+        streamingTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let stream = self.cloudTransport.streamChatCompletion(request)
+                for try await event in stream {
+                    try Task.checkCancellation()
+                    switch event {
+                    case .meta(let meta):
+                        self.lastResponseMeta = meta
+                        if let idx = self.messages.firstIndex(where: { $0.id == assistantMsg.id }) {
+                            self.messages[idx].zdrVerified = meta.isVerifiedZDR
+                        }
+                    case .chunk(let chunk):
+                        self.ingestStreamChunk(chunk)
+                    case .completed:
+                        break
+                    }
+                }
+                self.finishStreamingMessage(assistantMsg.id)
+                await self.persistCurrentSessionIfPermitted()
+            } catch is CancellationError {
+                self.finishStreamingMessage(assistantMsg.id)
+            } catch {
+                self.flushStreamingBuffersNow()
+                self.stopThinkingTimer()
+                self.isGenerating = false
+                self.activeStatusVerb = nil
+                self.streamingMessageID = nil
+                // Remove empty assistant placeholder if fail-closed rejected before first byte.
+                if let idx = self.messages.firstIndex(where: { $0.id == assistantMsg.id }),
+                   self.messages[idx].text.isEmpty && (self.messages[idx].reasoning ?? "").isEmpty {
+                    self.messages.remove(at: idx)
+                }
+                self.handleTransportError(error)
+            }
+        }
+    }
+
+    private func sendHarnessPrompt(_ prompt: String, attachments: [String]) async {
+        guard let transport = activeHarnessTransport else {
+            bannerError = CanvasBannerError(
+                kind: .offline,
+                message: "\(targetDisplayName) is offline",
+                retryable: true
+            )
+            return
+        }
+
+        // Ensure an active session exists on the harness first.
+        var sid = activeHarnessSessionID
+        if sid == nil {
+            do {
+                let created = try await transport.send(
+                    .createSession(cwd: nil, model: selectedModelID, title: nil),
+                    requestID: ZDRBrandedID.makeRequestID()
+                )
+                handleServerEvent(created)
+                sid = activeHarnessSessionID
+            } catch {
+                handleTransportError(error)
+                return
+            }
+        }
+        guard let sessionID = sid else { return }
+
+        messages.append(ChatMessage(role: .user, text: prompt, attachments: attachments))
+        let assistantMsg = ChatMessage(
+            role: .assistant,
+            text: "",
+            modelID: selectedModelID,
+            isStreaming: true
+        )
+        messages.append(assistantMsg)
+        streamingMessageID = assistantMsg.id
+        isGenerating = true
+        activeStatusVerb = "Thinking"
+        startThinkingTimer()
+
+        streamingTask?.cancel()
+        streamingTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let reply = try await transport.send(
+                    .submitPrompt(sessionID: sessionID, prompt: prompt, attachments: attachments),
+                    requestID: ZDRBrandedID.makeRequestID()
+                )
+                self.handleServerEvent(reply)
+                self.finishStreamingMessage(assistantMsg.id)
+                try? await self.refreshWorkbenchState(sessionID: sessionID)
+            } catch is CancellationError {
+                self.finishStreamingMessage(assistantMsg.id)
+            } catch {
+                self.finishStreamingMessage(assistantMsg.id)
+                self.handleTransportError(error)
+            }
+        }
+    }
+
+    // MARK: - 50 Hz Coalesced Streaming Buffer
+
+    private func ingestStreamChunk(_ chunk: StreamChunk) {
+        switch chunk {
+        case .reasoningDelta(_, let delta):
+            pendingReasoningBuffer.append(delta)
+            if activeStatusVerb == nil {
+                activeStatusVerb = "Thinking"
+            }
+            scheduleCoalescedFlush()
+
+        case .textDelta(_, let delta):
+            pendingTextBuffer.append(delta)
+            activeStatusVerb = nil
+            scheduleCoalescedFlush()
+
+        case .toolCallDelta(_, _, let name, _):
+            if let name, !name.isEmpty {
+                activeStatusVerb = "Running \(name)"
+            }
+
+        case .meta(let meta):
+            lastResponseMeta = meta
+
+        case .usage:
+            break
+
+        case .finish:
+            flushStreamingBuffersNow()
+        }
+    }
+
+    private func scheduleCoalescedFlush() {
+        guard flushTask == nil else { return }
+        flushTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: Self.streamCoalesceNanoseconds)
+            await MainActor.run {
+                self?.flushStreamingBuffersNow()
+            }
+        }
+    }
+
+    public func flushStreamingBuffersNow() {
+        flushTask?.cancel()
+        flushTask = nil
+
+        guard !pendingTextBuffer.isEmpty || !pendingReasoningBuffer.isEmpty else { return }
+
+        if streamingMessageID == nil {
+            let msg = ChatMessage(role: .assistant, text: "", modelID: selectedModelID, isStreaming: true)
+            messages.append(msg)
+            streamingMessageID = msg.id
+        }
+
+        if let msgID = streamingMessageID,
+           let idx = messages.firstIndex(where: { $0.id == msgID }) {
+            if !pendingReasoningBuffer.isEmpty {
+                let existing = messages[idx].reasoning ?? ""
+                messages[idx].reasoning = existing + pendingReasoningBuffer
+                if thinkingElapsedSeconds > 0 {
+                    messages[idx].reasoningDurationSeconds = thinkingElapsedSeconds
+                }
+                pendingReasoningBuffer.removeAll(keepingCapacity: true)
+            }
+            if !pendingTextBuffer.isEmpty {
+                messages[idx].text.append(pendingTextBuffer)
+                pendingTextBuffer.removeAll(keepingCapacity: true)
+            }
+        } else {
+            pendingTextBuffer.removeAll(keepingCapacity: false)
+            pendingReasoningBuffer.removeAll(keepingCapacity: false)
+        }
+    }
+
+    private func finishStreamingMessage(_ messageID: String) {
+        flushStreamingBuffersNow()
+        stopThinkingTimer()
+        isGenerating = false
+        activeStatusVerb = nil
+        if let idx = messages.firstIndex(where: { $0.id == messageID }) {
+            messages[idx].isStreaming = false
+            if messages[idx].reasoning != nil, messages[idx].reasoningDurationSeconds == nil {
+                messages[idx].reasoningDurationSeconds = max(thinkingElapsedSeconds, 1)
+            }
+        }
+        streamingMessageID = nil
+        updateCurrentSessionRecord(firstPromptHint: nil)
+    }
+
+    private func startThinkingTimer() {
+        stopThinkingTimer()
+        thinkingElapsedSeconds = 0
+        thinkingTimerTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                await MainActor.run {
+                    guard let self, self.isGenerating else { return }
+                    self.thinkingElapsedSeconds += 1
+                }
+            }
+        }
+    }
+
+    private func stopThinkingTimer() {
+        thinkingTimerTask?.cancel()
+        thinkingTimerTask = nil
+    }
+
+    // MARK: - ServerEvent Handling
+
+    public func handleServerEvent(_ event: ServerEvent) {
+        switch event {
+        case .ready(let version, _, let zdrEnforced):
+            if !zdrEnforced {
+                handleTransportError(ZDRTransportError.zdrRetentionUnverified)
+                return
+            }
+            connectionState = .connected(serverVersion: version, zdrEnforced: true)
+
+        case .sessionCreated(let header):
+            activeHarnessSessionID = header.id
+            activeWorkspaceCwd = header.cwd
+
+        case .streamDelta(_, let chunk):
+            ingestStreamChunk(chunk)
+
+        case .durableEvent(let sessionID, let sessionEvent):
+            handleDurableSessionEvent(sessionID: sessionID, event: sessionEvent)
+
+        case .workbenchState(let snapshot):
+            applyWorkbenchSnapshot(snapshot)
+
+        case .commandRejected(_, let code, let message):
+            let clean = SecretScanner.redact(message).redacted
+            bannerError = CanvasBannerError(
+                kind: .general,
+                message: ZDRTransportError.commandRejected(code: code, message: clean).localizedDescription,
+                retryable: true
+            )
+
+        case .workspaceFiles, .boostComparison, .auditVerified,
+             .updateStatus, .extraMetadata, .mcpContent, .microVmOutput, .unknown:
+            break
+        }
+    }
+
+    private func handleDurableSessionEvent(sessionID: String, event: SessionEvent) {
+        switch event.data {
+        case .turnStart:
+            isGenerating = true
+            activeStatusVerb = "Thinking"
+            startThinkingTimer()
+
+        case .turnEnd:
+            if let sid = streamingMessageID {
+                finishStreamingMessage(sid)
+            } else {
+                stopThinkingTimer()
+                isGenerating = false
+                activeStatusVerb = nil
+            }
+            Task { try? await self.refreshWorkbenchState(sessionID: sessionID) }
+
+        case .toolCallStarted(let callID, let name, let args, let sandbox):
+            flushStreamingBuffersNow()
+            let item = ToolCallItem(
+                id: callID,
+                name: name,
+                title: Self.toolActionTitle(name: name, args: args, running: true),
+                summary: "Running",
+                argumentsPretty: args.prettyPrinted,
+                output: "",
+                isRunning: true,
+                isError: false,
+                durationMs: 0,
+                diff: nil,
+                sandbox: sandbox,
+                isExpanded: false
+            )
+            activeStatusVerb = item.title
+            attachOrUpdateToolCall(item)
+
+        case .toolCallCompleted(let callID, let name, let output, let isError, let durationMs, let diff):
+            let summary: String
+            if let diff {
+                summary = "+\(diff.addedLines) -\(diff.removedLines)"
+            } else {
+                let secs = Double(durationMs) / 1000.0
+                summary = String(format: "%.1fs", secs)
+            }
+            let item = ToolCallItem(
+                id: callID,
+                name: name,
+                title: Self.toolActionTitle(name: name, args: .object([:]), running: false, diff: diff),
+                summary: summary,
+                argumentsPretty: "{}",
+                output: output,
+                isRunning: false,
+                isError: isError,
+                durationMs: durationMs,
+                diff: diff,
+                sandbox: .seatbeltOrLandlock,
+                isExpanded: false
+            )
+            attachOrUpdateToolCall(item)
+
+        case .approvalRequested(let challenge):
+            presentApproval(challenge)
+
+        case .approvalResolved(let challengeID, let approved, _):
+            if pendingApproval?.challengeID == challengeID {
+                approvalState = approved ? .approved(label: "Allowed") : .denied
+                Task {
+                    try? await Task.sleep(nanoseconds: 650_000_000)
+                    await MainActor.run {
+                        if self.pendingApproval?.challengeID == challengeID {
+                            self.clearApprovalState()
+                        }
+                    }
+                }
+            }
+            Task { try? await self.refreshWorkbenchState(sessionID: sessionID) }
+
+        case .sessionTitleChanged(let title):
+            if let idx = sessions.firstIndex(where: { $0.id == sessionID }) {
+                sessions[idx].title = title
+            }
+
+        default:
+            break
+        }
+    }
+
+    private func applyWorkbenchSnapshot(_ snapshot: WorkbenchState) {
+        if !snapshot.models.isEmpty {
+            models = snapshot.models
+        }
+        if let active = snapshot.activeSession {
+            activeHarnessSessionID = active.id
+            activeSessionID = active.id
+            activeWorkspaceCwd = active.cwd
+            activeGitBranch = active.gitBranch
+            activeGitDirty = active.gitDirty
+            selectedModelID = active.model
+            reasoningEffort = active.effort
+            executionMode = active.executionMode
+            permissionMode = active.permissionMode
+
+            // Reconstruct chat items cleanly from authoritative transcript.
+            messages = Self.convertTranscript(active.transcript)
+
+            if let challenge = active.pendingApproval {
+                if pendingApproval?.challengeID != challenge.challengeID {
+                    presentApproval(challenge)
+                }
+            } else if pendingApproval != nil, case .pending = approvalState {
+                clearApprovalState()
+            }
+
+            if case .pairedHarness(let hid) = activeTarget,
+               let idx = pairedHarnesses.firstIndex(where: { $0.id == hid }) {
+                pairedHarnesses[idx].cwd = active.cwd
+                pairedHarnesses[idx].gitBranch = active.gitBranch
+                pairedHarnesses[idx].hasPendingApproval = active.pendingApproval != nil
+            }
+        }
+    }
+
+    private func attachOrUpdateToolCall(_ item: ToolCallItem) {
+        if let msgID = streamingMessageID,
+           let mIdx = messages.firstIndex(where: { $0.id == msgID }) {
+            if let tIdx = messages[mIdx].toolCalls.firstIndex(where: { $0.id == item.id }) {
+                var existing = messages[mIdx].toolCalls[tIdx]
+                existing.summary = item.summary
+                existing.output = item.output
+                existing.isRunning = item.isRunning
+                existing.isError = item.isError
+                existing.durationMs = item.durationMs
+                existing.diff = item.diff
+                if !item.isRunning {
+                    existing.title = item.title
+                }
+                messages[mIdx].toolCalls[tIdx] = existing
+            } else {
+                messages[mIdx].toolCalls.append(item)
+            }
+        } else {
+            let msg = ChatMessage(
+                role: .assistant,
+                text: "",
+                toolCalls: [item],
+                modelID: selectedModelID,
+                isStreaming: true
+            )
+            messages.append(msg)
+            streamingMessageID = msg.id
+        }
+    }
+
+    // MARK: - High-Trust Approval Resolution
+
+    public func presentApproval(_ challenge: ApprovalChallenge) {
+        pendingApproval = challenge
+        isApprovalMinimized = false
+        approvalErrorMessage = nil
+        approvalState = challenge.isExpired() ? .expired : .pending
+        activeSheet = .approval
+    }
+
+    public func minimizeApproval() {
+        guard pendingApproval != nil else { return }
+        isApprovalMinimized = true
+        if activeSheet == .approval {
+            activeSheet = nil
+        }
+    }
+
+    public func restoreMinimizedApproval() {
+        guard pendingApproval != nil else { return }
+        isApprovalMinimized = false
+        activeSheet = .approval
+    }
+
+    public func resolvePendingApproval(
+        decision: ApprovalDecisionKind,
+        ruleGrant: ApprovalRuleGrant? = nil
+    ) async {
+        guard let challenge = pendingApproval else { return }
+        approvalErrorMessage = nil
+
+        if challenge.isExpired() {
+            approvalState = .expired
+            return
+        }
+
+        if let ruleGrant {
+            do {
+                try ruleGrant.validate(for: challenge)
+            } catch {
+                approvalErrorMessage = error.localizedDescription
+                return
+            }
+        }
+
+        // Fresh biometric verification: unconditional for Critical; enabled by default for High.
+        let needsBiometrics = decision != .deny
+            && (challenge.riskTier == .critical
+                || (challenge.riskTier == .high && requireBiometricsForHighRisk))
+        if needsBiometrics {
+            approvalState = .authenticating
+            do {
+                let confirmed = try await biometricGate.confirmHighRiskApproval(
+                    reason: "Confirm sensitive action on \(targetDisplayName)."
+                )
+                guard confirmed else {
+                    approvalState = .pending
+                    return
+                }
+            } catch {
+                approvalState = .pending
+                approvalErrorMessage = error.localizedDescription
+                return
+            }
+
+            // Re-verify expiration after biometric prompt in case TTL elapsed while authenticating.
+            if challenge.isExpired() {
+                approvalState = .expired
+                return
+            }
+        }
+
+        approvalState = .submitting
+
+        // Submit to live harness transport when connected; in QA fixture mode settle cleanly.
+        if let transport = activeHarnessTransport {
+            do {
+                _ = try await transport.send(
+                    .resolveApproval(
+                        sessionID: challenge.sessionID,
+                        challengeID: challenge.challengeID,
+                        macHex: challenge.macHex,
+                        decision: decision,
+                        ruleGrant: ruleGrant
+                    ),
+                    requestID: ZDRBrandedID.makeRequestID()
+                )
+            } catch {
+                approvalState = .pending
+                approvalErrorMessage = error.localizedDescription
+                return
+            }
+        }
+
+        let resolvedLabel: String
+        switch decision {
+        case .allowOnce:
+            resolvedLabel = "Allowed once"
+            approvalState = .approved(label: resolvedLabel)
+        case .allowWithRule:
+            resolvedLabel = "Allowed for this session"
+            approvalState = .approved(label: resolvedLabel)
+        case .deny:
+            resolvedLabel = "Denied"
+            approvalState = .denied
+        }
+
+        let safeHeadline = ApprovalSanitizer.sanitizeForDisplay(challenge.consequenceHeadline).displayText
+        messages.append(
+            ChatMessage(
+                role: .notice,
+                text: "\(safeHeadline): \(resolvedLabel)",
+                noticeTitle: resolvedLabel
+            )
+        )
+
+        Task {
+            try? await Task.sleep(nanoseconds: 650_000_000)
+            await MainActor.run {
+                if self.pendingApproval?.challengeID == challenge.challengeID {
+                    self.clearApprovalState()
+                }
+            }
+        }
+    }
+
+    public func clearApprovalState() {
+        pendingApproval = nil
+        isApprovalMinimized = false
+        approvalErrorMessage = nil
+        approvalState = .pending
+        if activeSheet == .approval {
+            activeSheet = nil
+        }
+    }
+
+    // MARK: - Pairing Flow Controller
+
+    public func beginPairingSheet() {
+        pairingState = .scanning
+        activeSheet = .pairing
+    }
+
+    public func submitPairingURI(_ rawURI: String, deviceName: String = "iPhone") async {
+        pairingState = .connecting
+        let trimmed = rawURI.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            let apiKey = loadCloudAPIKey()
+            let verification = try await pairingClient.beginPairing(
+                qrURI: trimmed,
+                deviceName: deviceName,
+                cloudAPIKey: apiKey
+            )
+            pairingState = .verifying(verification)
+        } catch {
+            pairingState = .failed(message: error.localizedDescription)
+        }
+    }
+
+    public func confirmPendingPairing() async {
+        guard case .verifying(let pending) = pairingState else { return }
+        pairingState = .confirming
+        do {
+            let record = try await pairingClient.confirmPairing()
+            await reloadPairedHarnesses()
+            pairingState = .paired(deviceName: record.displayName)
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            if activeSheet == .pairing {
+                activeSheet = nil
+            }
+            await selectTarget(.pairedHarness(id: record.harnessID))
+        } catch {
+            #if DEBUG
+            // In QA scene without a live pairing socket, allow visual inspection cleanly.
+            if ZDRQAScene.fromArguments() != nil {
+                pairingState = .paired(deviceName: pending.displayName)
+                return
+            }
+            #endif
+            pairingState = .failed(message: error.localizedDescription)
+        }
+    }
+
+    public func cancelPendingPairing() async {
+        await pairingClient.cancelPairing()
+        pairingState = .scanning
+        if activeSheet == .pairing {
+            activeSheet = nil
+        }
+    }
+
+    public func revokePairedHarness(id harnessID: String) async {
+        if case .pairedHarness(let activeID) = activeTarget,
+           activeID == harnessID,
+           let remote = activeHarnessTransport as? RemotePQCHarnessTransport {
+            try? await remote.sendRevokePairing()
+            activeHarnessTransport = nil
+            harnessEventTask?.cancel()
+            harnessStateTask?.cancel()
+            activeTarget = .zdrCloud
+            connectionState = .disconnected
+        }
+
+        try? await pairedStore.delete(harnessID: harnessID)
+        connectionPreferencesByHarness.removeValue(forKey: harnessID)
+        pairedHarnesses.removeAll(where: { $0.id == harnessID })
+    }
+
+    public func setConnectionPreference(_ preference: RemoteConnectionPreference, forHarnessID harnessID: String) {
+        connectionPreferencesByHarness[harnessID] = preference
+        if let idx = pairedHarnesses.firstIndex(where: { $0.id == harnessID }) {
+            pairedHarnesses[idx].connectionPreference = preference
+        }
+    }
+
+    // MARK: - Cloud Account Auth (RFC 8628 Device Login & API Key)
+
+    public func startCloudDeviceLogin() async throws -> URL {
+        deviceLoginTask?.cancel()
+        let start = try await cloudTransport.startDeviceLogin(clientName: "ZDR iOS")
+        let verifyURL = try ZDRCloudTransport.validateVerificationURI(
+            start.verificationURIComplete,
+            allowLoopback: allowLoopbackForTesting
+        )
+        let expiresAt = Date().addingTimeInterval(TimeInterval(start.expiresIn))
+        cloudAuthState = .authorizing(
+            userCode: start.userCode,
+            verificationURL: verifyURL,
+            expiresAt: expiresAt
+        )
+
+        deviceLoginTask = Task { [weak self] in
+            guard let self else { return }
+            var interval = max(start.interval, 2)
+            while !Task.isCancelled && Date() < expiresAt {
+                try? await Task.sleep(nanoseconds: interval * 1_000_000_000)
+                if Task.isCancelled { return }
+                do {
+                    let poll = try await self.cloudTransport.pollDeviceLogin(deviceCode: start.deviceCode)
+                    switch poll {
+                    case .pending:
+                        continue
+                    case .slowDown(let newInterval):
+                        interval = max(newInterval, interval)
+                    case .approved(let apiKey, let accountName, _):
+                        try await self.completeCloudSignIn(apiKey: apiKey, fallbackName: accountName)
+                        return
+                    case .denied:
+                        self.cloudAuthState = .signedOut
+                        self.bannerError = CanvasBannerError(
+                            kind: .general,
+                            message: ZDRTransportError.deviceLoginDenied.localizedDescription,
+                            retryable: false
+                        )
+                        return
+                    case .expired:
+                        self.cloudAuthState = .signedOut
+                        self.bannerError = CanvasBannerError(
+                            kind: .general,
+                            message: ZDRTransportError.deviceLoginExpired.localizedDescription,
+                            retryable: true
+                        )
+                        return
+                    case .keyLimitReached:
+                        self.cloudAuthState = .signedOut
+                        self.bannerError = CanvasBannerError(
+                            kind: .general,
+                            message: ZDRTransportError.deviceKeyLimitReached.localizedDescription,
+                            retryable: false
+                        )
+                        return
+                    }
+                } catch {
+                    self.cloudAuthState = .signedOut
+                    self.handleTransportError(error)
+                    return
+                }
+            }
+            if !Task.isCancelled {
+                self.cloudAuthState = .signedOut
+            }
+        }
+
+        return verifyURL
+    }
+
+    public func cancelCloudDeviceLogin() {
+        deviceLoginTask?.cancel()
+        deviceLoginTask = nil
+        if case .authorizing = cloudAuthState {
+            cloudAuthState = .signedOut
+        }
+    }
+
+    public func signInWithAPIKey(_ rawKey: String) async throws {
+        let trimmed = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.utf8.count >= 16, trimmed.utf8.count <= 256,
+              !trimmed.contains(where: { $0.isWhitespace || $0.isNewline }) else {
+            throw ZDRTransportError.unauthorized
+        }
+        try await completeCloudSignIn(apiKey: trimmed, fallbackName: "zdr.sh")
+    }
+
+    public func signOutCloud() async {
+        deviceLoginTask?.cancel()
+        deviceLoginTask = nil
+        if let key = loadCloudAPIKey() {
+            try? await cloudTransport.logout(apiKey: key)
+        }
+        try? keychain.delete(service: ZDRKeychainService.cloudCredentials, account: Self.cloudAPIKeyAccount)
+        await cloudTransport.updateAPIKey(nil)
+        cloudAuthState = .signedOut
+        models = ZDRModelCatalog.builtinModels
+    }
+
+    private func completeCloudSignIn(apiKey: String, fallbackName: String) async throws {
+        try keychain.save(
+            Data(apiKey.utf8),
+            service: ZDRKeychainService.cloudCredentials,
+            account: Self.cloudAPIKeyAccount
+        )
+        await cloudTransport.updateAPIKey(apiKey)
+
+        let profile = try? await cloudTransport.fetchAccount()
+        let email = (profile?.email.isEmpty == false) ? profile!.email : fallbackName
+        let name = (profile?.name.isEmpty == false) ? profile!.name : fallbackName
+        cloudAuthState = .signedIn(email: email, accountName: name, balanceEur: profile?.balanceEur)
+
+        if let fetchedModels = try? await cloudTransport.fetchModels(), !fetchedModels.isEmpty {
+            models = fetchedModels
+        }
+    }
+
+    private func restoreCloudSessionFromKeychain() async {
+        guard let key = loadCloudAPIKey() else {
+            cloudAuthState = .signedOut
+            return
+        }
+        await cloudTransport.updateAPIKey(key)
+        if let profile = try? await cloudTransport.fetchAccount() {
+            let email = profile.email.isEmpty ? "Signed in" : profile.email
+            cloudAuthState = .signedIn(
+                email: email,
+                accountName: profile.name.isEmpty ? email : profile.name,
+                balanceEur: profile.balanceEur
+            )
+            if let fetched = try? await cloudTransport.fetchModels(), !fetched.isEmpty {
+                models = fetched
+            }
+        } else {
+            cloudAuthState = .signedIn(email: "Signed in", accountName: "zdr.sh", balanceEur: nil)
+        }
+    }
+
+    private func loadCloudAPIKey() -> String? {
+        guard var data = try? keychain.load(
+            service: ZDRKeychainService.cloudCredentials,
+            account: Self.cloudAPIKeyAccount
+        ) else {
+            return nil
+        }
+        defer { zeroize(&data) }
+        let str = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (str?.isEmpty == false) ? str : nil
+    }
+
+    // MARK: - Sessions, Local Encrypted Vault & One-Tap Burn
+
+    public func startNewSession() {
+        cancelActiveGeneration()
+        let newID = ZDRBrandedID.makeSessionID()
+        activeSessionID = newID
+        messages = []
+        composerDraft = ""
+        pendingAttachments = []
+        bannerError = nil
+        lastResponseMeta = nil
+
+        if activeTarget.isHarness {
+            activeHarnessSessionID = nil
+        }
+    }
+
+    public func openSession(_ session: ConversationSession) {
+        cancelActiveGeneration()
+        activeSessionID = session.id
+        messages = session.messages
+        selectedModelID = session.modelID
+        bannerError = nil
+        if activeSheet == .sessionDrawer {
+            activeSheet = nil
+        }
+    }
+
+    public func burnSession(id sessionID: String) async {
+        sessions.removeAll(where: { $0.id == sessionID })
+        try? await localVault.delete(id: sessionID)
+        if activeSessionID == sessionID {
+            startNewSession()
+        }
+    }
+
+    /// One-tap cryptographic Burn of all local conversations, buffers, and caches.
+    public func burnAllSessions() async {
+        cancelActiveGeneration()
+        pendingTextBuffer.removeAll(keepingCapacity: false)
+        pendingReasoningBuffer.removeAll(keepingCapacity: false)
+        composerDraft = ""
+        pendingAttachments = []
+        messages = []
+        sessions = []
+        lastResponseMeta = nil
+        bannerError = nil
+        clearApprovalState()
+
+        try? await burnService.burnLocalSessions()
+        activeSessionID = ZDRBrandedID.makeSessionID()
+    }
+
+    /// Destructive full Burn: revokes paired devices, logs out Cloud, and erases Keychain + local vault.
+    public func burnAllAndSignOut() async {
+        await burnAllSessions()
+
+        if let remote = activeHarnessTransport as? RemotePQCHarnessTransport {
+            try? await remote.sendRevokePairing()
+        }
+        await disconnectCurrentHarness()
+        await signOutCloud()
+        try? await burnService.burnAllAndDisconnect(resetDeviceIdentity: false)
+        pairedHarnesses = []
+        activeTarget = .zdrCloud
+        connectionState = .disconnected
+    }
+
+    private func updateCurrentSessionRecord(firstPromptHint: String?) {
+        let now = Date()
+        if let idx = sessions.firstIndex(where: { $0.id == activeSessionID }) {
+            sessions[idx].messages = messages
+            sessions[idx].updatedAt = now
+            sessions[idx].modelID = selectedModelID
+        } else if !messages.isEmpty {
+            let derivedTitle: String
+            if let hint = firstPromptHint, !hint.isEmpty {
+                derivedTitle = String(hint.prefix(56))
+            } else if let firstUser = messages.first(where: { $0.role == .user }) {
+                derivedTitle = String(firstUser.text.prefix(56))
+            } else {
+                derivedTitle = "Conversation"
+            }
+            let hid: String?
+            if case .pairedHarness(let id) = activeTarget { hid = id } else { hid = nil }
+            let newSession = ConversationSession(
+                id: activeSessionID,
+                title: derivedTitle,
+                targetName: targetDisplayName,
+                targetIsHarness: activeTarget.isHarness,
+                harnessID: hid,
+                modelID: selectedModelID,
+                createdAt: now,
+                updatedAt: now,
+                messages: messages
+            )
+            sessions.insert(newSession, at: 0)
+        }
+    }
+
+    private func syncVaultMode() async {
+        try? await localVault.setMode(historyPolicy.vaultMode)
+        if historyPolicy == .autoBurn24Hours {
+            await pruneExpiredSessions()
+        }
+    }
+
+    private func persistCurrentSessionIfPermitted() async {
+        guard historyPolicy != .ephemeralRAMOnly else { return }
+        guard let session = sessions.first(where: { $0.id == activeSessionID }) else { return }
+        if var encoded = try? jsonEncoder.encode(session) {
+            defer { zeroize(&encoded) }
+            try? await localVault.save(id: session.id, plaintext: encoded)
+        }
+    }
+
+    private func restoreLocalSessionsIfPermitted() async {
+        guard historyPolicy != .ephemeralRAMOnly else {
+            sessions = []
+            return
+        }
+        guard let ids = try? await localVault.listIDs() else { return }
+        var loaded: [ConversationSession] = []
+        let cutoff = Date().addingTimeInterval(-Self.autoBurnIntervalSeconds)
+
+        for id in ids {
+            guard var data = try? await localVault.load(id: id) else { continue }
+            defer { zeroize(&data) }
+            if let session = try? jsonDecoder.decode(ConversationSession.self, from: data) {
+                if historyPolicy == .autoBurn24Hours && session.updatedAt < cutoff {
+                    try? await localVault.delete(id: id)
+                } else {
+                    loaded.append(session)
+                }
+            }
+        }
+        sessions = loaded.sorted { $0.updatedAt > $1.updatedAt }
+    }
+
+    private func pruneExpiredSessions() async {
+        let cutoff = Date().addingTimeInterval(-Self.autoBurnIntervalSeconds)
+        let expired = sessions.filter { $0.updatedAt < cutoff }
+        for item in expired {
+            try? await localVault.delete(id: item.id)
+        }
+        sessions.removeAll { $0.updatedAt < cutoff }
+    }
+
+    // MARK: - Bonjour & Paired Harnesses
+
+    private func startBonjourDiscovery() {
+        bonjourTask?.cancel()
+        bonjourTask = Task { [weak self] in
+            guard let self else { return }
+            await self.bonjourDiscovery.start()
+            for await peers in self.bonjourDiscovery.peersStream {
+                await MainActor.run {
+                    self.discoveredPeers = peers
+                    self.reconcileDiscoveredPeers(peers)
+                }
+            }
+        }
+    }
+
+    public func reloadPairedHarnesses() async {
+        guard let records = try? await pairedStore.listAll() else { return }
+        let existingMap = Dictionary(uniqueKeysWithValues: pairedHarnesses.map { ($0.id, $0) })
+        pairedHarnesses = records.map { rec in
+            let prev = existingMap[rec.harnessID]
+            let discovered = discoveredPeers.first(where: { $0.harnessID == rec.harnessID })
+            let isOnline = prev?.isOnline ?? (discovered != nil)
+            let label: String
+            if let prev, prev.isOnline {
+                label = prev.connectionLabel
+            } else if discovered != nil {
+                label = "Direct on Wi-Fi"
+            } else {
+                label = "Offline"
+            }
+            return PairedHarnessStatus(
+                id: rec.harnessID,
+                displayName: rec.displayName,
+                kind: discovered?.kind ?? prev?.kind ?? .cli,
+                isOnline: isOnline,
+                connectionLabel: label,
+                cwd: prev?.cwd,
+                gitBranch: prev?.gitBranch,
+                activeStatusText: prev?.activeStatusText,
+                hasPendingApproval: prev?.hasPendingApproval ?? false,
+                connectionPreference: connectionPreferencesByHarness[rec.harnessID] ?? .automatic,
+                lastSeenAt: discovered?.lastSeenAt ?? prev?.lastSeenAt,
+                pairedAt: Date(timeIntervalSince1970: TimeInterval(rec.pairedAtMs) / 1000.0)
+            )
+        }
+    }
+
+    private func reconcileDiscoveredPeers(_ peers: [DiscoveredHarnessPeer]) {
+        let byID = Dictionary(uniqueKeysWithValues: peers.map { ($0.harnessID, $0) })
+        for idx in pairedHarnesses.indices {
+            let hid = pairedHarnesses[idx].id
+            if let peer = byID[hid] {
+                pairedHarnesses[idx].kind = peer.kind
+                pairedHarnesses[idx].lastSeenAt = peer.lastSeenAt
+                if !pairedHarnesses[idx].isOnline {
+                    pairedHarnesses[idx].isOnline = true
+                    pairedHarnesses[idx].connectionLabel = "Direct on Wi-Fi"
+                }
+            }
+        }
+    }
+
+    private func updatePairedStatus(id: String, isOnline: Bool, mode: HarnessTransportMode?) {
+        guard let idx = pairedHarnesses.firstIndex(where: { $0.id == id }) else { return }
+        pairedHarnesses[idx].isOnline = isOnline
+        pairedHarnesses[idx].connectionLabel = isOnline ? (mode?.connectionLabel ?? "Connected") : "Offline"
+        if isOnline {
+            pairedHarnesses[idx].lastSeenAt = Date()
+        }
+    }
+
+    // MARK: - Error Mapping
+
+    private func handleTransportError(_ error: Error) {
+        if let transportError = error as? ZDRTransportError {
+            switch transportError {
+            case .zdrRetentionUnverified, .zdrRouteUnavailable:
+                bannerError = CanvasBannerError(
+                    kind: .zdrBlocked,
+                    message: transportError.localizedDescription,
+                    retryable: true
+                )
+            case .insufficientBalance:
+                bannerError = CanvasBannerError(
+                    kind: .insufficientBalance,
+                    message: transportError.localizedDescription,
+                    retryable: false,
+                    actionURL: URL(string: "https://zdr.sh/app/billing")
+                )
+            case .rateLimited:
+                bannerError = CanvasBannerError(
+                    kind: .rateLimited,
+                    message: transportError.localizedDescription,
+                    retryable: true
+                )
+            case .notConnected, .timeout, .networkFailure:
+                bannerError = CanvasBannerError(
+                    kind: .offline,
+                    message: activeTarget.isHarness
+                        ? "\(targetDisplayName) is offline"
+                        : transportError.localizedDescription,
+                    retryable: true
+                )
+            default:
+                bannerError = CanvasBannerError(
+                    kind: .general,
+                    message: transportError.localizedDescription,
+                    retryable: true
+                )
+            }
+        } else {
+            let scrubbed = SecretScanner.redact(error.localizedDescription).redacted
+            bannerError = CanvasBannerError(kind: .general, message: scrubbed, retryable: true)
+        }
+    }
+
+    // MARK: - Non-Sensitive UI Preferences Only
+
+    private enum PrefKey {
+        static let selectedModelID = "zdr.pref.selectedModelID"
+        static let reasoningEffort = "zdr.pref.reasoningEffort"
+        static let historyPolicy = "zdr.pref.historyPolicy"
+        static let appearance = "zdr.pref.appearance"
+        static let hapticsEnabled = "zdr.pref.hapticsEnabled"
+        static let lockWithFaceID = "zdr.pref.lockWithFaceID"
+        static let requireBiometricsForHighRisk = "zdr.pref.requireBiometricsForHighRisk"
+        static let disableKeyboardLearning = "zdr.pref.disableKeyboardLearning"
+    }
+
+    private func loadPreferences() {
+        suppressPreferencePersistence = true
+        defer { suppressPreferencePersistence = false }
+        if let model = userDefaults.string(forKey: PrefKey.selectedModelID), !model.isEmpty {
+            selectedModelID = model
+        }
+        if let effortRaw = userDefaults.string(forKey: PrefKey.reasoningEffort),
+           let effort = ReasoningEffort(rawValue: effortRaw) {
+            reasoningEffort = effort
+        }
+        if let policyRaw = userDefaults.string(forKey: PrefKey.historyPolicy),
+           let policy = SessionHistoryPolicy(rawValue: policyRaw) {
+            historyPolicy = policy
+        }
+        if let appRaw = userDefaults.string(forKey: PrefKey.appearance),
+           let app = AppAppearancePreference(rawValue: appRaw) {
+            appearance = app
+        }
+        if userDefaults.object(forKey: PrefKey.hapticsEnabled) != nil {
+            hapticsEnabled = userDefaults.bool(forKey: PrefKey.hapticsEnabled)
+        }
+        if userDefaults.object(forKey: PrefKey.lockWithFaceID) != nil {
+            lockWithFaceID = userDefaults.bool(forKey: PrefKey.lockWithFaceID)
+        }
+        if userDefaults.object(forKey: PrefKey.requireBiometricsForHighRisk) != nil {
+            requireBiometricsForHighRisk = userDefaults.bool(forKey: PrefKey.requireBiometricsForHighRisk)
+        }
+        if userDefaults.object(forKey: PrefKey.disableKeyboardLearning) != nil {
+            disableKeyboardLearning = userDefaults.bool(forKey: PrefKey.disableKeyboardLearning)
+        }
+    }
+
+    private func savePreferences() {
+        guard !suppressPreferencePersistence else { return }
+        userDefaults.set(selectedModelID, forKey: PrefKey.selectedModelID)
+        userDefaults.set(reasoningEffort.rawValue, forKey: PrefKey.reasoningEffort)
+        userDefaults.set(historyPolicy.rawValue, forKey: PrefKey.historyPolicy)
+        userDefaults.set(appearance.rawValue, forKey: PrefKey.appearance)
+        userDefaults.set(hapticsEnabled, forKey: PrefKey.hapticsEnabled)
+        userDefaults.set(lockWithFaceID, forKey: PrefKey.lockWithFaceID)
+        userDefaults.set(requireBiometricsForHighRisk, forKey: PrefKey.requireBiometricsForHighRisk)
+        userDefaults.set(disableKeyboardLearning, forKey: PrefKey.disableKeyboardLearning)
+    }
+
+    // MARK: - Transcript Conversion Helpers
+
+    private static func convertTranscript(_ items: [TranscriptItem]) -> [ChatMessage] {
+        var result: [ChatMessage] = []
+        for (idx, item) in items.enumerated() {
+            switch item {
+            case .user(let text, let attachments, let tsMs):
+                result.append(
+                    ChatMessage(
+                        id: "tr-user-\(idx)-\(tsMs)",
+                        role: .user,
+                        text: text,
+                        attachments: attachments,
+                        timestamp: Date(timeIntervalSince1970: TimeInterval(tsMs) / 1000.0)
+                    )
+                )
+            case .assistant(let model, let reasoning, let text, let tsMs):
+                result.append(
+                    ChatMessage(
+                        id: "tr-asst-\(idx)-\(tsMs)",
+                        role: .assistant,
+                        text: text,
+                        reasoning: reasoning,
+                        modelID: model,
+                        timestamp: Date(timeIntervalSince1970: TimeInterval(tsMs) / 1000.0)
+                    )
+                )
+            case .tool(let callID, let name, let args, let sandbox, let output, let isError, let durationMs, let diff, let tsMs):
+                let summary: String
+                if let diff {
+                    summary = "+\(diff.addedLines) -\(diff.removedLines)"
+                } else {
+                    summary = String(format: "%.1fs", Double(durationMs) / 1000.0)
+                }
+                let toolItem = ToolCallItem(
+                    id: callID,
+                    name: name,
+                    title: toolActionTitle(name: name, args: args, running: false, diff: diff),
+                    summary: summary,
+                    argumentsPretty: args.prettyPrinted,
+                    output: output,
+                    isRunning: false,
+                    isError: isError,
+                    durationMs: durationMs,
+                    diff: diff,
+                    sandbox: sandbox,
+                    isExpanded: false
+                )
+                if let lastIdx = result.indices.last, result[lastIdx].role == .assistant {
+                    result[lastIdx].toolCalls.append(toolItem)
+                } else {
+                    result.append(
+                        ChatMessage(
+                            id: "tr-tool-\(callID)",
+                            role: .assistant,
+                            text: "",
+                            toolCalls: [toolItem],
+                            timestamp: Date(timeIntervalSince1970: TimeInterval(tsMs) / 1000.0)
+                        )
+                    )
+                }
+            case .notice(let title, let text, let tsMs):
+                result.append(
+                    ChatMessage(
+                        id: "tr-notice-\(idx)-\(tsMs)",
+                        role: .notice,
+                        text: text,
+                        timestamp: Date(timeIntervalSince1970: TimeInterval(tsMs) / 1000.0),
+                        noticeTitle: title
+                    )
+                )
+            }
+        }
+        return result
+    }
+
+    private static func toolActionTitle(
+        name: String,
+        args: JSONValue,
+        running: Bool,
+        diff: FileDiffRecord? = nil
+    ) -> String {
+        let target = diff?.path
+            ?? args.stringValue(forKey: "path")
+            ?? args.stringValue(forKey: "command")
+            ?? args.stringValue(forKey: "pattern")
+        let shortTarget = target.map { ($0 as NSString).lastPathComponent }
+
+        switch name.lowercased() {
+        case "read", "read_file":
+            if let shortTarget { return running ? "Reading \(shortTarget)" : "Read \(shortTarget)" }
+            return running ? "Reading file" : "Read file"
+        case "edit", "write", "write_file", "patch":
+            if let shortTarget { return running ? "Editing \(shortTarget)" : "Edited \(shortTarget)" }
+            return running ? "Editing file" : "Edited file"
+        case "bash", "shell":
+            if let cmd = args.stringValue(forKey: "command"), !cmd.isEmpty {
+                let compact = String(cmd.prefix(36))
+                return running ? "Running \(compact)" : "Ran \(compact)"
+            }
+            return running ? "Running command" : "Ran command"
+        case "glob", "grep", "search":
+            return running ? "Searching workspace" : "Searched workspace"
+        default:
+            return running ? "Running \(name)" : "Ran \(name)"
+        }
+    }
+
+    // MARK: - Deterministic Visual QA Fixture Loader (`--qa-scene <name>`)
+
+    public func applyQAScene(_ scene: ZDRQAScene) {
+        suppressPreferencePersistence = true
+        defer { suppressPreferencePersistence = false }
+        let now = Date()
+        let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+
+        let macbook = PairedHarnessStatus(
+            id: "hns-0102030405060708090a0b0c0d0e0f10",
+            displayName: "macbook-pro",
+            kind: .cli,
+            isOnline: true,
+            connectionLabel: "Direct on Wi-Fi",
+            cwd: "~/dev/zdr-ios",
+            gitBranch: "main",
+            activeStatusText: scene == .harnessSwitcher ? "Running tests · 12s" : nil,
+            hasPendingApproval: scene == .approvalStandard || scene == .approvalDestructive || scene == .canvasOffline,
+            connectionPreference: .automatic,
+            lastSeenAt: now,
+            pairedAt: now.addingTimeInterval(-86_400 * 3)
+        )
+        let studio = PairedHarnessStatus(
+            id: "hns-1112131415161718191a1b1c1d1e1f20",
+            displayName: "mac-studio",
+            kind: .desktop,
+            isOnline: true,
+            connectionLabel: "Private relay",
+            cwd: "~/src/zdr-harness",
+            gitBranch: "feat/remote-bridge",
+            activeStatusText: nil,
+            hasPendingApproval: false,
+            connectionPreference: .relayOnly,
+            lastSeenAt: now.addingTimeInterval(-120),
+            pairedAt: now.addingTimeInterval(-86_400 * 9)
+        )
+        let linuxBox = PairedHarnessStatus(
+            id: "hns-2122232425262728292a2b2c2d2e2f30",
+            displayName: "linux-workstation",
+            kind: .cli,
+            isOnline: false,
+            connectionLabel: "Offline",
+            cwd: "~/work/api-gateway",
+            gitBranch: "release/2.4",
+            activeStatusText: nil,
+            hasPendingApproval: false,
+            connectionPreference: .automatic,
+            lastSeenAt: now.addingTimeInterval(-3600 * 5),
+            pairedAt: now.addingTimeInterval(-86_400 * 14)
+        )
+
+        pairedHarnesses = [macbook, studio, linuxBox]
+        cloudAuthState = .signedIn(email: "alessandro@zdr.sh", accountName: "alessandro", balanceEur: 24.50)
+        models = ZDRModelCatalog.builtinModels
+        selectedModelID = ZDRModelCatalog.defaultModelID
+        historyPolicy = .encryptedOnDevice
+        bannerError = nil
+        pendingApproval = nil
+        isApprovalMinimized = false
+        approvalState = .pending
+        activeSheet = nil
+        isGenerating = false
+        activeStatusVerb = nil
+
+        let sampleDiff = FileDiffRecord(
+            path: "RelayClient.swift",
+            addedLines: 8,
+            removedLines: 3,
+            unifiedDiff: """
+            --- a/Sources/RelayClient.swift
+            +++ b/Sources/RelayClient.swift
+            @@ -38,9 +38,14 @@ actor RelayClient {
+                 func handleSocketClosed(reason: CloseReason) {
+            -        self.sessionToken = nil
+            -        self.reconnectAttempts = 0
+            -        self.state = .disconnected
+            +        guard reason == .explicitBurn else {
+            +            self.scheduleReconnect(preservingSession: true)
+            +            self.state = .reconnecting(attempt: reconnectAttempts + 1)
+            +            return
+            +        }
+            +        self.zeroizeSessionBuffers()
+            +        self.sessionToken = nil
+            +        self.state = .disconnected
+                 }
+            """,
+            beforeBlake3: "0011223344556677",
+            afterBlake3: "8899aabbccddeeff"
+        )
+
+        let richMessages: [ChatMessage] = [
+            ChatMessage(
+                id: "qa-msg-user-1",
+                role: .user,
+                text: "Fix the reconnect timeout when returning from sleep on Wi-Fi.",
+                timestamp: now.addingTimeInterval(-42)
+            ),
+            ChatMessage(
+                id: "qa-msg-asst-1",
+                role: .assistant,
+                text: """
+                The reconnect loop cleared the active session state whenever the socket closed in the background. I updated `RelayClient.swift` to preserve the session across transient network drops while keeping explicit burn resets intact.
+
+                ### Key changes
+                - Preserved the active session when the socket closes due to sleep or roaming.
+                - Added bounded exponential backoff on reconnect attempts.
+                - Kept full memory wipe when an explicit burn is triggered.
+                """,
+                reasoning: "Checked RelayClient.swift handleSocketClosed. Socket teardown on app backgrounding cleared sessionToken unconditionally instead of distinguishing transient drops from explicit burn.",
+                reasoningDurationSeconds: 6,
+                toolCalls: [
+                    ToolCallItem(
+                        id: "call-qa-read-1",
+                        name: "read",
+                        title: "Read RelayClient.swift",
+                        summary: "142 lines",
+                        output: "actor RelayClient {\n    private var sessionToken: Data?\n    private var reconnectAttempts = 0\n}",
+                        isRunning: false,
+                        isError: false,
+                        durationMs: 180,
+                        diff: nil,
+                        isExpanded: false
+                    ),
+                    ToolCallItem(
+                        id: "call-qa-edit-2",
+                        name: "edit",
+                        title: "Edited RelayClient.swift",
+                        summary: "+8 -3",
+                        output: "Updated handleSocketClosed(reason:) cleanly.",
+                        isRunning: false,
+                        isError: false,
+                        durationMs: 420,
+                        diff: sampleDiff,
+                        isExpanded: true
+                    )
+                ],
+                modelID: ZDRModelCatalog.defaultModelID,
+                isStreaming: true,
+                zdrVerified: true,
+                timestamp: now.addingTimeInterval(-12)
+            )
+        ]
+
+        sessions = [
+            ConversationSession(
+                id: "session-qa-1",
+                title: "Fix reconnect timeout after sleep",
+                targetName: "macbook-pro",
+                targetIsHarness: true,
+                harnessID: macbook.id,
+                modelID: ZDRModelCatalog.defaultModelID,
+                createdAt: now.addingTimeInterval(-840),
+                updatedAt: now.addingTimeInterval(-120),
+                messages: richMessages
+            ),
+            ConversationSession(
+                id: "session-qa-2",
+                title: "Review Swift concurrency actor isolation",
+                targetName: "ZDR Cloud",
+                targetIsHarness: false,
+                harnessID: nil,
+                modelID: "glm-5.3",
+                createdAt: now.addingTimeInterval(-3600 * 3),
+                updatedAt: now.addingTimeInterval(-3600 * 2),
+                messages: []
+            ),
+            ConversationSession(
+                id: "session-qa-3",
+                title: "Audit approval sheet expiry countdown",
+                targetName: "mac-studio",
+                targetIsHarness: true,
+                harnessID: studio.id,
+                modelID: ZDRModelCatalog.defaultModelID,
+                createdAt: now.addingTimeInterval(-86_400 * 2),
+                updatedAt: now.addingTimeInterval(-86_400 * 2),
+                messages: []
+            )
+        ]
+
+        switch scene {
+        case .canvasEmpty:
+            activeTarget = .zdrCloud
+            connectionState = .disconnected
+            messages = []
+
+        case .canvasEmptyHarness:
+            activeTarget = .pairedHarness(id: macbook.id)
+            connectionState = .connected(serverVersion: "0.1.0", zdrEnforced: true)
+            activeTransportMode = .remoteLAN(harnessID: macbook.id, endpoint: "192.168.1.42:4195")
+            activeWorkspaceCwd = "~/dev/zdr-ios"
+            activeGitBranch = "main"
+            messages = []
+
+        case .canvasStreamingTools:
+            activeTarget = .pairedHarness(id: macbook.id)
+            connectionState = .connected(serverVersion: "0.1.0", zdrEnforced: true)
+            activeTransportMode = .remoteLAN(harnessID: macbook.id, endpoint: "192.168.1.42:4195")
+            activeWorkspaceCwd = "~/dev/zdr-ios"
+            activeGitBranch = "main"
+            messages = richMessages
+            isGenerating = true
+            activeStatusVerb = "Running tests"
+            thinkingElapsedSeconds = 4
+
+        case .harnessSwitcher:
+            activeTarget = .pairedHarness(id: macbook.id)
+            connectionState = .connected(serverVersion: "0.1.0", zdrEnforced: true)
+            activeWorkspaceCwd = "~/dev/zdr-ios"
+            activeGitBranch = "main"
+            messages = []
+            activeSheet = .harnessSwitcher
+
+        case .approvalStandard:
+            activeTarget = .pairedHarness(id: macbook.id)
+            connectionState = .connected(serverVersion: "0.1.0", zdrEnforced: true)
+            activeWorkspaceCwd = "~/dev/zdr-ios"
+            activeGitBranch = "main"
+            messages = richMessages
+            pendingApproval = ApprovalChallenge(
+                challengeID: "appr-qa-standard",
+                sessionID: "session-qa-1",
+                toolCallID: "call-qa-test",
+                toolName: "bash",
+                consequenceHeadline: "Run unit test suite in workspace",
+                commandPreview: "swift test --filter ZDRProtocolTests",
+                cwd: "/Users/alessandro/dev/zdr-ios",
+                riskTier: .low,
+                sandboxKind: .seatbeltOrLandlock,
+                argsBlake3: String(repeating: "a", count: 64),
+                issuedAtMs: nowMs - 15_000,
+                expiresAtMs: nowMs + 282_000,
+                minHoldMs: 0,
+                macHex: String(repeating: "b", count: 64)
+            )
+            approvalState = .pending
+            activeSheet = .approval
+
+        case .approvalDestructive:
+            activeTarget = .pairedHarness(id: macbook.id)
+            connectionState = .connected(serverVersion: "0.1.0", zdrEnforced: true)
+            activeWorkspaceCwd = "~/dev/zdr-ios"
+            activeGitBranch = "main"
+            messages = richMessages
+            pendingApproval = ApprovalChallenge(
+                challengeID: "appr-qa-destructive",
+                sessionID: "session-qa-1",
+                toolCallID: "call-qa-clean",
+                toolName: "bash",
+                consequenceHeadline: "Delete untracked build artifacts",
+                commandPreview: "git clean -fdx && swift package reset",
+                cwd: "/Users/alessandro/dev/zdr-ios",
+                riskTier: .high,
+                sandboxKind: .seatbeltOrLandlock,
+                argsBlake3: String(repeating: "c", count: 64),
+                issuedAtMs: nowMs - 18_000,
+                expiresAtMs: nowMs + 282_000,
+                minHoldMs: 900,
+                macHex: String(repeating: "d", count: 64)
+            )
+            approvalState = .pending
+            activeSheet = .approval
+
+        case .pairingVerify:
+            activeTarget = .zdrCloud
+            messages = []
+            pairingState = .verifying(
+                PendingPairingVerification(
+                    harnessID: macbook.id,
+                    displayName: "macbook-pro",
+                    verificationCode: "482 917",
+                    connectionLabel: "Direct on Wi-Fi",
+                    expiresAt: now.addingTimeInterval(110)
+                )
+            )
+            activeSheet = .pairing
+
+        case .sessionDrawer:
+            activeTarget = .pairedHarness(id: macbook.id)
+            connectionState = .connected(serverVersion: "0.1.0", zdrEnforced: true)
+            activeWorkspaceCwd = "~/dev/zdr-ios"
+            activeGitBranch = "main"
+            messages = richMessages
+            activeSheet = .sessionDrawer
+
+        case .settings:
+            activeTarget = .zdrCloud
+            messages = []
+            activeSheet = .settings
+
+        case .canvasErrorZdr:
+            activeTarget = .zdrCloud
+            messages = [
+                ChatMessage(
+                    id: "qa-err-u1",
+                    role: .user,
+                    text: "Summarize the diff in RelayClient.swift"
+                )
+            ]
+            bannerError = CanvasBannerError(
+                kind: .zdrBlocked,
+                message: ZDRTransportError.zdrRouteUnavailable.localizedDescription,
+                retryable: true
+            )
+
+        case .canvasOffline:
+            activeTarget = .pairedHarness(id: macbook.id)
+            connectionState = .reconnecting(attempt: 2)
+            activeWorkspaceCwd = "~/dev/zdr-ios"
+            activeGitBranch = "main"
+            messages = richMessages
+            bannerError = CanvasBannerError(
+                kind: .offline,
+                message: "macbook-pro is offline",
+                retryable: true
+            )
+            pendingApproval = ApprovalChallenge(
+                challengeID: "appr-qa-min",
+                sessionID: "session-qa-1",
+                toolCallID: "call-qa-min",
+                toolName: "bash",
+                consequenceHeadline: "Delete untracked build artifacts",
+                commandPreview: "git clean -fdx",
+                cwd: "/Users/alessandro/dev/zdr-ios",
+                riskTier: .high,
+                sandboxKind: .seatbeltOrLandlock,
+                argsBlake3: String(repeating: "e", count: 64),
+                issuedAtMs: nowMs - 10_000,
+                expiresAtMs: nowMs + 285_000,
+                minHoldMs: 900,
+                macHex: String(repeating: "f", count: 64)
+            )
+            isApprovalMinimized = true
+        }
+    }
+}

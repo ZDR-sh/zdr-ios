@@ -1,0 +1,556 @@
+import AVFoundation
+import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
+import ZDRDesignSystem
+import ZDRProtocol
+
+/// Screen 4: Device Pairing Flow (QR Camera Scanner + 6-Digit Verification Code).
+/// Zero cryptographic jargon; explicit user verification before trusting any device.
+struct PairingSheetView: View {
+    @Bindable var coordinator: HarnessCoordinator
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
+    @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
+
+    @State private var manualCode = ""
+    @State private var cameraAuthStatus = AVCaptureDevice.authorizationStatus(for: .video)
+    @State private var successHapticTick = 0
+    @State private var errorHapticTick = 0
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                switch coordinator.pairingState {
+                case .scanning:
+                    scanningView
+                case .manualEntry:
+                    manualEntryView
+                case .connecting:
+                    progressStateView(
+                        title: "Connecting to device",
+                        subtitle: "Establishing an end-to-end encrypted link."
+                    )
+                case .verifying(let pending):
+                    verificationView(pending)
+                case .confirming:
+                    progressStateView(
+                        title: "Completing pairing",
+                        subtitle: "Saving verified device credentials."
+                    )
+                case .paired(let deviceName):
+                    pairedSuccessView(deviceName: deviceName)
+                case .failed(let message):
+                    failedView(message: message)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(ZDRColor.rail)
+            .navigationTitle("Pair device")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        Task { await coordinator.cancelPendingPairing() }
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                    }
+                    .accessibilityLabel(Text("Close"))
+                }
+            }
+        }
+        .presentationDetents([.large])
+        .presentationDragIndicator(.visible)
+        .onChange(of: coordinator.pairingState) { _, newState in
+            switch newState {
+            case .paired:
+                successHapticTick += 1
+            case .failed:
+                errorHapticTick += 1
+            default:
+                break
+            }
+        }
+        .sensoryFeedback(trigger: successHapticTick) {
+            hapticsEnabled ? .success : nil
+        }
+        .sensoryFeedback(trigger: errorHapticTick) {
+            hapticsEnabled ? .error : nil
+        }
+    }
+
+    // MARK: - Step 1: QR Camera Scan
+
+    private var scanningView: some View {
+        ScrollView {
+            VStack(spacing: ZDRSpacing.lg) {
+                cameraViewfinder
+                    .frame(maxWidth: 320)
+                    .aspectRatio(1, contentMode: .fit)
+                    .padding(.top, ZDRSpacing.md)
+
+                VStack(spacing: ZDRSpacing.xs) {
+                    HStack(spacing: 4) {
+                        Text("Run")
+                            .font(ZDRTypography.metadata)
+                            .foregroundStyle(ZDRColor.inkSecondary)
+                        Text("zdr remote pair")
+                            .font(ZDRTypography.metadata.monospaced())
+                            .foregroundStyle(ZDRColor.inkPrimary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(ZDRColor.codeWell, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        Text("on your computer")
+                            .font(ZDRTypography.metadata)
+                            .foregroundStyle(ZDRColor.inkSecondary)
+                    }
+                    Text("Point the camera at the QR code shown in your terminal or desktop app.")
+                        .font(ZDRTypography.metadata)
+                        .foregroundStyle(ZDRColor.inkSecondary)
+                        .multilineTextAlignment(.center)
+                }
+                .padding(.horizontal, ZDRSpacing.md)
+
+                Button {
+                    coordinator.pairingState = .manualEntry
+                } label: {
+                    Text("Enter code manually")
+                        .font(ZDRTypography.control)
+                        .frame(maxWidth: 320, minHeight: 50)
+                }
+                .zdrSecondaryGlassButton()
+                .accessibilityIdentifier("pairing.enterManualButton")
+            }
+            .padding(.horizontal, ZDRSpacing.screenMargin)
+            .padding(.bottom, ZDRSpacing.xl)
+            .frame(maxWidth: .infinity)
+        }
+        .zdrSoftScrollEdge()
+    }
+
+    @ViewBuilder
+    private var cameraViewfinder: some View {
+        let shape = RoundedRectangle(cornerRadius: ZDRRadius.composer, style: .continuous)
+        ZStack {
+            #if targetEnvironment(simulator)
+            simulatorCameraPlaceholder
+            #else
+            switch cameraAuthStatus {
+            case .authorized:
+                QRCodeScannerView { scannedValue in
+                    Task {
+                        await coordinator.submitPairingURI(scannedValue, deviceName: currentDeviceName)
+                    }
+                }
+            case .notDetermined:
+                VStack(spacing: ZDRSpacing.sm) {
+                    Image(systemName: "camera")
+                        .font(.title2)
+                        .foregroundStyle(ZDRColor.inkSecondary)
+                    Text("Camera permission is needed to scan the pairing code.")
+                        .font(ZDRTypography.metadata)
+                        .foregroundStyle(ZDRColor.inkSecondary)
+                        .multilineTextAlignment(.center)
+                    Button("Allow camera") {
+                        Task {
+                            let granted = await AVCaptureDevice.requestAccess(for: .video)
+                            cameraAuthStatus = granted ? .authorized : .denied
+                        }
+                    }
+                    .zdrPrimaryGlassButton()
+                }
+                .padding(ZDRSpacing.lg)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(ZDRColor.codeWell)
+            case .denied, .restricted:
+                cameraDeniedPlaceholder
+            @unknown default:
+                cameraDeniedPlaceholder
+            }
+            #endif
+
+            ViewfinderCornerBrackets()
+                .stroke(ZDRColor.inkPrimary.opacity(0.85), style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                .padding(ZDRSpacing.lg)
+                .allowsHitTesting(false)
+        }
+        .clipShape(shape)
+        .zdrHairlineBorder(in: shape, color: ZDRColor.hairlineStrong, strongColor: ZDRColor.hairlineStrong)
+    }
+
+    private var simulatorCameraPlaceholder: some View {
+        VStack(spacing: ZDRSpacing.sm) {
+            Image(systemName: "qrcode.viewfinder")
+                .font(.largeTitle.weight(.light))
+                .foregroundStyle(ZDRColor.inkTertiary)
+            Text("Camera preview requires a physical iPhone.")
+                .font(ZDRTypography.metadata)
+                .foregroundStyle(ZDRColor.inkSecondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, ZDRSpacing.lg)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(ZDRColor.codeWell)
+    }
+
+    private var cameraDeniedPlaceholder: some View {
+        VStack(spacing: ZDRSpacing.sm) {
+            Image(systemName: "camera.slash")
+                .font(.title2)
+                .foregroundStyle(ZDRColor.inkSecondary)
+            Text("Camera access is off")
+                .font(ZDRTypography.listTitle)
+                .foregroundStyle(ZDRColor.inkPrimary)
+            Text("Enable camera access in Settings or paste the pairing link manually.")
+                .font(ZDRTypography.metadata)
+                .foregroundStyle(ZDRColor.inkSecondary)
+                .multilineTextAlignment(.center)
+            #if canImport(UIKit)
+            if let settingsURL = URL(string: UIApplication.openSettingsURLString) {
+                Button("Open Settings") {
+                    openURL(settingsURL)
+                }
+                .zdrSecondaryGlassButton()
+                .padding(.top, ZDRSpacing.xxs)
+            }
+            #endif
+        }
+        .padding(ZDRSpacing.lg)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(ZDRColor.codeWell)
+    }
+
+    // MARK: - Step 1b: Manual Pairing URI Entry
+
+    private var manualEntryView: some View {
+        let fieldShape = RoundedRectangle(cornerRadius: ZDRRadius.tool, style: .continuous)
+        return ScrollView {
+            VStack(alignment: .leading, spacing: ZDRSpacing.md) {
+                Text("Enter pairing link")
+                    .font(ZDRTypography.sheetTitle)
+                    .foregroundStyle(ZDRColor.inkPrimary)
+
+                Text("Copy the pairing link printed by zdr remote pair on your computer and paste it below.")
+                    .font(ZDRTypography.metadata)
+                    .foregroundStyle(ZDRColor.inkSecondary)
+
+                TextField("zdr://pair/v1?...", text: $manualCode, axis: .vertical)
+                    .font(ZDRTypography.inlineCode)
+                    .foregroundStyle(ZDRColor.inkPrimary)
+                    .lineLimit(2...5)
+                    .keyboardType(.asciiCapable)
+                    .autocorrectionDisabled(true)
+                    .textInputAutocapitalization(.never)
+                    .padding(ZDRSpacing.sm)
+                    .background(ZDRColor.codeWell, in: fieldShape)
+                    .zdrHairlineBorder(in: fieldShape, color: ZDRColor.hairlineStrong, strongColor: ZDRColor.hairlineStrong)
+                    .accessibilityIdentifier("pairing.manualTextField")
+
+                VStack(spacing: ZDRSpacing.xs) {
+                    Button {
+                        let value = manualCode
+                        manualCode = ""
+                        Task {
+                            await coordinator.submitPairingURI(value, deviceName: currentDeviceName)
+                        }
+                    } label: {
+                        Text("Continue")
+                            .font(ZDRTypography.control)
+                            .frame(maxWidth: .infinity, minHeight: 50)
+                    }
+                    .zdrPrimaryGlassButton()
+                    .disabled(manualCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    Button {
+                        coordinator.pairingState = .scanning
+                    } label: {
+                        Text("Scan QR code instead")
+                            .font(ZDRTypography.control)
+                            .frame(maxWidth: .infinity, minHeight: 48)
+                    }
+                    .zdrSecondaryGlassButton()
+                }
+                .padding(.top, ZDRSpacing.xs)
+            }
+            .padding(.horizontal, ZDRSpacing.screenMargin)
+            .padding(.top, ZDRSpacing.lg)
+        }
+        .zdrSoftScrollEdge()
+    }
+
+    // MARK: - Step 2: Verification Code Confirmation
+
+    private func verificationView(_ pending: PendingPairingVerification) -> some View {
+        ScrollView {
+            VStack(spacing: ZDRSpacing.xl) {
+                VStack(spacing: ZDRSpacing.xs) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: ZDRRadius.card, style: .continuous)
+                            .fill(ZDRColor.surfaceElevated)
+                            .frame(width: 56, height: 56)
+                        Image(systemName: "desktopcomputer")
+                            .font(.title2.weight(.medium))
+                            .foregroundStyle(ZDRColor.inkPrimary)
+                    }
+                    .accessibilityHidden(true)
+
+                    Text(pending.displayName)
+                        .font(ZDRTypography.sheetTitle)
+                        .foregroundStyle(ZDRColor.inkPrimary)
+
+                    StatusPillBadge(
+                        systemImage: "lock.shield.fill",
+                        label: pending.connectionLabel,
+                        tone: .positive
+                    )
+                }
+                .padding(.top, ZDRSpacing.lg)
+
+                VerificationCodeDisplay(
+                    code: pending.verificationCode,
+                    caption: "Confirm this verification code matches your computer."
+                )
+                .accessibilityIdentifier("pairing.verificationCode")
+            }
+            .padding(.horizontal, ZDRSpacing.screenMargin)
+            .padding(.bottom, ZDRSpacing.xl)
+        }
+        .zdrSoftScrollEdge()
+        .safeAreaBar(edge: .bottom, spacing: 0) {
+            VStack(spacing: ZDRSpacing.xs) {
+                Button {
+                    Task { await coordinator.confirmPendingPairing() }
+                } label: {
+                    Text("Confirm and pair")
+                        .font(ZDRTypography.control)
+                        .frame(maxWidth: .infinity, minHeight: 50)
+                }
+                .zdrPrimaryGlassButton()
+                .accessibilityIdentifier("pairing.confirmButton")
+
+                Button {
+                    Task { await coordinator.cancelPendingPairing() }
+                } label: {
+                    Text("Codes do not match")
+                        .font(ZDRTypography.control)
+                        .foregroundStyle(ZDRColor.dangerText)
+                        .frame(maxWidth: .infinity, minHeight: 48)
+                }
+                .buttonStyle(.glass)
+                .accessibilityIdentifier("pairing.mismatchButton")
+            }
+            .padding(.horizontal, ZDRSpacing.screenMargin)
+            .padding(.vertical, ZDRSpacing.sm)
+        }
+    }
+
+    // MARK: - Step 3: Paired Success, Connecting & Failure
+
+    private func progressStateView(title: String, subtitle: String) -> some View {
+        VStack(spacing: ZDRSpacing.md) {
+            ProgressView()
+                .controlSize(.regular)
+                .tint(ZDRColor.inkPrimary)
+            Text(title)
+                .font(ZDRTypography.sheetTitle)
+                .foregroundStyle(ZDRColor.inkPrimary)
+            Text(subtitle)
+                .font(ZDRTypography.metadata)
+                .foregroundStyle(ZDRColor.inkSecondary)
+                .multilineTextAlignment(.center)
+        }
+        .padding(.horizontal, ZDRSpacing.xl)
+    }
+
+    private func pairedSuccessView(deviceName: String) -> some View {
+        VStack(spacing: ZDRSpacing.sm) {
+            Image(systemName: "checkmark.shield.fill")
+                .font(.system(size: 44, weight: .regular))
+                .foregroundStyle(ZDRColor.positive)
+                .accessibilityHidden(true)
+
+            Text("Device paired")
+                .font(ZDRTypography.sheetTitle)
+                .foregroundStyle(ZDRColor.inkPrimary)
+
+            Text("\(deviceName) is ready for private remote sessions.")
+                .font(ZDRTypography.metadata)
+                .foregroundStyle(ZDRColor.inkSecondary)
+                .multilineTextAlignment(.center)
+        }
+        .padding(.horizontal, ZDRSpacing.xl)
+    }
+
+    private func failedView(message: String) -> some View {
+        VStack(spacing: ZDRSpacing.md) {
+            ZDRSectionNotice(
+                systemImage: "exclamationmark.triangle.fill",
+                message: message,
+                tone: .danger
+            )
+
+            Button {
+                coordinator.pairingState = .scanning
+            } label: {
+                Text("Try again")
+                    .font(ZDRTypography.control)
+                    .frame(maxWidth: .infinity, minHeight: 50)
+            }
+            .zdrPrimaryGlassButton()
+        }
+        .padding(.horizontal, ZDRSpacing.screenMargin)
+    }
+
+    private var currentDeviceName: String {
+        #if canImport(UIKit)
+        return UIDevice.current.name
+        #else
+        return "iPhone"
+        #endif
+    }
+}
+
+// MARK: - Viewfinder Corner Registration Brackets
+
+private struct ViewfinderCornerBrackets: Shape {
+    func path(in rect: CGRect) -> Path {
+        let len: CGFloat = min(rect.width, rect.height) * 0.14
+        var p = Path()
+
+        // Top-left
+        p.move(to: CGPoint(x: rect.minX, y: rect.minY + len))
+        p.addLine(to: CGPoint(x: rect.minX, y: rect.minY))
+        p.addLine(to: CGPoint(x: rect.minX + len, y: rect.minY))
+
+        // Top-right
+        p.move(to: CGPoint(x: rect.maxX - len, y: rect.minY))
+        p.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
+        p.addLine(to: CGPoint(x: rect.maxX, y: rect.minY + len))
+
+        // Bottom-right
+        p.move(to: CGPoint(x: rect.maxX, y: rect.maxY - len))
+        p.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+        p.addLine(to: CGPoint(x: rect.maxX - len, y: rect.maxY))
+
+        // Bottom-left
+        p.move(to: CGPoint(x: rect.minX + len, y: rect.maxY))
+        p.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
+        p.addLine(to: CGPoint(x: rect.minX, y: rect.maxY - len))
+
+        return p
+    }
+}
+
+// MARK: - Real AVFoundation QR Scanner (Device Only)
+
+#if !targetEnvironment(simulator) && canImport(UIKit)
+private final class CaptureSessionRunner: @unchecked Sendable {
+    let session = AVCaptureSession()
+    private let queue = DispatchQueue(label: "sh.zdr.ios.camera.session")
+
+    func start() {
+        queue.async { [self] in
+            if !self.session.isRunning {
+                self.session.startRunning()
+            }
+        }
+    }
+
+    func stop() {
+        queue.async { [self] in
+            if self.session.isRunning {
+                self.session.stopRunning()
+            }
+        }
+    }
+}
+
+private struct QRCodeScannerView: UIViewControllerRepresentable {
+    let onDetect: @MainActor (String) -> Void
+
+    func makeUIViewController(context: Context) -> QRCodeScannerController {
+        QRCodeScannerController(onDetect: onDetect)
+    }
+
+    func updateUIViewController(_ uiViewController: QRCodeScannerController, context: Context) {}
+}
+
+@MainActor
+private final class QRCodeScannerController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
+    private let onDetect: @MainActor (String) -> Void
+    private let runner = CaptureSessionRunner()
+    private var previewLayer: AVCaptureVideoPreviewLayer?
+    private var didEmitCode = false
+
+    init(onDetect: @escaping @MainActor (String) -> Void) {
+        self.onDetect = onDetect
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .black
+        configureCaptureSession()
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        previewLayer?.frame = view.bounds
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        runner.stop()
+    }
+
+    private func configureCaptureSession() {
+        let session = runner.session
+        guard let device = AVCaptureDevice.default(for: .video),
+              let input = try? AVCaptureDeviceInput(device: device),
+              session.canAddInput(input) else {
+            return
+        }
+        session.addInput(input)
+
+        let metadataOutput = AVCaptureMetadataOutput()
+        guard session.canAddOutput(metadataOutput) else { return }
+        session.addOutput(metadataOutput)
+        metadataOutput.setMetadataObjectsDelegate(self, queue: DispatchQueue.main)
+        metadataOutput.metadataObjectTypes = [.qr]
+
+        let preview = AVCaptureVideoPreviewLayer(session: session)
+        preview.videoGravity = .resizeAspectFill
+        preview.frame = view.bounds
+        view.layer.addSublayer(preview)
+        self.previewLayer = preview
+
+        runner.start()
+    }
+
+    nonisolated func metadataOutput(
+        _ output: AVCaptureMetadataOutput,
+        didOutput metadataObjects: [AVMetadataObject],
+        from connection: AVCaptureConnection
+    ) {
+        guard let readable = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
+              let code = readable.stringValue,
+              !code.isEmpty else {
+            return
+        }
+        Task { @MainActor [weak self] in
+            guard let self, !self.didEmitCode else { return }
+            self.didEmitCode = true
+            self.runner.stop()
+            self.onDetect(code)
+        }
+    }
+}
+#endif

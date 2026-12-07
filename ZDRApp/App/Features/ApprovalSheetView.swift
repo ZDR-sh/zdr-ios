@@ -1,0 +1,520 @@
+import SwiftUI
+import ZDRCrypto
+import ZDRDesignSystem
+import ZDRProtocol
+
+/// Screen 3: High-Trust Approval Sheet.
+/// Presents sanitized, untruncated command details and provenance, blocks accidental
+/// swipe dismissal while pending, and enforces server-aligned hold-to-confirm timing
+/// (900 ms High / 1400 ms Critical) plus Face ID for destructive remote commands.
+struct ApprovalSheetView: View {
+    @Bindable var coordinator: HarnessCoordinator
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
+
+    @State private var copiedCommand = false
+    @State private var copyResetTask: Task<Void, Never>?
+    @State private var holdResetToken = 0
+    @State private var warningHapticTick = 0
+    @State private var denyHapticTick = 0
+    @State private var allowHapticTick = 0
+
+    private var isPendingInteraction: Bool {
+        switch coordinator.approvalState {
+        case .pending, .authenticating, .submitting:
+            return true
+        case .approved, .denied, .expired:
+            return false
+        }
+    }
+
+    private var approvalDetents: Set<PresentationDetent> {
+        let isHighRisk = (coordinator.pendingApproval?.riskTier ?? .low) >= .high
+        return isHighRisk ? [.fraction(0.80), .large] : [.fraction(0.70), .large]
+    }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let challenge = coordinator.pendingApproval {
+                    approvalBody(challenge)
+                } else {
+                    ContentUnavailableView(
+                        "No pending approval",
+                        systemImage: "checkmark.shield",
+                        description: Text("There are no actions waiting for review.")
+                    )
+                    .background(ZDRColor.rail)
+                }
+            }
+            .navigationTitle("Approve action")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if isPendingInteraction {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("Minimize") {
+                            coordinator.minimizeApproval()
+                        }
+                        .accessibilityIdentifier("approval.minimizeButton")
+                    }
+                } else {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Close") {
+                            coordinator.clearApprovalState()
+                        }
+                    }
+                }
+            }
+        }
+        .presentationDetents(approvalDetents)
+        .presentationDragIndicator(.visible)
+        .interactiveDismissDisabled(isPendingInteraction)
+        .onAppear {
+            if let risk = coordinator.pendingApproval?.riskTier, risk >= .high {
+                warningHapticTick += 1
+            }
+        }
+        .onChange(of: coordinator.approvalState) { oldState, newState in
+            if newState == .pending && (oldState == .authenticating || oldState == .submitting) {
+                holdResetToken += 1
+            }
+        }
+        .sensoryFeedback(trigger: warningHapticTick) {
+            hapticsEnabled ? .warning : nil
+        }
+        .sensoryFeedback(trigger: denyHapticTick) {
+            hapticsEnabled ? .error : nil
+        }
+        .sensoryFeedback(trigger: allowHapticTick) {
+            hapticsEnabled ? .success : nil
+        }
+        .onDisappear {
+            copyResetTask?.cancel()
+        }
+    }
+
+    private func approvalBody(_ challenge: ApprovalChallenge) -> some View {
+        let sanitizedHeadline = coordinator.sanitizedApprovalHeadline
+            ?? ApprovalSanitizer.sanitizeForDisplay(challenge.consequenceHeadline)
+        let sanitizedCommand = coordinator.sanitizedApprovalCommand
+            ?? ApprovalSanitizer.sanitizeForDisplay(challenge.commandPreview)
+        let sanitizedCwd = coordinator.sanitizedApprovalCwd
+            ?? ApprovalSanitizer.sanitizeForDisplay(challenge.cwd)
+        let hasHiddenChars = sanitizedHeadline.detectedHiddenCharacters
+            || sanitizedCommand.detectedHiddenCharacters
+            || sanitizedCwd.detectedHiddenCharacters
+
+        return TimelineView(.periodic(from: .now, by: 1.0)) { context in
+            let remaining = remainingSeconds(for: challenge, at: context.date)
+            let isExpiredNow = remaining <= 0 || coordinator.approvalState == .expired
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: ZDRSpacing.md) {
+                    provenanceStrip(cwd: sanitizedCwd.displayText)
+
+                    Text(sanitizedHeadline.displayText)
+                        .font(ZDRTypography.sheetTitle)
+                        .foregroundStyle(ZDRColor.inkPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if challenge.riskTier >= .high {
+                        ZDRSectionNotice(
+                            systemImage: "exclamationmark.triangle.fill",
+                            message: challenge.riskTier == .critical
+                                ? "Critical risk. Review carefully before approving."
+                                : "High risk. Cannot be undone.",
+                            tone: .danger
+                        )
+                        .accessibilityIdentifier("approval.riskBanner")
+                    }
+
+                    if hasHiddenChars {
+                        ZDRSectionNotice(
+                            systemImage: "eye.trianglebadge.exclamationmark",
+                            message: "Hidden characters were revealed in this request. Inspect carefully before approving.",
+                            tone: .danger
+                        )
+                    }
+
+                    commandWell(sanitizedCommand.displayText)
+
+                    metadataTable(
+                        challenge: challenge,
+                        cwd: sanitizedCwd.displayText,
+                        remainingSeconds: remaining
+                    )
+
+                    if let errorMessage = coordinator.approvalErrorMessage, !errorMessage.isEmpty {
+                        ZDRSectionNotice(
+                            systemImage: "exclamationmark.circle.fill",
+                            message: errorMessage,
+                            tone: .danger
+                        )
+                    }
+                }
+                .padding(.horizontal, ZDRSpacing.screenMargin)
+                .padding(.top, ZDRSpacing.sm)
+                .padding(.bottom, ZDRSpacing.lg)
+            }
+            .background(ZDRColor.rail)
+            .zdrSoftScrollEdge()
+            .safeAreaBar(edge: .bottom, spacing: 0) {
+                bottomActionBar(challenge: challenge, isExpiredNow: isExpiredNow)
+            }
+        }
+    }
+
+    private func provenanceStrip(cwd: String) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 6) {
+                Image(systemName: "lock.shield.fill")
+                    .font(.caption)
+                    .foregroundStyle(ZDRColor.positive)
+                    .accessibilityHidden(true)
+
+                Text(coordinator.targetDisplayName)
+                    .font(ZDRTypography.metadata.weight(.medium))
+                    .foregroundStyle(ZDRColor.inkPrimary)
+
+                Text("·")
+                    .foregroundStyle(ZDRColor.inkTertiary)
+                    .accessibilityHidden(true)
+
+                Text(abbreviateHome(cwd))
+                    .font(ZDRTypography.metadata.monospaced())
+                    .foregroundStyle(ZDRColor.inkSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                if let branch = coordinator.activeGitBranch, !branch.isEmpty {
+                    Text("·")
+                        .foregroundStyle(ZDRColor.inkTertiary)
+                        .accessibilityHidden(true)
+
+                    Text(branch)
+                        .font(ZDRTypography.metadata.monospaced())
+                        .foregroundStyle(ZDRColor.inkSecondary)
+                        .lineLimit(1)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Image(systemName: "lock.shield.fill")
+                        .font(.caption)
+                        .foregroundStyle(ZDRColor.positive)
+                        .accessibilityHidden(true)
+                    Text(coordinator.targetDisplayName)
+                        .font(ZDRTypography.metadata.weight(.medium))
+                        .foregroundStyle(ZDRColor.inkPrimary)
+                }
+                Text(abbreviateHome(cwd))
+                    .font(ZDRTypography.metadata.monospaced())
+                    .foregroundStyle(ZDRColor.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func commandWell(_ command: String) -> some View {
+        let shape = RoundedRectangle(cornerRadius: ZDRRadius.card, style: .continuous)
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("Command")
+                    .font(ZDRTypography.micro)
+                    .foregroundStyle(ZDRColor.inkTertiary)
+                Spacer()
+                Button {
+                    SafePasteboard.copySensitive(command)
+                    copiedCommand = true
+                    copyResetTask?.cancel()
+                    copyResetTask = Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(1.5))
+                        guard !Task.isCancelled else { return }
+                        copiedCommand = false
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: copiedCommand ? "checkmark" : "doc.on.doc")
+                            .font(.caption)
+                        Text(copiedCommand ? "Copied" : "Copy")
+                            .font(ZDRTypography.micro)
+                    }
+                    .foregroundStyle(copiedCommand ? ZDRColor.positive : ZDRColor.inkSecondary)
+                    .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: ZDRSpacing.minTouchTarget)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text(copiedCommand ? "Copied command" : "Copy command"))
+            }
+            .padding(.leading, ZDRSpacing.sm)
+            .padding(.trailing, ZDRSpacing.xxs)
+
+            Divider()
+                .overlay(ZDRColor.hairline)
+
+            ScrollView(.horizontal, showsIndicators: true) {
+                Text("$ \(command)")
+                    .font(ZDRTypography.codeBlock)
+                    .lineSpacing(3)
+                    .foregroundStyle(ZDRColor.inkPrimary)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .textSelection(.enabled)
+                    .padding(ZDRSpacing.sm)
+            }
+        }
+        .background(ZDRColor.codeWell, in: shape)
+        .zdrHairlineBorder(in: shape)
+        .accessibilityIdentifier("approval.commandWell")
+    }
+
+    private func metadataTable(
+        challenge: ApprovalChallenge,
+        cwd: String,
+        remainingSeconds: Int
+    ) -> some View {
+        let shape = RoundedRectangle(cornerRadius: ZDRRadius.card, style: .continuous)
+        return VStack(spacing: 0) {
+            metadataRow(label: "Tool", value: challenge.toolName, monospaced: true)
+            Divider().overlay(ZDRColor.hairline).padding(.leading, ZDRSpacing.sm)
+            metadataRow(label: "Directory", value: abbreviateHome(cwd), monospaced: true)
+            Divider().overlay(ZDRColor.hairline).padding(.leading, ZDRSpacing.sm)
+            metadataRow(label: "Sandbox", value: challenge.sandboxKind.displayName, monospaced: false)
+            Divider().overlay(ZDRColor.hairline).padding(.leading, ZDRSpacing.sm)
+            metadataRow(
+                label: "Expires",
+                value: formatRemaining(remainingSeconds),
+                monospaced: false,
+                valueColor: remainingSeconds <= 60 ? ZDRColor.warning : ZDRColor.inkPrimary,
+                tabular: true
+            )
+        }
+        .background(ZDRColor.surface, in: shape)
+        .zdrHairlineBorder(in: shape)
+    }
+
+    private func metadataRow(
+        label: String,
+        value: String,
+        monospaced: Bool,
+        valueColor: Color = ZDRColor.inkPrimary,
+        tabular: Bool = false
+    ) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: ZDRSpacing.sm) {
+                Text(label)
+                    .font(ZDRTypography.metadata)
+                    .foregroundStyle(ZDRColor.inkSecondary)
+                    .frame(width: 84, alignment: .leading)
+
+                Text(value)
+                    .font(
+                        monospaced
+                            ? ZDRTypography.metadata.monospaced()
+                            : (tabular ? ZDRTypography.metadata.monospacedDigit() : ZDRTypography.metadata)
+                    )
+                    .foregroundStyle(valueColor)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(label)
+                    .font(ZDRTypography.micro)
+                    .foregroundStyle(ZDRColor.inkSecondary)
+                Text(value)
+                    .font(
+                        monospaced
+                            ? ZDRTypography.metadata.monospaced()
+                            : (tabular ? ZDRTypography.metadata.monospacedDigit() : ZDRTypography.metadata)
+                    )
+                    .foregroundStyle(valueColor)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, ZDRSpacing.sm)
+        .padding(.vertical, ZDRSpacing.sm)
+    }
+
+    @ViewBuilder
+    private func bottomActionBar(challenge: ApprovalChallenge, isExpiredNow: Bool) -> some View {
+        Group {
+            if isExpiredNow {
+                settledStrip(
+                    systemImage: "clock",
+                    label: "Approval timed out",
+                    color: ZDRColor.inkSecondary
+                )
+            } else {
+                switch coordinator.approvalState {
+                case .approved(let label):
+                    settledStrip(
+                        systemImage: "checkmark.circle.fill",
+                        label: label,
+                        color: ZDRColor.positive
+                    )
+
+                case .denied:
+                    settledStrip(
+                        systemImage: "xmark.circle.fill",
+                        label: "Denied",
+                        color: ZDRColor.dangerText
+                    )
+
+                case .expired:
+                    settledStrip(
+                        systemImage: "clock",
+                        label: "Approval timed out",
+                        color: ZDRColor.inkSecondary
+                    )
+
+                case .pending, .authenticating, .submitting:
+                    pendingActionControls(challenge)
+                }
+            }
+        }
+        .padding(.horizontal, ZDRSpacing.screenMargin)
+        .padding(.vertical, ZDRSpacing.sm)
+        .animation(ZDRMotion.morph(reduceMotion: reduceMotion), value: coordinator.approvalState)
+    }
+
+    @ViewBuilder
+    private func pendingActionControls(_ challenge: ApprovalChallenge) -> some View {
+        let isBusy = coordinator.approvalState == .authenticating || coordinator.approvalState == .submitting
+        let holdMs = Int(max(challenge.minHoldMs, challenge.riskTier.requiredHoldMs))
+
+        GlassEffectContainer(spacing: ZDRSpacing.sm) {
+            if challenge.riskTier >= .high || holdMs > 0 {
+                HStack(spacing: ZDRSpacing.sm) {
+                    Button {
+                        denyHapticTick += 1
+                        Task { await coordinator.resolvePendingApproval(decision: .deny) }
+                    } label: {
+                        Text("Deny")
+                            .font(ZDRTypography.control)
+                            .frame(minWidth: 88, minHeight: 52)
+                    }
+                    .zdrSecondaryGlassButton()
+                    .disabled(isBusy)
+                    .accessibilityIdentifier("approval.denyButton")
+
+                    HoldToConfirmCapsule(
+                        title: (challenge.riskTier == .critical || coordinator.requireBiometricsForHighRisk)
+                            ? "Verify and hold"
+                            : "Hold to allow",
+                        holdingTitle: "Keep holding",
+                        completedTitle: "Allowed",
+                        holdDurationMs: max(holdMs, 900),
+                        clockHeadroomMs: 60,
+                        isDestructive: true,
+                        isDisabled: isBusy,
+                        systemImage: (challenge.riskTier == .critical || coordinator.requireBiometricsForHighRisk) ? "faceid" : nil,
+                        resetTrigger: holdResetToken
+                    ) {
+                        Task {
+                            await coordinator.resolvePendingApproval(decision: .allowOnce)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .accessibilityIdentifier("approval.holdToAllowButton")
+                }
+            } else {
+                HStack(spacing: ZDRSpacing.sm) {
+                    Button {
+                        denyHapticTick += 1
+                        Task { await coordinator.resolvePendingApproval(decision: .deny) }
+                    } label: {
+                        Text("Deny")
+                            .font(ZDRTypography.control)
+                            .frame(maxWidth: .infinity, minHeight: 50)
+                    }
+                    .zdrSecondaryGlassButton()
+                    .disabled(isBusy)
+                    .accessibilityIdentifier("approval.denyButton")
+
+                    Button {
+                        allowHapticTick += 1
+                        Task { await coordinator.resolvePendingApproval(decision: .allowOnce) }
+                    } label: {
+                        Text(isBusy ? "Submitting" : "Allow once")
+                            .font(ZDRTypography.control)
+                            .frame(maxWidth: .infinity, minHeight: 50)
+                    }
+                    .zdrPrimaryGlassButton()
+                    .disabled(isBusy)
+                    .accessibilityIdentifier("approval.allowOnceButton")
+
+                    if allowsSessionRuleGrant(for: challenge) {
+                        Menu {
+                            Button {
+                                allowHapticTick += 1
+                                let grant = ApprovalRuleGrant.toolOnly(toolName: challenge.toolName)
+                                Task {
+                                    await coordinator.resolvePendingApproval(
+                                        decision: .allowWithRule,
+                                        ruleGrant: grant
+                                    )
+                                }
+                            } label: {
+                                Label("Allow \(challenge.toolName) for this session", systemImage: "checkmark.circle")
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(ZDRColor.inkPrimary)
+                                .frame(width: 50, height: 50)
+                                .contentShape(Circle())
+                        }
+                        .zdrGlassChrome(in: Circle(), interactive: true)
+                        .disabled(isBusy)
+                        .accessibilityLabel(Text("More approval options"))
+                    }
+                }
+            }
+        }
+    }
+
+    private func allowsSessionRuleGrant(for challenge: ApprovalChallenge) -> Bool {
+        guard challenge.riskTier < .high else { return false }
+        let blockedTools: Set<String> = ["bash", "shell", "exec", "microvm_exec"]
+        return !blockedTools.contains(challenge.toolName.lowercased())
+    }
+
+    private func settledStrip(systemImage: String, label: String, color: Color) -> some View {
+        HStack(spacing: ZDRSpacing.xs) {
+            Image(systemName: systemImage)
+                .font(.body.weight(.medium))
+            Text(label)
+                .font(ZDRTypography.control)
+        }
+        .foregroundStyle(color)
+        .frame(maxWidth: .infinity, minHeight: 50)
+        .zdrGlassChrome(in: Capsule(), interactive: false)
+    }
+
+    private func remainingSeconds(for challenge: ApprovalChallenge, at date: Date) -> Int {
+        let nowMs = Int64(date.timeIntervalSince1970 * 1000)
+        return max(0, Int((challenge.expiresAtMs - nowMs) / 1000))
+    }
+
+    private func formatRemaining(_ seconds: Int) -> String {
+        if seconds <= 0 { return "Expired" }
+        let m = seconds / 60
+        let s = seconds % 60
+        return String(format: "%02d:%02d remaining", m, s)
+    }
+
+    private func abbreviateHome(_ path: String) -> String {
+        if path.hasPrefix("/Users/") {
+            let comps = path.split(separator: "/", omittingEmptySubsequences: true)
+            if comps.count >= 2 {
+                let tail = comps.dropFirst(2).joined(separator: "/")
+                return tail.isEmpty ? "~" : "~/\(tail)"
+            }
+        }
+        return path
+    }
+}
