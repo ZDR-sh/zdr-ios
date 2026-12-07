@@ -1130,10 +1130,10 @@ struct DesignSystemLogicTests {
         #expect(completions == 2)
         controller.reset()
 
-        // Drag start -> early release after >8% shows hint
-        controller.handleDragChanged(translation: .zero, isDisabled: false, holdDurationMs: 400, clockHeadroomMs: 0, reduceMotion: false) { completions += 1 }
+        // Drag start -> early release after >8% shows hint (use generous duration so parallel MainActor tests never race completion)
+        controller.handleDragChanged(translation: .zero, isDisabled: false, holdDurationMs: 2_500, clockHeadroomMs: 0, reduceMotion: false) { completions += 1 }
         #expect(controller.isHolding)
-        let progressed = await waitUntil { controller.progress > 0.10 }
+        let progressed = await waitUntil { controller.progress > 0.085 }
         #expect(progressed)
         controller.handleDragEnded(reduceMotion: false, hintDurationSeconds: 0.02)
         #expect(!controller.isHolding)
@@ -1141,8 +1141,8 @@ struct DesignSystemLogicTests {
         _ = await waitUntil { !controller.showEarlyReleaseHint }
 
         // Drag start -> drag far (>52pt) cancels without hint
-        controller.handleDragChanged(translation: .zero, isDisabled: false, holdDurationMs: 400, clockHeadroomMs: 0, reduceMotion: false) { completions += 1 }
-        controller.handleDragChanged(translation: CGSize(width: 80, height: 10), isDisabled: false, holdDurationMs: 400, clockHeadroomMs: 0, reduceMotion: false) { completions += 1 }
+        controller.handleDragChanged(translation: .zero, isDisabled: false, holdDurationMs: 2_500, clockHeadroomMs: 0, reduceMotion: false) { completions += 1 }
+        controller.handleDragChanged(translation: CGSize(width: 80, height: 10), isDisabled: false, holdDurationMs: 2_500, clockHeadroomMs: 0, reduceMotion: false) { completions += 1 }
         #expect(!controller.isHolding)
 
         // Full hold to completion hits 33% & 66% milestones and fires onComplete

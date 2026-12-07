@@ -85,6 +85,11 @@ public enum PairingQRParser: Sendable {
               let fpStr = params["fp"],
               let ptStr = params["pt"],
               let expStr = params["exp"],
+              hidStr.utf8.count == 22,
+              fpStr.utf8.count == 43,
+              ptStr.utf8.count == 43,
+              expStr.utf8.count <= 16,
+              expStr.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }),
               let hidRaw = ZDRBase64URL.decode(hidStr),
               let fpRaw = ZDRBase64URL.decode(fpStr),
               let ptRaw = ZDRBase64URL.decode(ptStr),
@@ -115,7 +120,10 @@ public enum PairingQRParser: Sendable {
 
         var relayRoomID: Data? = nil
         if let relayStr = params["relay"] {
-            guard let decoded = ZDRBase64URL.decode(relayStr), decoded.count == 16 else {
+            guard relayStr.utf8.count == 22,
+                  let decoded = ZDRBase64URL.decode(relayStr),
+                  decoded.count == 16
+            else {
                 throw ZDRCryptoError.invalidPairingQR
             }
             relayRoomID = decoded
@@ -194,8 +202,10 @@ public enum PairingQRParser: Sendable {
         guard !endpoint.isEmpty, endpoint.count <= 128, !containsControlOrBidi(endpoint) else {
             return false
         }
-        // Reject URL delimiters or credentials.
-        if endpoint.contains("/") || endpoint.contains("@") || endpoint.contains("?") || endpoint.contains("#") {
+        // Reject URL delimiters, backslashes, whitespace, or credentials.
+        if endpoint.contains("/") || endpoint.contains("\\") || endpoint.contains("@")
+            || endpoint.contains("?") || endpoint.contains("#")
+            || endpoint.contains(where: \.isWhitespace) {
             return false
         }
 
@@ -307,23 +317,66 @@ public enum PairingQRParser: Sendable {
             if v <= 0x1F || (v >= 0x7F && v <= 0x9F) { return true }
             if (0x202A...0x202E).contains(v) || (0x2066...0x2069).contains(v) { return true }
             if v == 0x200E || v == 0x200F || v == 0x061C { return true }
+            if (0x200B...0x200D).contains(v) || v == 0xFEFF || v == 0x00AD || v == 0x2060 { return true }
             if (0xE0000...0xE007F).contains(v) { return true }
         }
         return false
     }
 
-    private static func sanitizeDisplayName(_ raw: String) -> String {
+    internal static func sanitizeDisplayName(_ raw: String) -> String {
+        let view = raw.unicodeScalars
         var scalars: [UnicodeScalar] = []
-        scalars.reserveCapacity(min(raw.unicodeScalars.count, 32))
-        for scalar in raw.unicodeScalars {
+        scalars.reserveCapacity(min(view.count, 32))
+        var idx = view.startIndex
+        while idx < view.endIndex && scalars.count < 32 {
+            let scalar = view[idx]
             let v = scalar.value
+            if v == 0x1B {
+                let next = view.index(after: idx)
+                if next < view.endIndex && view[next].value == 0x5B {
+                    var j = view.index(after: next)
+                    while j < view.endIndex {
+                        let cj = view[j].value
+                        if cj >= 0x40 && cj <= 0x7E {
+                            j = view.index(after: j)
+                            break
+                        }
+                        if !(cj >= 0x20 && cj <= 0x3F) {
+                            break
+                        }
+                        j = view.index(after: j)
+                    }
+                    idx = j
+                    continue
+                }
+                if next < view.endIndex && view[next].value == 0x5D {
+                    var j = view.index(after: next)
+                    while j < view.endIndex {
+                        let cj = view[j].value
+                        if cj == 0x07 || cj == 0x9C {
+                            j = view.index(after: j)
+                            break
+                        }
+                        if cj == 0x1B {
+                            let afterEsc = view.index(after: j)
+                            if afterEsc < view.endIndex && view[afterEsc].value == 0x5C {
+                                j = view.index(after: afterEsc)
+                                break
+                            }
+                        }
+                        j = view.index(after: j)
+                    }
+                    idx = j
+                    continue
+                }
+            }
+            idx = view.index(after: idx)
             if v <= 0x1F || (v >= 0x7F && v <= 0x9F) { continue }
             if (0x202A...0x202E).contains(v) || (0x2066...0x2069).contains(v) { continue }
             if v == 0x200E || v == 0x200F || v == 0x061C { continue }
-            if (0x200B...0x200D).contains(v) || v == 0xFEFF { continue }
+            if (0x200B...0x200D).contains(v) || v == 0xFEFF || v == 0x00AD || v == 0x2060 { continue }
             if (0xE0000...0xE007F).contains(v) { continue }
             scalars.append(scalar)
-            if scalars.count == 32 { break }
         }
         return String(String.UnicodeScalarView(scalars)).trimmingCharacters(in: .whitespaces)
     }
@@ -555,7 +608,8 @@ public struct PairingClientSession: Sendable {
         }
         let eph = try XWingKeypair()
         let clientPairNonce = try zdrRandomBytes(count: 32)
-        let trimmedName = String(deviceName.prefix(32))
+        let cleanedName = PairingQRParser.sanitizeDisplayName(deviceName)
+        let trimmedName = cleanedName.isEmpty ? "iPhone" : cleanedName
 
         let initCanonical = PairingCrypto.canonicalPairInitBytes(
             harnessIDRaw: qr.harnessIDRaw,

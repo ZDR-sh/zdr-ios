@@ -238,15 +238,9 @@ public struct URLSessionRemoteWebSocketConnector: RemoteWebSocketConnector, Send
 
     public init() {}
 
-    public func connect(to candidate: RemoteCarrierCandidate) async throws -> any RemoteWebSocketLink {
-        if candidate.requiresTLS13 {
-            guard candidate.url.scheme?.lowercased() == "wss",
-                  candidate.url.host?.lowercased() == "api.zdr.sh" else {
-                throw ZDRTransportError.insecureTransportBlocked
-            }
-        }
-
-        let session: URLSession = candidate.requiresTLS13
+    internal static func makeSession(for candidate: RemoteCarrierCandidate) -> URLSession {
+        let enforceTLS13 = candidate.requiresTLS13 || candidate.url.scheme?.lowercased() == "wss"
+        return enforceTLS13
             ? ZDRURLSessionFactory.makeEphemeralTLS13Session(
                 timeoutIntervalForRequest: candidate.connectBudgetSeconds,
                 timeoutIntervalForResource: Self.longLivedResourceTimeoutSeconds
@@ -255,6 +249,17 @@ public struct URLSessionRemoteWebSocketConnector: RemoteWebSocketConnector, Send
                 timeoutIntervalForRequest: candidate.connectBudgetSeconds,
                 timeoutIntervalForResource: Self.longLivedResourceTimeoutSeconds
             )
+    }
+
+    public func connect(to candidate: RemoteCarrierCandidate) async throws -> any RemoteWebSocketLink {
+        if candidate.requiresTLS13 {
+            guard candidate.url.scheme?.lowercased() == "wss",
+                  candidate.url.host?.lowercased() == "api.zdr.sh" else {
+                throw ZDRTransportError.insecureTransportBlocked
+            }
+        }
+
+        let session = Self.makeSession(for: candidate)
 
         var request = URLRequest(url: candidate.url)
         request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData

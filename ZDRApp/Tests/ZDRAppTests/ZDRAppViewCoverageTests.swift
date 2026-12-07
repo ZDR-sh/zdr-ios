@@ -85,8 +85,15 @@ struct ZDRAppViewCoverageTests {
 
     @Test @MainActor func rootAgentViewAllCanvasStatesAndAppearances() {
         #if canImport(UIKit)
+        // 0. First-run onboarding overlay presented seamlessly over RootAgentView (--qa-scene onboarding)
+        let onboardingCoord = makeCoordinator(scene: .onboarding)
+        #expect(onboardingCoord.shouldPresentOnboarding)
+        renderInLiveWindow(RootAgentView(coordinator: onboardingCoord), colorScheme: .dark)
+        renderInLiveWindow(RootAgentView(coordinator: onboardingCoord), colorScheme: .light)
+
         // 1. Signed-out empty cloud canvas (Dark + Warm Paper Light + AX2 + staged launch reveal)
         let signedOutCoord = makeCoordinator()
+        signedOutCoord.completeOnboarding()
         signedOutCoord.cloudAuthState = .signedOut
         renderInLiveWindow(RootAgentView(coordinator: signedOutCoord, initialHasLaunched: false), colorScheme: .dark)
         renderInLiveWindow(RootAgentView(coordinator: signedOutCoord), colorScheme: .light)
@@ -1084,7 +1091,9 @@ struct ZDRAppViewCoverageTests {
 
         vm.copyImageToPasteboard(uiImage: uiImage, fallbackData: png)
         #expect(vm.copiedImage == true)
-        try? await Task.sleep(for: .milliseconds(60))
+        for _ in 0..<40 where vm.saveState != .idle || vm.copiedImage {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
         #expect(vm.saveState == .idle)
         #expect(vm.copiedImage == false)
 
@@ -1230,7 +1239,9 @@ struct ZDRAppViewCoverageTests {
         let msg = ChatMessage(id: "m-copy", role: .assistant, text: "Hello ZDR")
         ui.copyMessageText(msg, resetDelay: .milliseconds(25))
         #expect(ui.copiedMessageID == "m-copy")
-        try? await Task.sleep(for: .milliseconds(60))
+        for _ in 0..<40 where ui.copiedMessageID != nil {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
         #expect(ui.copiedMessageID == nil)
         ui.cancelCopyReset()
 
@@ -1732,5 +1743,569 @@ struct ZDRAppViewCoverageTests {
         #expect(anchor.windowScene != nil)
         presenter.close()
         #endif
+    }
+
+    // MARK: - Build 10: OnboardingSetupView & OnboardingFlowController Coverage
+
+    @Test @MainActor func onboardingSetupViewAllStepsStatesAndAppearances() async {
+        #if canImport(UIKit)
+        // 1. Step 0 Welcome (Dark, Warm Paper Light, AX2, launch reveal false/true)
+        let freshCoord = makeCoordinator()
+        freshCoord.cloudAuthState = .signedOut
+        freshCoord.pairedHarnesses = []
+        renderInLiveWindow(
+            OnboardingSetupView(
+                coordinator: freshCoord,
+                onPairComputer: {},
+                onComplete: {},
+                initialStep: .welcome,
+                initialHasAppeared: false
+            ),
+            colorScheme: .dark
+        )
+        renderInLiveWindow(
+            OnboardingSetupView(
+                coordinator: freshCoord,
+                onPairComputer: {},
+                onComplete: {},
+                initialStep: .welcome,
+                initialHasAppeared: true
+            ),
+            colorScheme: .light
+        )
+        renderInLiveWindow(
+            OnboardingSetupView(
+                coordinator: freshCoord,
+                onPairComputer: {},
+                onComplete: {},
+                initialStep: .welcome,
+                initialHasAppeared: true
+            ),
+            colorScheme: .dark,
+            dynamicTypeSize: .accessibility2
+        )
+
+        // 2. Step 1 Connect: choice stack, device login error, inline API key (empty, verifying, error), AX2
+        renderInLiveWindow(
+            OnboardingSetupView(
+                coordinator: freshCoord,
+                onPairComputer: {},
+                onComplete: {},
+                initialStep: .connect,
+                initialHasAppeared: true,
+                initialDeviceLoginError: "Unable to reach ZDR Cloud."
+            ),
+            colorScheme: .dark
+        )
+        renderInLiveWindow(
+            OnboardingSetupView(
+                coordinator: freshCoord,
+                onPairComputer: {},
+                onComplete: {},
+                initialStep: .connect,
+                initialHasAppeared: true,
+                initialShowInlineAPIKey: true,
+                initialAPIKey: "zdr-test-key",
+                initialIsVerifyingAPIKey: true,
+                initialAPIKeyError: "Invalid API key."
+            ),
+            colorScheme: .light
+        )
+        renderInLiveWindow(
+            OnboardingSetupView(
+                coordinator: freshCoord,
+                onPairComputer: {},
+                onComplete: {},
+                initialStep: .connect,
+                initialHasAppeared: true,
+                initialShowInlineAPIKey: true
+            ),
+            colorScheme: .dark,
+            dynamicTypeSize: .accessibility2
+        )
+
+        // 3. Step 1 Connect: inline Device Login authorizing state (Dark, Light, narrow 260pt stacked)
+        let authCoord = makeCoordinator()
+        authCoord.cloudAuthState = .authorizing(
+            userCode: "ZDR-8842",
+            verificationURL: URL(string: "https://zdr.sh/app/device")!,
+            expiresAt: Date().addingTimeInterval(300)
+        )
+        renderInLiveWindow(
+            OnboardingSetupView(
+                coordinator: authCoord,
+                onPairComputer: {},
+                onComplete: {},
+                initialStep: .connect,
+                initialHasAppeared: true
+            ),
+            colorScheme: .dark
+        )
+        renderInLiveWindow(
+            OnboardingSetupView(
+                coordinator: authCoord,
+                onPairComputer: {},
+                onComplete: {},
+                initialStep: .connect,
+                initialHasAppeared: true
+            ),
+            size: CGSize(width: 260, height: 1100),
+            colorScheme: .light,
+            dynamicTypeSize: .accessibility2
+        )
+
+        // 4. Step 2 Ready: signed-in, skipped local pairing, paired harness, AX2, narrow 260pt
+        let signedInCoord = makeCoordinator(scene: .settings)
+        renderInLiveWindow(
+            OnboardingSetupView(
+                coordinator: signedInCoord,
+                onPairComputer: {},
+                onComplete: {},
+                initialStep: .ready,
+                initialHasAppeared: true
+            ),
+            colorScheme: .dark
+        )
+        renderInLiveWindow(
+            OnboardingSetupView(
+                coordinator: signedInCoord,
+                onPairComputer: {},
+                onComplete: {},
+                initialStep: .ready,
+                initialHasAppeared: true
+            ),
+            size: CGSize(width: 260, height: 1200),
+            colorScheme: .light,
+            dynamicTypeSize: .accessibility2
+        )
+
+        let skippedCoord = makeCoordinator()
+        skippedCoord.cloudAuthState = .signedOut
+        skippedCoord.pairedHarnesses = []
+        renderInLiveWindow(
+            OnboardingSetupView(
+                coordinator: skippedCoord,
+                onPairComputer: {},
+                onComplete: {},
+                initialStep: .ready,
+                initialHasAppeared: true
+            ),
+            colorScheme: .light
+        )
+
+        let pairedOnlyCoord = makeCoordinator()
+        pairedOnlyCoord.cloudAuthState = .signedOut
+        pairedOnlyCoord.pairedHarnesses = [
+            PairedHarnessStatus(id: "h-mac", displayName: "Mac Studio", kind: .desktop, isOnline: true, connectionLabel: "Direct Wi-Fi")
+        ]
+        renderInLiveWindow(
+            OnboardingSetupView(
+                coordinator: pairedOnlyCoord,
+                onPairComputer: {},
+                onComplete: {},
+                initialStep: .ready,
+                initialHasAppeared: true
+            ),
+            colorScheme: .dark
+        )
+
+        // 5. Mounted window state transitions (.onChange of cloudAuthState & pairedHarnesses.count)
+        if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
+            let liveCoord = makeCoordinator()
+            liveCoord.cloudAuthState = .signedOut
+            liveCoord.pairedHarnesses = []
+            let window = UIWindow(windowScene: scene)
+            window.frame = CGRect(origin: .zero, size: CGSize(width: 393, height: 852))
+            let host = UIHostingController(
+                rootView: OnboardingSetupView(
+                    coordinator: liveCoord,
+                    onPairComputer: {},
+                    onComplete: {},
+                    initialStep: .connect,
+                    initialHasAppeared: true
+                )
+            )
+            host.view.frame = window.bounds
+            window.rootViewController = host
+            window.isHidden = false
+            window.makeKeyAndVisible()
+
+            let pump: () -> Void = {
+                host.view.setNeedsLayout()
+                host.view.layoutIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.025))
+            }
+            pump()
+            liveCoord.pairedHarnesses.append(
+                PairedHarnessStatus(id: "h-live", displayName: "Workstation", kind: .desktop, isOnline: true, connectionLabel: "Direct Wi-Fi")
+            )
+            pump()
+            liveCoord.cloudAuthState = .signedIn(email: "alessandro@zdr.sh", accountName: "Alessandro", balanceEur: 15.0)
+            pump()
+
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+
+        // 6. Verify every SF Symbol referenced by OnboardingSetupView & slash commands resolves cleanly
+        let onboardingSymbols = [
+            "chevron.left", "lock.shield", "lock.iphone", "desktopcomputer",
+            "key", "chevron.down", "qrcode.viewfinder", "chevron.right",
+            "checkmark.shield.fill", "cpu", "chevron.up.chevron.down", "faceid",
+            "doc.on.doc", "checkmark", "exclamationmark.triangle.fill",
+            "wand.and.stars", "square.and.pencil", "list.bullet.clipboard", "hammer", "flame"
+        ]
+        for symbol in onboardingSymbols {
+            #expect(UIImage(systemName: symbol) != nil, "Invalid SF Symbol: \(symbol)")
+        }
+        #endif
+
+        // 7. Exhaustive OnboardingFlowController state machine & security hygiene verification
+        final class OnboardingMockURLProtocol: URLProtocol {
+            nonisolated(unsafe) static var shouldFail = false
+
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                if Self.shouldFail {
+                    client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+                    return
+                }
+                guard let url = request.url else { return }
+                let body: String
+                if url.path.contains("/device/token") || url.path.contains("/device/poll") {
+                    body = #"{"error":"authorization_pending"}"#
+                } else if url.path.contains("/device") {
+                    body = #"{"device_code":"dc-onb","user_code":"ZDR-9090","verification_uri":"https://zdr.sh/app/device","verification_uri_complete":"https://zdr.sh/app/device?code=ZDR-9090","expires_in":300,"interval":60}"#
+                } else if url.path.contains("/models") {
+                    body = #"{"data":[{"id":"zdr/deepseek-v4.1-flash","name":"DeepSeek V4.1 Flash"}]}"#
+                } else {
+                    body = #"{"email":"alessandro@zdr.sh","account_name":"Alessandro","balance_eur":20.0}"#
+                }
+                let response = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Type": "application/json"]
+                )!
+                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: Data(body.utf8))
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            override func stopLoading() {}
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [OnboardingMockURLProtocol.self]
+        let mockTransport = try? ZDRCloudTransport(session: URLSession(configuration: cfg))
+        let coord = HarnessCoordinator(
+            keychain: InMemoryKeychainStorage(),
+            userDefaults: UserDefaults(suiteName: "zdr.test.onbflow.\(UUID().uuidString)") ?? .standard,
+            cloudTransport: mockTransport,
+            allowLoopbackForTesting: true
+        )
+
+        let flow = OnboardingFlowController()
+        #expect(flow.step == .welcome)
+        #expect(!flow.hasAppeared)
+        flow.markAppeared()
+        #expect(flow.hasAppeared)
+        flow.markAppeared()
+
+        // Step 0 -> Step 1 -> back -> Step 0 (and back on welcome is a safe no-op)
+        flow.goBack(coordinator: coord)
+        #expect(flow.step == .welcome)
+        flow.goToConnect()
+        #expect(flow.step == .connect)
+
+        // Inline API key toggle, edit, paste, background wipe
+        #expect(!flow.showInlineAPIKey)
+        flow.toggleInlineAPIKey()
+        #expect(flow.showInlineAPIKey)
+        #expect(!flow.canVerifyAPIKey)
+        #expect(!flow.pasteAPIKey(from: { nil }))
+        #expect(!flow.pasteAPIKey(from: { "   \n " }))
+        #expect(flow.pasteAPIKey(from: { "  zdr-secret-key \n" }))
+        #expect(flow.apiKey == "zdr-secret-key")
+        #expect(flow.canVerifyAPIKey)
+        flow.apiKeyError = "Old error"
+        flow.handleAPIKeyEdited()
+        #expect(flow.apiKeyError == nil)
+
+        // Scene phase .background wipes apiKey from RAM
+        flow.handleScenePhaseChange(.active)
+        #expect(flow.apiKey == "zdr-secret-key")
+        flow.handleScenePhaseChange(.background)
+        #expect(flow.apiKey.isEmpty)
+
+        // Collapsing inline API key wipes input
+        flow.apiKey = "zdr-temp"
+        flow.toggleInlineAPIKey()
+        #expect(!flow.showInlineAPIKey)
+        #expect(flow.apiKey.isEmpty)
+
+        // Offline device login error branch
+        OnboardingMockURLProtocol.shouldFail = true
+        await flow.runDeviceLoginStart(coordinator: coord, openBrowser: { _ in })
+        #expect(flow.deviceLoginError != nil)
+        #expect(!flow.isStartingDeviceLogin)
+
+        // Successful device login start + copyUserCode reset + cancel
+        OnboardingMockURLProtocol.shouldFail = false
+        var openedURL: URL?
+        await flow.runDeviceLoginStart(coordinator: coord, openBrowser: { openedURL = $0 })
+        #expect(openedURL != nil)
+        #expect(flow.deviceLoginError == nil)
+
+        flow.copyUserCode("ZDR-9090", resetDelay: .milliseconds(25))
+        #expect(flow.copiedUserCode)
+        for _ in 0..<40 where flow.copiedUserCode {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(!flow.copiedUserCode)
+
+        flow.cancelDeviceLogin(coordinator: coord)
+        if case .signedOut = coord.cloudAuthState {
+            // expected
+        } else {
+            Issue.record("Expected device login cancellation to return to signedOut")
+        }
+
+        // beginDeviceLogin wrapper & immediate cancel
+        flow.beginDeviceLogin(coordinator: coord, openBrowser: { _ in })
+        try? await Task.sleep(for: .milliseconds(25))
+        flow.cancelDeviceLogin(coordinator: coord)
+
+        // Inline API key verification error (blank key rejected) then success (wipes apiKey & advances to .ready)
+        flow.apiKey = "   "
+        flow.beginVerifyAPIKey(coordinator: coord) // guard rejects empty key
+        let failedVerify = await flow.runVerifyAPIKey(coordinator: coord)
+        #expect(!failedVerify)
+        #expect(flow.apiKeyError != nil)
+        #expect(flow.step == .connect)
+
+        flow.apiKey = "zdr-valid-onboarding-key-1234"
+        let okVerify = await flow.runVerifyAPIKey(coordinator: coord)
+        #expect(okVerify)
+        #expect(flow.apiKey.isEmpty)
+        #expect(flow.step == .ready)
+        #expect(flow.successHapticTick >= 1)
+
+        // Back from .ready -> .connect -> .welcome
+        flow.goBack(coordinator: coord)
+        #expect(flow.step == .connect)
+        flow.apiKey = "zdr-must-clear"
+        flow.goBack(coordinator: coord)
+        #expect(flow.step == .welcome)
+        #expect(flow.apiKey.isEmpty)
+
+        // handleCloudAuthStateChange & handlePairedHarnessCountChange auto-advance from .connect -> .ready
+        flow.goToConnect()
+        flow.apiKey = "zdr-clear-on-auth"
+        flow.handleCloudAuthStateChange(.signedIn(email: "a@zdr.sh", accountName: "A", balanceEur: nil))
+        #expect(flow.step == .ready)
+        #expect(flow.apiKey.isEmpty)
+
+        flow.goBack(coordinator: coord)
+        flow.handlePairedHarnessCountChange(oldCount: 0, newCount: 1)
+        #expect(flow.step == .ready)
+
+        // continueWithoutSigningIn, skipToApp, finishSetup, cleanup
+        flow.goBack(coordinator: coord)
+        flow.apiKey = "zdr-clear-skip"
+        flow.continueWithoutSigningIn(coordinator: coord)
+        #expect(flow.step == .ready)
+        #expect(flow.apiKey.isEmpty)
+
+        var skippedCompleted = false
+        flow.apiKey = "zdr-clear-skip2"
+        flow.skipToApp(coordinator: coord) { skippedCompleted = true }
+        #expect(skippedCompleted)
+        #expect(flow.apiKey.isEmpty)
+
+        var finishedSetup = false
+        flow.finishSetup { finishedSetup = true }
+        #expect(finishedSetup)
+        flow.cleanup()
+    }
+
+    // MARK: - Build 10: Slash Commands & Bounded File Import Security Tests
+
+    @Test @MainActor func slashCommandsAndBoundedFileImportSecurity() async throws {
+        // 1. Slash command catalog & filtering (Cloud vs Paired Harness)
+        let cloudCommands = RootAgentView.availableSlashCommands(isHarnessTarget: false)
+        #expect(cloudCommands.map(\.id) == ["image", "new", "models", "burn"])
+
+        let harnessCommands = RootAgentView.availableSlashCommands(isHarnessTarget: true)
+        #expect(harnessCommands.map(\.id) == ["image", "new", "plan", "build", "models", "burn"])
+
+        #expect(ZDRSlashCommandMatcher.filter(draft: "/", commands: cloudCommands).count == 4)
+        #expect(ZDRSlashCommandMatcher.filter(draft: "/im", commands: cloudCommands).map(\.id) == ["image"])
+        #expect(ZDRSlashCommandMatcher.filter(draft: "/pl", commands: harnessCommands).map(\.id) == ["plan"])
+        #expect(ZDRSlashCommandMatcher.filter(draft: "/bu", commands: harnessCommands).map(\.id) == ["build", "burn"])
+        #expect(ZDRSlashCommandMatcher.filter(draft: "/image cat", commands: cloudCommands).isEmpty)
+        #expect(ZDRSlashCommandMatcher.filter(draft: "hello", commands: cloudCommands).isEmpty)
+
+        #expect(RootAgentView.slashCommandRemainder(from: "/image alpine lake", command: "/image") == "alpine lake")
+        #expect(RootAgentView.slashCommandRemainder(from: "/image", command: "/image") == "")
+        #expect(RootAgentView.slashCommandRemainder(from: "/other", command: "/image") == "")
+
+        // 2. Slash command execution across all 6 commands + unknown fallback
+        let coord = makeCoordinator(scene: .canvasEmptyHarness)
+        var openedTargets = false
+        var requestedBurn = false
+
+        coord.composerDraft = "/image monochrome canyon"
+        let keepFocusImage = RootAgentView.executeSlashCommand(
+            try #require(harnessCommands.first { $0.id == "image" }),
+            on: coord,
+            onOpenTargetSwitcher: { openedTargets = true },
+            onRequestBurnConfirmation: { requestedBurn = true }
+        )
+        #expect(keepFocusImage)
+        #expect(coord.isImageCreationMode)
+        #expect(coord.composerDraft == "monochrome canyon")
+
+        coord.composerDraft = "/plan"
+        let keepFocusPlan = RootAgentView.executeSlashCommand(
+            try #require(harnessCommands.first { $0.id == "plan" }),
+            on: coord,
+            onOpenTargetSwitcher: { openedTargets = true },
+            onRequestBurnConfirmation: { requestedBurn = true }
+        )
+        #expect(!keepFocusPlan)
+        #expect(coord.composerDraft.isEmpty)
+        try? await Task.sleep(for: .milliseconds(25))
+        #expect(coord.executionMode == .plan)
+
+        coord.composerDraft = "/build"
+        _ = RootAgentView.executeSlashCommand(
+            try #require(harnessCommands.first { $0.id == "build" }),
+            on: coord,
+            onOpenTargetSwitcher: { openedTargets = true },
+            onRequestBurnConfirmation: { requestedBurn = true }
+        )
+        #expect(coord.composerDraft.isEmpty)
+        try? await Task.sleep(for: .milliseconds(25))
+        #expect(coord.executionMode == .build)
+
+        coord.composerDraft = "/models"
+        _ = RootAgentView.executeSlashCommand(
+            try #require(harnessCommands.first { $0.id == "models" }),
+            on: coord,
+            onOpenTargetSwitcher: { openedTargets = true },
+            onRequestBurnConfirmation: { requestedBurn = true }
+        )
+        #expect(openedTargets)
+        #expect(coord.composerDraft.isEmpty)
+
+        coord.composerDraft = "/burn"
+        _ = RootAgentView.executeSlashCommand(
+            try #require(harnessCommands.first { $0.id == "burn" }),
+            on: coord,
+            onOpenTargetSwitcher: {},
+            onRequestBurnConfirmation: { requestedBurn = true }
+        )
+        #expect(requestedBurn)
+        #expect(coord.composerDraft.isEmpty)
+
+        let prevSessionID = coord.activeSessionID
+        coord.composerDraft = "/new"
+        _ = RootAgentView.executeSlashCommand(
+            try #require(harnessCommands.first { $0.id == "new" }),
+            on: coord,
+            onOpenTargetSwitcher: {},
+            onRequestBurnConfirmation: {}
+        )
+        #expect(coord.activeSessionID != prevSessionID)
+        #expect(coord.composerDraft.isEmpty)
+
+        let unknownCmd = ZDRSlashCommandItem(id: "unknown", command: "/unknown", title: "Unknown", systemImage: "questionmark")
+        coord.composerDraft = "/unknown"
+        _ = RootAgentView.executeSlashCommand(unknownCmd, on: coord, onOpenTargetSwitcher: {}, onRequestBurnConfirmation: {})
+        #expect(coord.composerDraft.isEmpty)
+
+        // Render composer with active slash command bar (Dark, Light, AX2)
+        #if canImport(UIKit)
+        let slashCoord = makeCoordinator(scene: .canvasEmptyHarness)
+        slashCoord.composerDraft = "/"
+        renderInLiveWindow(RootAgentView(coordinator: slashCoord), colorScheme: .dark)
+        slashCoord.composerDraft = "/im"
+        renderInLiveWindow(RootAgentView(coordinator: slashCoord), colorScheme: .light, dynamicTypeSize: .accessibility2)
+        #endif
+
+        // 3. Pre-read bounded FileHandle import security tests
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("zdr-import-sec-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let subDir = tmpRoot.appendingPathComponent("folder", isDirectory: true)
+        try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+
+        let validURL = tmpRoot.appendingPathComponent("notes.md")
+        try Data("# Private notes\nZero retention.".utf8).write(to: validURL)
+
+        // 55 KiB of 2-byte UTF-8 ("é") so truncating at 48 KiB splits cleanly without failing UTF-8 decoding
+        let largeValidUTF8URL = tmpRoot.appendingPathComponent("multibyte.txt")
+        let multiByteChunk = String(repeating: "é", count: 28_000) // 56,000 bytes (> 48 KiB, < 2 MiB)
+        try Data(multiByteChunk.utf8).write(to: largeValidUTF8URL)
+
+        let oversizedURL = tmpRoot.appendingPathComponent("huge.log")
+        try Data(repeating: 0x41, count: RootAgentView.maxAttachmentFileSizeBytes + 64).write(to: oversizedURL)
+
+        let binaryURL = tmpRoot.appendingPathComponent("binary.dat")
+        try Data([0x89, 0x50, 0x4E, 0x47, 0x00, 0x01]).write(to: binaryURL)
+
+        let invalidUTF8URL = tmpRoot.appendingPathComponent("badutf8.txt")
+        try Data([0xFF, 0xFE, 0xFD, 0xFC]).write(to: invalidUTF8URL)
+
+        let emptyURL = tmpRoot.appendingPathComponent("empty.txt")
+        try Data().write(to: emptyURL)
+
+        let missingURL = tmpRoot.appendingPathComponent("does-not-exist.txt")
+
+        #expect(RootAgentView.readValidatedTextAttachment(from: subDir) == .notRegularFile)
+        #expect(RootAgentView.readValidatedTextAttachment(from: oversizedURL) == .fileTooLarge)
+        #expect(RootAgentView.readValidatedTextAttachment(from: binaryURL) == .binaryOrUnreadable)
+        #expect(RootAgentView.readValidatedTextAttachment(from: invalidUTF8URL) == .binaryOrUnreadable)
+        #expect(RootAgentView.readValidatedTextAttachment(from: emptyURL) == .binaryOrUnreadable)
+        #expect(RootAgentView.readValidatedTextAttachment(from: missingURL) == .binaryOrUnreadable)
+        #expect(RootAgentView.readValidatedTextAttachment(from: validURL, maxFileSizeBytes: 0) == .binaryOrUnreadable)
+
+        // Valid bounded truncation on 56 KB multi-byte UTF-8 file (test odd maxBytes so 2-byte char splits)
+        if case .text(let truncated) = RootAgentView.readValidatedTextAttachment(from: largeValidUTF8URL, maxTextBytes: 49_151) {
+            #expect(!truncated.isEmpty)
+            #expect(truncated.utf8.count <= 49_151)
+        } else {
+            Issue.record("Expected multi-byte UTF-8 file to truncate cleanly without rejecting")
+        }
+        #expect(RootAgentView.decodeBoundedUTF8(Data([0xFF, 0xFE, 0xFD, 0xFC]), wasPossiblyTruncated: true) == nil)
+        #expect(RootAgentView.decodeBoundedUTF8(Data([0xFF, 0xFE]), wasPossiblyTruncated: false) == nil)
+
+        // Banner errors surfaced cleanly for every rejection case, never silently attaching bad files
+        #expect(RootAgentView.bannerError(forAttachmentRejection: .text("ok")) == nil)
+        #expect(RootAgentView.bannerError(forAttachmentRejection: .notRegularFile)?.message.contains("Folders") == true)
+        #expect(RootAgentView.bannerError(forAttachmentRejection: .fileTooLarge)?.message.contains("2 MB") == true)
+        #expect(RootAgentView.bannerError(forAttachmentRejection: .binaryOrUnreadable)?.message.contains("plain text") == true)
+
+        let importCoord = makeCoordinator()
+        RootAgentView.importAttachedFiles(from: [oversizedURL], into: importCoord)
+        #expect(importCoord.pendingAttachments.isEmpty)
+        #expect(importCoord.bannerError?.message.contains("2 MB") == true)
+
+        RootAgentView.importAttachedFiles(from: [subDir], into: importCoord)
+        #expect(importCoord.pendingAttachments.isEmpty)
+        #expect(importCoord.bannerError?.message.contains("Folders") == true)
+
+        RootAgentView.importAttachedFiles(from: [binaryURL], into: importCoord)
+        #expect(importCoord.pendingAttachments.isEmpty)
+        #expect(importCoord.bannerError?.message.contains("plain text") == true)
+
+        // Valid import attaches cleanly and clears prior general banner error
+        RootAgentView.importAttachedFiles(from: [validURL], into: importCoord)
+        #expect(importCoord.pendingAttachments == ["notes.md"])
+        #expect(importCoord.pendingAttachmentContents["notes.md"] == "# Private notes\nZero retention.")
+        #expect(importCoord.bannerError == nil)
     }
 }

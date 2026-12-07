@@ -182,12 +182,12 @@ public struct ZDRSSEParser: Sendable {
         }
 
         if let usageObj = raw["usage"] as? [String: Any] {
-            let promptTokens = UInt64((usageObj["prompt_tokens"] as? NSNumber)?.int64Value ?? 0)
-            let completionTokens = UInt64((usageObj["completion_tokens"] as? NSNumber)?.int64Value ?? 0)
+            let promptTokens = UInt64(max(0, (usageObj["prompt_tokens"] as? NSNumber)?.int64Value ?? 0))
+            let completionTokens = UInt64(max(0, (usageObj["completion_tokens"] as? NSNumber)?.int64Value ?? 0))
             let promptDetails = usageObj["prompt_tokens_details"] as? [String: Any]
-            let cachedTokens = UInt64((promptDetails?["cached_tokens"] as? NSNumber)?.int64Value ?? 0)
+            let cachedTokens = UInt64(max(0, (promptDetails?["cached_tokens"] as? NSNumber)?.int64Value ?? 0))
             let completionDetails = usageObj["completion_tokens_details"] as? [String: Any]
-            let reasoningTokens = UInt64((completionDetails?["reasoning_tokens"] as? NSNumber)?.int64Value ?? 0)
+            let reasoningTokens = UInt64(max(0, (completionDetails?["reasoning_tokens"] as? NSNumber)?.int64Value ?? 0))
             let uncached = promptTokens >= cachedTokens ? (promptTokens - cachedTokens) : promptTokens
 
             chunks.append(
@@ -224,7 +224,16 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
     private let projectSlug: String?
     private let session: URLSession
     private let ownsSession: Bool
+    private let redirectBlocker = ZDRRedirectBlockingDelegate()
     private let decoder = JSONDecoder()
+
+    internal var sessionConfigurationForTesting: URLSessionConfiguration {
+        session.configuration
+    }
+
+    internal var hasRedirectBlockingDelegateForTesting: Bool {
+        session.delegate is ZDRRedirectBlockingDelegate
+    }
 
     public init(
         appOrigin: URL = ZDRCloudTransport.defaultAppOrigin,
@@ -246,10 +255,10 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
             self.session = session
             self.ownsSession = false
         } else if allowLoopbackForTesting && Self.isLoopbackHost(apiOrigin.host) {
-            self.session = ZDRURLSessionFactory.makeLocalEphemeralSession()
+            self.session = ZDRURLSessionFactory.makeLocalEphemeralSession(delegate: redirectBlocker)
             self.ownsSession = true
         } else {
-            self.session = ZDRURLSessionFactory.makeEphemeralTLS13Session()
+            self.session = ZDRURLSessionFactory.makeEphemeralTLS13Session(delegate: redirectBlocker)
             self.ownsSession = true
         }
     }
@@ -452,6 +461,10 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
 
         let start = try decoder.decode(DeviceLoginStartResponse.self, from: data)
         _ = try Self.validateVerificationURI(
+            start.verificationURI,
+            allowLoopback: allowLoopbackForTesting
+        )
+        _ = try Self.validateVerificationURI(
             start.verificationURIComplete,
             allowLoopback: allowLoopbackForTesting
         )
@@ -608,6 +621,9 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         }
         if http.statusCode == 401 {
             throw ZDRTransportError.unauthorized
+        }
+        if (300..<400).contains(http.statusCode) {
+            throw ZDRTransportError.insecureTransportBlocked
         }
         guard (200..<300).contains(http.statusCode) else {
             return ZDRModelCatalog.builtinModels
@@ -955,7 +971,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
             let asyncBytes: URLSession.AsyncBytes
             let response: URLResponse
             do {
-                (asyncBytes, response) = try await session.bytes(for: urlRequest)
+                (asyncBytes, response) = try await session.bytes(for: urlRequest, delegate: redirectBlocker)
             } catch {
                 if attempt < Self.maxRetryAttempts {
                     attempt += 1
@@ -1498,6 +1514,8 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
             .map { min(max($0, 1), 5) }
 
         switch statusCode {
+        case 300..<400:
+            return (.insecureTransportBlocked, false, nil)
         case 401:
             return (.unauthorized, false, nil)
         case 402:
@@ -1616,7 +1634,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
 
     private func performDataRequest(_ request: URLRequest) async throws -> (Data, URLResponse) {
         do {
-            return try await session.data(for: request)
+            return try await session.data(for: request, delegate: redirectBlocker)
         } catch is CancellationError {
             throw CancellationError()
         } catch let urlErr as URLError where urlErr.code == .cancelled {
@@ -1632,7 +1650,6 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         req.httpMethod = "GET"
         req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
 
-        let redirectBlocker = ZDRRedirectBlockingDelegate()
         let asyncBytes: URLSession.AsyncBytes
         let response: URLResponse
         do {
@@ -1688,6 +1705,8 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         allowUnserved404: Bool
     ) -> ZDRTransportError {
         switch statusCode {
+        case 300..<400:
+            return .insecureTransportBlocked
         case 404 where allowUnserved404:
             return .imageEndpointUnserved
         case 401:
@@ -1706,6 +1725,8 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
 
     private func mapSimpleHTTPStatus(_ statusCode: Int, headers: HTTPURLResponse) -> ZDRTransportError {
         switch statusCode {
+        case 300..<400:
+            return .insecureTransportBlocked
         case 401:
             return .unauthorized
         case 402:
@@ -1741,19 +1762,5 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
             delayMs = min(250 &<< shift, 4_000)
         }
         try await Task.sleep(nanoseconds: delayMs * 1_000_000)
-    }
-}
-
-/// Strict `URLSessionTaskDelegate` that refuses all HTTP redirections on untrusted cloud image
-/// downloads so a public HTTPS URL can never redirect to `http://` or a private/loopback IP.
-internal final class ZDRRedirectBlockingDelegate: NSObject, URLSessionTaskDelegate, Sendable {
-    func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest,
-        completionHandler: @escaping @Sendable (URLRequest?) -> Void
-    ) {
-        completionHandler(nil)
     }
 }

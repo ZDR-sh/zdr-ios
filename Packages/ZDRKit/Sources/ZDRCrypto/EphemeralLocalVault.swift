@@ -124,6 +124,9 @@ public actor EphemeralLocalVault {
         try validateRecordID(id)
         switch mode {
         case .ephemeralInMemory:
+            if var old = memoryRecords.removeValue(forKey: id) {
+                zeroize(&old)
+            }
             memoryRecords[id] = plaintext
 
         case .encryptedOnDevice:
@@ -132,13 +135,12 @@ public actor EphemeralLocalVault {
     }
 
     public func load(id: String) throws -> Data? {
-        try validateRecordID(id)
+        let fileURL = try safeRecordFileURL(for: id)
         switch mode {
         case .ephemeralInMemory:
             return memoryRecords[id]
 
         case .encryptedOnDevice:
-            let fileURL = recordFileURL(for: id)
             guard fileManager.fileExists(atPath: fileURL.path) else {
                 return nil
             }
@@ -165,17 +167,19 @@ public actor EphemeralLocalVault {
             )
             return items
                 .filter { $0.pathExtension == Self.fileExtension }
-                .map { $0.deletingPathExtension().lastPathComponent }
+                .compactMap { url -> String? in
+                    let stem = url.deletingPathExtension().lastPathComponent
+                    return (try? validateRecordID(stem)) != nil ? stem : nil
+                }
                 .sorted()
         }
     }
 
     public func delete(id: String) throws {
-        try validateRecordID(id)
+        let fileURL = try safeRecordFileURL(for: id)
         if var mem = memoryRecords.removeValue(forKey: id) {
             zeroize(&mem)
         }
-        let fileURL = recordFileURL(for: id)
         if fileManager.fileExists(atPath: fileURL.path) {
             try fileManager.removeItem(at: fileURL)
         }
@@ -205,7 +209,15 @@ public actor EphemeralLocalVault {
     }
 
     public func recordURLForTesting(id: String) -> URL {
-        recordFileURL(for: id)
+        if let safe = try? safeRecordFileURL(for: id) {
+            return safe
+        }
+        let hashHex = SHA3_256.hash(data: Data(id.utf8)).withUnsafeBytes { raw in
+            ZDRHex.encode(UnsafeRawBufferPointer(rebasing: raw.prefix(16)))
+        }
+        return vaultDirectoryURL
+            .standardizedFileURL
+            .appendingPathComponent("invalid-\(hashHex).\(Self.fileExtension)", isDirectory: false)
     }
 
     // MARK: - Vault Format v2 ("ZDV2") Per-Record PQC Encapsulation
@@ -247,7 +259,7 @@ public actor EphemeralLocalVault {
         buffer.removeLast(idHash.count)
         buffer.append(sealed.combined)
 
-        let fileURL = recordFileURL(for: id)
+        let fileURL = try safeRecordFileURL(for: id)
         try buffer.write(to: fileURL, options: [.atomic, .completeFileProtection])
         try excludeFromBackup(fileURL)
     }
@@ -559,8 +571,25 @@ public actor EphemeralLocalVault {
         try mutableURL.setResourceValues(values)
     }
 
-    private func recordFileURL(for id: String) -> URL {
-        vaultDirectoryURL.appendingPathComponent("\(id).\(Self.fileExtension)", isDirectory: false)
+    private func safeRecordFileURL(for id: String) throws -> URL {
+        try validateRecordID(id)
+        return try Self.resolveContainedFileURL(
+            in: vaultDirectoryURL,
+            filename: "\(id).\(Self.fileExtension)"
+        )
+    }
+
+    internal static func resolveContainedFileURL(in vaultDirectoryURL: URL, filename: String) throws -> URL {
+        let canonicalVaultDir = vaultDirectoryURL.standardizedFileURL
+        let candidate = canonicalVaultDir
+            .appendingPathComponent(filename, isDirectory: false)
+            .standardizedFileURL
+        guard candidate.deletingLastPathComponent().path == canonicalVaultDir.path,
+              candidate.lastPathComponent == filename
+        else {
+            throw ZDRCryptoError.invalidVaultIdentifier
+        }
+        return candidate
     }
 
     private func validateRecordID(_ id: String) throws {

@@ -20,6 +20,7 @@ public enum ZDRCryptoError: Error, LocalizedError, Sendable, Equatable {
     case unexpectedFrameDirection
     case replayDetected
     case sessionRekeyRequired
+    case rekeyRateLimited
     case invalidEpoch
     case invalidPairingQR
     case pairingExpired
@@ -56,6 +57,8 @@ public enum ZDRCryptoError: Error, LocalizedError, Sendable, Equatable {
             return "Duplicate or out-of-order message rejected."
         case .sessionRekeyRequired:
             return "Session key refresh required. Reconnect to continue."
+        case .rekeyRateLimited:
+            return "Too many session key refreshes. Connection closed."
         case .invalidEpoch:
             return "Session key state is out of sync."
         case .invalidPairingQR:

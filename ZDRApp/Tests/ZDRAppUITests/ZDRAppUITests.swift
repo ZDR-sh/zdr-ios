@@ -540,7 +540,14 @@ final class ZDRAppUITests: XCTestCase {
     func testDeviceLoginAndManualAPIKeySheetFlow() throws {
         let app = XCUIApplication()
         app.launch()
-        // Signed-out cold launch shows Sign in to ZDR.sh button on empty canvas
+        // Fresh cold launch presents Onboarding; skip cleanly to reach signed-out empty canvas
+        let onboardingSkipForNow = app.buttons["onboarding.skipForNowButton"]
+        if onboardingSkipForNow.waitForExistence(timeout: 4) {
+            onboardingSkipForNow.tap()
+        } else if app.buttons["onboarding.skipButton"].waitForExistence(timeout: 1) {
+            app.buttons["onboarding.skipButton"].tap()
+        }
+        // Signed-out empty canvas shows Sign in to ZDR.sh button
         let signInButton = app.buttons["canvas.signInButton"]
         if signInButton.waitForExistence(timeout: 5) {
             signInButton.tap()
@@ -735,6 +742,116 @@ final class ZDRAppUITests: XCTestCase {
             if stopBtn.waitForExistence(timeout: 3) {
                 stopBtn.tap()
             }
+        }
+    }
+
+    @MainActor
+    func testFirstRunOnboardingWalkthroughAndSkipToCanvas() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--qa-scene", "onboarding"]
+        app.launch()
+
+        // Step 0: Welcome (clean single bottom "Skip for now", zero redundant top-right Skip)
+        XCTAssertTrue(app.staticTexts["Fast AI. Zero retention."].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["Zero data retention"].exists)
+        XCTAssertTrue(app.staticTexts["Encrypted on this device"].exists)
+        XCTAssertTrue(app.staticTexts["Control your computer"].exists)
+        XCTAssertTrue(app.buttons["onboarding.skipForNowButton"].exists)
+        XCTAssertFalse(app.buttons["onboarding.skipButton"].exists)
+
+        let getStarted = app.buttons["onboarding.getStartedButton"]
+        XCTAssertTrue(getStarted.waitForExistence(timeout: 5))
+        getStarted.tap()
+
+        // Step 1: Connect Account or API Key
+        XCTAssertTrue(app.staticTexts["Connect to ZDR.sh"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["onboarding.signInButton"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["onboarding.backButton"].exists)
+        XCTAssertTrue(app.buttons["onboarding.skipButton"].exists)
+
+        // Expand inline API key card right in place; auto-scroll reveals Verify CTA above keyboard
+        let expandAPIKey = app.buttons["onboarding.apiKeyExpandButton"]
+        XCTAssertTrue(expandAPIKey.waitForExistence(timeout: 5))
+        expandAPIKey.tap()
+
+        let apiKeyField = app.secureTextFields["onboarding.apiKeyField"]
+        XCTAssertTrue(apiKeyField.waitForExistence(timeout: 5))
+        apiKeyField.tap()
+        apiKeyField.typeText("zdr-invalid")
+        let verifyButton = app.buttons["onboarding.verifyAPIKeyButton"]
+        XCTAssertTrue(verifyButton.waitForExistence(timeout: 5))
+        XCTAssertTrue(verifyButton.isHittable)
+
+        // Collapse API key card and test Continue without signing in -> Step 2 Ready
+        expandAPIKey.tap()
+        let continueWithoutSignIn = app.buttons["onboarding.continueWithoutSignInButton"]
+        if continueWithoutSignIn.waitForExistence(timeout: 4) {
+            continueWithoutSignIn.tap()
+            XCTAssertTrue(app.staticTexts["You're all set"].waitForExistence(timeout: 5))
+            XCTAssertTrue(app.staticTexts["Ready for local pairing"].waitForExistence(timeout: 5))
+            XCTAssertTrue(app.buttons["onboarding.startChattingButton"].exists)
+
+            // Navigate back to Step 1 and tap Skip -> dissolves cleanly into live empty canvas
+            app.buttons["onboarding.backButton"].tap()
+            XCTAssertTrue(app.staticTexts["Connect to ZDR.sh"].waitForExistence(timeout: 5))
+        }
+
+        let skipButton = app.buttons["onboarding.skipButton"]
+        XCTAssertTrue(skipButton.waitForExistence(timeout: 5))
+        skipButton.tap()
+
+        // Live empty canvas appears smoothly once onboarding completes
+        XCTAssertTrue(app.buttons["topBar.sessionsButton"].waitForExistence(timeout: 6))
+        XCTAssertTrue(app.buttons["topBar.targetPill"].exists)
+    }
+
+    @MainActor
+    func testComposerSlashCommandBarFlow() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--qa-scene", "canvas-empty"]
+        app.launch()
+
+        let textField = app.textViews["composer.textField"].exists
+            ? app.textViews["composer.textField"]
+            : app.textFields["composer.textField"]
+        XCTAssertTrue(textField.waitForExistence(timeout: 8))
+        textField.tap()
+        textField.typeText("/")
+
+        let imageCmd = app.buttons["slashCommand.image"]
+        XCTAssertTrue(imageCmd.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["slashCommand.new"].exists)
+        XCTAssertTrue(app.buttons["slashCommand.models"].exists)
+        XCTAssertTrue(app.buttons["slashCommand.burn"].exists)
+
+        // Filter to /image and execute -> activates image creation mode pill
+        textField.typeText("im")
+        XCTAssertTrue(imageCmd.waitForExistence(timeout: 3))
+        imageCmd.tap()
+
+        let exitImageMode = app.buttons["Exit image creation mode"]
+        XCTAssertTrue(exitImageMode.waitForExistence(timeout: 5))
+        exitImageMode.tap()
+        XCTAssertTrue(exitImageMode.waitForNonExistence(timeout: 5))
+
+        // Type /models -> opens Targets sheet
+        textField.tap()
+        textField.typeText("/models")
+        let modelsCmd = app.buttons["slashCommand.models"]
+        XCTAssertTrue(modelsCmd.waitForExistence(timeout: 4))
+        modelsCmd.tap()
+        XCTAssertTrue(app.navigationBars["Targets"].waitForExistence(timeout: 5))
+        app.buttons["Close"].firstMatch.tap()
+
+        // Type /burn -> opens confirmation dialog and cancels cleanly
+        textField.tap()
+        textField.typeText("/burn")
+        let burnCmd = app.buttons["slashCommand.burn"]
+        XCTAssertTrue(burnCmd.waitForExistence(timeout: 4))
+        burnCmd.tap()
+        let cancelBtn = app.buttons["Cancel"].firstMatch
+        if cancelBtn.waitForExistence(timeout: 4) {
+            cancelBtn.tap()
         }
     }
 }

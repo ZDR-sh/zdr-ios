@@ -260,6 +260,7 @@ struct UITextComplianceTests {
             ZDRCryptoError.invalidPairingQR,
             ZDRCryptoError.fingerprintMismatch,
             ZDRCryptoError.deviceRevoked,
+            ZDRCryptoError.rekeyRateLimited,
             ZDRImageGenerationError.emptyPrompt,
             ZDRImageGenerationError.signInRequired,
             ZDRImageGenerationError.unavailableOnDevice,
@@ -339,11 +340,11 @@ struct UITextComplianceTests {
         #expect(byType["NSPrivacyAccessedAPICategoryUserDefaults"]?.contains("CA92.1") == true)
         #expect(byType["NSPrivacyAccessedAPICategoryFileTimestamp"]?.contains("C617.1") == true)
 
-        // 3. Build 9 version verification in project.pbxproj
+        // 3. Build 10 version verification in project.pbxproj
         let pbxprojURL = repoRoot.appendingPathComponent("ZDRApp.xcodeproj/project.pbxproj")
         let pbxproj = try String(contentsOf: pbxprojURL, encoding: .utf8)
-        #expect(pbxproj.contains("CURRENT_PROJECT_VERSION = 9;"))
-        #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 8;"))
+        #expect(pbxproj.contains("CURRENT_PROJECT_VERSION = 10;"))
+        #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 9;"))
 
         // 4. AppIntents metadata copy hygiene + App Store ITMS-90626 Siri compliance
         let intentTexts: [String] = [
@@ -442,6 +443,31 @@ struct UITextComplianceTests {
         let sidebarURL = repoRoot.appendingPathComponent("ZDRApp/App/Features/SessionDrawerSheetView.swift")
         let sidebarBurnSrc = try String(contentsOf: sidebarURL, encoding: .utf8)
         #expect(sidebarBurnSrc.contains("ZDRIntentRouter.wipeVolatileCaches()"))
+
+        // 9. Build 10 Onboarding App Store 5.1.1(v) Skip + API key residue wipe + bounded file import
+        let onboardingURL = repoRoot.appendingPathComponent("ZDRApp/App/Features/OnboardingSetupView.swift")
+        let onboardingSrc = try String(contentsOf: onboardingURL, encoding: .utf8)
+        #expect(onboardingSrc.contains("\"Skip\""))
+        #expect(onboardingSrc.contains("\"Continue without signing in\""))
+        #expect(onboardingSrc.contains("apiKey = \"\""))
+        #expect(onboardingSrc.contains("scenePhase"))
+        #expect(!onboardingSrc.contains("ZDRSettingIcon("))
+        #expect(!onboardingSrc.contains("ZDRMonogramAvatar"))
+        #expect(!onboardingSrc.contains("app/billing"))
+        #expect(!onboardingSrc.contains("ImagePlayground"))
+
+        let deviceLoginURL = repoRoot.appendingPathComponent("ZDRApp/App/Features/DeviceLoginSheetView.swift")
+        let deviceLoginSrc = try String(contentsOf: deviceLoginURL, encoding: .utf8)
+        #expect(deviceLoginSrc.contains("scenePhase"))
+        #expect(deviceLoginSrc.contains("apiKey = \"\""))
+
+        let rootAgentURL = repoRoot.appendingPathComponent("ZDRApp/App/RootAgentView.swift")
+        let rootAgentSrc = try String(contentsOf: rootAgentURL, encoding: .utf8)
+        #expect(rootAgentSrc.contains("startAccessingSecurityScopedResource"))
+        #expect(rootAgentSrc.contains("stopAccessingSecurityScopedResource"))
+        #expect(rootAgentSrc.contains("resourceValues(forKeys:"))
+        #expect(rootAgentSrc.contains("FileHandle(forReadingFrom:"))
+        #expect(!rootAgentSrc.contains("Data(contentsOf:"))
     }
 
     // MARK: - Helpers

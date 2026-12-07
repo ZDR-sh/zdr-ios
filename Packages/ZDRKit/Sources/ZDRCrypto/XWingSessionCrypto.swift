@@ -16,6 +16,8 @@ public enum ZDRRemoteConstants: Sendable {
     public static let softRekeyAgeSeconds: TimeInterval = 30 * 60
     public static let hardRekeyAgeSeconds: TimeInterval = 60 * 60
     public static let rekeyDrainGraceSeconds: TimeInterval = 5.0
+    public static let peerRekeyFloodMaxCount = 8
+    public static let peerRekeyFloodWindowSeconds: TimeInterval = 10.0
     public static let maxHandshakeClockSkewMs: Int64 = 120_000
 
     public static let mldsa65PublicKeyLength = 1_952
@@ -716,8 +718,11 @@ public enum XWingServerHandshake: Sendable {
             throw ZDRCryptoError.invalidEncoding
         }
 
-        // Reject excessive clock skew before lattice operations.
-        if abs(nowMs - clientHello.clientTsMs) > ZDRRemoteConstants.maxHandshakeClockSkewMs {
+        // Reject excessive clock skew before lattice operations (overflow-safe across full Int64 range).
+        let skewMs: UInt64 = nowMs >= clientHello.clientTsMs
+            ? UInt64(bitPattern: nowMs &- clientHello.clientTsMs)
+            : UInt64(bitPattern: clientHello.clientTsMs &- nowMs)
+        if skewMs > UInt64(ZDRRemoteConstants.maxHandshakeClockSkewMs) {
             throw ZDRCryptoError.handshakeClockSkew
         }
 
@@ -828,6 +833,7 @@ public struct XWingSession: Sendable {
     private var recvWindow: ReplayWindow
     private var previousDrain: PreviousEpochDrain?
     private var pendingRekey: PendingRekeyState?
+    private var peerRekeyTimestamps: [Date] = []
 
     public init(
         role: ZDRSessionRole,
@@ -1025,6 +1031,11 @@ public struct XWingSession: Sendable {
         guard currentEpoch < UInt32.max, requestedEpoch == currentEpoch + 1 else {
             throw ZDRCryptoError.invalidEpoch
         }
+        let windowStart = now.addingTimeInterval(-ZDRRemoteConstants.peerRekeyFloodWindowSeconds)
+        peerRekeyTimestamps.removeAll { $0 < windowStart }
+        guard peerRekeyTimestamps.count < ZDRRemoteConstants.peerRekeyFloodMaxCount else {
+            throw ZDRCryptoError.rekeyRateLimited
+        }
         let peerEphPK = Data(payload.dropFirst(4))
         var (ssRekey, ctRekey) = try XWingKeypair.encapsulate(to: peerEphPK)
         defer { zeroize(&ssRekey) }
@@ -1036,6 +1047,7 @@ public struct XWingSession: Sendable {
 
         // Encrypt RekeyResponse under current epoch BEFORE promoting keys.
         let responseFrame = try seal(frameType: .rekeyResponse, plaintext: responsePayload, now: now)
+        peerRekeyTimestamps.append(now)
         promoteEpoch(nextEpoch: requestedEpoch, ssRekey: ssRekey, now: now)
         return responseFrame
     }
@@ -1080,9 +1092,11 @@ public struct XWingSession: Sendable {
             drain.zeroizeAll()
         }
         pendingRekey = nil
+        peerRekeyTimestamps.removeAll()
     }
 
     private mutating func promoteEpoch(nextEpoch: UInt32, ssRekey: Data, now: Date) {
+        pendingRekey = nil
         var prkNext = ZDRRemoteKeySchedule.extractPRK(salt: rekeySecret, ikm: ssRekey)
         defer { zeroize(&prkNext) }
 

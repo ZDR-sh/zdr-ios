@@ -276,7 +276,7 @@ public actor BonjourHarnessDiscovery {
             if v < 0x20 || (v >= 0x7F && v <= 0x9F) { continue }
             if (v >= 0x202A && v <= 0x202E) || (v >= 0x2066 && v <= 0x2069) { continue }
             if v == 0x200E || v == 0x200F || v == 0x061C { continue }
-            if (v >= 0x200B && v <= 0x200D) || v == 0xFEFF || v == 0x00AD { continue }
+            if (v >= 0x200B && v <= 0x200D) || v == 0xFEFF || v == 0x00AD || v == 0x2060 { continue }
             if v >= 0xE0000 && v <= 0xE007F { continue }
             scalars.append(scalar)
             if scalars.count == 32 { break }

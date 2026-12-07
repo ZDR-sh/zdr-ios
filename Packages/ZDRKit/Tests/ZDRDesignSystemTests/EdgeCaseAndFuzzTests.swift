@@ -311,6 +311,75 @@ struct EdgeCaseAndFuzzTests {
         #expect(copiedValue == rawCode)
     }
 
+    @Test @MainActor func codeBlockWellExtractWrappedIndentationEliminatesOrphanBlankLinesAndHyphenation() {
+        // Empty line preserves blank line height with zero indent and disabled hyphenation
+        let empty = CodeBlockWell.extractWrappedIndentation(AttributedString(""))
+        #expect(empty.indentColumns == 0)
+        #expect(String(empty.trimmed.characters) == " ")
+        #expect(empty.trimmed.languageIdentifier == "zxx")
+
+        // Whitespace-only line collapses cleanly without dangling empty indent
+        let spacesOnly = CodeBlockWell.extractWrappedIndentation(AttributedString("    \t  "))
+        #expect(spacesOnly.indentColumns == 0)
+        #expect(String(spacesOnly.trimmed.characters) == " ")
+
+        // Unindented identifier keeps 0 indent, exact text, and disables auto-hyphenation
+        let unindented = CodeSyntaxHighlighter.highlight(code: "zeroizeSessionBuffers()", language: "swift")
+        let extractedUnindented = CodeBlockWell.extractWrappedIndentation(unindented)
+        #expect(extractedUnindented.indentColumns == 0)
+        #expect(String(extractedUnindented.trimmed.characters) == "zeroizeSessionBuffers()")
+        #expect(extractedUnindented.trimmed.languageIdentifier == "zxx")
+
+        // 4-space indented long call strips leading whitespace so first token starts flush on gutter baseline
+        let indentedRaw = "    scheduleReconnect(delaySeconds: 1.5)"
+        let highlighted = CodeSyntaxHighlighter.highlight(code: indentedRaw, language: "swift")
+        let extracted = CodeBlockWell.extractWrappedIndentation(highlighted, maxColumns: 6)
+        #expect(extracted.indentColumns == 4)
+        #expect(String(extracted.trimmed.characters) == "scheduleReconnect(delaySeconds: 1.5)")
+        #expect(!String(extracted.trimmed.characters).hasPrefix(" "))
+        #expect(!String(extracted.trimmed.characters).hasPrefix("\u{00A0}"))
+        if let fnRange = extracted.trimmed.range(of: "scheduleReconnect") {
+            #expect(extracted.trimmed[fnRange].foregroundColor == ZDRColor.codeFunction)
+        }
+
+        // Tabs count as 4 columns each and cap cleanly at maxColumns for narrow AX2 viewports
+        let deepTabs = CodeSyntaxHighlighter.highlight(code: "\t\t  return true", language: "swift")
+        let cappedAX = CodeBlockWell.extractWrappedIndentation(deepTabs, maxColumns: 6)
+        #expect(cappedAX.indentColumns == 6)
+        #expect(String(cappedAX.trimmed.characters) == "return true")
+        if let kwRange = cappedAX.trimmed.range(of: "return") {
+            #expect(cappedAX.trimmed[kwRange].foregroundColor == ZDRColor.codeKeyword)
+        }
+
+        let uncappedDefault = CodeBlockWell.extractWrappedIndentation(deepTabs)
+        #expect(uncappedDefault.indentColumns == 8)
+
+        // Negative cap clamps safely to 0
+        let zeroCap = CodeBlockWell.extractWrappedIndentation(highlighted, maxColumns: -4)
+        #expect(zeroCap.indentColumns == 0)
+        #expect(String(zeroCap.trimmed.characters) == "scheduleReconnect(delaySeconds: 1.5)")
+
+        // Indentation column config scales cleanly between standard and AX sizes
+        let stdCfg = CodeBlockWell.wrappedIndentConfig(isAccessibilitySize: false, gutterDigitWidth: 8)
+        #expect(stdCfg.maxColumns == 8 && stdCfg.columnWidth == 8)
+        let axCfg = CodeBlockWell.wrappedIndentConfig(isAccessibilitySize: true, gutterDigitWidth: 18)
+        #expect(axCfg.maxColumns == 6 && axCfg.columnWidth == 11)
+
+        // Raw code passed to Copy is never mutated
+        let qaCode = """
+        // Preserve session across transient Wi-Fi sleep drops
+        guard reason == .explicitBurn else {
+            scheduleReconnect(delaySeconds: 1.5)
+            return
+        }
+        zeroizeSessionBuffers()
+        """
+        var copied: String?
+        let well = CodeBlockWell(language: "swift", code: qaCode) { copied = $0 }
+        well.onCopy?(well.code)
+        #expect(copied == qaCode)
+    }
+
     // MARK: - 3. Parser, Math & Cache Hardening
 
     @Test func mathFormatterRejectsCurrencyAndShellVariablesWhilePreservingInlineMath() {

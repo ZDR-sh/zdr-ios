@@ -266,10 +266,30 @@ public protocol CloudInferenceTransport: Sendable {
     func streamChatCompletion(_ request: CloudChatRequest) -> AsyncThrowingStream<CloudStreamEvent, Error>
 }
 
-// MARK: - Hardened Ephemeral URLSession Factory
+// MARK: - Strict Redirect-Blocking Delegate & Hardened Ephemeral URLSession Factory
+
+/// Strict `URLSessionTaskDelegate` that refuses all HTTP redirections so authenticated API
+/// requests, WebSocket upgrades, and cloud image downloads can NEVER follow 3xx redirects
+/// or leak `Authorization: Bearer` tokens to redirected hosts.
+public final class ZDRRedirectBlockingDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    public override init() {
+        super.init()
+    }
+
+    public func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
 
 public enum ZDRURLSessionFactory: Sendable {
-    /// Hardened ephemeral session enforcing TLS 1.3 minimum, zero URLCache, and zero cookies.
+    /// Hardened ephemeral session enforcing TLS 1.3 minimum, zero URLCache (`nil`),
+    /// zero cookies, and strict HTTP redirect blocking by default.
     public static func makeEphemeralTLS13Session(
         delegate: URLSessionDelegate? = nil,
         timeoutIntervalForRequest: TimeInterval = 60,
@@ -278,20 +298,23 @@ public enum ZDRURLSessionFactory: Sendable {
     ) -> URLSession {
         let config = URLSessionConfiguration.ephemeral
         config.tlsMinimumSupportedProtocolVersion = .TLSv13
-        config.urlCache = URLCache(memoryCapacity: 0, diskCapacity: 0)
+        config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         config.httpCookieAcceptPolicy = .never
         config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
         config.waitsForConnectivity = false
         config.timeoutIntervalForRequest = timeoutIntervalForRequest
         config.timeoutIntervalForResource = timeoutIntervalForResource
         if let protocolClasses {
             config.protocolClasses = protocolClasses
         }
-        return URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        let effectiveDelegate = delegate ?? ZDRRedirectBlockingDelegate()
+        return URLSession(configuration: config, delegate: effectiveDelegate, delegateQueue: nil)
     }
 
-    /// Ephemeral session for loopback or local private-subnet transports with zero cache/cookies.
+    /// Ephemeral session for loopback or local private-subnet transports with zero cache/cookies
+    /// and strict HTTP redirect blocking by default.
     public static func makeLocalEphemeralSession(
         delegate: URLSessionDelegate? = nil,
         timeoutIntervalForRequest: TimeInterval = 30,
@@ -299,16 +322,18 @@ public enum ZDRURLSessionFactory: Sendable {
         protocolClasses: [AnyClass]? = nil
     ) -> URLSession {
         let config = URLSessionConfiguration.ephemeral
-        config.urlCache = URLCache(memoryCapacity: 0, diskCapacity: 0)
+        config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         config.httpCookieAcceptPolicy = .never
         config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
         config.waitsForConnectivity = false
         config.timeoutIntervalForRequest = timeoutIntervalForRequest
         config.timeoutIntervalForResource = timeoutIntervalForResource
         if let protocolClasses {
             config.protocolClasses = protocolClasses
         }
-        return URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        let effectiveDelegate = delegate ?? ZDRRedirectBlockingDelegate()
+        return URLSession(configuration: config, delegate: effectiveDelegate, delegateQueue: nil)
     }
 }

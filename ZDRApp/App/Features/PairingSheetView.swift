@@ -69,6 +69,9 @@ struct PairingSheetView: View {
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .active {
                 cameraAuthStatus = AVCaptureDevice.authorizationStatus(for: .video)
+            } else if newPhase == .background {
+                isManualFieldFocused = false
+                manualCode = ""
             }
         }
         .onChange(of: coordinator.pairingState) { _, newState in

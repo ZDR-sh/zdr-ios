@@ -26,9 +26,39 @@ public struct SanitizedTextResult: Sendable, Equatable {
     }
 }
 
+public struct SanitizedApprovalBundle: Sendable, Equatable {
+    public let command: SanitizedTextResult
+    public let path: SanitizedTextResult?
+    public let unifiedDiff: SanitizedTextResult?
+
+    public var detectedHiddenCharacters: Bool {
+        command.detectedHiddenCharacters
+            || (path?.detectedHiddenCharacters ?? false)
+            || (unifiedDiff?.detectedHiddenCharacters ?? false)
+    }
+
+    public var totalFindingsCount: Int {
+        command.findingsCount
+            + (path?.findingsCount ?? 0)
+            + (unifiedDiff?.findingsCount ?? 0)
+    }
+}
+
 /// Reveals hidden Unicode Bidi overrides, Tag scalars, zero-width spoofing characters,
-/// and ANSI terminal escape sequences without mutating the original command string.
+/// and ANSI CSI/OSC terminal escape sequences without mutating the original command string.
 public enum ApprovalSanitizer: Sendable {
+    public static func sanitizeApproval(
+        command: String,
+        path: String? = nil,
+        unifiedDiff: String? = nil
+    ) -> SanitizedApprovalBundle {
+        SanitizedApprovalBundle(
+            command: sanitizeForDisplay(command),
+            path: path.map(sanitizeForDisplay),
+            unifiedDiff: unifiedDiff.map(sanitizeForDisplay)
+        )
+    }
+
     public static func sanitizeForDisplay(_ raw: String) -> SanitizedTextResult {
         let scalars = raw.unicodeScalars
         // Zero-allocation fast path for clean inputs (common case).
@@ -58,7 +88,7 @@ public enum ApprovalSanitizer: Sendable {
             let s = scalars[i]
             let v = s.value
 
-            // Detect ANSI CSI escape sequences: ESC '[' <params> <final byte 0x40...0x7E>
+            // Detect ANSI CSI (ESC '[' ... final) and OSC (ESC ']' ... BEL / ST) escape sequences.
             if v == 0x1B {
                 let next = scalars.index(after: i)
                 if next < scalars.endIndex && scalars[next].value == 0x5B {
@@ -71,6 +101,31 @@ public enum ApprovalSanitizer: Sendable {
                         }
                         if !(cj >= 0x20 && cj <= 0x3F) {
                             break
+                        }
+                        j = scalars.index(after: j)
+                    }
+                    output.append("[ESC]")
+                    findings += 1
+                    i = j
+                    continue
+                }
+                if next < scalars.endIndex && scalars[next].value == 0x5D {
+                    var j = scalars.index(after: next)
+                    while j < scalars.endIndex {
+                        let cj = scalars[j].value
+                        if cj == 0x07 || cj == 0x9C {
+                            j = scalars.index(after: j)
+                            break
+                        }
+                        if cj == 0x0A {
+                            break
+                        }
+                        if cj == 0x1B {
+                            let afterEsc = scalars.index(after: j)
+                            if afterEsc < scalars.endIndex && scalars[afterEsc].value == 0x5C {
+                                j = scalars.index(after: afterEsc)
+                                break
+                            }
                         }
                         j = scalars.index(after: j)
                     }
@@ -243,16 +298,24 @@ public enum SecretScanner: Sendable {
 // MARK: - Local-Only Auto-Expiring Pasteboard
 
 public enum SafePasteboard: Sendable {
+    #if canImport(UIKit)
+    internal static func makePasteboardOptions(
+        expirationSeconds: TimeInterval,
+        now: Date = Date()
+    ) -> [UIPasteboard.OptionsKey: Any] {
+        [
+            .localOnly: true,
+            .expirationDate: now.addingTimeInterval(max(1, expirationSeconds))
+        ]
+    }
+    #endif
+
     @MainActor
     public static func copySensitive(_ value: String, expirationSeconds: TimeInterval = 60) {
         #if canImport(UIKit)
-        let expiry = Date().addingTimeInterval(max(1, expirationSeconds))
         UIPasteboard.general.setItems(
             [[UTType.utf8PlainText.identifier: value]],
-            options: [
-                .localOnly: true,
-                .expirationDate: expiry
-            ]
+            options: makePasteboardOptions(expirationSeconds: expirationSeconds)
         )
         #endif
     }

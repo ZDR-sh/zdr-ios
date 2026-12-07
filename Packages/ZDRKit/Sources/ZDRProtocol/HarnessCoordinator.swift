@@ -463,6 +463,7 @@ public struct CanvasBannerError: Sendable, Equatable, Identifiable {
 // MARK: - Deterministic Visual QA Launch Scenes (`--qa-scene <name>`)
 
 public enum ZDRQAScene: String, Sendable, CaseIterable {
+    case onboarding = "onboarding"
     case canvasEmpty = "canvas-empty"
     case canvasEmptyHarness = "canvas-empty-harness"
     case canvasStreamingTools = "canvas-streaming-tools"
@@ -495,6 +496,7 @@ public enum ZDRQAScene: String, Sendable, CaseIterable {
 @Observable
 public final class HarnessCoordinator {
     private static let cloudAPIKeyAccount = "zdr-cloud-api-key"
+    public nonisolated static let onboardingCompletedKey = "zdr.onboardingCompleted.v1"
     private static let autoBurnIntervalSeconds: TimeInterval = 24 * 60 * 60
     /// 120 Hz stream coalescing interval (~8.33 ms) so rapid bursts flush smoothly at up to 120 fps.
     public static let streamCoalesceIntervalNanoseconds: UInt64 = 8_333_333
@@ -660,6 +662,32 @@ public final class HarnessCoordinator {
 
     // Sheet routing
     public var activeSheet: ActiveCoordinatorSheet?
+
+    // First-run onboarding state (smart existing-user migration, isolated in QA scenes)
+    public private(set) var hasCompletedOnboarding: Bool = false
+    public private(set) var isRunningQAScene: Bool = false
+
+    public var shouldPresentOnboarding: Bool {
+        !hasCompletedOnboarding
+    }
+
+    public func completeOnboarding() {
+        hasCompletedOnboarding = true
+        if !isRunningQAScene {
+            userDefaults.set(true, forKey: PrefKey.onboardingCompleted)
+        }
+    }
+
+    public func presentOnboarding() {
+        hasCompletedOnboarding = false
+    }
+
+    public func resetOnboardingForTesting() {
+        hasCompletedOnboarding = false
+        if !isRunningQAScene {
+            userDefaults.removeObject(forKey: PrefKey.onboardingCompleted)
+        }
+    }
 
     // Non-sensitive UI & privacy preferences
     public var historyPolicy: SessionHistoryPolicy = .encryptedOnDevice {
@@ -887,6 +915,7 @@ public final class HarnessCoordinator {
         await restoreCloudSessionFromKeychain()
         await reloadPairedHarnesses()
         await restoreLocalSessionsIfPermitted()
+        migrateExistingUserOnboardingIfNeeded(includeAsyncRestoredState: true)
         startBonjourDiscovery()
         startNetworkPathMonitoring()
 
@@ -3470,6 +3499,20 @@ public final class HarnessCoordinator {
         static let requireBiometricsForHighRisk = "zdr.pref.requireBiometricsForHighRisk"
         static let disableKeyboardLearning = "zdr.pref.disableKeyboardLearning"
         static let connectionPreferences = "zdr.pref.connectionPreferencesByHarness"
+        static let onboardingCompleted = "zdr.onboardingCompleted.v1"
+    }
+
+    private func migrateExistingUserOnboardingIfNeeded(includeAsyncRestoredState: Bool) {
+        guard !isRunningQAScene else { return }
+        guard userDefaults.object(forKey: PrefKey.onboardingCompleted) == nil else { return }
+        let hasSavedAPIKey = loadCloudAPIKey() != nil
+        let hasPairedInKeychain = ((try? keychain.listAccounts(service: ZDRKeychainService.pairedHarnesses))?.isEmpty == false)
+        let hasRestoredState = includeAsyncRestoredState
+            && (isCloudSignedIn || !pairedHarnesses.isEmpty || !sessions.isEmpty)
+        if hasSavedAPIKey || hasPairedInKeychain || hasRestoredState {
+            hasCompletedOnboarding = true
+            userDefaults.set(true, forKey: PrefKey.onboardingCompleted)
+        }
     }
 
     private func loadPreferences() {
@@ -3510,6 +3553,12 @@ public final class HarnessCoordinator {
                 }
             }
             connectionPreferencesByHarness = restored
+        }
+        if userDefaults.object(forKey: PrefKey.onboardingCompleted) != nil {
+            hasCompletedOnboarding = userDefaults.bool(forKey: PrefKey.onboardingCompleted)
+        } else {
+            hasCompletedOnboarding = false
+            migrateExistingUserOnboardingIfNeeded(includeAsyncRestoredState: false)
         }
     }
 
@@ -3638,8 +3687,10 @@ public final class HarnessCoordinator {
     // MARK: - Deterministic Visual QA Fixture Loader (`--qa-scene <name>`)
 
     public func applyQAScene(_ scene: ZDRQAScene) {
+        isRunningQAScene = true
         suppressPreferencePersistence = true
         defer { suppressPreferencePersistence = false }
+        hasCompletedOnboarding = (scene != .onboarding)
         let now = Date()
         let nowMs = Int64(now.timeIntervalSince1970 * 1000)
 
@@ -3888,6 +3939,20 @@ public final class HarnessCoordinator {
         activeSessionID = "session-qa-1"
 
         switch scene {
+        case .onboarding:
+            hasCompletedOnboarding = false
+            activeTarget = .zdrCloud
+            connectionState = .disconnected
+            activeTransportMode = nil
+            activeWorkspaceCwd = nil
+            activeGitBranch = nil
+            activeGitDirty = false
+            cloudAuthState = .signedOut
+            pairedHarnesses = []
+            sessions = []
+            messages = []
+            activeSheet = nil
+
         case .canvasEmpty:
             activeTarget = .zdrCloud
             connectionState = .disconnected

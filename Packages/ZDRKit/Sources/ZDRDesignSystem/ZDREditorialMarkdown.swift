@@ -1515,10 +1515,18 @@ public struct CodeBlockWell: View {
                     }
 
                     if wrap {
-                        Text(Self.wrapPreservingIndentation(line))
+                        let indentConfig = Self.wrappedIndentConfig(
+                            isAccessibilitySize: dynamicTypeSize.isAccessibilitySize,
+                            gutterDigitWidth: gutterDigitWidth
+                        )
+                        let wrapped = Self.extractWrappedIndentation(line, maxColumns: indentConfig.maxColumns)
+                        Text(wrapped.trimmed)
                             .font(ZDRTypography.codeBlock)
                             .lineSpacing(3)
+                            .allowsTightening(false)
+                            .typesettingLanguage(.explicit(Locale.Language(identifier: "zxx")))
                             .multilineTextAlignment(.leading)
+                            .padding(.leading, CGFloat(wrapped.indentColumns) * indentConfig.columnWidth)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .fixedSize(horizontal: false, vertical: true)
                             .textSelection(.enabled)
@@ -1526,12 +1534,76 @@ public struct CodeBlockWell: View {
                         Text(line.characters.isEmpty ? AttributedString(" ") : line)
                             .font(ZDRTypography.codeBlock)
                             .lineSpacing(3)
+                            .allowsTightening(false)
                             .fixedSize(horizontal: true, vertical: true)
                             .textSelection(.enabled)
                     }
                 }
             }
         }
+    }
+
+    /// Computes the maximum visual indentation columns and per-column step width for
+    /// wrapped code lines, keeping deeply indented code readable at Accessibility sizes.
+    public nonisolated static func wrappedIndentConfig(
+        isAccessibilitySize: Bool,
+        gutterDigitWidth: CGFloat
+    ) -> (maxColumns: Int, columnWidth: CGFloat) {
+        if isAccessibilitySize {
+            return (6, min(gutterDigitWidth * 0.65, 11))
+        }
+        return (8, gutterDigitWidth)
+    }
+
+    /// Extracts leading spaces and tabs (4 columns per tab) into a capped column count
+    /// while slicing leading whitespace out of the displayed `AttributedString` ONLY.
+    ///
+    /// Rendering the trimmed `Text` with `.padding(.leading, ...)` guarantees CoreText
+    /// never breaks immediately after leading indentation and leaves an orphan blank line
+    /// beside the line-number gutter on narrow Accessibility Dynamic Type widths.
+    /// Also disables linguistic hyphenation on the display string; raw copied `code` is untouched.
+    public nonisolated static func extractWrappedIndentation(
+        _ line: AttributedString,
+        maxColumns: Int = 8
+    ) -> (indentColumns: Int, trimmed: AttributedString) {
+        let safeCap = max(0, maxColumns)
+        let chars = line.characters
+        guard !chars.isEmpty else {
+            return (0, disablingHyphenation(in: AttributedString(" ")))
+        }
+
+        var firstNonIndent = chars.startIndex
+        var columns = 0
+        while firstNonIndent < chars.endIndex {
+            let ch = chars[firstNonIndent]
+            if ch == " " {
+                columns += 1
+                firstNonIndent = chars.index(after: firstNonIndent)
+            } else if ch == "\t" {
+                columns += 4
+                firstNonIndent = chars.index(after: firstNonIndent)
+            } else {
+                break
+            }
+        }
+
+        guard firstNonIndent < chars.endIndex else {
+            return (0, disablingHyphenation(in: AttributedString(" ")))
+        }
+
+        let trimmed = firstNonIndent > chars.startIndex
+            ? AttributedString(line[firstNonIndent..<chars.endIndex])
+            : line
+        return (min(columns, safeCap), disablingHyphenation(in: trimmed))
+    }
+
+    /// Disables automatic linguistic hyphenation on a display code line by marking it
+    /// with ISO 639-2 `"zxx"` (no linguistic content), so long wrapped code identifiers
+    /// never gain misleading literal `-` characters at accessibility text sizes.
+    public nonisolated static func disablingHyphenation(in line: AttributedString) -> AttributedString {
+        var result = line
+        result.languageIdentifier = "zxx"
+        return result
     }
 
     /// Converts leading ASCII spaces/tabs on wrapped code lines into non-breaking spaces
@@ -1606,7 +1678,9 @@ public struct FullScreenCodeViewerSheet: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
+    @ScaledMetric(relativeTo: .caption2) private var gutterDigitWidth: CGFloat = 8
 
     @State private var isWrapped: Bool
     @State private var copyFeedback: ZDRTransientFeedbackState
@@ -1652,7 +1726,7 @@ public struct FullScreenCodeViewerSheet: View {
             isHighContrast: contrast == .increased
         )
         let digitCount = max(2, String(lines.count).count)
-        let gutterWidth = CGFloat(digitCount) * 8 + 10
+        let gutterWidth = CGFloat(digitCount) * gutterDigitWidth + 10
 
         NavigationStack {
             ScrollView(.vertical, showsIndicators: true) {
@@ -1725,15 +1799,31 @@ public struct FullScreenCodeViewerSheet: View {
                         .frame(width: gutterWidth, alignment: .trailing)
                         .accessibilityHidden(true)
 
-                    let displayLine = wrap
-                        ? CodeBlockWell.wrapPreservingIndentation(line)
-                        : (line.characters.isEmpty ? AttributedString(" ") : line)
-                    Text(displayLine)
-                        .font(ZDRTypography.codeBlock)
-                        .lineSpacing(3)
-                        .fixedSize(horizontal: !wrap, vertical: true)
-                        .frame(maxWidth: wrap ? .infinity : nil, alignment: .leading)
-                        .textSelection(.enabled)
+                    if wrap {
+                        let indentConfig = CodeBlockWell.wrappedIndentConfig(
+                            isAccessibilitySize: dynamicTypeSize.isAccessibilitySize,
+                            gutterDigitWidth: gutterDigitWidth
+                        )
+                        let wrapped = CodeBlockWell.extractWrappedIndentation(line, maxColumns: indentConfig.maxColumns)
+                        Text(wrapped.trimmed)
+                            .font(ZDRTypography.codeBlock)
+                            .lineSpacing(3)
+                            .allowsTightening(false)
+                            .typesettingLanguage(.explicit(Locale.Language(identifier: "zxx")))
+                            .multilineTextAlignment(.leading)
+                            .padding(.leading, CGFloat(wrapped.indentColumns) * indentConfig.columnWidth)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    } else {
+                        let displayLine = line.characters.isEmpty ? AttributedString(" ") : line
+                        Text(displayLine)
+                            .font(ZDRTypography.codeBlock)
+                            .lineSpacing(3)
+                            .allowsTightening(false)
+                            .fixedSize(horizontal: true, vertical: true)
+                            .textSelection(.enabled)
+                    }
                 }
             }
         }

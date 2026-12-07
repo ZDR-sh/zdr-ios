@@ -151,6 +151,8 @@ struct SessionSidebarView: View {
         ) {
             Button("Burn all sessions", role: .destructive) {
                 isSearchFocused = false
+                searchQuery = ""
+                renameDraft = ""
                 burnHapticTick += 1
                 Task {
                     await coordinator.burnAllSessions()

@@ -206,6 +206,7 @@ struct ManualAPIKeySheetView: View {
     @Bindable var coordinator: HarnessCoordinator
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @FocusState private var isKeyFieldFocused: Bool
     @State private var apiKey: String
     @State private var isSaving: Bool
@@ -291,6 +292,12 @@ struct ManualAPIKeySheetView: View {
                 .disabled(isSaving || apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 .padding(.horizontal, ZDRSpacing.screenMargin)
                 .padding(.vertical, ZDRSpacing.sm)
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                if newPhase == .background {
+                    isKeyFieldFocused = false
+                    apiKey = ""
+                }
             }
             .onDisappear {
                 saveTask?.cancel()

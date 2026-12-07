@@ -58,6 +58,10 @@ struct RootAgentView: View {
         coordinator.activeSheet == .sessionDrawer
     }
 
+    private var isShowingOnboarding: Bool {
+        coordinator.shouldPresentOnboarding
+    }
+
     /// Routes all non-sidebar sheets through native `.sheet(item:)` while letting
     /// `.sessionDrawer` drive the integrated interactive Slide-Over Sidebar.
     private var modalSheetBinding: Binding<ActiveCoordinatorSheet?> {
@@ -134,14 +138,14 @@ struct RootAgentView: View {
             ZStack(alignment: .leading) {
                 mainCanvasContent
                     .offset(x: reduceMotion ? 0 : progress * min(sidebarWidth * 0.22, 68))
-                    .allowsHitTesting(!isSidebarOpen)
-                    .accessibilityHidden(isSidebarOpen)
+                    .allowsHitTesting(!isSidebarOpen && !isShowingOnboarding)
+                    .accessibilityHidden(isSidebarOpen || isShowingOnboarding)
                     .simultaneousGesture(
                         DragGesture(minimumDistance: 14, coordinateSpace: .global)
                             .onChanged { value in
                                 if canvasState.sidebarDrag.updateEdgeOpenDrag(
                                     isSidebarOpen: isSidebarOpen,
-                                    hasActiveSheet: coordinator.activeSheet != nil,
+                                    hasActiveSheet: coordinator.activeSheet != nil || isShowingOnboarding,
                                     startX: value.startLocation.x,
                                     translation: value.translation,
                                     width: sidebarWidth
@@ -218,10 +222,38 @@ struct RootAgentView: View {
                     .offset(x: -sidebarWidth * (1 - progress))
                     .shadow(color: Color.black.opacity(0.22 * Double(progress)), radius: 20, x: 4, y: 0)
                 }
+
+                // Seamless First-Run Onboarding Setup Flow (dissolves cleanly into live canvas;
+                // never blocks PrivacyOverlayWindow at UIWindow.Level.alert + 1)
+                if isShowingOnboarding {
+                    OnboardingSetupView(
+                        coordinator: coordinator,
+                        onPairComputer: {
+                            isComposerFocused = false
+                            coordinator.beginPairingSheet()
+                        },
+                        onComplete: {
+                            withAnimation(ZDRMotion.smooth(reduceMotion: reduceMotion)) {
+                                coordinator.completeOnboarding()
+                            }
+                        }
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .transition(
+                        reduceMotion
+                            ? .opacity
+                            : .opacity.combined(with: .scale(scale: 0.985))
+                    )
+                    .zIndex(10)
+                }
             }
             .animation(
                 canvasState.sidebarDrag.isDragging ? nil : ZDRMotion.snappy(reduceMotion: reduceMotion),
                 value: isSidebarOpen
+            )
+            .animation(
+                ZDRMotion.smooth(reduceMotion: reduceMotion),
+                value: isShowingOnboarding
             )
         }
         .sheet(item: modalSheetBinding) { sheet in
@@ -469,34 +501,252 @@ struct RootAgentView: View {
         return "Destination host: \(validated.displayHost)"
     }
 
+    enum FileAttachmentReadResult: Equatable, Sendable {
+        case text(String)
+        case notRegularFile
+        case fileTooLarge
+        case binaryOrUnreadable
+    }
+
+    static let maxAttachmentFileSizeBytes: Int = 2 * 1024 * 1024
+    static let maxAttachmentTextBytes: Int = 48 * 1024
+
     @MainActor
     static func importAttachedFiles(from urls: [URL], into coordinator: HarnessCoordinator) {
+        var firstRejection: FileAttachmentReadResult?
+        var importedAny = false
+
         for url in urls {
             let name = url.lastPathComponent
             guard !name.isEmpty else { continue }
-            let textContent = readBoundedUTF8Text(from: url, maxBytes: 48 * 1024)
-            coordinator.addAttachment(name: name, textContent: textContent)
+            switch readValidatedTextAttachment(
+                from: url,
+                maxFileSizeBytes: maxAttachmentFileSizeBytes,
+                maxTextBytes: maxAttachmentTextBytes
+            ) {
+            case .text(let content):
+                coordinator.addAttachment(name: name, textContent: content)
+                importedAny = true
+            case let rejection:
+                if firstRejection == nil {
+                    firstRejection = rejection
+                }
+            }
+        }
+
+        if let rejection = firstRejection {
+            coordinator.bannerError = bannerError(forAttachmentRejection: rejection)
+        } else if importedAny, coordinator.bannerError?.kind == .general {
+            coordinator.bannerError = nil
         }
     }
 
-    static func readBoundedUTF8Text(from url: URL, maxBytes: Int) -> String? {
-        let didStart = url.startAccessingSecurityScopedResource()
+    static func bannerError(forAttachmentRejection rejection: FileAttachmentReadResult) -> CanvasBannerError? {
+        switch rejection {
+        case .text:
+            return nil
+        case .notRegularFile:
+            return CanvasBannerError(
+                kind: .general,
+                message: "Folders cannot be attached. Choose a plain text file instead.",
+                retryable: true
+            )
+        case .fileTooLarge:
+            return CanvasBannerError(
+                kind: .general,
+                message: "Files larger than 2 MB cannot be attached.",
+                retryable: true
+            )
+        case .binaryOrUnreadable:
+            return CanvasBannerError(
+                kind: .general,
+                message: "Only plain text files can be attached.",
+                retryable: true
+            )
+        }
+    }
+
+    static func readValidatedTextAttachment(
+        from url: URL,
+        maxFileSizeBytes: Int = maxAttachmentFileSizeBytes,
+        maxTextBytes: Int = maxAttachmentTextBytes
+    ) -> FileAttachmentReadResult {
+        guard maxFileSizeBytes > 0, maxTextBytes > 0 else {
+            return .binaryOrUnreadable
+        }
+        let didAccess = url.startAccessingSecurityScopedResource()
         defer {
-            if didStart {
+            if didAccess {
                 url.stopAccessingSecurityScopedResource()
             }
         }
+
+        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .fileSizeKey]) else {
+            return .binaryOrUnreadable
+        }
+        if values.isDirectory == true || values.isRegularFile == false {
+            return .notRegularFile
+        }
+        if let fileSize = values.fileSize {
+            if fileSize <= 0 {
+                return .binaryOrUnreadable
+            }
+            if fileSize > maxFileSizeBytes {
+                return .fileTooLarge
+            }
+        }
+
         guard let handle = try? FileHandle(forReadingFrom: url) else {
-            return nil
+            return .binaryOrUnreadable
         }
         defer { try? handle.close() }
-        guard let data = try? handle.read(upToCount: maxBytes),
+
+        guard let data = try? handle.read(upToCount: maxTextBytes),
               !data.isEmpty,
-              !data.contains(0),
-              let text = String(data: data, encoding: .utf8) else {
+              !data.contains(0) else {
+            return .binaryOrUnreadable
+        }
+
+        if let text = decodeBoundedUTF8(data, wasPossiblyTruncated: data.count == maxTextBytes) {
+            return .text(text)
+        }
+        return .binaryOrUnreadable
+    }
+
+    static func decodeBoundedUTF8(_ data: Data, wasPossiblyTruncated: Bool) -> String? {
+        if let text = String(data: data, encoding: .utf8) {
+            return text
+        }
+        guard wasPossiblyTruncated else { return nil }
+        for trim in 1...min(3, data.count) {
+            let sliced = data.dropLast(trim)
+            if !sliced.isEmpty, let text = String(data: sliced, encoding: .utf8) {
+                return text
+            }
+        }
+        return nil
+    }
+
+    static func readBoundedUTF8Text(from url: URL, maxBytes: Int) -> String? {
+        switch readValidatedTextAttachment(
+            from: url,
+            maxFileSizeBytes: maxAttachmentFileSizeBytes,
+            maxTextBytes: maxBytes
+        ) {
+        case .text(let text):
+            return text
+        case .notRegularFile, .fileTooLarge, .binaryOrUnreadable:
             return nil
         }
-        return text
+    }
+
+    nonisolated static func availableSlashCommands(isHarnessTarget: Bool) -> [ZDRSlashCommandItem] {
+        var items: [ZDRSlashCommandItem] = [
+            ZDRSlashCommandItem(
+                id: "image",
+                command: "/image",
+                title: "Create image",
+                subtitle: "Create a picture with ZDR.sh",
+                systemImage: "wand.and.stars"
+            ),
+            ZDRSlashCommandItem(
+                id: "new",
+                command: "/new",
+                title: "New conversation",
+                subtitle: "Start a fresh conversation",
+                systemImage: "square.and.pencil"
+            )
+        ]
+        if isHarnessTarget {
+            items.append(
+                ZDRSlashCommandItem(
+                    id: "plan",
+                    command: "/plan",
+                    title: "Plan mode",
+                    subtitle: "Review steps before editing",
+                    systemImage: "list.bullet.clipboard"
+                )
+            )
+            items.append(
+                ZDRSlashCommandItem(
+                    id: "build",
+                    command: "/build",
+                    title: "Build mode",
+                    subtitle: "Run tools and apply changes",
+                    systemImage: "hammer"
+                )
+            )
+        }
+        items.append(
+            ZDRSlashCommandItem(
+                id: "models",
+                command: "/models",
+                title: "Models and targets",
+                subtitle: "Switch cloud model or computer",
+                systemImage: "cpu"
+            )
+        )
+        items.append(
+            ZDRSlashCommandItem(
+                id: "burn",
+                command: "/burn",
+                title: "Burn sessions",
+                subtitle: "Erase all local conversations",
+                systemImage: "flame"
+            )
+        )
+        return items
+    }
+
+    nonisolated static func slashCommandRemainder(from draft: String, command: String) -> String {
+        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.lowercased().hasPrefix(command.lowercased()) else { return "" }
+        return trimmed.dropFirst(command.count).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Executes a composer slash command and returns `true` when the composer should stay focused.
+    @MainActor
+    @discardableResult
+    static func executeSlashCommand(
+        _ item: ZDRSlashCommandItem,
+        on coordinator: HarnessCoordinator,
+        onOpenTargetSwitcher: () -> Void,
+        onRequestBurnConfirmation: () -> Void
+    ) -> Bool {
+        let draft = coordinator.composerDraft
+        switch item.id {
+        case "image":
+            coordinator.composerDraft = slashCommandRemainder(from: draft, command: "/image")
+            coordinator.isImageCreationMode = true
+            return true
+        case "new":
+            coordinator.composerDraft = ""
+            coordinator.startNewSession()
+            return false
+        case "plan":
+            coordinator.composerDraft = ""
+            if coordinator.activeTarget.isHarness {
+                Task { await coordinator.setExecutionMode(.plan) }
+            }
+            return false
+        case "build":
+            coordinator.composerDraft = ""
+            if coordinator.activeTarget.isHarness {
+                Task { await coordinator.setExecutionMode(.build) }
+            }
+            return false
+        case "models":
+            coordinator.composerDraft = ""
+            onOpenTargetSwitcher()
+            return false
+        case "burn":
+            coordinator.composerDraft = ""
+            onRequestBurnConfirmation()
+            return false
+        default:
+            coordinator.composerDraft = ""
+            return false
+        }
     }
 }
 
@@ -682,10 +932,18 @@ struct IsolatedComposerBarView: View {
     @State private var isImportingFile = false
     @State private var isPickingPhotos = false
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
+    @State private var showSlashBurnConfirmation = false
 
     @State private var sendHapticTick = 0
     @State private var stopHapticTick = 0
     @State private var selectionHapticTick = 0
+    @State private var burnHapticTick = 0
+
+    private var matchedSlashCommands: [ZDRSlashCommandItem] {
+        guard !coordinator.isDictating else { return [] }
+        let available = RootAgentView.availableSlashCommands(isHarnessTarget: coordinator.activeTarget.isHarness)
+        return ZDRSlashCommandMatcher.filter(draft: coordinator.composerDraft, commands: available)
+    }
 
     private var resolvedComposerPlaceholder: String {
         if dynamicTypeSize.isAccessibilitySize {
@@ -737,6 +995,25 @@ struct IsolatedComposerBarView: View {
                 pendingAttachmentsStrip
             }
 
+            if !matchedSlashCommands.isEmpty {
+                ZDRSlashCommandBar(commands: matchedSlashCommands) { command in
+                    selectionHapticTick += 1
+                    let keepFocus = withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+                        RootAgentView.executeSlashCommand(
+                            command,
+                            on: coordinator,
+                            onOpenTargetSwitcher: onOpenTargetSwitcher,
+                            onRequestBurnConfirmation: {
+                                showSlashBurnConfirmation = true
+                            }
+                        )
+                    }
+                    isComposerFocused.wrappedValue = keepFocus
+                }
+                .padding(.horizontal, ZDRSpacing.screenMargin)
+                .transition(.opacity)
+            }
+
             composerRow
         }
         .padding(.bottom, ZDRSpacing.xs)
@@ -777,8 +1054,15 @@ struct IsolatedComposerBarView: View {
             allowedContentTypes: [.item],
             allowsMultipleSelection: true
         ) { result in
-            if case .success(let urls) = result {
+            switch result {
+            case .success(let urls):
                 RootAgentView.importAttachedFiles(from: urls, into: coordinator)
+            case .failure:
+                coordinator.bannerError = CanvasBannerError(
+                    kind: .general,
+                    message: "Could not open the selected file.",
+                    retryable: true
+                )
             }
         }
         .sensoryFeedback(trigger: sendHapticTick) {
@@ -789,6 +1073,26 @@ struct IsolatedComposerBarView: View {
         }
         .sensoryFeedback(trigger: selectionHapticTick) {
             hapticsEnabled ? .selection : nil
+        }
+        .sensoryFeedback(trigger: burnHapticTick) {
+            hapticsEnabled ? .impact(weight: .heavy, intensity: 0.78) : nil
+        }
+        .confirmationDialog(
+            "Erase all sessions on this iPhone?",
+            isPresented: $showSlashBurnConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Burn all sessions", role: .destructive) {
+                isComposerFocused.wrappedValue = false
+                burnHapticTick += 1
+                Task {
+                    await coordinator.burnAllSessions()
+                    ZDRIntentRouter.wipeVolatileCaches()
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This permanently erases all local conversation history and clears memory buffers.")
         }
     }
 

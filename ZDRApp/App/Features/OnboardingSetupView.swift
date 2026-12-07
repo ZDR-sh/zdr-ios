@@ -1,0 +1,1257 @@
+import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
+import ZDRCrypto
+import ZDRDesignSystem
+import ZDRProtocol
+
+// MARK: - Onboarding Flow Controller
+
+/// Main-actor state controller for the 3-step first-run onboarding setup
+/// (Welcome, Connect, Ready) with strict zero-residue API key hygiene.
+@MainActor
+@Observable
+final class OnboardingFlowController {
+    enum Step: Int, CaseIterable, Sendable {
+        case welcome = 0
+        case connect = 1
+        case ready = 2
+
+        static let totalCount = 3
+    }
+
+    var step: Step
+    var hasAppeared: Bool
+    var isStartingDeviceLogin = false
+    var deviceLoginError: String?
+    var copiedUserCode = false
+    var showInlineAPIKey: Bool
+    var apiKey: String
+    var isVerifyingAPIKey: Bool
+    var apiKeyError: String?
+
+    var selectionHapticTick = 0
+    var successHapticTick = 0
+
+    private let authSessionPresenter: WebAuthSessionPresenter
+    private var deviceLoginTask: Task<Void, Never>?
+    private var verifyAPIKeyTask: Task<Void, Never>?
+    private var copyCodeResetTask: Task<Void, Never>?
+
+    init(
+        initialStep: Step = .welcome,
+        initialHasAppeared: Bool = false,
+        initialShowInlineAPIKey: Bool = false,
+        initialAPIKey: String = "",
+        initialIsVerifyingAPIKey: Bool = false,
+        initialAPIKeyError: String? = nil,
+        initialDeviceLoginError: String? = nil,
+        authSessionPresenter: WebAuthSessionPresenter = WebAuthSessionPresenter()
+    ) {
+        self.step = initialStep
+        self.hasAppeared = initialHasAppeared
+        self.showInlineAPIKey = initialShowInlineAPIKey
+        self.apiKey = initialAPIKey
+        self.isVerifyingAPIKey = initialIsVerifyingAPIKey
+        self.apiKeyError = initialAPIKeyError
+        self.deviceLoginError = initialDeviceLoginError
+        self.authSessionPresenter = authSessionPresenter
+    }
+
+    var canVerifyAPIKey: Bool {
+        !isVerifyingAPIKey && !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    func markAppeared() {
+        if !hasAppeared {
+            hasAppeared = true
+        }
+    }
+
+    func goToConnect() {
+        selectionHapticTick += 1
+        step = .connect
+    }
+
+    func goBack(coordinator: HarnessCoordinator) {
+        selectionHapticTick += 1
+        switch step {
+        case .welcome:
+            break
+        case .connect:
+            cancelDeviceLoginIfAuthorizing(coordinator: coordinator)
+            clearSensitiveKeyInput()
+            step = .welcome
+        case .ready:
+            step = .connect
+        }
+    }
+
+    func skipToApp(coordinator: HarnessCoordinator, onComplete: () -> Void) {
+        selectionHapticTick += 1
+        cancelDeviceLoginIfAuthorizing(coordinator: coordinator)
+        cleanup()
+        onComplete()
+    }
+
+    func continueWithoutSigningIn(coordinator: HarnessCoordinator) {
+        selectionHapticTick += 1
+        cancelDeviceLoginIfAuthorizing(coordinator: coordinator)
+        clearSensitiveKeyInput()
+        step = .ready
+    }
+
+    func finishSetup(onComplete: () -> Void) {
+        successHapticTick += 1
+        cleanup()
+        onComplete()
+    }
+
+    func toggleInlineAPIKey() {
+        selectionHapticTick += 1
+        showInlineAPIKey.toggle()
+        apiKeyError = nil
+        if !showInlineAPIKey {
+            apiKey = ""
+        }
+    }
+
+    func handleAPIKeyEdited() {
+        if apiKeyError != nil {
+            apiKeyError = nil
+        }
+    }
+
+    @discardableResult
+    func pasteAPIKey(from readPasteboard: () -> String? = {
+        #if canImport(UIKit)
+        UIPasteboard.general.string
+        #else
+        nil
+        #endif
+    }) -> Bool {
+        guard let raw = readPasteboard() else { return false }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        apiKey = trimmed
+        apiKeyError = nil
+        selectionHapticTick += 1
+        return true
+    }
+
+    func beginDeviceLogin(
+        coordinator: HarnessCoordinator,
+        openBrowser: ((URL) -> Void)? = nil
+    ) {
+        deviceLoginTask?.cancel()
+        selectionHapticTick += 1
+        deviceLoginTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.runDeviceLoginStart(coordinator: coordinator, openBrowser: openBrowser)
+        }
+    }
+
+    func runDeviceLoginStart(
+        coordinator: HarnessCoordinator,
+        openBrowser: ((URL) -> Void)? = nil
+    ) async {
+        isStartingDeviceLogin = true
+        deviceLoginError = nil
+        switch await DeviceLoginSheetView.startSignIn(with: coordinator) {
+        case .success(let verifyURL):
+            isStartingDeviceLogin = false
+            guard !Task.isCancelled else { return }
+            if let openBrowser {
+                openBrowser(verifyURL)
+            } else {
+                authSessionPresenter.open(url: verifyURL)
+            }
+        case .failure(let error):
+            isStartingDeviceLogin = false
+            guard !Task.isCancelled else { return }
+            deviceLoginError = error.localizedDescription
+        }
+    }
+
+    func openVerificationURL(_ url: URL) {
+        selectionHapticTick += 1
+        authSessionPresenter.open(url: url)
+    }
+
+    func copyUserCode(_ code: String, resetDelay: Duration = .seconds(1.5)) {
+        SafePasteboard.copySensitive(code)
+        selectionHapticTick += 1
+        copiedUserCode = true
+        copyCodeResetTask?.cancel()
+        copyCodeResetTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: resetDelay)
+            guard !Task.isCancelled, let self else { return }
+            self.copiedUserCode = false
+        }
+    }
+
+    func cancelDeviceLogin(coordinator: HarnessCoordinator) {
+        selectionHapticTick += 1
+        deviceLoginTask?.cancel()
+        deviceLoginTask = nil
+        isStartingDeviceLogin = false
+        authSessionPresenter.close()
+        coordinator.cancelCloudDeviceLogin()
+    }
+
+    func beginVerifyAPIKey(coordinator: HarnessCoordinator) {
+        guard canVerifyAPIKey else { return }
+        verifyAPIKeyTask?.cancel()
+        verifyAPIKeyTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.runVerifyAPIKey(coordinator: coordinator)
+        }
+    }
+
+    @discardableResult
+    func runVerifyAPIKey(coordinator: HarnessCoordinator) async -> Bool {
+        let submittedKey = apiKey
+        isVerifyingAPIKey = true
+        apiKeyError = nil
+        if let error = await ManualAPIKeySheetView.submitAPIKey(submittedKey, to: coordinator) {
+            isVerifyingAPIKey = false
+            guard !Task.isCancelled else { return false }
+            apiKeyError = error
+            return false
+        }
+        apiKey = ""
+        isVerifyingAPIKey = false
+        guard !Task.isCancelled else { return false }
+        successHapticTick += 1
+        step = .ready
+        return true
+    }
+
+    func handleCloudAuthStateChange(_ state: CloudAuthState) {
+        if case .signedIn = state {
+            authSessionPresenter.close()
+            deviceLoginError = nil
+            apiKeyError = nil
+            apiKey = ""
+            if step == .connect {
+                successHapticTick += 1
+                step = .ready
+            }
+        }
+    }
+
+    func handlePairedHarnessCountChange(oldCount: Int, newCount: Int) {
+        if newCount > oldCount, step == .connect {
+            clearSensitiveKeyInput()
+            successHapticTick += 1
+            step = .ready
+        }
+    }
+
+    func handleScenePhaseChange(_ newPhase: ScenePhase) {
+        if newPhase == .background {
+            apiKey = ""
+        }
+    }
+
+    func clearSensitiveKeyInput() {
+        apiKey = ""
+        apiKeyError = nil
+    }
+
+    func cleanup() {
+        deviceLoginTask?.cancel()
+        deviceLoginTask = nil
+        verifyAPIKeyTask?.cancel()
+        verifyAPIKeyTask = nil
+        copyCodeResetTask?.cancel()
+        copyCodeResetTask = nil
+        authSessionPresenter.close()
+        apiKey = ""
+    }
+
+    private func cancelDeviceLoginIfAuthorizing(coordinator: HarnessCoordinator) {
+        if case .authorizing = coordinator.cloudAuthState {
+            coordinator.cancelCloudDeviceLogin()
+        }
+        authSessionPresenter.close()
+    }
+}
+
+// MARK: - First-Run Onboarding Setup Screen
+
+/// Serene native iOS 26/27 Liquid Glass first-run setup flow presented seamlessly
+/// over the live root canvas. Supports full Obsidian Dark, Warm Paper Light,
+/// High Contrast, AX2 Dynamic Type, and Reduce Motion parity.
+struct OnboardingSetupView: View {
+    @Bindable var coordinator: HarnessCoordinator
+    let onPairComputer: () -> Void
+    let onComplete: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
+
+    @ScaledMetric(relativeTo: .body) private var iconColumnWidth: CGFloat = 26
+    @FocusState private var isAPIKeyFocused: Bool
+    @State private var flow: OnboardingFlowController
+    @State private var keyboardScrollTask: Task<Void, Never>?
+
+    init(
+        coordinator: HarnessCoordinator,
+        onPairComputer: @escaping () -> Void,
+        onComplete: @escaping () -> Void,
+        initialStep: OnboardingFlowController.Step = .welcome,
+        initialHasAppeared: Bool = false,
+        initialShowInlineAPIKey: Bool = false,
+        initialAPIKey: String = "",
+        initialIsVerifyingAPIKey: Bool = false,
+        initialAPIKeyError: String? = nil,
+        initialDeviceLoginError: String? = nil
+    ) {
+        self.coordinator = coordinator
+        self.onPairComputer = onPairComputer
+        self.onComplete = onComplete
+        _flow = State(
+            initialValue: OnboardingFlowController(
+                initialStep: initialStep,
+                initialHasAppeared: initialHasAppeared,
+                initialShowInlineAPIKey: initialShowInlineAPIKey,
+                initialAPIKey: initialAPIKey,
+                initialIsVerifyingAPIKey: initialIsVerifyingAPIKey,
+                initialAPIKeyError: initialAPIKeyError,
+                initialDeviceLoginError: initialDeviceLoginError
+            )
+        )
+    }
+
+    private var isHeroActive: Bool {
+        scenePhase == .active && !reduceMotion
+    }
+
+    private var rowDividerInset: CGFloat {
+        ZDRSpacing.md + iconColumnWidth + ZDRSpacing.sm
+    }
+
+    private var chatModels: [ZdrModelInfo] {
+        coordinator.models.filter { !$0.isEmbedding }
+    }
+
+    private var activeModelContextLabel: String? {
+        guard let model = chatModels.first(where: { $0.id == coordinator.selectedModelID }) else {
+            return nil
+        }
+        return CloudModelPickerView.compactContextLabel(model.contextWindow)
+    }
+
+    var body: some View {
+        ZStack {
+            ZDRColor.canvas
+                .ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                topChromeBar
+
+                ScrollViewReader { scrollProxy in
+                    ScrollView(.vertical, showsIndicators: false) {
+                        VStack(spacing: ZDRSpacing.lg) {
+                            ZDROnboardingHeroView(
+                                step: flow.step.rawValue,
+                                isActive: isHeroActive,
+                                compact: flow.step == .connect,
+                                wordmarkSize: flow.step == .connect ? .regular : .large
+                            )
+                            .zdrLaunchReveal(
+                                appeared: flow.hasAppeared,
+                                delay: 0.0,
+                                offsetY: 8,
+                                blurRadius: 3,
+                                scale: 0.97
+                            )
+
+                            switch flow.step {
+                            case .welcome:
+                                welcomeStepContent
+                                    .transition(.opacity)
+                            case .connect:
+                                connectStepContent
+                                    .transition(.opacity)
+                            case .ready:
+                                readyStepContent
+                                    .transition(.opacity)
+                            }
+                        }
+                        .frame(maxWidth: ZDRSpacing.proseMaxWidth)
+                        .padding(.horizontal, ZDRSpacing.screenMargin)
+                        .padding(.top, ZDRSpacing.xs)
+                        .padding(.bottom, ZDRSpacing.xl)
+                        .frame(maxWidth: .infinity)
+                    }
+                    .zdrSoftScrollEdge()
+                    .scrollDismissesKeyboard(.interactively)
+                    .safeAreaInset(edge: .bottom, spacing: 0) {
+                        bottomActionBar
+                    }
+                    .onChange(of: flow.showInlineAPIKey) { _, isExpanded in
+                        guard isExpanded else { return }
+                        scheduleScrollToVerifyAPIKey(using: scrollProxy)
+                    }
+                    .onChange(of: isAPIKeyFocused) { _, focused in
+                        guard focused, flow.showInlineAPIKey else { return }
+                        scheduleScrollToVerifyAPIKey(using: scrollProxy)
+                    }
+                }
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("onboarding.container")
+        .animation(ZDRMotion.snappy(reduceMotion: reduceMotion), value: flow.step)
+        .onAppear {
+            flow.markAppeared()
+        }
+        .onDisappear {
+            keyboardScrollTask?.cancel()
+            keyboardScrollTask = nil
+            isAPIKeyFocused = false
+            flow.cleanup()
+        }
+        .onChange(of: coordinator.cloudAuthState) { _, newState in
+            withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+                flow.handleCloudAuthStateChange(newState)
+            }
+        }
+        .onChange(of: coordinator.pairedHarnesses.count) { oldCount, newCount in
+            withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+                flow.handlePairedHarnessCountChange(oldCount: oldCount, newCount: newCount)
+            }
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .background {
+                isAPIKeyFocused = false
+            }
+            flow.handleScenePhaseChange(newPhase)
+        }
+        .sensoryFeedback(trigger: flow.selectionHapticTick) {
+            hapticsEnabled ? .selection : nil
+        }
+        .sensoryFeedback(trigger: flow.successHapticTick) {
+            hapticsEnabled ? .success : nil
+        }
+    }
+
+    // MARK: - Top Navigation Chrome
+
+    private var topChromeBar: some View {
+        GlassEffectContainer(spacing: ZDRSpacing.sm) {
+            HStack(spacing: ZDRSpacing.xs) {
+                if flow.step != .welcome {
+                    Button {
+                        isAPIKeyFocused = false
+                        withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+                            flow.goBack(coordinator: coordinator)
+                        }
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(ZDRColor.inkPrimary)
+                            .frame(width: ZDRSpacing.minTouchTarget, height: ZDRSpacing.minTouchTarget)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .zdrGlassChrome(in: Circle(), interactive: true)
+                    .accessibilityIdentifier("onboarding.backButton")
+                    .accessibilityLabel(Text("Back"))
+                } else {
+                    Color.clear
+                        .frame(width: ZDRSpacing.minTouchTarget, height: ZDRSpacing.minTouchTarget)
+                        .accessibilityHidden(true)
+                }
+
+                Spacer(minLength: ZDRSpacing.xs)
+
+                ZDROnboardingStepIndicator(
+                    currentStep: flow.step.rawValue,
+                    totalSteps: OnboardingFlowController.Step.totalCount
+                )
+                .accessibilityIdentifier("onboarding.stepIndicator")
+
+                Spacer(minLength: ZDRSpacing.xs)
+
+                if flow.step == .connect {
+                    Button {
+                        isAPIKeyFocused = false
+                        flow.skipToApp(coordinator: coordinator, onComplete: onComplete)
+                    } label: {
+                        Text("Skip")
+                            .font(ZDRTypography.control)
+                            .foregroundStyle(ZDRColor.inkSecondary)
+                            .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: ZDRSpacing.minTouchTarget)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(ZDRPressScaleButtonStyle())
+                    .accessibilityIdentifier("onboarding.skipButton")
+                } else {
+                    Color.clear
+                        .frame(width: ZDRSpacing.minTouchTarget, height: ZDRSpacing.minTouchTarget)
+                        .accessibilityHidden(true)
+                }
+            }
+            .padding(.horizontal, ZDRSpacing.screenMargin)
+            .padding(.vertical, ZDRSpacing.xs)
+        }
+    }
+
+    // MARK: - Step 0: Welcome
+
+    private var welcomeStepContent: some View {
+        let cardShape = RoundedRectangle(cornerRadius: ZDRRadius.sheetCard, style: .continuous)
+
+        return VStack(spacing: ZDRSpacing.lg) {
+            VStack(spacing: ZDRSpacing.xs) {
+                Text("Fast AI. Zero retention.")
+                    .font(.title2.weight(.semibold))
+                    .tracking(-0.4)
+                    .foregroundStyle(ZDRColor.inkPrimary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
+
+                Text("Private cloud intelligence and encrypted control for your computer.")
+                    .font(ZDRTypography.metadata)
+                    .foregroundStyle(ZDRColor.inkSecondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, ZDRSpacing.sm)
+            }
+            .zdrLaunchReveal(
+                appeared: flow.hasAppeared,
+                delay: 0.05,
+                offsetY: 8,
+                blurRadius: 0,
+                scale: 0.99
+            )
+
+            VStack(spacing: 0) {
+                welcomePillarRow(
+                    systemImage: "lock.shield",
+                    iconColor: ZDRColor.positive,
+                    title: "Zero data retention",
+                    subtitle: "Prompts and replies are never stored or used for training."
+                )
+                .zdrLaunchReveal(appeared: flow.hasAppeared, delay: 0.10, offsetY: 10)
+
+                ZDRHairlineDivider(leadingInset: rowDividerInset)
+
+                welcomePillarRow(
+                    systemImage: "lock.iphone",
+                    iconColor: ZDRColor.inkPrimary,
+                    title: "Encrypted on this device",
+                    subtitle: "Conversation history stays locked with hardware security."
+                )
+                .zdrLaunchReveal(appeared: flow.hasAppeared, delay: 0.16, offsetY: 10)
+
+                ZDRHairlineDivider(leadingInset: rowDividerInset)
+
+                welcomePillarRow(
+                    systemImage: "desktopcomputer",
+                    iconColor: ZDRColor.inkPrimary,
+                    title: "Control your computer",
+                    subtitle: "Pair with ZDR on Mac or Linux over an encrypted connection."
+                )
+                .zdrLaunchReveal(appeared: flow.hasAppeared, delay: 0.22, offsetY: 10)
+            }
+            .background(ZDRColor.surface, in: cardShape)
+            .clipShape(cardShape)
+            .zdrHairlineBorder(in: cardShape)
+        }
+    }
+
+    private func welcomePillarRow(
+        systemImage: String,
+        iconColor: Color,
+        title: String,
+        subtitle: String
+    ) -> some View {
+        HStack(alignment: .top, spacing: ZDRSpacing.sm) {
+            Image(systemName: systemImage)
+                .font(.body.weight(.medium))
+                .foregroundStyle(iconColor)
+                .frame(width: iconColumnWidth, alignment: .center)
+                .padding(.top, 2)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(ZDRTypography.listTitle)
+                    .foregroundStyle(ZDRColor.inkPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Text(subtitle)
+                    .font(ZDRTypography.metadata)
+                    .foregroundStyle(ZDRColor.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, ZDRSpacing.md)
+        .padding(.vertical, ZDRSpacing.sm + 2)
+        .accessibilityElement(children: .combine)
+    }
+
+    // MARK: - Step 1: Connect Account or API Key
+
+    private var connectStepContent: some View {
+        VStack(spacing: ZDRSpacing.md) {
+            VStack(spacing: ZDRSpacing.xs) {
+                Text("Connect to ZDR.sh")
+                    .font(ZDRTypography.sheetTitle)
+                    .foregroundStyle(ZDRColor.inkPrimary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
+
+                Text("Sign in with your account or paste an API key to start chatting.")
+                    .font(ZDRTypography.metadata)
+                    .foregroundStyle(ZDRColor.inkSecondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, ZDRSpacing.sm)
+            }
+
+            if case let .authorizing(userCode, verificationURL, _) = coordinator.cloudAuthState {
+                inlineDeviceLoginCard(userCode: userCode, verificationURL: verificationURL)
+                    .transition(.opacity)
+            } else {
+                connectChoicesStack
+                    .transition(.opacity)
+            }
+        }
+    }
+
+    private func inlineDeviceLoginCard(userCode: String, verificationURL: URL) -> some View {
+        let cardShape = RoundedRectangle(cornerRadius: ZDRRadius.sheetCard, style: .continuous)
+        let codeWellShape = RoundedRectangle(cornerRadius: ZDRRadius.card, style: .continuous)
+
+        return VStack(spacing: ZDRSpacing.md) {
+            VStack(spacing: ZDRSpacing.xs) {
+                Text("Confirm this code in your browser")
+                    .font(ZDRTypography.metadata)
+                    .foregroundStyle(ZDRColor.inkSecondary)
+                    .multilineTextAlignment(.center)
+
+                Text(userCode)
+                    .font(ZDRTypography.verificationCode)
+                    .tracking(3.0)
+                    .foregroundStyle(ZDRColor.inkPrimary)
+                    .multilineTextAlignment(.center)
+                    .textSelection(.enabled)
+                    .padding(.horizontal, ZDRSpacing.md)
+                    .padding(.vertical, ZDRSpacing.md)
+                    .frame(maxWidth: .infinity)
+                    .background(ZDRColor.codeWell, in: codeWellShape)
+                    .zdrHairlineBorder(in: codeWellShape, color: ZDRColor.hairlineStrong, strongColor: ZDRColor.hairlineStrong)
+                    .accessibilityIdentifier("onboarding.deviceLoginCode")
+
+                HStack(spacing: ZDRSpacing.xs) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(ZDRColor.inkSecondary)
+                    Text("Waiting for confirmation")
+                        .font(ZDRTypography.metadata)
+                        .foregroundStyle(ZDRColor.inkSecondary)
+                }
+                .padding(.top, ZDRSpacing.xxs)
+            }
+
+            Button {
+                flow.openVerificationURL(verificationURL)
+            } label: {
+                Text("Open zdr.sh")
+                    .font(ZDRTypography.control)
+                    .frame(maxWidth: .infinity, minHeight: 48)
+            }
+            .zdrPrimaryGlassButton()
+            .accessibilityIdentifier("onboarding.openBrowserButton")
+
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: ZDRSpacing.xs) {
+                    copyCodeButton(userCode)
+                    cancelDeviceLoginButton
+                }
+
+                VStack(spacing: ZDRSpacing.xs) {
+                    copyCodeButton(userCode)
+                    cancelDeviceLoginButton
+                }
+            }
+        }
+        .padding(ZDRSpacing.md)
+        .background(ZDRColor.surface, in: cardShape)
+        .clipShape(cardShape)
+        .zdrHairlineBorder(in: cardShape)
+    }
+
+    private func copyCodeButton(_ userCode: String) -> some View {
+        Button {
+            flow.copyUserCode(userCode)
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: flow.copiedUserCode ? "checkmark" : "doc.on.doc")
+                    .font(.footnote.weight(.medium))
+                    .contentTransition(.symbolEffect(.replace))
+                Text(flow.copiedUserCode ? "Copied" : "Copy code")
+                    .font(ZDRTypography.control)
+            }
+            .foregroundStyle(flow.copiedUserCode ? ZDRColor.positive : ZDRColor.inkPrimary)
+            .frame(maxWidth: .infinity, minHeight: ZDRSpacing.minTouchTarget)
+        }
+        .zdrSecondaryGlassButton()
+        .accessibilityIdentifier("onboarding.copyCodeButton")
+    }
+
+    private var cancelDeviceLoginButton: some View {
+        Button {
+            withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+                flow.cancelDeviceLogin(coordinator: coordinator)
+            }
+        } label: {
+            Text("Cancel")
+                .font(ZDRTypography.control)
+                .foregroundStyle(ZDRColor.dangerText)
+                .frame(maxWidth: .infinity, minHeight: ZDRSpacing.minTouchTarget)
+        }
+        .zdrSecondaryGlassButton()
+        .accessibilityIdentifier("onboarding.cancelDeviceLoginButton")
+    }
+
+    private var connectChoicesStack: some View {
+        let cardShape = RoundedRectangle(cornerRadius: ZDRRadius.sheetCard, style: .continuous)
+        let fieldShape = RoundedRectangle(cornerRadius: ZDRRadius.tool, style: .continuous)
+
+        return VStack(spacing: ZDRSpacing.sm) {
+            Button {
+                isAPIKeyFocused = false
+                flow.beginDeviceLogin(coordinator: coordinator)
+            } label: {
+                HStack(spacing: ZDRSpacing.xs) {
+                    if flow.isStartingDeviceLogin {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(ZDRColor.primaryActionInk)
+                    }
+                    Text(flow.isStartingDeviceLogin ? "Starting sign-in" : "Sign in with ZDR.sh")
+                        .font(ZDRTypography.control)
+                }
+                .frame(maxWidth: .infinity, minHeight: 50)
+            }
+            .zdrPrimaryGlassButton()
+            .disabled(flow.isStartingDeviceLogin)
+            .accessibilityIdentifier("onboarding.signInButton")
+
+            if let error = flow.deviceLoginError, !error.isEmpty {
+                ZDRSectionNotice(
+                    systemImage: "exclamationmark.triangle.fill",
+                    message: error,
+                    tone: .danger
+                )
+            }
+
+            // Inline API key disclosure card (zero nested sheet pileups)
+            VStack(alignment: .leading, spacing: 0) {
+                Button {
+                    withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+                        flow.toggleInlineAPIKey()
+                    }
+                    if flow.showInlineAPIKey {
+                        isAPIKeyFocused = true
+                    } else {
+                        isAPIKeyFocused = false
+                    }
+                } label: {
+                    HStack(spacing: ZDRSpacing.sm) {
+                        Image(systemName: "key")
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(ZDRColor.inkSecondary)
+                            .frame(width: iconColumnWidth, alignment: .center)
+                            .accessibilityHidden(true)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Enter an API key")
+                                .font(ZDRTypography.listTitle)
+                                .foregroundStyle(ZDRColor.inkPrimary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Text("Verify directly against your account")
+                                .font(ZDRTypography.metadata)
+                                .foregroundStyle(ZDRColor.inkSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                        Image(systemName: "chevron.down")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(ZDRColor.inkTertiary)
+                            .rotationEffect(.degrees(flow.showInlineAPIKey ? 180 : 0))
+                            .accessibilityHidden(true)
+                    }
+                    .padding(.horizontal, ZDRSpacing.md)
+                    .padding(.vertical, ZDRSpacing.sm + 2)
+                    .frame(minHeight: 56)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(ZDRPressScaleButtonStyle())
+                .accessibilityIdentifier("onboarding.apiKeyExpandButton")
+                .accessibilityValue(Text(flow.showInlineAPIKey ? "Expanded" : "Collapsed"))
+
+                if flow.showInlineAPIKey {
+                    ZDRHairlineDivider()
+
+                    VStack(alignment: .leading, spacing: ZDRSpacing.sm) {
+                        Text("Stored securely in this iPhone Keychain and never backed up to iCloud.")
+                            .font(ZDRTypography.metadata)
+                            .foregroundStyle(ZDRColor.inkSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        HStack(spacing: ZDRSpacing.xs) {
+                            SecureField("zdr-...", text: $flow.apiKey)
+                                .font(ZDRTypography.inlineCode)
+                                .foregroundStyle(ZDRColor.inkPrimary)
+                                .keyboardType(.asciiCapable)
+                                .autocorrectionDisabled(true)
+                                .textInputAutocapitalization(.never)
+                                .submitLabel(.go)
+                                .focused($isAPIKeyFocused)
+                                .onSubmit {
+                                    guard flow.canVerifyAPIKey else { return }
+                                    isAPIKeyFocused = false
+                                    flow.beginVerifyAPIKey(coordinator: coordinator)
+                                }
+                                .onChange(of: flow.apiKey) { _, _ in
+                                    flow.handleAPIKeyEdited()
+                                }
+                                .accessibilityIdentifier("onboarding.apiKeyField")
+
+                            Button {
+                                _ = flow.pasteAPIKey()
+                            } label: {
+                                Text("Paste")
+                                    .font(ZDRTypography.metadata.weight(.medium))
+                                    .foregroundStyle(ZDRColor.inkPrimary)
+                                    .padding(.horizontal, ZDRSpacing.xs)
+                                    .frame(minHeight: 34)
+                                    .background(ZDRColor.surfaceElevated, in: Capsule())
+                                    .zdrHairlineBorder(in: Capsule())
+                                    .contentShape(Capsule())
+                            }
+                            .buttonStyle(ZDRPressScaleButtonStyle())
+                            .accessibilityIdentifier("onboarding.pasteAPIKeyButton")
+                        }
+                        .padding(.horizontal, ZDRSpacing.sm)
+                        .padding(.vertical, ZDRSpacing.xs)
+                        .background(ZDRColor.codeWell, in: fieldShape)
+                        .zdrHairlineBorder(in: fieldShape, color: ZDRColor.hairlineStrong, strongColor: ZDRColor.hairlineStrong)
+
+                        if let apiKeyError = flow.apiKeyError, !apiKeyError.isEmpty {
+                            ZDRSectionNotice(
+                                systemImage: "exclamationmark.triangle.fill",
+                                message: apiKeyError,
+                                tone: .danger
+                            )
+                            .accessibilityIdentifier("onboarding.apiKeyError")
+                        }
+
+                        Button {
+                            isAPIKeyFocused = false
+                            flow.beginVerifyAPIKey(coordinator: coordinator)
+                        } label: {
+                            HStack(spacing: ZDRSpacing.xs) {
+                                if flow.isVerifyingAPIKey {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                        .tint(ZDRColor.primaryActionInk)
+                                }
+                                Text(flow.isVerifyingAPIKey ? "Verifying key" : "Verify and continue")
+                                    .font(ZDRTypography.control)
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 46)
+                        }
+                        .zdrPrimaryGlassButton()
+                        .disabled(!flow.canVerifyAPIKey)
+                        .accessibilityIdentifier("onboarding.verifyAPIKeyButton")
+                    }
+                    .padding(ZDRSpacing.md)
+                    .id("onboarding.verifyAPIKeyAnchor")
+                }
+            }
+            .background(ZDRColor.surface, in: cardShape)
+            .clipShape(cardShape)
+            .zdrHairlineBorder(in: cardShape)
+
+            // Pair a computer instead
+            Button {
+                isAPIKeyFocused = false
+                flow.selectionHapticTick += 1
+                onPairComputer()
+            } label: {
+                HStack(spacing: ZDRSpacing.sm) {
+                    Image(systemName: "qrcode.viewfinder")
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(ZDRColor.inkSecondary)
+                        .frame(width: iconColumnWidth, alignment: .center)
+                        .accessibilityHidden(true)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Pair a computer instead")
+                            .font(ZDRTypography.listTitle)
+                            .foregroundStyle(ZDRColor.inkPrimary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text("Control ZDR on Mac or Linux privately")
+                            .font(ZDRTypography.metadata)
+                            .foregroundStyle(ZDRColor.inkSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(ZDRColor.inkTertiary)
+                        .accessibilityHidden(true)
+                }
+                .padding(.horizontal, ZDRSpacing.md)
+                .padding(.vertical, ZDRSpacing.sm + 2)
+                .frame(minHeight: 56)
+                .background(ZDRColor.surface, in: cardShape)
+                .zdrHairlineBorder(in: cardShape)
+                .contentShape(cardShape)
+            }
+            .buttonStyle(ZDRPressScaleButtonStyle())
+            .accessibilityIdentifier("onboarding.pairComputerButton")
+
+            Button {
+                isAPIKeyFocused = false
+                withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+                    flow.continueWithoutSigningIn(coordinator: coordinator)
+                }
+            } label: {
+                Text("Continue without signing in")
+                    .font(ZDRTypography.metadata.weight(.medium))
+                    .foregroundStyle(ZDRColor.inkSecondary)
+                    .frame(maxWidth: .infinity, minHeight: ZDRSpacing.minTouchTarget)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(ZDRPressScaleButtonStyle())
+            .padding(.top, ZDRSpacing.xxs)
+            .accessibilityIdentifier("onboarding.continueWithoutSignInButton")
+        }
+    }
+
+    // MARK: - Step 2: Ready
+
+    private var readySubtitle: String {
+        if coordinator.isCloudSignedIn {
+            return "Your account is connected with zero data retention."
+        }
+        if !coordinator.pairedHarnesses.isEmpty {
+            return "Your paired computer is ready for private remote sessions."
+        }
+        return "You can sign in or pair a computer anytime in Settings."
+    }
+
+    private var readyStepContent: some View {
+        let cardShape = RoundedRectangle(cornerRadius: ZDRRadius.sheetCard, style: .continuous)
+
+        return VStack(spacing: ZDRSpacing.lg) {
+            VStack(spacing: ZDRSpacing.xs) {
+                Text("You're all set")
+                    .font(.title2.weight(.semibold))
+                    .tracking(-0.4)
+                    .foregroundStyle(ZDRColor.inkPrimary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
+
+                Text(readySubtitle)
+                    .font(ZDRTypography.metadata)
+                    .foregroundStyle(ZDRColor.inkSecondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, ZDRSpacing.sm)
+            }
+
+            VStack(spacing: 0) {
+                readyAccountSummaryRow
+
+                ZDRHairlineDivider(leadingInset: rowDividerInset)
+
+                readyModelPickerRow
+
+                ZDRHairlineDivider(leadingInset: rowDividerInset)
+
+                readyFaceIDRow
+            }
+            .background(ZDRColor.surface, in: cardShape)
+            .clipShape(cardShape)
+            .zdrHairlineBorder(in: cardShape)
+        }
+    }
+
+    @ViewBuilder
+    private var readyAccountSummaryRow: some View {
+        switch coordinator.cloudAuthState {
+        case .signedIn(let email, _, _):
+            HStack(spacing: ZDRSpacing.sm) {
+                Image(systemName: "checkmark.shield.fill")
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(ZDRColor.positive)
+                    .frame(width: iconColumnWidth, alignment: .center)
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(email)
+                        .font(ZDRTypography.listTitle)
+                        .foregroundStyle(ZDRColor.inkPrimary)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                        .truncationMode(.middle)
+                    Text("Zero retention active")
+                        .font(ZDRTypography.metadata)
+                        .foregroundStyle(ZDRColor.positive)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.horizontal, ZDRSpacing.md)
+            .padding(.vertical, ZDRSpacing.sm + 2)
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("onboarding.summaryAccountRow")
+
+        case .signedOut, .authorizing:
+            let pairedDevice = coordinator.pairedHarnesses.first
+            HStack(spacing: ZDRSpacing.sm) {
+                Image(systemName: "desktopcomputer")
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(pairedDevice != nil ? ZDRColor.positive : ZDRColor.inkSecondary)
+                    .frame(width: iconColumnWidth, alignment: .center)
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(pairedDevice?.displayName ?? "Ready for local pairing")
+                        .font(ZDRTypography.listTitle)
+                        .foregroundStyle(ZDRColor.inkPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(pairedDevice != nil ? "Encrypted connection ready" : "Sign in anytime in Settings")
+                        .font(ZDRTypography.metadata)
+                        .foregroundStyle(pairedDevice != nil ? ZDRColor.positive : ZDRColor.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.horizontal, ZDRSpacing.md)
+            .padding(.vertical, ZDRSpacing.sm + 2)
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("onboarding.summaryAccountRow")
+        }
+    }
+
+    private var readyModelPickerRow: some View {
+        Menu {
+            ForEach(chatModels) { model in
+                Button {
+                    flow.selectionHapticTick += 1
+                    Task { await coordinator.selectModel(model.id) }
+                } label: {
+                    let contextLabel = CloudModelPickerView.compactContextLabel(model.contextWindow)
+                    let title = "\(model.displayName) (\(contextLabel))"
+                    if model.id == coordinator.selectedModelID {
+                        Label(title, systemImage: "checkmark")
+                    } else {
+                        Text(title)
+                    }
+                }
+            }
+        } label: {
+            let stacked = HStack(alignment: .top, spacing: ZDRSpacing.sm) {
+                Image(systemName: "cpu")
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(ZDRColor.inkSecondary)
+                    .frame(width: iconColumnWidth, alignment: .center)
+                    .padding(.top, 2)
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Default model")
+                        .font(ZDRTypography.listTitle)
+                        .foregroundStyle(ZDRColor.inkPrimary)
+                    HStack(spacing: 5) {
+                        Text(coordinator.activeModelDisplayName)
+                            .font(ZDRTypography.metadata)
+                            .foregroundStyle(ZDRColor.inkSecondary)
+                        if let ctx = activeModelContextLabel {
+                            Text("·")
+                                .font(ZDRTypography.metadata)
+                                .foregroundStyle(ZDRColor.inkTertiary)
+                                .accessibilityHidden(true)
+                            Text(ctx)
+                                .font(ZDRTypography.metadata.monospacedDigit())
+                                .foregroundStyle(ZDRColor.inkTertiary)
+                        }
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(ZDRColor.inkTertiary)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            Group {
+                if dynamicTypeSize.isAccessibilitySize {
+                    stacked
+                } else {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: ZDRSpacing.sm) {
+                            Image(systemName: "cpu")
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(ZDRColor.inkSecondary)
+                                .frame(width: iconColumnWidth, alignment: .center)
+                                .accessibilityHidden(true)
+
+                            Text("Default model")
+                                .font(ZDRTypography.listTitle)
+                                .foregroundStyle(ZDRColor.inkPrimary)
+                                .fixedSize(horizontal: true, vertical: false)
+
+                            Spacer(minLength: ZDRSpacing.xs)
+
+                            HStack(spacing: 5) {
+                                Text(coordinator.activeModelDisplayName)
+                                    .font(ZDRTypography.metadata)
+                                    .foregroundStyle(ZDRColor.inkSecondary)
+                                    .lineLimit(1)
+                                if let ctx = activeModelContextLabel {
+                                    Text(ctx)
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(ZDRColor.inkTertiary)
+                                }
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(ZDRColor.inkTertiary)
+                                    .accessibilityHidden(true)
+                            }
+                        }
+
+                        stacked
+                    }
+                }
+            }
+            .padding(.horizontal, ZDRSpacing.md)
+            .padding(.vertical, ZDRSpacing.sm + 2)
+            .frame(minHeight: 52)
+            .contentShape(Rectangle())
+        }
+        .accessibilityIdentifier("onboarding.modelPicker")
+    }
+
+    private var readyFaceIDRow: some View {
+        Toggle(isOn: $coordinator.lockWithFaceID) {
+            HStack(spacing: ZDRSpacing.sm) {
+                Image(systemName: "faceid")
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(ZDRColor.inkSecondary)
+                    .frame(width: iconColumnWidth, alignment: .center)
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Lock with Face ID")
+                        .font(ZDRTypography.listTitle)
+                        .foregroundStyle(ZDRColor.inkPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("Require authentication when returning to ZDR")
+                        .font(ZDRTypography.metadata)
+                        .foregroundStyle(ZDRColor.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .tint(ZDRColor.positive)
+        .padding(.horizontal, ZDRSpacing.md)
+        .padding(.vertical, ZDRSpacing.sm + 2)
+        .accessibilityIdentifier("onboarding.faceIDToggle")
+    }
+
+    private func scheduleScrollToVerifyAPIKey(using scrollProxy: ScrollViewProxy) {
+        keyboardScrollTask?.cancel()
+        withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+            scrollProxy.scrollTo("onboarding.verifyAPIKeyAnchor", anchor: .bottom)
+        }
+        keyboardScrollTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(260))
+            guard !Task.isCancelled else { return }
+            withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+                scrollProxy.scrollTo("onboarding.verifyAPIKeyAnchor", anchor: .bottom)
+            }
+        }
+    }
+
+    // MARK: - Bottom Docked CTA Bar
+
+    @ViewBuilder
+    private var bottomActionBar: some View {
+        switch flow.step {
+        case .welcome:
+            VStack(spacing: 0) {
+                ZDRHairlineDivider()
+
+                VStack(spacing: ZDRSpacing.xs) {
+                    Button {
+                        withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+                            flow.goToConnect()
+                        }
+                    } label: {
+                        Text("Get started")
+                            .font(ZDRTypography.control)
+                            .frame(maxWidth: .infinity, minHeight: 50)
+                    }
+                    .zdrPrimaryGlassButton()
+                    .accessibilityIdentifier("onboarding.getStartedButton")
+
+                    Button {
+                        flow.skipToApp(coordinator: coordinator, onComplete: onComplete)
+                    } label: {
+                        Text("Skip for now")
+                            .font(ZDRTypography.metadata.weight(.medium))
+                            .foregroundStyle(ZDRColor.inkSecondary)
+                            .frame(maxWidth: .infinity, minHeight: ZDRSpacing.minTouchTarget)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(ZDRPressScaleButtonStyle())
+                    .accessibilityIdentifier("onboarding.skipForNowButton")
+                }
+                .padding(.horizontal, ZDRSpacing.screenMargin)
+                .padding(.top, ZDRSpacing.sm)
+                .padding(.bottom, ZDRSpacing.xs)
+            }
+            .background(ZDRColor.canvas.ignoresSafeArea(edges: .bottom))
+
+        case .connect:
+            EmptyView()
+
+        case .ready:
+            VStack(spacing: 0) {
+                ZDRHairlineDivider()
+
+                Button {
+                    flow.finishSetup(onComplete: onComplete)
+                } label: {
+                    Text("Start chatting")
+                        .font(ZDRTypography.control)
+                        .frame(maxWidth: .infinity, minHeight: 50)
+                }
+                .zdrPrimaryGlassButton()
+                .accessibilityIdentifier("onboarding.startChattingButton")
+                .padding(.horizontal, ZDRSpacing.screenMargin)
+                .padding(.vertical, ZDRSpacing.sm)
+            }
+            .background(ZDRColor.canvas.ignoresSafeArea(edges: .bottom))
+        }
+    }
+}

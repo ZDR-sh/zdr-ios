@@ -173,6 +173,9 @@ public final class InMemoryKeychainStorage: KeychainStorage, @unchecked Sendable
         lock.lock()
         defer { lock.unlock() }
         var serviceMap = store[service] ?? [:]
+        if var previous = serviceMap.removeValue(forKey: account) {
+            zeroize(&previous)
+        }
         serviceMap[account] = data
         store[service] = serviceMap
     }

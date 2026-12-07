@@ -490,6 +490,7 @@ struct ZDRCryptoVaultAndSecurityTests {
             .unexpectedFrameDirection,
             .replayDetected,
             .sessionRekeyRequired,
+            .rekeyRateLimited,
             .invalidEpoch,
             .invalidPairingQR,
             .pairingExpired,
