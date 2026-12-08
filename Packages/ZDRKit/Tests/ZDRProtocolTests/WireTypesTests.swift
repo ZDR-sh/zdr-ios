@@ -336,7 +336,7 @@ struct WireTypesTests {
             toolCallID: "call-1",
             toolName: "bash",
             consequenceHeadline: "Run tests",
-            commandPreview: "swift test --filter WireTypesTests",
+            commandPreview: "cargo test --workspace",
             cwd: "/repo",
             riskTier: .low,
             sandboxKind: .seatbeltOrLandlock,
@@ -347,15 +347,15 @@ struct WireTypesTests {
             macHex: "ef01"
         )
 
-        try ApprovalRuleGrant.commandPrefix(prefix: "swift test").validate(for: lowChallenge)
+        try ApprovalRuleGrant.commandPrefix(prefix: "cargo test").validate(for: lowChallenge)
         #expect(throws: WireValidationError.self) {
             try ApprovalRuleGrant.toolOnly(toolName: "bash").validate(for: lowChallenge)
         }
         #expect(throws: WireValidationError.self) {
-            try ApprovalRuleGrant.commandPrefix(prefix: "swift test; rm -rf /").validate(for: lowChallenge)
+            try ApprovalRuleGrant.commandPrefix(prefix: "cargo test; rm -rf /").validate(for: lowChallenge)
         }
         #expect(throws: WireValidationError.self) {
-            try ApprovalRuleGrant.commandPrefix(prefix: "swi").validate(for: lowChallenge)
+            try ApprovalRuleGrant.commandPrefix(prefix: "car").validate(for: lowChallenge)
         }
 
         let highChallenge = ApprovalChallenge(

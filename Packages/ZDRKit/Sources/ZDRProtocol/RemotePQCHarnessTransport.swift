@@ -322,12 +322,14 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
     private var keepaliveTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
     private var probeTask: Task<Void, Never>?
+    private var resumeTask: Task<Void, Never>?
     private var reconnectWakeupContinuation: CheckedContinuation<Bool, Never>?
     private var pendingPongContinuation: CheckedContinuation<Bool, Never>?
     private var pongCount: UInt64 = 0
     private var pendingReplies: [String: CheckedContinuation<ServerEvent, Error>] = [:]
     private var seenDurableEventKeys: Set<String> = []
     private var seenDurableEventOrder: [String] = []
+    private var lastReceivedEventSeq: UInt64?
     private var lastPongAt: Date?
     private var lastNetworkSignature: String?
 
@@ -388,6 +390,7 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
         keepaliveTask?.cancel()
         reconnectTask?.cancel()
         probeTask?.cancel()
+        resumeTask?.cancel()
         pendingPongContinuation?.resume(returning: false)
         reconnectWakeupContinuation?.resume(returning: false)
         for (_, cont) in pendingReplies {
@@ -406,7 +409,7 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
     }
 
     /// Computes ordered failover candidates:
-    /// - `.automatic`: 1) Bonjour LAN -> 2) Saved LAN/Tailscale -> 3) Blind Relay (when signed into ZDR Cloud).
+    /// - `.automatic`: 1) Bonjour LAN -> 2) Saved LAN/Tailscale -> 3) Blind Relay (authenticated when signed in, anonymous otherwise).
     /// - `.privateRelayOnly` (`.relayOnly`): ONLY Blind Relay (`wss://api.zdr.sh/v1/remote/relay`), zero LAN traffic.
     public func buildCarrierCandidates(deviceID: String) -> [RemoteCarrierCandidate] {
         var candidates: [RemoteCarrierCandidate] = []
@@ -444,14 +447,16 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
             }
         }
 
-        if let apiKey = cloudAPIKey, !apiKey.isEmpty {
+        if pairedHarness.relayAccountBound {
+            let trimmedKey = cloudAPIKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveBearer = (trimmedKey?.isEmpty == false) ? trimmedKey : nil
             let roomID = pairedHarness.relayRoomID(forDeviceID: deviceID)
             if let relayURL = Self.makeRelayWebSocketURL(roomID: roomID, role: "client") {
                 candidates.append(
                     RemoteCarrierCandidate(
                         mode: .remoteBlindRelay(harnessID: pairedHarness.harnessID, roomID: roomID),
                         url: relayURL,
-                        bearerToken: apiKey,
+                        bearerToken: effectiveBearer,
                         requiresTLS13: true,
                         connectBudgetSeconds: 6.0
                     )
@@ -469,6 +474,8 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
         reconnectTask = nil
         probeTask?.cancel()
         probeTask = nil
+        resumeTask?.cancel()
+        resumeTask = nil
         cancelReconnectWaiter()
 
         transition(to: .connecting)
@@ -499,6 +506,9 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
             self.modeBox.set(result.mode)
             self.lastPongAt = Date()
             self.rekeyInFlight = false
+            if let seq = result.readyEnvelopeSeq {
+                self.recordReceivedEventSeq(seq)
+            }
 
             transition(to: .connected(serverVersion: result.serverVersion, zdrEnforced: true))
             eventContinuation.yield(result.readyEvent)
@@ -525,6 +535,8 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
         reconnectTask = nil
         probeTask?.cancel()
         probeTask = nil
+        resumeTask?.cancel()
+        resumeTask = nil
         cancelReconnectWaiter()
         resolvePendingPong(received: false)
 
@@ -558,6 +570,7 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
         failAllPendingReplies(with: ZDRTransportError.notConnected)
         seenDurableEventKeys.removeAll()
         seenDurableEventOrder.removeAll()
+        lastReceivedEventSeq = nil
         rekeyInFlight = false
 
         transition(to: .disconnected)
@@ -640,6 +653,8 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
         reconnectTask = nil
         probeTask?.cancel()
         probeTask = nil
+        resumeTask?.cancel()
+        resumeTask = nil
         cancelReconnectWaiter()
         resolvePendingPong(received: false)
 
@@ -734,12 +749,26 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
         lastPongAt
     }
 
+    /// Highest monotonic `RemoteEventEnvelope.seq` received on this connection for gapless resume.
+    public func lastReceivedSequence() -> UInt64? {
+        lastReceivedEventSeq
+    }
+
+    private func recordReceivedEventSeq(_ seq: UInt64) {
+        if let existing = lastReceivedEventSeq {
+            lastReceivedEventSeq = max(existing, seq)
+        } else {
+            lastReceivedEventSeq = seq
+        }
+    }
+
     // MARK: - Candidate Dialing & Handshake
 
     private struct DialResult {
         let link: any RemoteWebSocketLink
         let session: XWingSession
         let readyEvent: ServerEvent
+        let readyEnvelopeSeq: UInt64?
         let mode: HarnessTransportMode
         let serverVersion: String
     }
@@ -757,7 +786,7 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
                 : max(candidate.connectBudgetSeconds, Self.handshakeTimeoutSeconds)
 
             do {
-                let (link, establishedSession, readyEvent) = try await connectCandidate(
+                let (link, establishedSession, readyEvent, readySeq) = try await connectCandidate(
                     candidate,
                     identity: identity,
                     handshakeTimeoutSeconds: handshakeBudget
@@ -778,6 +807,7 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
                     link: link,
                     session: establishedSession,
                     readyEvent: readyEvent,
+                    readyEnvelopeSeq: readySeq,
                     mode: candidate.mode,
                     serverVersion: serverVersion
                 )
@@ -798,7 +828,7 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
         _ candidate: RemoteCarrierCandidate,
         identity: any DeviceSigningIdentity,
         handshakeTimeoutSeconds: TimeInterval
-    ) async throws -> (any RemoteWebSocketLink, XWingSession, ServerEvent) {
+    ) async throws -> (any RemoteWebSocketLink, XWingSession, ServerEvent, UInt64?) {
         let link = try await withTimeout(seconds: candidate.connectBudgetSeconds) {
             try await self.connector.connect(to: candidate)
         }
@@ -871,7 +901,7 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
                 } catch {
                     throw ZDRTransportError.protocolViolation
                 }
-                return (link, liveSession, envelope.event)
+                return (link, liveSession, envelope.event, envelope.seq)
             } catch {
                 liveSession.zeroizeKeys()
                 throw error
@@ -1026,6 +1056,9 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
                 envelope = try decoder.decode(RemoteEventEnvelope.self, from: plaintext)
             } catch {
                 throw ZDRTransportError.protocolViolation
+            }
+            if let envSeq = envelope.seq {
+                recordReceivedEventSeq(envSeq)
             }
             if let replyTo = envelope.replyTo,
                let cont = pendingReplies.removeValue(forKey: replyTo) {
@@ -1285,9 +1318,21 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
                 self.rekeyInFlight = false
                 self.reconnectTask = nil
 
+                let resumeSeqBeforeReconnect = self.lastReceivedEventSeq
+                if let seq = result.readyEnvelopeSeq {
+                    self.recordReceivedEventSeq(seq)
+                }
+
                 transition(to: .connected(serverVersion: result.serverVersion, zdrEnforced: true))
                 eventContinuation.yield(result.readyEvent)
                 startBackgroundTasks(link: result.link, generation: generation)
+
+                if let lastSeq = resumeSeqBeforeReconnect {
+                    resumeTask?.cancel()
+                    resumeTask = Task { [weak self] in
+                        await self?.performGaplessResumeIfNeeded(lastSeq: lastSeq, generation: generation)
+                    }
+                }
                 return
             } catch let err as ZDRTransportError {
                 if Self.isTerminalError(err) {
@@ -1302,6 +1347,31 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
             }
         }
         reconnectTask = nil
+    }
+
+    private func performGaplessResumeIfNeeded(lastSeq: UInt64, generation: UInt64) async {
+        guard !Task.isCancelled, generation == linkGeneration, activeLink != nil else { return }
+        do {
+            let reply = try await send(
+                .resumeFromSeq(lastSeq: lastSeq),
+                requestID: ZDRBrandedID.makeRequestID()
+            )
+            guard !Task.isCancelled, generation == linkGeneration else { return }
+            if shouldForwardEvent(reply) {
+                eventContinuation.yield(reply)
+            }
+        } catch {
+            // Fall back cleanly to full `getState` if server rejected `resumeFromSeq` (e.g. ring buffer rolled over or v0.12.x host).
+            guard !Task.isCancelled, generation == linkGeneration, activeLink != nil else { return }
+            if let fallback = try? await send(
+                .getState(sessionID: nil),
+                requestID: ZDRBrandedID.makeRequestID()
+            ), !Task.isCancelled, generation == linkGeneration {
+                if shouldForwardEvent(fallback) {
+                    eventContinuation.yield(fallback)
+                }
+            }
+        }
     }
 
     private func computeBackoffDelaySeconds(attempt: Int) -> TimeInterval {
@@ -1578,28 +1648,36 @@ public actor RemotePairingClient {
         )
 
         var candidates: [RemoteCarrierCandidate] = []
-        if connectionPreference == .automatic,
-           let lan = qr.lanEndpoint ?? discoveredLANEndpoint,
-           PairingQRParser.isAllowedLocalEndpoint(lan, allowLoopback: allowLoopbackForTesting),
-           let url = RemotePQCHarnessTransport.makeDirectWebSocketURL(endpoint: lan) {
-            candidates.append(
-                RemoteCarrierCandidate(
-                    mode: RemotePQCHarnessTransport.classifyDirectMode(harnessID: qr.harnessID, endpoint: lan),
-                    url: url,
-                    bearerToken: nil,
-                    requiresTLS13: false,
-                    connectBudgetSeconds: lanConnectBudgetSeconds
+        var seenDirect: Set<String> = []
+        if connectionPreference == .automatic {
+            for lan in [discoveredLANEndpoint, qr.lanEndpoint].compactMap({ $0 }) {
+                guard !seenDirect.contains(lan),
+                      PairingQRParser.isAllowedLocalEndpoint(lan, allowLoopback: allowLoopbackForTesting),
+                      let url = RemotePQCHarnessTransport.makeDirectWebSocketURL(endpoint: lan) else {
+                    continue
+                }
+                seenDirect.insert(lan)
+                candidates.append(
+                    RemoteCarrierCandidate(
+                        mode: RemotePQCHarnessTransport.classifyDirectMode(harnessID: qr.harnessID, endpoint: lan),
+                        url: url,
+                        bearerToken: nil,
+                        requiresTLS13: false,
+                        connectBudgetSeconds: lanConnectBudgetSeconds
+                    )
                 )
-            )
+            }
         }
-        if let relayRoom = qr.relayRoomID, let key = cloudAPIKey, !key.isEmpty {
+        if let relayRoom = qr.relayRoomID {
+            let trimmedKey = cloudAPIKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveBearer = (trimmedKey?.isEmpty == false) ? trimmedKey : nil
             let pairRoomHex = Self.derivePairingRelayRoomID(relaySecret16: relayRoom)
             if let url = RemotePQCHarnessTransport.makeRelayWebSocketURL(roomID: pairRoomHex, role: "client") {
                 candidates.append(
                     RemoteCarrierCandidate(
                         mode: .remoteBlindRelay(harnessID: qr.harnessID, roomID: pairRoomHex),
                         url: url,
-                        bearerToken: key,
+                        bearerToken: effectiveBearer,
                         requiresTLS13: true,
                         connectBudgetSeconds: 6.0
                     )

@@ -7,11 +7,18 @@ public struct ZDRSearchableMessage: Equatable, Sendable {
     public let id: String
     public let text: String
     public let reasoning: String?
+    public let toolText: String?
 
-    public init(id: String, text: String, reasoning: String? = nil) {
+    public init(
+        id: String,
+        text: String,
+        reasoning: String? = nil,
+        toolText: String? = nil
+    ) {
         self.id = id
         self.text = text
         self.reasoning = reasoning
+        self.toolText = toolText
     }
 }
 
@@ -30,6 +37,9 @@ public enum ZDRConversationFindMatcher: Sendable {
                 matches.append(message.id)
             } else if let reasoning = message.reasoning,
                       reasoning.localizedCaseInsensitiveContains(trimmed) {
+                matches.append(message.id)
+            } else if let toolText = message.toolText,
+                      toolText.localizedCaseInsensitiveContains(trimmed) {
                 matches.append(message.id)
             }
         }
@@ -148,6 +158,7 @@ public struct ZDRConversationFindBar: View {
     public let onClose: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
     @State private var selectionTick = 0
 
@@ -172,94 +183,55 @@ public struct ZDRConversationFindBar: View {
     }
 
     public var body: some View {
-        HStack(spacing: ZDRSpacing.xs) {
-            Image(systemName: "magnifyingglass")
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(ZDRColor.inkTertiary)
-                .accessibilityHidden(true)
-
-            TextField("Find in conversation", text: $query)
-                .font(ZDRTypography.control)
-                .foregroundStyle(ZDRColor.inkPrimary)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled(disableKeyboardLearning)
-                .submitLabel(.search)
-                .focused(isFocused)
-                .onSubmit {
-                    if hasMatches {
-                        selectionTick += 1
-                        onNext()
+        Group {
+            if dynamicTypeSize.isAccessibilitySize {
+                let shape = RoundedRectangle(cornerRadius: ZDRRadius.card, style: .continuous)
+                VStack(alignment: .leading, spacing: ZDRSpacing.xxs) {
+                    HStack(spacing: ZDRSpacing.xs) {
+                        searchIcon
+                        searchField
                     }
-                }
-                .accessibilityIdentifier("canvas.findTextField")
+                    .padding(.top, ZDRSpacing.xs)
+                    .padding(.horizontal, ZDRSpacing.md)
 
-            if let matchCounterLabel {
-                Text(matchCounterLabel)
-                    .font(ZDRTypography.micro.monospacedDigit())
-                    .foregroundStyle(hasMatches ? ZDRColor.inkSecondary : ZDRColor.inkTertiary)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .accessibilityIdentifier("canvas.findCounterLabel")
-            }
-
-            HStack(spacing: 2) {
-                Button {
-                    selectionTick += 1
-                    onPrevious()
-                } label: {
-                    Image(systemName: "chevron.up")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(hasMatches ? ZDRColor.inkPrimary : ZDRColor.inkTertiary)
-                        .frame(width: 34, height: ZDRSpacing.minTouchTarget)
-                        .contentShape(Rectangle())
+                    HStack(spacing: ZDRSpacing.xs) {
+                        counterView
+                        Spacer(minLength: 0)
+                        actionButtons
+                    }
+                    .padding(.leading, ZDRSpacing.md)
+                    .padding(.trailing, ZDRSpacing.xxs)
+                    .padding(.bottom, ZDRSpacing.xxs)
                 }
-                .buttonStyle(.plain)
-                .disabled(!hasMatches)
-                .accessibilityIdentifier("canvas.findPreviousButton")
-                .accessibilityLabel(Text("Previous match"))
-
-                Button {
-                    selectionTick += 1
-                    onNext()
-                } label: {
-                    Image(systemName: "chevron.down")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(hasMatches ? ZDRColor.inkPrimary : ZDRColor.inkTertiary)
-                        .frame(width: 34, height: ZDRSpacing.minTouchTarget)
-                        .contentShape(Rectangle())
+                .background {
+                    shape
+                        .fill(ZDRColor.canvas)
+                        .overlay {
+                            shape.fill(ZDRColor.surfaceElevated)
+                        }
                 }
-                .buttonStyle(.plain)
-                .disabled(!hasMatches)
-                .accessibilityIdentifier("canvas.findNextButton")
-                .accessibilityLabel(Text("Next match"))
-
-                Button {
-                    selectionTick += 1
-                    onClose()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(ZDRColor.inkSecondary)
-                        .frame(width: 34, height: ZDRSpacing.minTouchTarget)
-                        .contentShape(Rectangle())
+                .zdrHairlineBorder(in: shape, color: ZDRColor.hairlineStrong, strongColor: ZDRColor.hairlineStrong)
+            } else {
+                HStack(spacing: ZDRSpacing.xs) {
+                    searchIcon
+                    searchField
+                    counterView
+                    actionButtons
                 }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("canvas.findCloseButton")
-                .accessibilityLabel(Text("Close find"))
-            }
-        }
-        .padding(.leading, ZDRSpacing.md)
-        .padding(.trailing, ZDRSpacing.xs)
-        .frame(minHeight: ZDRSpacing.minTouchTarget)
-        .background {
-            Capsule()
-                .fill(ZDRColor.canvas)
-                .overlay {
+                .padding(.leading, ZDRSpacing.md)
+                .padding(.trailing, ZDRSpacing.xxs)
+                .frame(minHeight: ZDRSpacing.minTouchTarget)
+                .background {
                     Capsule()
-                        .fill(ZDRColor.surfaceElevated)
+                        .fill(ZDRColor.canvas)
+                        .overlay {
+                            Capsule()
+                                .fill(ZDRColor.surfaceElevated)
+                        }
                 }
+                .zdrHairlineBorder(in: Capsule(), color: ZDRColor.hairlineStrong, strongColor: ZDRColor.hairlineStrong)
+            }
         }
-        .zdrHairlineBorder(in: Capsule(), color: ZDRColor.hairlineStrong, strongColor: ZDRColor.hairlineStrong)
         .shadow(
             color: Color.black.opacity(colorScheme == .dark ? 0.36 : 0.12),
             radius: 14,
@@ -271,5 +243,89 @@ public struct ZDRConversationFindBar: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("canvas.findBar")
+    }
+
+    private var searchIcon: some View {
+        Image(systemName: "magnifyingglass")
+            .font(.footnote.weight(.medium))
+            .foregroundStyle(ZDRColor.inkTertiary)
+            .accessibilityHidden(true)
+    }
+
+    private var searchField: some View {
+        TextField("Find in conversation", text: $query)
+            .font(ZDRTypography.control)
+            .foregroundStyle(ZDRColor.inkPrimary)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled(disableKeyboardLearning)
+            .submitLabel(.search)
+            .focused(isFocused)
+            .onSubmit {
+                if hasMatches {
+                    selectionTick += 1
+                    onNext()
+                }
+            }
+            .accessibilityIdentifier("canvas.findTextField")
+    }
+
+    @ViewBuilder
+    private var counterView: some View {
+        if let matchCounterLabel {
+            Text(matchCounterLabel)
+                .font(ZDRTypography.micro.monospacedDigit())
+                .foregroundStyle(hasMatches ? ZDRColor.inkSecondary : ZDRColor.inkTertiary)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .accessibilityIdentifier("canvas.findCounterLabel")
+        }
+    }
+
+    private var actionButtons: some View {
+        HStack(spacing: 0) {
+            Button {
+                selectionTick += 1
+                onPrevious()
+            } label: {
+                Image(systemName: "chevron.up")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(hasMatches ? ZDRColor.inkPrimary : ZDRColor.inkTertiary)
+                    .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: ZDRSpacing.minTouchTarget)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!hasMatches)
+            .accessibilityIdentifier("canvas.findPreviousButton")
+            .accessibilityLabel(Text("Previous match"))
+
+            Button {
+                selectionTick += 1
+                onNext()
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(hasMatches ? ZDRColor.inkPrimary : ZDRColor.inkTertiary)
+                    .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: ZDRSpacing.minTouchTarget)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!hasMatches)
+            .accessibilityIdentifier("canvas.findNextButton")
+            .accessibilityLabel(Text("Next match"))
+
+            Button {
+                selectionTick += 1
+                onClose()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(ZDRColor.inkSecondary)
+                    .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: ZDRSpacing.minTouchTarget)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("canvas.findCloseButton")
+            .accessibilityLabel(Text("Close find"))
+        }
     }
 }

@@ -3,6 +3,7 @@ import SwiftUI
 #if canImport(UIKit)
 import UIKit
 #endif
+import ZDRCrypto
 import ZDRDesignSystem
 import ZDRProtocol
 
@@ -11,6 +12,7 @@ import ZDRProtocol
 struct PairingSheetView: View {
     @Bindable var coordinator: HarnessCoordinator
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
@@ -18,9 +20,25 @@ struct PairingSheetView: View {
 
     @FocusState private var isManualFieldFocused: Bool
     @State private var manualCode = ""
+    @State private var copiedPairCommand = false
+    @State private var copyCommandResetTask: Task<Void, Never>?
+    @State private var pairSuccessBounceTick = 0
+    @State private var selectionHapticTick = 0
     @State private var cameraAuthStatus = AVCaptureDevice.authorizationStatus(for: .video)
     @State private var successHapticTick = 0
     @State private var errorHapticTick = 0
+
+    private var pairingStateTransitionKey: String {
+        switch coordinator.pairingState {
+        case .scanning: return "scanning"
+        case .manualEntry: return "manualEntry"
+        case .connecting: return "connecting"
+        case .verifying(let pending): return "verifying-\(pending.harnessID)"
+        case .confirming: return "confirming"
+        case .paired(let name): return "paired-\(name)"
+        case .failed: return "failed"
+        }
+    }
 
     var body: some View {
         NavigationStack {
@@ -28,26 +46,34 @@ struct PairingSheetView: View {
                 switch coordinator.pairingState {
                 case .scanning:
                     scanningView
+                        .transition(.opacity)
                 case .manualEntry:
                     manualEntryView
+                        .transition(.opacity)
                 case .connecting:
                     progressStateView(
                         title: "Connecting to device",
                         subtitle: "Establishing an end-to-end encrypted link."
                     )
+                    .transition(.opacity)
                 case .verifying(let pending):
                     verificationView(pending)
+                        .transition(.opacity)
                 case .confirming:
                     progressStateView(
                         title: "Completing pairing",
                         subtitle: "Saving verified device credentials."
                     )
+                    .transition(.opacity)
                 case .paired(let deviceName):
                     pairedSuccessView(deviceName: deviceName)
+                        .transition(.opacity)
                 case .failed(let message):
                     failedView(message: message)
+                        .transition(.opacity)
                 }
             }
+            .animation(ZDRMotion.snappy(reduceMotion: reduceMotion), value: pairingStateTransitionKey)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(ZDRColor.rail)
             .navigationTitle("Pair device")
@@ -90,7 +116,12 @@ struct PairingSheetView: View {
         .sensoryFeedback(trigger: errorHapticTick) {
             hapticsEnabled ? .error : nil
         }
+        .sensoryFeedback(trigger: selectionHapticTick) {
+            hapticsEnabled ? .selection : nil
+        }
         .onDisappear {
+            copyCommandResetTask?.cancel()
+            copyCommandResetTask = nil
             manualCode = ""
         }
     }
@@ -106,20 +137,42 @@ struct PairingSheetView: View {
                     .padding(.top, ZDRSpacing.md)
 
                 VStack(spacing: ZDRSpacing.xs) {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 6) {
                         Text("Run")
                             .font(ZDRTypography.metadata)
                             .foregroundStyle(ZDRColor.inkSecondary)
-                        Text("zdr remote pair")
-                            .font(ZDRTypography.metadata.monospaced())
-                            .foregroundStyle(ZDRColor.inkPrimary)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(ZDRColor.codeWell, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+                        Button {
+                            selectionHapticTick += 1
+                            copyPairCommand()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Text("zdr remote pair")
+                                    .font(ZDRTypography.metadata.monospaced())
+                                    .foregroundStyle(ZDRColor.inkPrimary)
+                                Image(systemName: copiedPairCommand ? "checkmark" : "doc.on.doc")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(copiedPairCommand ? ZDRColor.positive : ZDRColor.inkTertiary)
+                                    .contentTransition(.symbolEffect(.replace))
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(ZDRColor.codeWell, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .zdrHairlineBorder(in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        }
+                        .buttonStyle(ZDRPressScaleButtonStyle())
+                        .accessibilityIdentifier("pairing.copyCommandButton")
+                        .accessibilityLabel(Text(copiedPairCommand ? "Copied zdr remote pair" : "Copy zdr remote pair command"))
+
                         Text("on your computer")
                             .font(ZDRTypography.metadata)
                             .foregroundStyle(ZDRColor.inkSecondary)
                     }
+
+                    Text("ZDR Desktop: Settings, Remote")
+                        .font(ZDRTypography.micro)
+                        .foregroundStyle(ZDRColor.inkTertiary)
+
                     Text("Point the camera at the QR code shown in your terminal or desktop app.")
                         .font(ZDRTypography.metadata)
                         .foregroundStyle(ZDRColor.inkSecondary)
@@ -250,18 +303,38 @@ struct PairingSheetView: View {
                     .font(ZDRTypography.metadata)
                     .foregroundStyle(ZDRColor.inkSecondary)
 
-                TextField("zdr://pair/v1?...", text: $manualCode, axis: .vertical)
-                    .font(ZDRTypography.inlineCode)
-                    .foregroundStyle(ZDRColor.inkPrimary)
-                    .lineLimit(2...5)
-                    .keyboardType(.asciiCapable)
-                    .autocorrectionDisabled(true)
-                    .textInputAutocapitalization(.never)
-                    .focused($isManualFieldFocused)
-                    .padding(ZDRSpacing.sm)
-                    .background(ZDRColor.codeWell, in: fieldShape)
-                    .zdrHairlineBorder(in: fieldShape, color: ZDRColor.hairlineStrong, strongColor: ZDRColor.hairlineStrong)
-                    .accessibilityIdentifier("pairing.manualTextField")
+                HStack(alignment: .top, spacing: ZDRSpacing.xs) {
+                    TextField("zdr://pair/v1?...", text: $manualCode, axis: .vertical)
+                        .font(ZDRTypography.inlineCode)
+                        .foregroundStyle(ZDRColor.inkPrimary)
+                        .lineLimit(2...5)
+                        .keyboardType(.asciiCapable)
+                        .autocorrectionDisabled(true)
+                        .textInputAutocapitalization(.never)
+                        .focused($isManualFieldFocused)
+                        .accessibilityIdentifier("pairing.manualTextField")
+
+                    Button {
+                        if let pasted = Self.trimmedClipboardPairingURI() {
+                            selectionHapticTick += 1
+                            manualCode = pasted
+                        }
+                    } label: {
+                        Text("Paste")
+                            .font(ZDRTypography.micro.weight(.medium))
+                            .foregroundStyle(ZDRColor.inkPrimary)
+                            .padding(.horizontal, ZDRSpacing.xs + 2)
+                            .frame(minHeight: 32)
+                            .background(ZDRColor.surfaceElevated, in: Capsule())
+                            .zdrHairlineBorder(in: Capsule())
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(ZDRPressScaleButtonStyle())
+                    .accessibilityIdentifier("pairing.pasteButton")
+                }
+                .padding(ZDRSpacing.sm)
+                .background(ZDRColor.codeWell, in: fieldShape)
+                .zdrHairlineBorder(in: fieldShape, color: ZDRColor.hairlineStrong, strongColor: ZDRColor.hairlineStrong)
 
                 VStack(spacing: ZDRSpacing.xs) {
                     Button {
@@ -300,70 +373,106 @@ struct PairingSheetView: View {
     // MARK: - Step 2: Verification Code Confirmation
 
     private func verificationView(_ pending: PendingPairingVerification) -> some View {
-        ScrollView {
-            VStack(spacing: ZDRSpacing.xl) {
-                Spacer(minLength: ZDRSpacing.xxl)
+        TimelineView(.periodic(from: .now, by: 1.0)) { context in
+            let remaining = Self.remainingSeconds(until: pending.expiresAt, at: context.date)
+            let isExpired = remaining <= 0
 
-                VStack(spacing: ZDRSpacing.xs) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: ZDRRadius.card, style: .continuous)
-                            .fill(ZDRColor.surfaceElevated)
-                            .frame(width: 56, height: 56)
-                        Image(systemName: "desktopcomputer")
-                            .font(.title2.weight(.medium))
+            ScrollView {
+                VStack(spacing: ZDRSpacing.xl) {
+                    Spacer(minLength: ZDRSpacing.lg)
+
+                    VStack(spacing: ZDRSpacing.xs) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: ZDRRadius.card, style: .continuous)
+                                .fill(ZDRColor.surfaceElevated)
+                                .frame(width: 56, height: 56)
+                            Image(systemName: "desktopcomputer")
+                                .font(.title2.weight(.medium))
+                                .foregroundStyle(ZDRColor.inkPrimary)
+                        }
+                        .accessibilityHidden(true)
+
+                        Text(pending.displayName)
+                            .font(ZDRTypography.sheetTitle)
                             .foregroundStyle(ZDRColor.inkPrimary)
+
+                        StatusPillBadge(
+                            systemImage: "lock.shield.fill",
+                            label: pending.connectionLabel,
+                            tone: .positive
+                        )
                     }
-                    .accessibilityHidden(true)
 
-                    Text(pending.displayName)
-                        .font(ZDRTypography.sheetTitle)
-                        .foregroundStyle(ZDRColor.inkPrimary)
+                    VStack(spacing: ZDRSpacing.xs) {
+                        VerificationCodeDisplay(
+                            code: pending.verificationCode,
+                            caption: "Confirm on both devices that this code matches."
+                        )
+                        .accessibilityIdentifier("pairing.verificationCode")
 
-                    StatusPillBadge(
-                        systemImage: "lock.shield.fill",
-                        label: pending.connectionLabel,
-                        tone: .positive
-                    )
+                        Text(Self.formatRemaining(remaining))
+                            .font(ZDRTypography.micro.monospacedDigit())
+                            .foregroundStyle(isExpired || remaining <= 30 ? ZDRColor.warning : ZDRColor.inkTertiary)
+                            .accessibilityIdentifier("pairing.countdownLabel")
+                    }
+
+                    if isExpired {
+                        ZDRSectionNotice(
+                            systemImage: "clock.badge.exclamationmark",
+                            message: "This pairing code expired. Start a fresh pairing code on your computer.",
+                            tone: .warning
+                        )
+                        .accessibilityIdentifier("pairing.expiredNotice")
+                    }
+
+                    Spacer(minLength: ZDRSpacing.lg)
                 }
-
-                VerificationCodeDisplay(
-                    code: pending.verificationCode,
-                    caption: "Confirm this verification code matches your computer."
-                )
-                .accessibilityIdentifier("pairing.verificationCode")
-
-                Spacer(minLength: ZDRSpacing.xl)
+                .padding(.horizontal, ZDRSpacing.screenMargin)
+                .frame(maxWidth: .infinity)
+                .containerRelativeFrame(.vertical, alignment: .center)
             }
-            .padding(.horizontal, ZDRSpacing.screenMargin)
-            .frame(maxWidth: .infinity)
-            .containerRelativeFrame(.vertical, alignment: .center)
-        }
-        .zdrSoftScrollEdge()
-        .safeAreaBar(edge: .bottom, spacing: 0) {
-            VStack(spacing: ZDRSpacing.xs) {
-                Button {
-                    Task { await coordinator.confirmPendingPairing() }
-                } label: {
-                    Text("Confirm and pair")
-                        .font(ZDRTypography.control)
-                        .frame(maxWidth: .infinity, minHeight: 50)
-                }
-                .zdrPrimaryGlassButton()
-                .accessibilityIdentifier("pairing.confirmButton")
+            .zdrSoftScrollEdge()
+            .safeAreaBar(edge: .bottom, spacing: 0) {
+                VStack(spacing: ZDRSpacing.xs) {
+                    if isExpired {
+                        Button {
+                            Task {
+                                await coordinator.cancelPendingPairing()
+                                coordinator.pairingState = .scanning
+                            }
+                        } label: {
+                            Text("Scan a new code")
+                                .font(ZDRTypography.control)
+                                .frame(maxWidth: .infinity, minHeight: 50)
+                        }
+                        .zdrPrimaryGlassButton()
+                        .accessibilityIdentifier("pairing.scanNewCodeButton")
+                    } else {
+                        Button {
+                            Task { await coordinator.confirmPendingPairing() }
+                        } label: {
+                            Text("Confirm and pair")
+                                .font(ZDRTypography.control)
+                                .frame(maxWidth: .infinity, minHeight: 50)
+                        }
+                        .zdrPrimaryGlassButton()
+                        .accessibilityIdentifier("pairing.confirmButton")
 
-                Button {
-                    Task { await coordinator.cancelPendingPairing() }
-                } label: {
-                    Text("Codes do not match")
-                        .font(ZDRTypography.control)
-                        .foregroundStyle(ZDRColor.dangerText)
-                        .frame(maxWidth: .infinity, minHeight: 48)
+                        Button {
+                            Task { await coordinator.cancelPendingPairing() }
+                        } label: {
+                            Text("Codes do not match")
+                                .font(ZDRTypography.control)
+                                .foregroundStyle(ZDRColor.dangerText)
+                                .frame(maxWidth: .infinity, minHeight: 48)
+                        }
+                        .buttonStyle(.glass)
+                        .accessibilityIdentifier("pairing.mismatchButton")
+                    }
                 }
-                .buttonStyle(.glass)
-                .accessibilityIdentifier("pairing.mismatchButton")
+                .padding(.horizontal, ZDRSpacing.screenMargin)
+                .padding(.vertical, ZDRSpacing.sm)
             }
-            .padding(.horizontal, ZDRSpacing.screenMargin)
-            .padding(.vertical, ZDRSpacing.sm)
         }
     }
 
@@ -390,6 +499,7 @@ struct PairingSheetView: View {
             Image(systemName: "checkmark.shield.fill")
                 .font(.system(size: 44, weight: .regular))
                 .foregroundStyle(ZDRColor.positive)
+                .symbolEffect(.bounce, value: pairSuccessBounceTick)
                 .accessibilityHidden(true)
 
             Text("Device paired")
@@ -402,6 +512,47 @@ struct PairingSheetView: View {
                 .multilineTextAlignment(.center)
         }
         .padding(.horizontal, ZDRSpacing.xl)
+        .onAppear {
+            guard !reduceMotion else { return }
+            pairSuccessBounceTick += 1
+        }
+    }
+
+    private func copyPairCommand() {
+        SafePasteboard.copySensitive("zdr remote pair")
+        copiedPairCommand = true
+        copyCommandResetTask?.cancel()
+        copyCommandResetTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.5))
+            guard !Task.isCancelled else { return }
+            copiedPairCommand = false
+        }
+    }
+
+    @MainActor
+    static func trimmedClipboardPairingURI(
+        from readPasteboard: () -> String? = {
+            #if canImport(UIKit)
+            UIPasteboard.general.string
+            #else
+            nil
+            #endif
+        }
+    ) -> String? {
+        guard let raw = readPasteboard() else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    nonisolated static func remainingSeconds(until expiresAt: Date, at now: Date = Date()) -> Int {
+        max(0, Int(expiresAt.timeIntervalSince(now).rounded(.down)))
+    }
+
+    nonisolated static func formatRemaining(_ seconds: Int) -> String {
+        guard seconds > 0 else { return "Code expired" }
+        let minutes = seconds / 60
+        let remainder = seconds % 60
+        return String(format: "%02d:%02d remaining", minutes, remainder)
     }
 
     private func failedView(message: String) -> some View {

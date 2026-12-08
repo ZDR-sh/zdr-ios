@@ -158,14 +158,20 @@ final class OnboardingFlowController {
     ) async {
         isStartingDeviceLogin = true
         deviceLoginError = nil
+        coordinator.cloudAuthError = nil
         switch await DeviceLoginSheetView.startSignIn(with: coordinator) {
         case .success(let verifyURL):
             isStartingDeviceLogin = false
             guard !Task.isCancelled else { return }
+            if case let .authorizing(userCode, _, _) = coordinator.cloudAuthState {
+                SafePasteboard.copySensitive(userCode)
+            }
             if let openBrowser {
                 openBrowser(verifyURL)
             } else {
-                authSessionPresenter.open(url: verifyURL)
+                authSessionPresenter.open(url: verifyURL) {
+                    coordinator.cancelCloudDeviceLogin()
+                }
             }
         case .failure(let error):
             isStartingDeviceLogin = false
@@ -174,9 +180,20 @@ final class OnboardingFlowController {
         }
     }
 
-    func openVerificationURL(_ url: URL) {
+    func openVerificationURL(_ url: URL, onCancel: (@MainActor () -> Void)? = nil) {
         selectionHapticTick += 1
-        authSessionPresenter.open(url: url)
+        authSessionPresenter.open(url: url, onCancel: onCancel)
+    }
+
+    func copyCodeAndOpenVerificationURL(
+        userCode: String,
+        verificationURL: URL,
+        coordinator: HarnessCoordinator
+    ) {
+        copyUserCode(userCode)
+        authSessionPresenter.open(url: verificationURL) {
+            coordinator.cancelCloudDeviceLogin()
+        }
     }
 
     func copyUserCode(_ code: String, resetDelay: Duration = .seconds(1.5)) {
@@ -337,6 +354,22 @@ struct OnboardingSetupView: View {
 
     private var chatModels: [ZdrModelInfo] {
         coordinator.models.filter { !$0.isEmbedding }
+    }
+
+    private var nearbyPeers: [DiscoveredHarnessPeer] {
+        coordinator.discoveredPeers.filter { peer in
+            !coordinator.pairedHarnesses.contains(where: { $0.id == peer.harnessID })
+        }
+    }
+
+    private var displayedDeviceLoginError: String? {
+        if let local = flow.deviceLoginError, !local.isEmpty {
+            return local
+        }
+        if let coordError = coordinator.cloudAuthError, !coordError.isEmpty {
+            return coordError
+        }
+        return nil
     }
 
     private var activeModelContextLabel: String? {
@@ -620,9 +653,13 @@ struct OnboardingSetupView: View {
                     .padding(.horizontal, ZDRSpacing.sm)
             }
 
-            if case let .authorizing(userCode, verificationURL, _) = coordinator.cloudAuthState {
-                inlineDeviceLoginCard(userCode: userCode, verificationURL: verificationURL)
-                    .transition(.opacity)
+            if case let .authorizing(userCode, verificationURL, expiresAt) = coordinator.cloudAuthState {
+                inlineDeviceLoginCard(
+                    userCode: userCode,
+                    verificationURL: verificationURL,
+                    expiresAt: expiresAt
+                )
+                .transition(.opacity)
             } else {
                 connectChoicesStack
                     .transition(.opacity)
@@ -630,67 +667,88 @@ struct OnboardingSetupView: View {
         }
     }
 
-    private func inlineDeviceLoginCard(userCode: String, verificationURL: URL) -> some View {
+    private func inlineDeviceLoginCard(
+        userCode: String,
+        verificationURL: URL,
+        expiresAt: Date
+    ) -> some View {
         let cardShape = RoundedRectangle(cornerRadius: ZDRRadius.sheetCard, style: .continuous)
-        let codeWellShape = RoundedRectangle(cornerRadius: ZDRRadius.card, style: .continuous)
 
-        return VStack(spacing: ZDRSpacing.md) {
-            VStack(spacing: ZDRSpacing.xs) {
-                Text("Confirm this code in your browser")
-                    .font(ZDRTypography.metadata)
-                    .foregroundStyle(ZDRColor.inkSecondary)
-                    .multilineTextAlignment(.center)
+        return TimelineView(.periodic(from: .now, by: 1.0)) { context in
+            let remaining = DeviceLoginSheetView.remainingSeconds(until: expiresAt, at: context.date)
 
-                Text(userCode)
-                    .font(ZDRTypography.verificationCode)
-                    .tracking(3.0)
-                    .foregroundStyle(ZDRColor.inkPrimary)
-                    .multilineTextAlignment(.center)
-                    .textSelection(.enabled)
-                    .padding(.horizontal, ZDRSpacing.md)
-                    .padding(.vertical, ZDRSpacing.md)
-                    .frame(maxWidth: .infinity)
-                    .background(ZDRColor.codeWell, in: codeWellShape)
-                    .zdrHairlineBorder(in: codeWellShape, color: ZDRColor.hairlineStrong, strongColor: ZDRColor.hairlineStrong)
-                    .accessibilityIdentifier("onboarding.deviceLoginCode")
+            VStack(spacing: ZDRSpacing.md) {
+                VerificationCodeDisplay(
+                    code: userCode,
+                    caption: "Enter this code on zdr.sh to finish signing in."
+                )
+                .accessibilityIdentifier("onboarding.deviceLoginCode")
 
-                HStack(spacing: ZDRSpacing.xs) {
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(ZDRColor.inkSecondary)
-                    Text("Waiting for confirmation")
-                        .font(ZDRTypography.metadata)
-                        .foregroundStyle(ZDRColor.inkSecondary)
+                VStack(spacing: ZDRSpacing.xxs) {
+                    HStack(spacing: ZDRSpacing.xs) {
+                        if remaining > 0 {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(ZDRColor.inkSecondary)
+                        }
+                        Text(remaining > 0 ? "Waiting for confirmation" : "Code expired")
+                            .font(ZDRTypography.metadata)
+                            .foregroundStyle(remaining > 0 ? ZDRColor.inkSecondary : ZDRColor.warning)
+                    }
+
+                    if remaining > 0 {
+                        Text(DeviceLoginSheetView.formatRemaining(remaining))
+                            .font(ZDRTypography.micro.monospacedDigit())
+                            .foregroundStyle(remaining <= 60 ? ZDRColor.warning : ZDRColor.inkTertiary)
+                            .accessibilityIdentifier("onboarding.deviceLoginCountdown")
+                    }
                 }
-                .padding(.top, ZDRSpacing.xxs)
-            }
 
-            Button {
-                flow.openVerificationURL(verificationURL)
-            } label: {
-                Text("Open zdr.sh")
-                    .font(ZDRTypography.control)
+                if let displayedDeviceLoginError {
+                    ZDRSectionNotice(
+                        systemImage: "exclamationmark.triangle.fill",
+                        message: displayedDeviceLoginError,
+                        tone: .danger
+                    )
+                    .accessibilityIdentifier("onboarding.deviceLoginError")
+                }
+
+                Button {
+                    flow.copyCodeAndOpenVerificationURL(
+                        userCode: userCode,
+                        verificationURL: verificationURL,
+                        coordinator: coordinator
+                    )
+                } label: {
+                    HStack(spacing: ZDRSpacing.xs) {
+                        Image(systemName: flow.copiedUserCode ? "checkmark" : "doc.on.doc")
+                            .font(.footnote.weight(.medium))
+                            .contentTransition(.symbolEffect(.replace))
+                        Text(flow.copiedUserCode ? "Code copied, opening browser" : "Copy code and open browser")
+                            .font(ZDRTypography.control)
+                    }
                     .frame(maxWidth: .infinity, minHeight: 48)
-            }
-            .zdrPrimaryGlassButton()
-            .accessibilityIdentifier("onboarding.openBrowserButton")
-
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: ZDRSpacing.xs) {
-                    copyCodeButton(userCode)
-                    cancelDeviceLoginButton
                 }
+                .zdrPrimaryGlassButton()
+                .accessibilityIdentifier("onboarding.openBrowserButton")
 
-                VStack(spacing: ZDRSpacing.xs) {
-                    copyCodeButton(userCode)
-                    cancelDeviceLoginButton
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: ZDRSpacing.xs) {
+                        copyCodeButton(userCode)
+                        cancelDeviceLoginButton
+                    }
+
+                    VStack(spacing: ZDRSpacing.xs) {
+                        copyCodeButton(userCode)
+                        cancelDeviceLoginButton
+                    }
                 }
             }
+            .padding(ZDRSpacing.md)
+            .background(ZDRColor.surface, in: cardShape)
+            .clipShape(cardShape)
+            .zdrHairlineBorder(in: cardShape)
         }
-        .padding(ZDRSpacing.md)
-        .background(ZDRColor.surface, in: cardShape)
-        .clipShape(cardShape)
-        .zdrHairlineBorder(in: cardShape)
     }
 
     private func copyCodeButton(_ userCode: String) -> some View {
@@ -750,12 +808,13 @@ struct OnboardingSetupView: View {
             .disabled(flow.isStartingDeviceLogin)
             .accessibilityIdentifier("onboarding.signInButton")
 
-            if let error = flow.deviceLoginError, !error.isEmpty {
+            if let error = displayedDeviceLoginError {
                 ZDRSectionNotice(
                     systemImage: "exclamationmark.triangle.fill",
                     message: error,
                     tone: .danger
                 )
+                .accessibilityIdentifier("onboarding.deviceLoginError")
             }
 
             // Inline API key disclosure card (zero nested sheet pileups)
@@ -888,6 +947,10 @@ struct OnboardingSetupView: View {
             .clipShape(cardShape)
             .zdrHairlineBorder(in: cardShape)
 
+            if !nearbyPeers.isEmpty {
+                nearbyPeersCard
+            }
+
             // Pair a computer instead
             Button {
                 isAPIKeyFocused = false
@@ -944,6 +1007,64 @@ struct OnboardingSetupView: View {
             .padding(.top, ZDRSpacing.xxs)
             .accessibilityIdentifier("onboarding.continueWithoutSignInButton")
         }
+    }
+
+    private var nearbyPeersCard: some View {
+        let cardShape = RoundedRectangle(cornerRadius: ZDRRadius.sheetCard, style: .continuous)
+
+        return VStack(alignment: .leading, spacing: 0) {
+            Text("Nearby on Wi-Fi")
+                .font(ZDRTypography.micro.weight(.medium))
+                .foregroundStyle(ZDRColor.inkSecondary)
+                .padding(.horizontal, ZDRSpacing.md)
+                .padding(.top, ZDRSpacing.sm)
+                .padding(.bottom, ZDRSpacing.xs)
+                .accessibilityAddTraits(.isHeader)
+
+            ForEach(Array(nearbyPeers.enumerated()), id: \.element.id) { index, peer in
+                if index > 0 {
+                    ZDRHairlineDivider(leadingInset: rowDividerInset)
+                }
+                Button {
+                    isAPIKeyFocused = false
+                    flow.selectionHapticTick += 1
+                    onPairComputer()
+                } label: {
+                    HStack(spacing: ZDRSpacing.sm) {
+                        Image(systemName: peer.kind == .desktop ? "desktopcomputer" : "terminal")
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(ZDRColor.positive)
+                            .frame(width: iconColumnWidth, alignment: .center)
+                            .accessibilityHidden(true)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(peer.displayName)
+                                .font(ZDRTypography.listTitle)
+                                .foregroundStyle(ZDRColor.inkPrimary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Text("Available to pair")
+                                .font(ZDRTypography.metadata)
+                                .foregroundStyle(ZDRColor.inkSecondary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                        Image(systemName: "qrcode.viewfinder")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(ZDRColor.inkSecondary)
+                            .accessibilityHidden(true)
+                    }
+                    .padding(.horizontal, ZDRSpacing.md)
+                    .padding(.vertical, ZDRSpacing.sm)
+                    .frame(minHeight: 54)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(ZDRPressScaleButtonStyle())
+                .accessibilityIdentifier("onboarding.nearbyPeer.\(peer.id)")
+            }
+        }
+        .background(ZDRColor.surface, in: cardShape)
+        .clipShape(cardShape)
+        .zdrHairlineBorder(in: cardShape)
     }
 
     // MARK: - Step 2: Ready

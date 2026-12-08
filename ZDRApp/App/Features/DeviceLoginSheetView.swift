@@ -3,20 +3,142 @@ import SwiftUI
 #if canImport(UIKit)
 import UIKit
 #endif
+import ZDRCrypto
 import ZDRDesignSystem
 import ZDRProtocol
+
+/// Main-actor controller for `DeviceLoginSheetView` enabling deterministic testing
+/// of device login start, browser launch/cancel, and sensitive code copy reset.
+@MainActor
+@Observable
+final class DeviceLoginFlowController {
+    var isStarting: Bool
+    var errorMessage: String?
+    var copiedCode = false
+    var selectionTick = 0
+
+    let authSessionPresenter: WebAuthSessionPresenter
+    private var signInTask: Task<Void, Never>?
+    private var autoDismissTask: Task<Void, Never>?
+    private var copyResetTask: Task<Void, Never>?
+
+    init(
+        initialIsStarting: Bool = false,
+        initialErrorMessage: String? = nil,
+        authSessionPresenter: WebAuthSessionPresenter = WebAuthSessionPresenter()
+    ) {
+        self.isStarting = initialIsStarting
+        self.errorMessage = initialErrorMessage
+        self.authSessionPresenter = authSessionPresenter
+    }
+
+    func copyCodeBriefly(_ code: String, resetDelay: Duration = .seconds(1.5)) {
+        SafePasteboard.copySensitive(code)
+        copiedCode = true
+        copyResetTask?.cancel()
+        copyResetTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: resetDelay)
+            guard !Task.isCancelled, let self else { return }
+            self.copiedCode = false
+        }
+    }
+
+    func startSignInTask(coordinator: HarnessCoordinator) {
+        signInTask?.cancel()
+        signInTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.beginSignIn(coordinator: coordinator)
+        }
+    }
+
+    func beginSignIn(
+        coordinator: HarnessCoordinator,
+        openBrowser: ((URL) -> Void)? = nil
+    ) async {
+        isStarting = true
+        errorMessage = nil
+        coordinator.cloudAuthError = nil
+        switch await DeviceLoginSheetView.startSignIn(with: coordinator) {
+        case .success(let verifyURL):
+            isStarting = false
+            guard !Task.isCancelled else { return }
+            if case let .authorizing(userCode, _, _) = coordinator.cloudAuthState {
+                SafePasteboard.copySensitive(userCode)
+            }
+            if let openBrowser {
+                openBrowser(verifyURL)
+            } else {
+                authSessionPresenter.open(url: verifyURL) {
+                    coordinator.cancelCloudDeviceLogin()
+                }
+            }
+        case .failure(let error):
+            isStarting = false
+            guard !Task.isCancelled else { return }
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func copyAndOpenBrowser(
+        userCode: String,
+        verificationURL: URL,
+        coordinator: HarnessCoordinator,
+        openBrowser: ((URL) -> Void)? = nil
+    ) {
+        selectionTick += 1
+        copyCodeBriefly(userCode)
+        if let openBrowser {
+            openBrowser(verificationURL)
+        } else {
+            authSessionPresenter.open(url: verificationURL) {
+                coordinator.cancelCloudDeviceLogin()
+            }
+        }
+    }
+
+    func cancelSignIn(coordinator: HarnessCoordinator) {
+        selectionTick += 1
+        signInTask?.cancel()
+        signInTask = nil
+        isStarting = false
+        authSessionPresenter.close()
+        coordinator.cancelCloudDeviceLogin()
+    }
+
+    func scheduleAutoDismissIfSignedIn(
+        state: CloudAuthState,
+        delay: Duration = .milliseconds(500),
+        onDismiss: @escaping @MainActor () -> Void
+    ) {
+        guard case .signedIn = state else { return }
+        authSessionPresenter.close()
+        autoDismissTask?.cancel()
+        autoDismissTask = Task { @MainActor in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled else { return }
+            onDismiss()
+        }
+    }
+
+    func cleanup() {
+        signInTask?.cancel()
+        signInTask = nil
+        autoDismissTask?.cancel()
+        autoDismissTask = nil
+        copyResetTask?.cancel()
+        copyResetTask = nil
+        authSessionPresenter.close()
+    }
+}
 
 /// Clean browser Device Login sheet for ZDR Cloud sign-in via ASWebAuthenticationSession.
 struct DeviceLoginSheetView: View {
     @Bindable var coordinator: HarnessCoordinator
 
     @Environment(\.dismiss) private var dismiss
-    @State private var isStarting: Bool
+    @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
+    @State private var flow: DeviceLoginFlowController
     @State private var showManualAPIKey = false
-    @State private var errorMessage: String?
-    @State private var authSessionPresenter = WebAuthSessionPresenter()
-    @State private var signInTask: Task<Void, Never>?
-    @State private var autoDismissTask: Task<Void, Never>?
 
     init(
         coordinator: HarnessCoordinator,
@@ -24,8 +146,22 @@ struct DeviceLoginSheetView: View {
         initialErrorMessage: String? = nil
     ) {
         self.coordinator = coordinator
-        _isStarting = State(initialValue: initialIsStarting)
-        _errorMessage = State(initialValue: initialErrorMessage)
+        _flow = State(
+            initialValue: DeviceLoginFlowController(
+                initialIsStarting: initialIsStarting,
+                initialErrorMessage: initialErrorMessage
+            )
+        )
+    }
+
+    private var displayedErrorMessage: String? {
+        if let local = flow.errorMessage, !local.isEmpty {
+            return local
+        }
+        if let coordError = coordinator.cloudAuthError, !coordError.isEmpty {
+            return coordError
+        }
+        return nil
     }
 
     var body: some View {
@@ -49,21 +185,35 @@ struct DeviceLoginSheetView: View {
                     }
                     .padding(.horizontal, ZDRSpacing.md)
 
-                case .authorizing(let userCode, let verificationURL, _):
-                    VStack(spacing: ZDRSpacing.md) {
-                        VerificationCodeDisplay(
-                            code: userCode,
-                            caption: "Confirm this code in the browser window to finish signing in."
-                        )
+                case .authorizing(let userCode, _, let expiresAt):
+                    TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                        let remaining = Self.remainingSeconds(until: expiresAt, at: context.date)
+                        VStack(spacing: ZDRSpacing.md) {
+                            VerificationCodeDisplay(
+                                code: userCode,
+                                caption: "Enter this code on zdr.sh to finish signing in."
+                            )
 
-                        Button {
-                            authSessionPresenter.open(url: verificationURL)
-                        } label: {
-                            Text("Reopen browser")
-                                .font(ZDRTypography.control)
-                                .frame(maxWidth: .infinity, minHeight: 48)
+                            VStack(spacing: ZDRSpacing.xxs) {
+                                HStack(spacing: ZDRSpacing.xs) {
+                                    if remaining > 0 {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                            .tint(ZDRColor.inkSecondary)
+                                    }
+                                    Text(remaining > 0 ? "Waiting for browser confirmation" : "Code expired")
+                                        .font(ZDRTypography.metadata)
+                                        .foregroundStyle(remaining > 0 ? ZDRColor.inkSecondary : ZDRColor.warning)
+                                }
+
+                                if remaining > 0 {
+                                    Text(Self.formatRemaining(remaining))
+                                        .font(ZDRTypography.micro.monospacedDigit())
+                                        .foregroundStyle(remaining <= 60 ? ZDRColor.warning : ZDRColor.inkTertiary)
+                                        .accessibilityIdentifier("deviceLogin.countdownLabel")
+                                }
+                            }
                         }
-                        .zdrSecondaryGlassButton()
                     }
 
                 case .signedIn(let email, _, _):
@@ -80,12 +230,13 @@ struct DeviceLoginSheetView: View {
                     }
                 }
 
-                if let errorMessage, !errorMessage.isEmpty {
+                if let displayedErrorMessage {
                     ZDRSectionNotice(
                         systemImage: "exclamationmark.triangle.fill",
-                        message: errorMessage,
+                        message: displayedErrorMessage,
                         tone: .danger
                     )
+                    .accessibilityIdentifier("deviceLogin.errorNotice")
                 }
 
                 Spacer()
@@ -109,22 +260,21 @@ struct DeviceLoginSheetView: View {
                 VStack(spacing: ZDRSpacing.xs) {
                     if case .signedOut = coordinator.cloudAuthState {
                         Button {
-                            signInTask?.cancel()
-                            signInTask = Task { await beginSignIn() }
+                            flow.startSignInTask(coordinator: coordinator)
                         } label: {
                             HStack(spacing: ZDRSpacing.xs) {
-                                if isStarting {
+                                if flow.isStarting {
                                     ProgressView()
                                         .controlSize(.small)
                                         .tint(ZDRColor.primaryActionInk)
                                 }
-                                Text(isStarting ? "Starting sign-in" : "Continue in browser")
+                                Text(flow.isStarting ? "Starting sign-in" : "Continue in browser")
                                     .font(ZDRTypography.control)
                             }
                             .frame(maxWidth: .infinity, minHeight: 50)
                         }
                         .zdrPrimaryGlassButton()
-                        .disabled(isStarting)
+                        .disabled(flow.isStarting)
 
                         Button {
                             showManualAPIKey = true
@@ -134,8 +284,38 @@ struct DeviceLoginSheetView: View {
                                 .frame(maxWidth: .infinity, minHeight: 46)
                         }
                         .zdrSecondaryGlassButton()
-                        .disabled(isStarting)
+                        .disabled(flow.isStarting)
                         .accessibilityIdentifier("deviceLogin.manualKeyButton")
+                    } else if case let .authorizing(userCode, verificationURL, _) = coordinator.cloudAuthState {
+                        Button {
+                            flow.copyAndOpenBrowser(
+                                userCode: userCode,
+                                verificationURL: verificationURL,
+                                coordinator: coordinator
+                            )
+                        } label: {
+                            HStack(spacing: ZDRSpacing.xs) {
+                                Image(systemName: flow.copiedCode ? "checkmark" : "doc.on.doc")
+                                    .font(.footnote.weight(.medium))
+                                    .contentTransition(.symbolEffect(.replace))
+                                Text(flow.copiedCode ? "Code copied, opening browser" : "Copy code and open browser")
+                                    .font(ZDRTypography.control)
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 50)
+                        }
+                        .zdrPrimaryGlassButton()
+                        .accessibilityIdentifier("deviceLogin.copyAndOpenButton")
+
+                        Button {
+                            flow.cancelSignIn(coordinator: coordinator)
+                        } label: {
+                            Text("Cancel")
+                                .font(ZDRTypography.control)
+                                .foregroundStyle(ZDRColor.dangerText)
+                                .frame(maxWidth: .infinity, minHeight: 46)
+                        }
+                        .zdrSecondaryGlassButton()
+                        .accessibilityIdentifier("deviceLogin.cancelButton")
                     } else if case .signedIn = coordinator.cloudAuthState {
                         Button {
                             dismiss()
@@ -151,29 +331,33 @@ struct DeviceLoginSheetView: View {
                 .padding(.vertical, ZDRSpacing.sm)
             }
             .onChange(of: coordinator.cloudAuthState) { _, state in
-                if case .signedIn = state {
-                    authSessionPresenter.close()
-                    autoDismissTask?.cancel()
-                    autoDismissTask = Task {
-                        try? await Task.sleep(for: .milliseconds(500))
-                        guard !Task.isCancelled else { return }
-                        dismiss()
-                    }
+                flow.scheduleAutoDismissIfSignedIn(state: state) {
+                    dismiss()
                 }
             }
             .sheet(isPresented: $showManualAPIKey) {
                 ManualAPIKeySheetView(coordinator: coordinator)
             }
             .onDisappear {
-                signInTask?.cancel()
-                signInTask = nil
-                autoDismissTask?.cancel()
-                autoDismissTask = nil
-                authSessionPresenter.close()
+                flow.cleanup()
+            }
+            .sensoryFeedback(trigger: flow.selectionTick) {
+                hapticsEnabled ? .selection : nil
             }
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
+    }
+
+    nonisolated static func remainingSeconds(until expiresAt: Date, at now: Date = Date()) -> Int {
+        max(0, Int(expiresAt.timeIntervalSince(now).rounded(.down)))
+    }
+
+    nonisolated static func formatRemaining(_ seconds: Int) -> String {
+        guard seconds > 0 else { return "Code expired" }
+        let minutes = seconds / 60
+        let remainder = seconds % 60
+        return String(format: "%02d:%02d remaining", minutes, remainder)
     }
 
     @MainActor
@@ -182,21 +366,6 @@ struct DeviceLoginSheetView: View {
             return .success(try await coordinator.startCloudDeviceLogin())
         } catch {
             return .failure(error)
-        }
-    }
-
-    private func beginSignIn() async {
-        isStarting = true
-        errorMessage = nil
-        switch await Self.startSignIn(with: coordinator) {
-        case .success(let verifyURL):
-            isStarting = false
-            guard !Task.isCancelled else { return }
-            authSessionPresenter.open(url: verifyURL)
-        case .failure(let error):
-            isStarting = false
-            guard !Task.isCancelled else { return }
-            errorMessage = error.localizedDescription
         }
     }
 }
@@ -382,20 +551,46 @@ struct ManualAPIKeySheetView: View {
 @MainActor
 final class WebAuthSessionPresenter: NSObject, ASWebAuthenticationPresentationContextProviding {
     private var session: ASWebAuthenticationSession?
+    private var isClosingProgrammatically = false
 
-    func open(url: URL) {
+    nonisolated static func isUserCancellationError(_ error: Error?) -> Bool {
+        guard let authError = error as? ASWebAuthenticationSessionError else {
+            return false
+        }
+        return authError.code == .canceledLogin
+    }
+
+    func open(url: URL, onCancel: (@MainActor () -> Void)? = nil) {
+        close()
+        isClosingProgrammatically = false
         let authSession = ASWebAuthenticationSession(
             url: url,
             callbackURLScheme: "zdr"
-        ) { _, _ in }
+        ) { [weak self] _, error in
+            Task { @MainActor [weak self] in
+                self?.handleCompletion(error: error, onCancel: onCancel)
+            }
+        }
         authSession.presentationContextProvider = self
         authSession.prefersEphemeralWebBrowserSession = false
         self.session = authSession
         authSession.start()
     }
 
+    func handleCompletion(error: Error?, onCancel: (@MainActor () -> Void)?) {
+        let wasCancelled = Self.isUserCancellationError(error)
+        let programmaticClose = isClosingProgrammatically
+        session = nil
+        isClosingProgrammatically = false
+        if wasCancelled && !programmaticClose {
+            onCancel?()
+        }
+    }
+
     func close() {
-        session?.cancel()
+        guard let activeSession = session else { return }
+        isClosingProgrammatically = true
+        activeSession.cancel()
         session = nil
     }
 

@@ -147,7 +147,7 @@ struct ApprovalSheetView: View {
                         )
                     }
 
-                    commandWell(sanitizedCommand.displayText)
+                    commandWell(sanitizedCommand.displayText, toolName: challenge.toolName)
 
                     metadataTable(
                         challenge: challenge,
@@ -227,11 +227,13 @@ struct ApprovalSheetView: View {
         }
     }
 
-    private func commandWell(_ command: String) -> some View {
+    private func commandWell(_ command: String, toolName: String) -> some View {
         let shape = RoundedRectangle(cornerRadius: ZDRRadius.card, style: .continuous)
+        let isShell = Self.isShellTool(toolName)
+        let displayedCommand = Self.formattedCommandText(command, toolName: toolName)
         return VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text("Command")
+                Text(isShell ? "Command" : "Details")
                     .font(ZDRTypography.micro)
                     .foregroundStyle(ZDRColor.inkTertiary)
                 Spacer()
@@ -265,7 +267,7 @@ struct ApprovalSheetView: View {
                 .overlay(ZDRColor.hairline)
 
             ScrollView(.horizontal, showsIndicators: true) {
-                Text("$ \(command)")
+                Text(displayedCommand)
                     .font(ZDRTypography.codeBlock)
                     .lineSpacing(3)
                     .foregroundStyle(ZDRColor.inkPrimary)
@@ -458,18 +460,35 @@ struct ApprovalSheetView: View {
                     .accessibilityIdentifier("approval.allowOnceButton")
 
                     if allowsSessionRuleGrant(for: challenge) {
+                        let safePrefix = suggestedCommandPrefixGrant(for: challenge)
                         Menu {
-                            Button {
-                                allowHapticTick += 1
-                                let grant = ApprovalRuleGrant.toolOnly(toolName: challenge.toolName)
-                                Task {
-                                    await coordinator.resolvePendingApproval(
-                                        decision: .allowWithRule,
-                                        ruleGrant: grant
-                                    )
+                            if allowsToolOnlyRuleGrant(for: challenge) {
+                                Button {
+                                    allowHapticTick += 1
+                                    let grant = ApprovalRuleGrant.toolOnly(toolName: challenge.toolName)
+                                    Task {
+                                        await coordinator.resolvePendingApproval(
+                                            decision: .allowWithRule,
+                                            ruleGrant: grant
+                                        )
+                                    }
+                                } label: {
+                                    Label("Allow \(challenge.toolName) for this session", systemImage: "checkmark.circle")
                                 }
-                            } label: {
-                                Label("Allow \(challenge.toolName) for this session", systemImage: "checkmark.circle")
+                            }
+                            if let safePrefix {
+                                Button {
+                                    allowHapticTick += 1
+                                    let grant = ApprovalRuleGrant.commandPrefix(prefix: safePrefix)
+                                    Task {
+                                        await coordinator.resolvePendingApproval(
+                                            decision: .allowWithRule,
+                                            ruleGrant: grant
+                                        )
+                                    }
+                                } label: {
+                                    Label("Allow \"\(safePrefix)\" for this session", systemImage: "terminal")
+                                }
                             }
                         } label: {
                             Image(systemName: "ellipsis")
@@ -487,10 +506,32 @@ struct ApprovalSheetView: View {
         }
     }
 
+    nonisolated static func isShellTool(_ toolName: String) -> Bool {
+        let normalized = toolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let shellTools: Set<String> = ["bash", "shell", "exec", "microvm_exec", "run_command"]
+        return shellTools.contains(normalized)
+    }
+
+    nonisolated static func formattedCommandText(_ command: String, toolName: String) -> String {
+        isShellTool(toolName) ? "$ \(command)" : command
+    }
+
+    func allowsToolOnlyRuleGrant(for challenge: ApprovalChallenge) -> Bool {
+        guard challenge.allowsRuleGrant, challenge.riskTier < .high else { return false }
+        return !ApprovalRuleGrant.isForbiddenToolOnlyName(challenge.toolName)
+    }
+
+    func suggestedCommandPrefixGrant(for challenge: ApprovalChallenge) -> String? {
+        guard challenge.allowsRuleGrant,
+              challenge.riskTier < .high,
+              Self.isShellTool(challenge.toolName) else {
+            return nil
+        }
+        return ApprovalRuleGrant.suggestedSafeCommandPrefix(for: challenge.commandPreview)
+    }
+
     func allowsSessionRuleGrant(for challenge: ApprovalChallenge) -> Bool {
-        guard challenge.riskTier < .high else { return false }
-        let blockedTools: Set<String> = ["bash", "shell", "exec", "microvm_exec"]
-        return !blockedTools.contains(challenge.toolName.lowercased())
+        allowsToolOnlyRuleGrant(for: challenge) || suggestedCommandPrefixGrant(for: challenge) != nil
     }
 
     private func settledStrip(systemImage: String, label: String, color: Color) -> some View {

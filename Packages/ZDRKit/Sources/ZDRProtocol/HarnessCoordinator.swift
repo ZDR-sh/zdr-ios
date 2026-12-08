@@ -6,14 +6,24 @@ import ZDRCrypto
 
 public enum TargetSelection: Hashable, Sendable, Codable {
     case zdrCloud
+    case cloudSandbox(id: String, name: String)
     case pairedHarness(id: String)
     case loopback(port: UInt16, token: String)
 
     public var isHarness: Bool {
         switch self {
-        case .zdrCloud: return false
+        case .zdrCloud, .cloudSandbox: return false
         case .pairedHarness, .loopback: return true
         }
+    }
+
+    public var isCloudSandbox: Bool {
+        if case .cloudSandbox = self { return true }
+        return false
+    }
+
+    public var isAgentTarget: Bool {
+        isHarness || isCloudSandbox
     }
 }
 
@@ -181,10 +191,11 @@ public struct ToolCallItem: Identifiable, Sendable, Equatable, Codable {
 
     public var sfSymbolName: String {
         switch name.lowercased() {
-        case "bash", "shell", "exec": return "terminal"
+        case "bash", "shell", "exec", "run_command", "microvm_exec": return "terminal"
         case "read", "read_file", "cat": return "doc.text"
         case "edit", "write", "write_file", "patch": return "pencil"
-        case "glob", "grep", "search", "find": return "magnifyingglass"
+        case "glob", "grep", "search", "find", "web_search": return "magnifyingglass"
+        case "web_browse": return "globe"
         default: return "wrench"
         }
     }
@@ -467,6 +478,8 @@ public enum ZDRQAScene: String, Sendable, CaseIterable {
     case canvasEmpty = "canvas-empty"
     case canvasEmptyHarness = "canvas-empty-harness"
     case canvasStreamingTools = "canvas-streaming-tools"
+    case canvasAgentPlan = "canvas-agent-plan"
+    case cloudSandbox = "cloud-sandbox"
     case harnessSwitcher = "harness-switcher"
     case approvalStandard = "approval-standard"
     case approvalDestructive = "approval-destructive"
@@ -511,6 +524,10 @@ public final class HarnessCoordinator {
     public var discoveredPeers: [DiscoveredHarnessPeer] = []
 
     public var cloudAuthState: CloudAuthState = .signedOut
+    public var cloudAuthError: String?
+    public var accountBalanceEur: Double?
+    public var cloudBetaEnabled: Bool = false
+    public var cloudSandboxes: [CloudSandboxSummary] = []
     public var models: [ZdrModelInfo] = ZDRModelCatalog.builtinModels
     public var selectedModelID: String = ZDRModelCatalog.defaultModelID {
         didSet { savePreferences() }
@@ -519,13 +536,21 @@ public final class HarnessCoordinator {
         didSet { savePreferences() }
     }
 
-    // Active harness workspace state
+    // Active harness workspace & remote agent state
     public var activeHarnessSessionID: String?
     public var activeWorkspaceCwd: String?
     public var activeGitBranch: String?
     public var activeGitDirty: Bool = false
     public var executionMode: ExecutionMode = .build
     public var permissionMode: PermissionMode = .workspaceWrite
+    public var remoteSessions: [SessionSummaryView] = []
+    public var activePlan: PlanDocument?
+    public var activeGoal: GoalState?
+    public var todos: [TodoItem] = []
+    public var sessionDiffs: [FileDiffRecord] = []
+    public var checkpoints: [CheckpointInfo] = []
+    public var workspaceFiles: [WorkspaceFileEntry] = []
+    public var lastTurnEndReason: String?
 
     // Sessions & conversation stream
     public var sessions: [ConversationSession] = []
@@ -720,10 +745,17 @@ public final class HarnessCoordinator {
 
     // MARK: - Computed Presentation Helpers
 
+    public var activeCloudSandbox: CloudSandboxSummary? {
+        guard case .cloudSandbox(let id, let name) = activeTarget else { return nil }
+        return cloudSandboxes.first(where: { $0.id == id || $0.name == name })
+    }
+
     public var targetDisplayName: String {
         switch activeTarget {
         case .zdrCloud:
             return "ZDR Cloud"
+        case .cloudSandbox(_, let name):
+            return name
         case .pairedHarness(let id):
             return pairedHarnesses.first(where: { $0.id == id })?.displayName ?? "Paired computer"
         case .loopback:
@@ -735,6 +767,11 @@ public final class HarnessCoordinator {
         switch activeTarget {
         case .zdrCloud:
             return "Zero-retention chat on ZDR Cloud"
+        case .cloudSandbox(_, let name):
+            if let sandbox = activeCloudSandbox {
+                return "Cloud sandbox · \(sandbox.displayStatus)"
+            }
+            return "Cloud sandbox · \(name)"
         case .pairedHarness, .loopback:
             if let cwd = activeWorkspaceCwd, !cwd.isEmpty {
                 return "Connected to \(targetDisplayName) · \(cwd)"
@@ -756,13 +793,22 @@ public final class HarnessCoordinator {
             return [
                 "Review a Swift snippet",
                 "Draft a migration plan",
-                "Explain an error"
+                "Explain an error",
+                "Compare two designs"
+            ]
+        case .cloudSandbox:
+            return [
+                "Inspect workspace files",
+                "Run project tests",
+                "Search documentation",
+                "Check sandbox status"
             ]
         case .pairedHarness, .loopback:
             return [
                 "Summarize git status",
                 "Run tests",
-                "Review uncommitted changes"
+                "Review uncommitted changes",
+                "Plan a refactor"
             ]
         }
     }
@@ -844,6 +890,12 @@ public final class HarnessCoordinator {
     private var suppressDraftSync = false
     private var connectionPreferencesByHarness: [String: RemoteConnectionPreference] = [:]
     private var suppressPreferencePersistence = false
+    private var pendingApprovalsByHarness: [String: ApprovalChallenge] = [:]
+    private var pendingSandboxApprovalContinuation: (challengeID: String, continuation: CheckedContinuation<Bool, Never>)?
+    private var activeDeviceLoginCode: String?
+    private var activeDeviceLoginExpiresAt: Date?
+    internal var deviceLoginMaxTransientRetries: Int = 4
+    public static let maxCloudSandboxToolRounds = 6
 
     private let jsonEncoder = JSONEncoder()
     private let jsonDecoder = JSONDecoder()
@@ -970,12 +1022,24 @@ public final class HarnessCoordinator {
         }
 
         cancelVoiceDictation()
+        resolvePendingSandboxApprovalIfNeeded(approved: false)
         flushStreamingBuffersNow()
         if isGenerating || streamingMessageID != nil {
             cancelActiveGeneration()
         } else {
             saveCurrentSessionSnapshot()
         }
+
+        // Preserve per-harness pending approval badge & challenge across target switches.
+        if case .pairedHarness(let previousHarnessID) = activeTarget,
+           let pending = pendingApproval,
+           !pending.isExpired() {
+            pendingApprovalsByHarness[previousHarnessID] = pending
+            if let idx = pairedHarnesses.firstIndex(where: { $0.id == previousHarnessID }) {
+                pairedHarnesses[idx].hasPendingApproval = true
+            }
+        }
+
         activeStreamGeneration &+= 1
         await disconnectCurrentHarness()
 
@@ -988,13 +1052,14 @@ public final class HarnessCoordinator {
 
         switch target {
         case .zdrCloud:
+            clearHarnessAgentState()
             activeHarnessSessionID = nil
             activeWorkspaceCwd = nil
             activeGitBranch = nil
             activeGitDirty = false
             activeTransportMode = nil
             connectionState = .disconnected
-            if let recentCloud = sessions.first(where: { !$0.targetIsHarness }) {
+            if let recentCloud = sessions.first(where: { !$0.targetIsHarness && $0.harnessID == nil }) {
                 activeSessionID = recentCloud.id
                 messages = recentCloud.messages
                 selectedModelID = recentCloud.modelID
@@ -1007,7 +1072,29 @@ public final class HarnessCoordinator {
                 startNewSession()
             }
 
+        case .cloudSandbox(let sandboxID, _):
+            clearHarnessAgentState()
+            activeHarnessSessionID = nil
+            activeWorkspaceCwd = "/workspace"
+            activeGitBranch = nil
+            activeGitDirty = false
+            activeTransportMode = nil
+            connectionState = .disconnected
+            if let recentSandbox = sessions.first(where: { !$0.targetIsHarness && $0.harnessID == sandboxID }) {
+                activeSessionID = recentSandbox.id
+                messages = recentSandbox.messages
+                selectedModelID = recentSandbox.modelID
+                setComposerDraftSilently(draftsBySessionID[recentSandbox.id] ?? "")
+                pendingAttachments = []
+                pendingAttachmentContents = [:]
+                pendingPhotos = []
+                lastResponseMeta = nil
+            } else {
+                startNewSession()
+            }
+
         case .loopback(let port, let token):
+            clearHarnessAgentState()
             do {
                 let transport = try LoopbackHarnessTransport(
                     host: "127.0.0.1",
@@ -1020,19 +1107,55 @@ public final class HarnessCoordinator {
             }
 
         case .pairedHarness(let harnessID):
+            clearHarnessAgentState()
+            if let savedChallenge = pendingApprovalsByHarness[harnessID], !savedChallenge.isExpired() {
+                pendingApproval = savedChallenge
+                isApprovalMinimized = true
+                approvalState = .pending
+            } else {
+                pendingApprovalsByHarness.removeValue(forKey: harnessID)
+            }
             await connectPairedHarness(id: harnessID)
         }
+    }
+
+    private func clearHarnessAgentState() {
+        remoteSessions = []
+        activePlan = nil
+        activeGoal = nil
+        todos = []
+        sessionDiffs = []
+        checkpoints = []
+        workspaceFiles = []
+        lastTurnEndReason = nil
     }
 
     public func retryConnection() async {
         switch activeTarget {
         case .zdrCloud:
             bannerError = nil
+        case .cloudSandbox:
+            bannerError = nil
+            await refreshCloudSandboxes()
         case .pairedHarness(let id):
             await connectPairedHarness(id: id)
         case .loopback(let port, let token):
             await selectTarget(.loopback(port: port, token: token))
         }
+    }
+
+    internal func resolvedBonjourEndpoint(forHarnessID harnessID: String) async -> String? {
+        if let peer = discoveredPeers.first(where: { $0.harnessID == harnessID }),
+           let endpoint = peer.resolvedEndpoint,
+           !endpoint.isEmpty {
+            return endpoint
+        }
+        if let peer = await bonjourDiscovery.peer(forHarnessID: harnessID),
+           let endpoint = peer.resolvedEndpoint,
+           !endpoint.isEmpty {
+            return endpoint
+        }
+        return nil
     }
 
     private func connectPairedHarness(
@@ -1050,10 +1173,11 @@ public final class HarnessCoordinator {
             }
             let apiKey = loadCloudAPIKey()
             let pref = connectionPreferencesByHarness[harnessID] ?? .automatic
+            let bonjourHint = await resolvedBonjourEndpoint(forHarnessID: harnessID)
             let transport = RemotePQCHarnessTransport(
                 pairedHarness: record,
                 identityStore: identityStore,
-                bonjourEndpointHint: nil,
+                bonjourEndpointHint: bonjourHint,
                 cloudAPIKey: apiKey,
                 connectionPreference: pref,
                 connector: wsConnector,
@@ -1096,9 +1220,14 @@ public final class HarnessCoordinator {
                             self.updatePairedStatus(id: hid, isOnline: true, mode: mode)
                         }
                         if hasConnectedOnce {
-                            // Re-hydrate authoritative state after auto-reconnect (e.g. Wi-Fi <-> 5G switch)
-                            // so streamed replies and pending approvals are never missed.
+                            // Re-hydrate authoritative state after auto-reconnect (e.g. Wi-Fi <-> 5G switch).
+                            // When the remote transport tracks event seq, it performs gapless `resumeFromSeq`
+                            // with automatic fallback to `getState`; otherwise call `refreshWorkbenchState()` directly.
                             Task { [weak self] in
+                                if let remote = transport as? RemotePQCHarnessTransport,
+                                   await remote.lastReceivedSequence() != nil {
+                                    return
+                                }
                                 try? await self?.refreshWorkbenchState()
                             }
                         }
@@ -1229,6 +1358,7 @@ public final class HarnessCoordinator {
             let mergedPhotos = photos.isEmpty ? original.attachedPhotos : photos
             guard !prompt.isEmpty || !mergedPhotos.isEmpty else { return }
             let effectivePrompt = prompt.isEmpty ? "Describe this photo." : prompt
+            let remoteMessageIndex = messages[..<editIndex].filter { $0.role != .notice }.count
             editingUserMessageID = nil
             composerDraft = ""
             pendingAttachments = []
@@ -1236,6 +1366,19 @@ public final class HarnessCoordinator {
             pendingPhotos = []
             messages.removeSubrange(editIndex...)
             saveCurrentSessionSnapshot()
+            if activeTarget.isHarness,
+               let transport = activeHarnessTransport,
+               let sessionID = activeHarnessSessionID {
+                await sendHarnessEditMessage(
+                    transport: transport,
+                    sessionID: sessionID,
+                    messageIndex: remoteMessageIndex,
+                    newText: effectivePrompt,
+                    attachments: mergedAttachments,
+                    photos: mergedPhotos
+                )
+                return
+            }
             await sendPrompt(
                 effectivePrompt,
                 attachments: mergedAttachments,
@@ -1399,10 +1542,22 @@ public final class HarnessCoordinator {
                 photos: photos,
                 appendUserMessage: true
             )
+        case .cloudSandbox(let sandboxID, let sandboxName):
+            await sendCloudSandboxPrompt(
+                sandboxID: sandboxID,
+                sandboxName: sandboxName,
+                prompt: trimmed,
+                attachments: attachments,
+                attachmentContents: attachmentContents,
+                photos: photos,
+                appendUserMessage: true
+            )
         case .pairedHarness, .loopback:
             await sendHarnessPrompt(
                 trimmed,
                 attachments: attachments,
+                attachmentContents: attachmentContents,
+                photos: photos,
                 appendUserMessage: true
             )
         }
@@ -1701,12 +1856,27 @@ public final class HarnessCoordinator {
                 attachmentContents: [:],
                 appendUserMessage: false
             )
-        case .pairedHarness, .loopback:
-            await sendHarnessPrompt(
-                userPrompt,
+        case .cloudSandbox(let sandboxID, let sandboxName):
+            await sendCloudSandboxPrompt(
+                sandboxID: sandboxID,
+                sandboxName: sandboxName,
+                prompt: userPrompt,
                 attachments: userAttachments,
+                attachmentContents: [:],
+                photos: [],
                 appendUserMessage: false
             )
+        case .pairedHarness, .loopback:
+            if let transport = activeHarnessTransport,
+               let sessionID = activeHarnessSessionID {
+                await sendHarnessRegenerateTurn(transport: transport, sessionID: sessionID)
+            } else {
+                await sendHarnessPrompt(
+                    userPrompt,
+                    attachments: userAttachments,
+                    appendUserMessage: false
+                )
+            }
         }
     }
 
@@ -1739,10 +1909,21 @@ public final class HarnessCoordinator {
                     attachmentContents: [:],
                     appendUserMessage: false
                 )
+            case .cloudSandbox(let sandboxID, let sandboxName):
+                await sendCloudSandboxPrompt(
+                    sandboxID: sandboxID,
+                    sandboxName: sandboxName,
+                    prompt: lastNonNotice.text,
+                    attachments: lastNonNotice.attachments,
+                    attachmentContents: [:],
+                    photos: lastNonNotice.attachedPhotos,
+                    appendUserMessage: false
+                )
             case .pairedHarness, .loopback:
                 await sendHarnessPrompt(
                     lastNonNotice.text,
                     attachments: lastNonNotice.attachments,
+                    photos: lastNonNotice.attachedPhotos,
                     appendUserMessage: false
                 )
             }
@@ -1753,6 +1934,7 @@ public final class HarnessCoordinator {
     }
 
     public func cancelActiveGeneration() {
+        resolvePendingSandboxApprovalIfNeeded(approved: false)
         flushStreamingBuffersNow()
         activeStreamGeneration &+= 1
         streamingTask?.cancel()
@@ -1818,6 +2000,15 @@ public final class HarnessCoordinator {
     }
 
     public func setPermissionMode(_ mode: PermissionMode) async {
+        // C5: Disallow escalating a paired remote harness to auto-review remotely.
+        if mode == .autoReview, case .pairedHarness = activeTarget {
+            bannerError = CanvasBannerError(
+                kind: .general,
+                message: "Auto review cannot be enabled remotely. Choose Read only or Workspace write.",
+                retryable: false
+            )
+            return
+        }
         permissionMode = mode
         guard let transport = activeHarnessTransport,
               let sessionID = activeHarnessSessionID else { return }
@@ -1847,6 +2038,30 @@ public final class HarnessCoordinator {
         }
     }
 
+    /// Switches model on the active target (ZDR Cloud, Cloud Sandbox, or Paired Harness)
+    /// without disconnecting the active computer or sandbox.
+    public func selectModelForActiveTarget(_ modelID: String) async {
+        selectedModelID = modelID
+        if let idx = sessions.firstIndex(where: { $0.id == activeSessionID }) {
+            sessions[idx].modelID = modelID
+            await persistCurrentSessionIfPermitted()
+        }
+        guard activeTarget.isHarness,
+              let transport = activeHarnessTransport,
+              let sessionID = activeHarnessSessionID else {
+            return
+        }
+        do {
+            let reply = try await transport.send(
+                .setModel(sessionID: sessionID, model: modelID, effort: reasoningEffort),
+                requestID: ZDRBrandedID.makeRequestID()
+            )
+            handleServerEvent(reply)
+        } catch {
+            handleTransportError(error)
+        }
+    }
+
     /// Selects a ZDR Cloud model in one tap, switching target to `.zdrCloud` if currently on a harness.
     public func selectCloudModel(_ modelID: String) async {
         if activeTarget != .zdrCloud {
@@ -1857,6 +2072,229 @@ public final class HarnessCoordinator {
             sessions[idx].modelID = modelID
             await persistCurrentSessionIfPermitted()
         }
+    }
+
+    // MARK: - Remote Agent Plan, Checkpoints, Workspace Files & Remote Sessions
+
+    public func reviewActivePlan(
+        decision: PlanReviewDecision,
+        feedback: String? = nil
+    ) async {
+        let trimmedFeedback = feedback?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveFeedback = (trimmedFeedback?.isEmpty == false) ? trimmedFeedback : nil
+
+        if let transport = activeHarnessTransport,
+           let sessionID = activeHarnessSessionID {
+            do {
+                let reply = try await transport.send(
+                    .reviewPlan(
+                        sessionID: sessionID,
+                        decision: decision,
+                        feedback: effectiveFeedback
+                    ),
+                    requestID: ZDRBrandedID.makeRequestID()
+                )
+                handleServerEvent(reply)
+            } catch {
+                handleTransportError(error)
+                return
+            }
+        }
+
+        if let plan = activePlan {
+            let approvedValue: Bool?
+            switch decision {
+            case .approveAndBuild:
+                approvedValue = true
+                executionMode = .build
+            case .requestChanges:
+                approvedValue = false
+            case .keepPlanning:
+                approvedValue = nil
+            }
+            activePlan = PlanDocument(
+                title: plan.title,
+                summary: plan.summary,
+                steps: plan.steps,
+                estimatedTokens: plan.estimatedTokens,
+                estimatedCostEur: plan.estimatedCostEur,
+                approved: approvedValue,
+                reviewerFeedback: effectiveFeedback ?? plan.reviewerFeedback
+            )
+        }
+    }
+
+    public func rewindToCheckpoint(id checkpointID: String) async {
+        guard let transport = activeHarnessTransport,
+              let sessionID = activeHarnessSessionID else { return }
+        do {
+            let reply = try await transport.send(
+                .rewindCheckpoint(sessionID: sessionID, checkpointID: checkpointID),
+                requestID: ZDRBrandedID.makeRequestID()
+            )
+            handleServerEvent(reply)
+            try? await refreshWorkbenchState(sessionID: sessionID)
+        } catch {
+            handleTransportError(error)
+        }
+    }
+
+    public func requestWorkspaceFiles(query: String? = nil) async {
+        guard let transport = activeHarnessTransport,
+              let sessionID = activeHarnessSessionID else { return }
+        let trimmedQuery = query?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveQuery = (trimmedQuery?.isEmpty == false) ? trimmedQuery : nil
+        do {
+            let reply = try await transport.send(
+                .listWorkspaceFiles(sessionID: sessionID, query: effectiveQuery),
+                requestID: ZDRBrandedID.makeRequestID()
+            )
+            handleServerEvent(reply)
+        } catch {
+            handleTransportError(error)
+        }
+    }
+
+    public func openRemoteSession(_ summary: SessionSummaryView) async {
+        cancelVoiceDictation()
+        flushStreamingBuffersNow()
+        if isGenerating || streamingMessageID != nil {
+            cancelActiveGeneration()
+        } else {
+            saveCurrentSessionSnapshot()
+        }
+        activeStreamGeneration &+= 1
+
+        activeHarnessSessionID = summary.id
+        activeSessionID = summary.id
+        selectedModelID = summary.model
+        reasoningEffort = summary.effort
+        executionMode = summary.executionMode
+        permissionMode = summary.permissionMode
+        activeWorkspaceCwd = summary.cwd
+        editingUserMessageID = nil
+        setComposerDraftSilently(draftsBySessionID[summary.id] ?? "")
+        pendingAttachments = []
+        pendingAttachmentContents = [:]
+        pendingPhotos = []
+        bannerError = nil
+        if activeSheet == .sessionDrawer {
+            activeSheet = nil
+        }
+
+        guard let transport = activeHarnessTransport else { return }
+        do {
+            let reply = try await transport.send(
+                .resumeSession(sessionID: summary.id),
+                requestID: ZDRBrandedID.makeRequestID()
+            )
+            handleServerEvent(reply)
+            try? await refreshWorkbenchState(sessionID: summary.id)
+        } catch {
+            handleTransportError(error)
+        }
+    }
+
+    public func renameRemoteSession(id sessionID: String, title: String) async {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let bounded = String(trimmed.prefix(80))
+
+        if let transport = activeHarnessTransport {
+            do {
+                let reply = try await transport.send(
+                    .renameSession(sessionID: sessionID, title: bounded),
+                    requestID: ZDRBrandedID.makeRequestID()
+                )
+                handleServerEvent(reply)
+            } catch {
+                handleTransportError(error)
+                return
+            }
+        }
+
+        updateRemoteSessionTitle(id: sessionID, title: bounded)
+        await renameSession(id: sessionID, title: bounded)
+    }
+
+    public func deleteRemoteSession(id sessionID: String) async {
+        if let transport = activeHarnessTransport {
+            do {
+                let reply = try await transport.send(
+                    .deleteSession(sessionID: sessionID),
+                    requestID: ZDRBrandedID.makeRequestID()
+                )
+                handleServerEvent(reply)
+            } catch {
+                handleTransportError(error)
+                return
+            }
+        }
+
+        remoteSessions.removeAll(where: { $0.id == sessionID })
+        if activeHarnessSessionID == sessionID {
+            activeHarnessSessionID = nil
+            startNewSession()
+        }
+    }
+
+    // MARK: - Cloud Sandboxes Management
+
+    public func refreshCloudSandboxes() async {
+        guard isCloudSignedIn else {
+            cloudBetaEnabled = false
+            cloudSandboxes = []
+            return
+        }
+        do {
+            let beta = try await cloudTransport.fetchBetaStatus()
+            cloudBetaEnabled = beta.enabled
+            if beta.enabled {
+                let list = try await cloudTransport.listCloudSandboxes()
+                cloudSandboxes = list
+            } else {
+                cloudSandboxes = []
+            }
+        } catch {
+            // Preserve non-fatal behavior when beta routes are unavailable.
+            if case ZDRTransportError.unauthorized = error {
+                handleTransportError(error)
+            }
+        }
+    }
+
+    public func performCloudSandboxLifecycle(
+        name: String,
+        action: CloudSandboxLifecycleAction
+    ) async {
+        do {
+            try await cloudTransport.performCloudSandboxAction(name: name, action: action)
+            await refreshCloudSandboxes()
+        } catch {
+            handleTransportError(error)
+        }
+    }
+
+    private func updateRemoteSessionTitle(id sessionID: String, title: String) {
+        guard let idx = remoteSessions.firstIndex(where: { $0.id == sessionID }) else { return }
+        let old = remoteSessions[idx]
+        remoteSessions[idx] = SessionSummaryView(
+            id: old.id,
+            title: title,
+            cwd: old.cwd,
+            model: old.model,
+            effort: old.effort,
+            executionMode: old.executionMode,
+            permissionMode: old.permissionMode,
+            messageCount: old.messageCount,
+            totalTokens: old.totalTokens,
+            costEur: old.costEur,
+            savedEur: old.savedEur,
+            hasPendingApproval: old.hasPendingApproval,
+            activeInMemory: old.activeInMemory,
+            createdAtMs: old.createdAtMs,
+            isPinned: old.isPinned
+        )
     }
 
     public func toggleToolCallExpanded(messageID: String, toolCallID: String) {
@@ -2030,9 +2468,552 @@ public final class HarnessCoordinator {
         }
     }
 
+    // MARK: - Cloud Sandbox Tool-Calling Agent Loop
+
+    public nonisolated static let cloudSandboxToolDefinitions: [CloudToolDefinition] = [
+        CloudToolDefinition(
+            name: "run_command",
+            description: "Execute a shell command inside the cloud sandbox workspace.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "command": .object([
+                        "type": .string("string"),
+                        "description": .string("Shell command to run inside the sandbox.")
+                    ])
+                ]),
+                "required": .array([.string("command")])
+            ])
+        ),
+        CloudToolDefinition(
+            name: "read_file",
+            description: "Read a UTF-8 text file from the cloud sandbox workspace.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "path": .object([
+                        "type": .string("string"),
+                        "description": .string("Relative or absolute path inside the sandbox.")
+                    ])
+                ]),
+                "required": .array([.string("path")])
+            ])
+        ),
+        CloudToolDefinition(
+            name: "write_file",
+            description: "Write UTF-8 content to a file inside the cloud sandbox workspace.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "path": .object([
+                        "type": .string("string"),
+                        "description": .string("Path to create or update inside the sandbox.")
+                    ]),
+                    "content": .object([
+                        "type": .string("string"),
+                        "description": .string("Full UTF-8 text content to write.")
+                    ])
+                ]),
+                "required": .array([.string("path"), .string("content")])
+            ])
+        ),
+        CloudToolDefinition(
+            name: "web_search",
+            description: "Search the public web for up-to-date documentation or references.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "queries": .object([
+                        "type": .string("array"),
+                        "items": .object(["type": .string("string")]),
+                        "description": .string("One to four concise search queries.")
+                    ])
+                ]),
+                "required": .array([.string("queries")])
+            ])
+        ),
+        CloudToolDefinition(
+            name: "web_browse",
+            description: "Fetch and read text content from a public HTTPS webpage.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "url": .object([
+                        "type": .string("string"),
+                        "description": .string("Public HTTPS URL to read.")
+                    ])
+                ]),
+                "required": .array([.string("url")])
+            ])
+        )
+    ]
+
+    internal static func classifySandboxCommandRisk(_ command: String) -> RiskTier {
+        let lower = command.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let highRiskTokens = [
+            "rm -rf", "rm -fr", "sudo ", "chmod ", "chown ", "mkfs", "dd ",
+            "curl ", "wget ", "nc ", "ssh ", "scp ", "git push", "git reset --hard",
+            "git clean", "shutdown", "reboot", "kill -9", "pkill", "eval ", "> /dev/"
+        ]
+        if highRiskTokens.contains(where: { lower.contains($0) }) {
+            return .high
+        }
+        let lowRiskPrefixes = ["ls", "pwd", "cat ", "head ", "tail ", "wc ", "git status", "git diff", "git log", "echo "]
+        let chainingChars = CharacterSet(charactersIn: ";&|`$><\n\r")
+        if lower.rangeOfCharacter(from: chainingChars) == nil,
+           lowRiskPrefixes.contains(where: { lower == $0.trimmingCharacters(in: .whitespaces) || lower.hasPrefix($0) }) {
+            return .low
+        }
+        return .medium
+    }
+
+    internal static func classifySandboxWriteRisk(_ path: String) -> RiskTier {
+        let lower = path.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.contains(".env") || lower.contains(".ssh") || lower.hasPrefix("/etc/") || lower.contains("secret") {
+            return .high
+        }
+        return .medium
+    }
+
+    private func sendCloudSandboxPrompt(
+        sandboxID: String,
+        sandboxName: String,
+        prompt: String,
+        attachments: [String],
+        attachmentContents: [String: String] = [:],
+        photos: [AttachedPhotoItem] = [],
+        appendUserMessage: Bool = true
+    ) async {
+        guard isCloudSignedIn else {
+            bannerError = CanvasBannerError(
+                kind: .unauthorized,
+                message: "Sign in to ZDR Cloud to use cloud sandboxes.",
+                retryable: false
+            )
+            return
+        }
+
+        let latestUserMessageID: String?
+        if appendUserMessage {
+            let userMsg = ChatMessage(
+                role: .user,
+                text: prompt,
+                attachments: attachments,
+                attachedPhotos: photos,
+                zdrVerified: true
+            )
+            messages.append(userMsg)
+            latestUserMessageID = userMsg.id
+            saveCurrentSessionSnapshot(firstPromptHint: prompt, pruneEmptyAssistantPlaceholders: false)
+        } else {
+            latestUserMessageID = messages.last(where: { $0.role == .user })?.id
+        }
+
+        let assistantMsg = ChatMessage(
+            role: .assistant,
+            text: "",
+            reasoning: nil,
+            modelID: selectedModelID,
+            isStreaming: true,
+            zdrVerified: false
+        )
+        messages.append(assistantMsg)
+        activeStreamGeneration &+= 1
+        let streamGeneration = activeStreamGeneration
+        let targetSessionID = activeSessionID
+        streamingMessageID = assistantMsg.id
+        streamStartedAt = ContinuousClock.now
+        streamingReportedOutputTokens = nil
+        isGenerating = true
+        activeStatusVerb = "Thinking"
+        startThinkingTimer()
+
+        var conversation: [CloudChatMessage] = [
+            CloudChatMessage(
+                role: .system,
+                content: "You are a ZDR coding agent operating inside cloud sandbox \(sandboxName) at /workspace. Use tools when inspecting files, running commands, or checking web documentation. Keep responses concise and grounded in observed tool output."
+            )
+        ]
+        for msg in messages where msg.id != assistantMsg.id {
+            switch msg.role {
+            case .user:
+                let photoURLs = msg.attachedPhotos.map(\.dataURL)
+                if msg.id == latestUserMessageID && !attachmentContents.isEmpty {
+                    let blocks = attachments.compactMap { name -> String? in
+                        guard let content = attachmentContents[name], !content.isEmpty else { return nil }
+                        return "Attached file `\(name)`:\n```\n\(content)\n```"
+                    }
+                    if !blocks.isEmpty {
+                        conversation.append(
+                            CloudChatMessage(
+                                role: .user,
+                                content: "\(msg.text)\n\n\(blocks.joined(separator: "\n\n"))",
+                                imageDataURLs: photoURLs
+                            )
+                        )
+                        continue
+                    }
+                }
+                conversation.append(
+                    CloudChatMessage(
+                        role: .user,
+                        content: msg.text,
+                        imageDataURLs: photoURLs
+                    )
+                )
+            case .assistant:
+                if !msg.text.isEmpty {
+                    conversation.append(CloudChatMessage(role: .assistant, content: msg.text))
+                }
+            case .notice:
+                continue
+            }
+        }
+
+        let transport = cloudTransport
+        let modelID = selectedModelID
+        let effort = effectiveCloudReasoningEffort(for: modelID)
+
+        streamingTask?.cancel()
+        streamingTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                for _ in 0..<Self.maxCloudSandboxToolRounds {
+                    try Task.checkCancellation()
+                    guard self.activeSessionID == targetSessionID,
+                          self.activeStreamGeneration == streamGeneration else {
+                        return
+                    }
+
+                    let request = CloudChatRequest(
+                        model: modelID,
+                        messages: conversation,
+                        effort: effort,
+                        tools: Self.cloudSandboxToolDefinitions
+                    )
+
+                    var roundText = ""
+                    var accumulator = CloudToolCallAccumulator()
+
+                    let stream = transport.streamChatCompletion(request)
+                    for try await event in stream {
+                        try Task.checkCancellation()
+                        guard self.activeSessionID == targetSessionID,
+                              self.activeStreamGeneration == streamGeneration else {
+                            return
+                        }
+                        switch event {
+                        case .meta(let meta):
+                            self.lastResponseMeta = meta
+                            if let idx = self.messages.firstIndex(where: { $0.id == assistantMsg.id }) {
+                                self.messages[idx].zdrVerified = meta.isVerifiedZDR
+                            }
+                        case .chunk(let chunk):
+                            if case .textDelta(_, let delta) = chunk {
+                                roundText.append(delta)
+                            }
+                            accumulator.ingest(chunk)
+                            self.ingestStreamChunk(chunk)
+                        case .completed:
+                            break
+                        }
+                    }
+
+                    self.flushStreamingBuffersNow()
+                    let toolCalls = accumulator.calls
+                    if toolCalls.isEmpty {
+                        break
+                    }
+
+                    conversation.append(
+                        CloudChatMessage(
+                            role: .assistant,
+                            content: roundText,
+                            toolCalls: toolCalls
+                        )
+                    )
+
+                    for toolCall in toolCalls {
+                        try Task.checkCancellation()
+                        guard self.activeSessionID == targetSessionID,
+                              self.activeStreamGeneration == streamGeneration else {
+                            return
+                        }
+                        let toolOutput = await self.executeCloudSandboxToolCall(
+                            toolCall,
+                            sandboxID: sandboxID,
+                            sandboxName: sandboxName,
+                            transport: transport
+                        )
+                        conversation.append(
+                            CloudChatMessage(
+                                role: .tool,
+                                content: toolOutput,
+                                toolCallID: toolCall.id
+                            )
+                        )
+                    }
+                    self.activeStatusVerb = "Thinking"
+                }
+
+                guard self.activeSessionID == targetSessionID,
+                      self.activeStreamGeneration == streamGeneration else {
+                    return
+                }
+                self.finishStreamingMessage(assistantMsg.id)
+                await self.persistCurrentSessionIfPermitted()
+            } catch is CancellationError {
+                guard self.activeSessionID == targetSessionID,
+                      self.activeStreamGeneration == streamGeneration else {
+                    return
+                }
+                self.finishStreamingMessage(assistantMsg.id)
+            } catch {
+                guard self.activeSessionID == targetSessionID,
+                      self.activeStreamGeneration == streamGeneration else {
+                    return
+                }
+                self.flushStreamingBuffersNow()
+                self.stopThinkingTimer()
+                self.isGenerating = false
+                self.activeStatusVerb = nil
+                self.streamingMessageID = nil
+                if let idx = self.messages.firstIndex(where: { $0.id == assistantMsg.id }) {
+                    if Self.isEmptyGhostAssistantMessage(self.messages[idx]) {
+                        self.messages.remove(at: idx)
+                    } else {
+                        self.messages[idx].isStreaming = false
+                        self.applyFinalResponseTelemetry(to: idx)
+                    }
+                }
+                self.streamStartedAt = nil
+                self.streamingReportedOutputTokens = nil
+                self.saveCurrentSessionSnapshot()
+                self.handleTransportError(error)
+            }
+        }
+    }
+
+    private func executeCloudSandboxToolCall(
+        _ toolCall: CloudToolCall,
+        sandboxID: String,
+        sandboxName: String,
+        transport: ZDRCloudTransport
+    ) async -> String {
+        let args = toolCall.parsedArguments
+        let startedAt = ContinuousClock.now
+        let runningItem = ToolCallItem(
+            id: toolCall.id,
+            name: toolCall.name,
+            title: Self.toolActionTitle(name: toolCall.name, args: args, running: true),
+            summary: "Running",
+            argumentsPretty: args.prettyPrinted,
+            output: "",
+            isRunning: true,
+            isError: false,
+            durationMs: 0,
+            diff: nil,
+            sandbox: .firecrackerMicroVm,
+            isExpanded: false
+        )
+        activeStatusVerb = runningItem.title
+        attachOrUpdateToolCall(runningItem)
+
+        func finishTool(output: String, isError: Bool, summaryOverride: String? = nil) -> String {
+            let elapsed = ContinuousClock.now - startedAt
+            let durationMs = UInt64(max(0, elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000))
+            let summary = summaryOverride ?? String(format: "%.1fs", Double(durationMs) / 1000.0)
+            let completed = ToolCallItem(
+                id: toolCall.id,
+                name: toolCall.name,
+                title: Self.toolActionTitle(name: toolCall.name, args: args, running: false),
+                summary: summary,
+                argumentsPretty: args.prettyPrinted,
+                output: output,
+                isRunning: false,
+                isError: isError,
+                durationMs: durationMs,
+                diff: nil,
+                sandbox: .firecrackerMicroVm,
+                isExpanded: false
+            )
+            attachOrUpdateToolCall(completed)
+            return output
+        }
+
+        let normalizedName = toolCall.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch normalizedName {
+        case "run_command":
+            let command = args.stringValue(forKey: "command")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !command.isEmpty else {
+                return finishTool(output: "Missing command argument.", isError: true, summaryOverride: "Error")
+            }
+            let risk = Self.classifySandboxCommandRisk(command)
+            let safeHeadline = ApprovalSanitizer.sanitizeForDisplay("Run command in \(sandboxName)").displayText
+            let safePreview = ApprovalSanitizer.sanitizeForDisplay(command).displayText
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            let challenge = ApprovalChallenge(
+                challengeID: "appr-sandbox-\(UUID().uuidString.lowercased())",
+                sessionID: activeSessionID,
+                toolCallID: toolCall.id,
+                toolName: "run_command",
+                consequenceHeadline: safeHeadline,
+                commandPreview: safePreview,
+                cwd: "/workspace",
+                riskTier: risk,
+                sandboxKind: .firecrackerMicroVm,
+                argsBlake3: String(repeating: "0", count: 64),
+                issuedAtMs: nowMs,
+                expiresAtMs: nowMs + 300_000,
+                minHoldMs: risk.requiredHoldMs,
+                macHex: String(repeating: "0", count: 64)
+            )
+            let approved = await requestLocalSandboxApproval(challenge)
+            guard approved else {
+                return finishTool(output: "Action denied by user.", isError: true, summaryOverride: "Denied")
+            }
+            do {
+                let res = try await transport.execCloudSandboxCommand(name: sandboxName, command: command)
+                var parts: [String] = []
+                if !res.stdout.isEmpty { parts.append(res.stdout) }
+                if !res.stderr.isEmpty { parts.append("stderr:\n\(res.stderr)") }
+                let combined = parts.isEmpty ? "(no output, exit code \(res.exitCode))" : parts.joined(separator: "\n")
+                let redacted = SecretScanner.redact(combined).redacted
+                return finishTool(
+                    output: redacted,
+                    isError: res.exitCode != 0,
+                    summaryOverride: res.exitCode == 0 ? "Exit 0" : "Exit \(res.exitCode)"
+                )
+            } catch {
+                let errText = SecretScanner.redact(error.localizedDescription).redacted
+                return finishTool(output: errText, isError: true, summaryOverride: "Error")
+            }
+
+        case "write_file":
+            let path = args.stringValue(forKey: "path")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let content = args.stringValue(forKey: "content") ?? ""
+            guard !path.isEmpty else {
+                return finishTool(output: "Missing file path argument.", isError: true, summaryOverride: "Error")
+            }
+            let risk = Self.classifySandboxWriteRisk(path)
+            let safeHeadline = ApprovalSanitizer.sanitizeForDisplay("Write file in \(sandboxName)").displayText
+            let safePreview = ApprovalSanitizer.sanitizeForDisplay("\(path) (\(content.utf8.count) bytes)").displayText
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            let challenge = ApprovalChallenge(
+                challengeID: "appr-sandbox-\(UUID().uuidString.lowercased())",
+                sessionID: activeSessionID,
+                toolCallID: toolCall.id,
+                toolName: "write_file",
+                consequenceHeadline: safeHeadline,
+                commandPreview: safePreview,
+                cwd: "/workspace",
+                riskTier: risk,
+                sandboxKind: .firecrackerMicroVm,
+                argsBlake3: String(repeating: "0", count: 64),
+                issuedAtMs: nowMs,
+                expiresAtMs: nowMs + 300_000,
+                minHoldMs: risk.requiredHoldMs,
+                macHex: String(repeating: "0", count: 64)
+            )
+            let approved = await requestLocalSandboxApproval(challenge)
+            guard approved else {
+                return finishTool(output: "Action denied by user.", isError: true, summaryOverride: "Denied")
+            }
+            do {
+                try await transport.writeCloudSandboxFile(name: sandboxName, path: path, content: content)
+                return finishTool(output: "Wrote \(content.utf8.count) bytes to \(path).", isError: false, summaryOverride: "Saved")
+            } catch {
+                let errText = SecretScanner.redact(error.localizedDescription).redacted
+                return finishTool(output: errText, isError: true, summaryOverride: "Error")
+            }
+
+        case "read_file":
+            let path = args.stringValue(forKey: "path")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !path.isEmpty else {
+                return finishTool(output: "Missing file path argument.", isError: true, summaryOverride: "Error")
+            }
+            do {
+                let body = try await transport.readCloudSandboxFile(name: sandboxName, path: path)
+                let redacted = SecretScanner.redact(body).redacted
+                let lineCount = redacted.split(separator: "\n", omittingEmptySubsequences: false).count
+                return finishTool(output: redacted, isError: false, summaryOverride: "\(lineCount) lines")
+            } catch {
+                let errText = SecretScanner.redact(error.localizedDescription).redacted
+                return finishTool(output: errText, isError: true, summaryOverride: "Error")
+            }
+
+        case "web_search":
+            var queries: [String] = []
+            if case .object(let map) = args, case .array(let arr) = map["queries"] {
+                queries = arr.compactMap { if case .string(let s) = $0 { return s } else { return nil } }
+            } else if let single = args.stringValue(forKey: "query") {
+                queries = [single]
+            }
+            guard !queries.isEmpty else {
+                return finishTool(output: "Missing search query.", isError: true, summaryOverride: "Error")
+            }
+            do {
+                let results = try await transport.webSearch(queries: queries)
+                let formatted = results.map { "- \($0.title) (\($0.url)): \($0.snippet)" }.joined(separator: "\n")
+                let body = formatted.isEmpty ? "No results found." : formatted
+                return finishTool(output: body, isError: false, summaryOverride: "\(results.count) results")
+            } catch {
+                let errText = SecretScanner.redact(error.localizedDescription).redacted
+                return finishTool(output: errText, isError: true, summaryOverride: "Error")
+            }
+
+        case "web_browse":
+            let url = args.stringValue(forKey: "url")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !url.isEmpty else {
+                return finishTool(output: "Missing URL argument.", isError: true, summaryOverride: "Error")
+            }
+            do {
+                let page = try await transport.webBrowse(url: url)
+                let header = page.title.isEmpty ? page.url : "\(page.title)\n\(page.url)"
+                let body = "\(header)\n\n\(page.content)"
+                return finishTool(output: body, isError: false, summaryOverride: page.truncated ? "Excerpt" : "Loaded")
+            } catch {
+                let errText = SecretScanner.redact(error.localizedDescription).redacted
+                return finishTool(output: errText, isError: true, summaryOverride: "Error")
+            }
+
+        default:
+            _ = sandboxID
+            return finishTool(output: "Unsupported tool: \(toolCall.name)", isError: true, summaryOverride: "Error")
+        }
+    }
+
+    private func requestLocalSandboxApproval(_ challenge: ApprovalChallenge) async -> Bool {
+        resolvePendingSandboxApprovalIfNeeded(approved: false)
+        presentApproval(challenge)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                pendingSandboxApprovalContinuation = (challenge.challengeID, continuation)
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.resolvePendingSandboxApprovalIfNeeded(approved: false, matchingChallengeID: challenge.challengeID)
+            }
+        }
+    }
+
+    private func resolvePendingSandboxApprovalIfNeeded(
+        approved: Bool,
+        matchingChallengeID: String? = nil
+    ) {
+        guard let pending = pendingSandboxApprovalContinuation else { return }
+        if let matchingChallengeID, pending.challengeID != matchingChallengeID {
+            return
+        }
+        pendingSandboxApprovalContinuation = nil
+        pending.continuation.resume(returning: approved)
+    }
+
     private func sendHarnessPrompt(
         _ prompt: String,
         attachments: [String],
+        attachmentContents: [String: String] = [:],
+        photos: [AttachedPhotoItem] = [],
         appendUserMessage: Bool = true
     ) async {
         guard let transport = activeHarnessTransport else {
@@ -2061,10 +3042,87 @@ public final class HarnessCoordinator {
         }
         guard let sessionID = sid else { return }
 
+        let wirePrompt: String
+        if !attachmentContents.isEmpty {
+            let blocks = attachments.compactMap { name -> String? in
+                guard let content = attachmentContents[name], !content.isEmpty else { return nil }
+                return "Attached file `\(name)`:\n```\n\(content)\n```"
+            }
+            wirePrompt = blocks.isEmpty ? prompt : "\(prompt)\n\n\(blocks.joined(separator: "\n\n"))"
+        } else {
+            wirePrompt = prompt
+        }
+
+        let wireImages: [WireImageAttachment]? = photos.isEmpty ? nil : photos.map { photo in
+            WireImageAttachment(
+                mediaType: "image/jpeg",
+                dataBase64: photo.jpegData.base64EncodedString(),
+                filename: photo.filename
+            )
+        }
+
         if appendUserMessage {
-            messages.append(ChatMessage(role: .user, text: prompt, attachments: attachments))
+            messages.append(
+                ChatMessage(
+                    role: .user,
+                    text: prompt,
+                    attachments: attachments,
+                    attachedPhotos: photos
+                )
+            )
             saveCurrentSessionSnapshot(firstPromptHint: prompt, pruneEmptyAssistantPlaceholders: false)
         }
+        runHarnessStreamingCommand(
+            transport: transport,
+            sessionID: sessionID,
+            command: .submitPrompt(
+                sessionID: sessionID,
+                prompt: wirePrompt,
+                attachments: attachments,
+                imageAttachments: wireImages
+            )
+        )
+    }
+
+    private func sendHarnessEditMessage(
+        transport: any HarnessTransport,
+        sessionID: String,
+        messageIndex: Int,
+        newText: String,
+        attachments: [String],
+        photos: [AttachedPhotoItem]
+    ) async {
+        messages.append(
+            ChatMessage(
+                role: .user,
+                text: newText,
+                attachments: attachments,
+                attachedPhotos: photos
+            )
+        )
+        runHarnessStreamingCommand(
+            transport: transport,
+            sessionID: sessionID,
+            command: .editMessage(sessionID: sessionID, messageIndex: messageIndex, newText: newText)
+        )
+    }
+
+    private func sendHarnessRegenerateTurn(
+        transport: any HarnessTransport,
+        sessionID: String
+    ) async {
+        runHarnessStreamingCommand(
+            transport: transport,
+            sessionID: sessionID,
+            command: .regenerateTurn(sessionID: sessionID)
+        )
+    }
+
+    private func runHarnessStreamingCommand(
+        transport: any HarnessTransport,
+        sessionID: String,
+        command: ClientCommand
+    ) {
         let assistantMsg = ChatMessage(
             role: .assistant,
             text: "",
@@ -2087,7 +3145,7 @@ public final class HarnessCoordinator {
             guard let self else { return }
             do {
                 let reply = try await transport.send(
-                    .submitPrompt(sessionID: sessionID, prompt: prompt, attachments: attachments),
+                    command,
                     requestID: ZDRBrandedID.makeRequestID()
                 )
                 guard self.activeSessionID == targetSessionID,
@@ -2298,8 +3356,64 @@ public final class HarnessCoordinator {
                 retryable: true
             )
 
-        case .workspaceFiles, .boostComparison, .auditVerified,
-             .updateStatus, .extraMetadata, .mcpContent, .microVmOutput, .unknown:
+        case .workspaceFiles(let files):
+            workspaceFiles = files.map { WorkspaceFileEntry(path: $0) }
+
+        case .boostComparison(_, let winnerModel, let candidates):
+            let displayWinner = ZDRModelCatalog.displayName(for: winnerModel, catalog: models)
+            messages.append(
+                ChatMessage(
+                    role: .notice,
+                    text: "Selected \(displayWinner) across \(candidates.count) candidates.",
+                    noticeTitle: "Boost comparison"
+                )
+            )
+
+        case .auditVerified(let entriesChecked, _, let intact):
+            messages.append(
+                ChatMessage(
+                    role: .notice,
+                    text: intact
+                        ? "Verified \(entriesChecked) session log entries."
+                        : "Session log verification reported an issue across \(entriesChecked) entries.",
+                    noticeTitle: intact ? "Audit verified" : "Audit warning"
+                )
+            )
+
+        case .microVmOutput(let boxID, let exitCode, let stdout, let stderr):
+            var parts: [String] = []
+            if !stdout.isEmpty { parts.append(stdout) }
+            if !stderr.isEmpty { parts.append("stderr:\n\(stderr)") }
+            let combined = SecretScanner.redact(parts.joined(separator: "\n")).redacted
+            let item = ToolCallItem(
+                id: "microvm-\(UUID().uuidString.lowercased())",
+                name: "microvm_exec",
+                title: "Sandbox \(boxID)",
+                summary: exitCode == 0 ? "Exit 0" : "Exit \(exitCode)",
+                argumentsPretty: "{}",
+                output: combined,
+                isRunning: false,
+                isError: exitCode != 0,
+                durationMs: 0,
+                diff: nil,
+                sandbox: .firecrackerMicroVm,
+                isExpanded: false
+            )
+            if streamingMessageID != nil {
+                attachOrUpdateToolCall(item)
+            } else {
+                messages.append(
+                    ChatMessage(
+                        role: .assistant,
+                        text: "",
+                        toolCalls: [item],
+                        modelID: selectedModelID,
+                        isStreaming: false
+                    )
+                )
+            }
+
+        case .updateStatus, .extraMetadata, .mcpContent, .unknown:
             break
         }
     }
@@ -2315,7 +3429,7 @@ public final class HarnessCoordinator {
             activeStatusVerb = "Thinking"
             startThinkingTimer()
 
-        case .turnEnd:
+        case .turnEnd(_, let reason):
             if let sid = streamingMessageID {
                 finishStreamingMessage(sid)
             } else {
@@ -2323,8 +3437,50 @@ public final class HarnessCoordinator {
                 isGenerating = false
                 activeStatusVerb = nil
             }
+            switch reason {
+            case .completed:
+                lastTurnEndReason = "completed"
+            case .aborted(let detail):
+                lastTurnEndReason = "aborted"
+                let safe = SecretScanner.redact(detail).redacted.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !safe.isEmpty {
+                    messages.append(ChatMessage(role: .notice, text: safe, noticeTitle: "Turn canceled"))
+                }
+            case .blocked(let detail):
+                lastTurnEndReason = "blocked"
+                let safe = SecretScanner.redact(detail).redacted.trimmingCharacters(in: .whitespacesAndNewlines)
+                messages.append(
+                    ChatMessage(
+                        role: .notice,
+                        text: safe.isEmpty ? "The action was blocked by workspace policy." : safe,
+                        noticeTitle: "Turn blocked"
+                    )
+                )
+            case .error(let detail):
+                lastTurnEndReason = "error"
+                let safe = SecretScanner.redact(detail).redacted.trimmingCharacters(in: .whitespacesAndNewlines)
+                messages.append(
+                    ChatMessage(
+                        role: .notice,
+                        text: safe.isEmpty ? "The turn ended with an error." : safe,
+                        noticeTitle: "Turn error"
+                    )
+                )
+            case .maxTokens:
+                lastTurnEndReason = "max-tokens"
+            case .interrupted:
+                lastTurnEndReason = "interrupted"
+            case .forked:
+                lastTurnEndReason = "forked"
+            }
             Task { [weak self] in
                 try? await self?.refreshWorkbenchState(sessionID: sessionID)
+            }
+
+        case .stepEnd(_, let usage, let meta):
+            lastResponseMeta = meta
+            if usage.outputTokens > 0 {
+                streamingReportedOutputTokens = Int(usage.outputTokens)
             }
 
         case .toolCallStarted(let callID, let name, let args, let sandbox):
@@ -2350,6 +3506,7 @@ public final class HarnessCoordinator {
             let summary: String
             if let diff {
                 summary = "+\(diff.addedLines) -\(diff.removedLines)"
+                upsertSessionDiff(diff)
             } else {
                 let secs = Double(durationMs) / 1000.0
                 summary = String(format: "%.1fs", secs)
@@ -2371,9 +3528,23 @@ public final class HarnessCoordinator {
             attachOrUpdateToolCall(item)
 
         case .approvalRequested(let challenge):
+            if case .pairedHarness(let hid) = activeTarget {
+                pendingApprovalsByHarness[hid] = challenge
+                if let idx = pairedHarnesses.firstIndex(where: { $0.id == hid }) {
+                    pairedHarnesses[idx].hasPendingApproval = true
+                }
+            }
             presentApproval(challenge)
 
         case .approvalResolved(let challengeID, let approved, _):
+            if case .pairedHarness(let hid) = activeTarget {
+                if pendingApprovalsByHarness[hid]?.challengeID == challengeID {
+                    pendingApprovalsByHarness.removeValue(forKey: hid)
+                }
+                if let idx = pairedHarnesses.firstIndex(where: { $0.id == hid }) {
+                    pairedHarnesses[idx].hasPendingApproval = false
+                }
+            }
             if pendingApproval?.challengeID == challengeID {
                 approvalState = approved ? .approved(label: "Allowed") : .denied
                 Task { [weak self] in
@@ -2388,13 +3559,64 @@ public final class HarnessCoordinator {
                 try? await self?.refreshWorkbenchState(sessionID: sessionID)
             }
 
+        case .planUpdated(let plan):
+            activePlan = plan
+
+        case .goalUpdated(let goal):
+            activeGoal = goal
+
+        case .todoUpdated(let items):
+            todos = items
+
+        case .checkpointCreated(let checkpointID, let label, _):
+            let entry = CheckpointInfo(id: checkpointID, label: label, createdAtMs: event.timeMs)
+            checkpoints.removeAll(where: { $0.id == checkpointID })
+            checkpoints.insert(entry, at: 0)
+            messages.append(
+                ChatMessage(
+                    role: .notice,
+                    text: label.isEmpty ? "Saved workspace checkpoint." : label,
+                    noticeTitle: "Checkpoint saved"
+                )
+            )
+
+        case .compactionApplied(let prunedToolOutputs, _, let tokensBefore, let tokensAfter):
+            messages.append(
+                ChatMessage(
+                    role: .notice,
+                    text: "Trimmed \(prunedToolOutputs) tool outputs (\(tokensBefore) down to \(tokensAfter) tokens).",
+                    noticeTitle: "Context compacted"
+                )
+            )
+
+        case .securityEvent(let alert):
+            let safeSummary = SecretScanner.redact(alert.summary).redacted.trimmingCharacters(in: .whitespacesAndNewlines)
+            let safeRemediation = SecretScanner.redact(alert.remediation).redacted.trimmingCharacters(in: .whitespacesAndNewlines)
+            let body = safeRemediation.isEmpty ? safeSummary : "\(safeSummary) \(safeRemediation)"
+            messages.append(
+                ChatMessage(
+                    role: .notice,
+                    text: body.isEmpty ? "Workspace security event recorded." : body,
+                    noticeTitle: "Security alert"
+                )
+            )
+
         case .sessionTitleChanged(let title):
             if let idx = sessions.firstIndex(where: { $0.id == sessionID }) {
                 sessions[idx].title = title
             }
+            updateRemoteSessionTitle(id: sessionID, title: title)
 
         default:
             break
+        }
+    }
+
+    private func upsertSessionDiff(_ diff: FileDiffRecord) {
+        if let idx = sessionDiffs.firstIndex(where: { $0.path == diff.path }) {
+            sessionDiffs[idx] = diff
+        } else {
+            sessionDiffs.append(diff)
         }
     }
 
@@ -2402,6 +3624,12 @@ public final class HarnessCoordinator {
         if !snapshot.models.isEmpty {
             models = snapshot.models
         }
+        remoteSessions = snapshot.sessions
+        checkpoints = snapshot.checkpoints
+        if !snapshot.workspaceFiles.isEmpty {
+            workspaceFiles = snapshot.workspaceFiles.map { WorkspaceFileEntry(path: $0) }
+        }
+
         if let active = snapshot.activeSession {
             let switchedSession = active.id != activeSessionID
             if switchedSession {
@@ -2422,18 +3650,66 @@ public final class HarnessCoordinator {
             reasoningEffort = active.effort
             executionMode = active.executionMode
             permissionMode = active.permissionMode
+            activePlan = active.activePlan
+            activeGoal = active.activeGoal
+            todos = active.todos
+            sessionDiffs = active.diffs
+            lastTurnEndReason = active.lastTurnEndReason
 
             // Reconstruct chat items cleanly from authoritative transcript.
-            messages = Self.convertTranscript(active.transcript)
+            var reconstructed = Self.convertTranscript(active.transcript)
+
+            // Mid-turn reconnect recovery (`active_turn` from zdr-harness v0.13.0+).
+            if let liveTurn = active.activeTurn {
+                let liveTools: [ToolCallItem] = liveTurn.toolCalls.map { tc in
+                    ToolCallItem(
+                        id: tc.callID,
+                        name: tc.name,
+                        title: Self.toolActionTitle(name: tc.name, args: tc.arguments, running: tc.isRunning),
+                        summary: tc.isRunning ? "Running" : String(format: "%.1fs", Double(tc.durationMs) / 1000.0),
+                        argumentsPretty: tc.arguments.prettyPrinted,
+                        output: tc.output ?? "",
+                        isRunning: tc.isRunning,
+                        isError: tc.isError,
+                        durationMs: tc.durationMs,
+                        diff: nil,
+                        sandbox: tc.sandbox,
+                        isExpanded: false
+                    )
+                }
+                let liveID = liveTurn.turnID.isEmpty ? "active-turn-live" : "active-turn-\(liveTurn.turnID)"
+                let liveMsg = ChatMessage(
+                    id: liveID,
+                    role: .assistant,
+                    text: liveTurn.text,
+                    reasoning: liveTurn.reasoning,
+                    toolCalls: liveTools,
+                    modelID: liveTurn.model ?? active.model,
+                    isStreaming: true
+                )
+                reconstructed.append(liveMsg)
+                streamingMessageID = liveMsg.id
+                isGenerating = true
+                activeStatusVerb = liveTurn.status ?? (liveTurn.text.isEmpty ? "Thinking" : nil)
+                startThinkingTimer()
+            }
+
+            messages = reconstructed
             if !messages.isEmpty {
                 saveCurrentSessionSnapshot()
             }
 
             if let challenge = active.pendingApproval {
+                if case .pairedHarness(let hid) = activeTarget {
+                    pendingApprovalsByHarness[hid] = challenge
+                }
                 if pendingApproval?.challengeID != challenge.challengeID {
                     presentApproval(challenge)
                 }
             } else if pendingApproval != nil, case .pending = approvalState {
+                if case .pairedHarness(let hid) = activeTarget {
+                    pendingApprovalsByHarness.removeValue(forKey: hid)
+                }
                 clearApprovalState()
             }
 
@@ -2442,7 +3718,14 @@ public final class HarnessCoordinator {
                 pairedHarnesses[idx].cwd = active.cwd
                 pairedHarnesses[idx].gitBranch = active.gitBranch
                 pairedHarnesses[idx].hasPendingApproval = active.pendingApproval != nil
+                    || snapshot.sessions.contains(where: { $0.hasPendingApproval })
             }
+        } else {
+            activePlan = nil
+            activeGoal = nil
+            todos = []
+            sessionDiffs = []
+            lastTurnEndReason = nil
         }
     }
 
@@ -2551,8 +3834,9 @@ public final class HarnessCoordinator {
 
         approvalState = .submitting
 
-        // Submit to live harness transport when connected; in QA fixture mode settle cleanly.
-        if let transport = activeHarnessTransport {
+        // Submit to live harness transport when connected; for cloud sandbox / QA settle locally.
+        let isLocalSandboxChallenge = pendingSandboxApprovalContinuation?.challengeID == challenge.challengeID
+        if !isLocalSandboxChallenge, let transport = activeHarnessTransport {
             do {
                 _ = try await transport.send(
                     .resolveApproval(
@@ -2571,6 +3855,15 @@ public final class HarnessCoordinator {
             }
         }
 
+        if case .pairedHarness(let hid) = activeTarget {
+            if pendingApprovalsByHarness[hid]?.challengeID == challenge.challengeID {
+                pendingApprovalsByHarness.removeValue(forKey: hid)
+            }
+            if let idx = pairedHarnesses.firstIndex(where: { $0.id == hid }) {
+                pairedHarnesses[idx].hasPendingApproval = false
+            }
+        }
+
         let resolvedLabel: String
         switch decision {
         case .allowOnce:
@@ -2582,6 +3875,16 @@ public final class HarnessCoordinator {
         case .deny:
             resolvedLabel = "Denied"
             approvalState = .denied
+        }
+
+        if isLocalSandboxChallenge {
+            resolvePendingSandboxApprovalIfNeeded(
+                approved: decision != .deny,
+                matchingChallengeID: challenge.challengeID
+            )
+            if activeSheet == .approval {
+                activeSheet = nil
+            }
         }
 
         let safeHeadline = ApprovalSanitizer.sanitizeForDisplay(challenge.consequenceHeadline).displayText
@@ -2603,6 +3906,7 @@ public final class HarnessCoordinator {
     }
 
     public func clearApprovalState() {
+        resolvePendingSandboxApprovalIfNeeded(approved: false)
         pendingApproval = nil
         isApprovalMinimized = false
         approvalErrorMessage = nil
@@ -2624,10 +3928,19 @@ public final class HarnessCoordinator {
         let trimmed = rawURI.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
             let apiKey = loadCloudAPIKey()
+            var discoveredEndpoint: String?
+            if let parsed = try? PairingQRParser.parse(
+                trimmed,
+                allowLoopback: allowLoopbackForTesting,
+                allowDiscoveryOnly: true
+            ) {
+                discoveredEndpoint = await resolvedBonjourEndpoint(forHarnessID: parsed.harnessID)
+            }
             let verification = try await pairingClient.beginPairing(
                 qrURI: trimmed,
                 deviceName: deviceName,
-                cloudAPIKey: apiKey
+                cloudAPIKey: apiKey,
+                discoveredLANEndpoint: discoveredEndpoint
             )
             pairingState = .verifying(verification)
         } catch {
@@ -2669,16 +3982,23 @@ public final class HarnessCoordinator {
 
     public func revokePairedHarness(id harnessID: String) async {
         if case .pairedHarness(let activeID) = activeTarget,
-           activeID == harnessID,
-           let remote = activeHarnessTransport as? RemotePQCHarnessTransport {
-            try? await remote.sendRevokePairing()
+           activeID == harnessID {
+            if let remote = activeHarnessTransport as? RemotePQCHarnessTransport {
+                try? await remote.sendRevokePairing()
+            }
             activeHarnessTransport = nil
             harnessEventTask?.cancel()
+            harnessEventTask = nil
             harnessStateTask?.cancel()
+            harnessStateTask = nil
             activeTarget = .zdrCloud
             connectionState = .disconnected
+            activeTransportMode = nil
+            activeHarnessSessionID = nil
+            clearHarnessAgentState()
         }
 
+        pendingApprovalsByHarness.removeValue(forKey: harnessID)
         try? await pairedStore.delete(harnessID: harnessID)
         connectionPreferencesByHarness.removeValue(forKey: harnessID)
         savePreferences()
@@ -2706,12 +4026,15 @@ public final class HarnessCoordinator {
 
     public func startCloudDeviceLogin() async throws -> URL {
         deviceLoginTask?.cancel()
+        cloudAuthError = nil
         let start = try await cloudTransport.startDeviceLogin(clientName: "ZDR iOS")
         let verifyURL = try ZDRCloudTransport.validateVerificationURI(
             start.verificationURIComplete,
             allowLoopback: allowLoopbackForTesting
         )
         let expiresAt = Date().addingTimeInterval(TimeInterval(start.expiresIn))
+        activeDeviceLoginCode = start.deviceCode
+        activeDeviceLoginExpiresAt = expiresAt
         cloudAuthState = .authorizing(
             userCode: start.userCode,
             verificationURL: verifyURL,
@@ -2720,93 +4043,258 @@ public final class HarnessCoordinator {
 
         let transport = cloudTransport
         let minPollInterval = deviceLoginMinPollIntervalSeconds
+        let maxTransientRetries = deviceLoginMaxTransientRetries
         deviceLoginTask = Task { [weak self] in
             var interval = max(Double(start.interval), minPollInterval)
+            var consecutiveTransientErrors = 0
             while !Task.isCancelled && Date() < expiresAt {
                 try? await Task.sleep(nanoseconds: UInt64(max(0.01, interval) * 1_000_000_000))
                 guard !Task.isCancelled, let self else { return }
                 do {
                     let poll = try await transport.pollDeviceLogin(deviceCode: start.deviceCode)
                     guard !Task.isCancelled else { return }
-                    switch poll {
-                    case .pending:
-                        continue
-                    case .slowDown(let newInterval):
-                        interval = max(Double(newInterval), interval)
-                    case .approved(let apiKey, let accountName, _):
-                        try await self.completeCloudSignIn(apiKey: apiKey, fallbackName: accountName)
-                        return
-                    case .denied:
-                        self.cloudAuthState = .signedOut
-                        self.bannerError = CanvasBannerError(
-                            kind: .general,
-                            message: ZDRTransportError.deviceLoginDenied.localizedDescription,
-                            retryable: false
-                        )
-                        return
-                    case .expired:
-                        self.cloudAuthState = .signedOut
-                        self.bannerError = CanvasBannerError(
-                            kind: .general,
-                            message: ZDRTransportError.deviceLoginExpired.localizedDescription,
-                            retryable: true
-                        )
-                        return
-                    case .keyLimitReached:
-                        self.cloudAuthState = .signedOut
-                        self.bannerError = CanvasBannerError(
-                            kind: .general,
-                            message: ZDRTransportError.deviceKeyLimitReached.localizedDescription,
-                            retryable: false
-                        )
-                        return
-                    }
+                    consecutiveTransientErrors = 0
+                    let finished = try await self.applyDeviceLoginPollResult(poll, interval: &interval)
+                    if finished { return }
                 } catch {
+                    guard !Task.isCancelled else { return }
+                    if Self.isTransientDeviceLoginError(error),
+                       consecutiveTransientErrors < maxTransientRetries,
+                       Date() < expiresAt {
+                        consecutiveTransientErrors += 1
+                        let retryWait = min(max(0.01, min(interval, 2.0)) * Double(consecutiveTransientErrors), 10.0)
+                        try? await Task.sleep(nanoseconds: UInt64(retryWait * 1_000_000_000))
+                        continue
+                    }
+                    self.activeDeviceLoginCode = nil
+                    self.activeDeviceLoginExpiresAt = nil
                     self.cloudAuthState = .signedOut
+                    let errMessage = Self.plainEnglishAuthError(error)
+                    self.cloudAuthError = errMessage
                     self.handleTransportError(error)
                     return
                 }
             }
             if !Task.isCancelled, let self {
-                self.cloudAuthState = .signedOut
+                self.activeDeviceLoginCode = nil
+                self.activeDeviceLoginExpiresAt = nil
+                if case .authorizing = self.cloudAuthState {
+                    self.cloudAuthState = .signedOut
+                    self.cloudAuthError = ZDRTransportError.deviceLoginExpired.localizedDescription
+                }
             }
         }
 
         return verifyURL
     }
 
+    /// Immediately polls an in-flight device login (for example right after returning from Safari).
+    public func pollDeviceLoginNow() async {
+        guard case .authorizing = cloudAuthState,
+              let code = activeDeviceLoginCode else {
+            return
+        }
+        if let expiresAt = activeDeviceLoginExpiresAt, Date() >= expiresAt {
+            activeDeviceLoginCode = nil
+            activeDeviceLoginExpiresAt = nil
+            deviceLoginTask?.cancel()
+            deviceLoginTask = nil
+            cloudAuthState = .signedOut
+            cloudAuthError = ZDRTransportError.deviceLoginExpired.localizedDescription
+            return
+        }
+        do {
+            let poll = try await cloudTransport.pollDeviceLogin(deviceCode: code)
+            var ignoredInterval = deviceLoginMinPollIntervalSeconds
+            let finished = try await applyDeviceLoginPollResult(poll, interval: &ignoredInterval)
+            if finished {
+                deviceLoginTask?.cancel()
+                deviceLoginTask = nil
+            }
+        } catch {
+            if !Self.isTransientDeviceLoginError(error) {
+                deviceLoginTask?.cancel()
+                deviceLoginTask = nil
+                activeDeviceLoginCode = nil
+                activeDeviceLoginExpiresAt = nil
+                cloudAuthState = .signedOut
+                cloudAuthError = Self.plainEnglishAuthError(error)
+                handleTransportError(error)
+            }
+        }
+    }
+
+    private func applyDeviceLoginPollResult(
+        _ poll: DeviceLoginPollResult,
+        interval: inout Double
+    ) async throws -> Bool {
+        switch poll {
+        case .pending:
+            return false
+        case .slowDown(let newInterval):
+            interval = max(Double(newInterval), interval)
+            return false
+        case .approved(let apiKey, let accountName, _):
+            activeDeviceLoginCode = nil
+            activeDeviceLoginExpiresAt = nil
+            cloudAuthError = nil
+            try await completeCloudSignIn(apiKey: apiKey, fallbackName: accountName)
+            return true
+        case .denied:
+            activeDeviceLoginCode = nil
+            activeDeviceLoginExpiresAt = nil
+            cloudAuthState = .signedOut
+            let message = ZDRTransportError.deviceLoginDenied.localizedDescription
+            cloudAuthError = message
+            bannerError = CanvasBannerError(kind: .general, message: message, retryable: false)
+            return true
+        case .expired:
+            activeDeviceLoginCode = nil
+            activeDeviceLoginExpiresAt = nil
+            cloudAuthState = .signedOut
+            let message = ZDRTransportError.deviceLoginExpired.localizedDescription
+            cloudAuthError = message
+            bannerError = CanvasBannerError(kind: .general, message: message, retryable: true)
+            return true
+        case .keyLimitReached:
+            activeDeviceLoginCode = nil
+            activeDeviceLoginExpiresAt = nil
+            cloudAuthState = .signedOut
+            let message = ZDRTransportError.deviceKeyLimitReached.localizedDescription
+            cloudAuthError = message
+            bannerError = CanvasBannerError(kind: .general, message: message, retryable: false)
+            return true
+        }
+    }
+
+    private static func isTransientDeviceLoginError(_ error: Error) -> Bool {
+        guard let transportError = error as? ZDRTransportError else { return false }
+        switch transportError {
+        case .networkFailure, .timeout, .rateLimited:
+            return true
+        case .serverError(let code) where code >= 500:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func plainEnglishAuthError(_ error: Error) -> String {
+        if let transportError = error as? ZDRTransportError,
+           let description = transportError.errorDescription {
+            return description
+        }
+        return SecretScanner.redact(error.localizedDescription).redacted
+    }
+
     internal func waitForDeviceLoginIdleForTesting() async {
         await deviceLoginTask?.value
     }
 
-    public func cancelCloudDeviceLogin() {
+    public func cancelCloudDeviceLogin(errorMessage: String? = nil) {
         deviceLoginTask?.cancel()
         deviceLoginTask = nil
+        activeDeviceLoginCode = nil
+        activeDeviceLoginExpiresAt = nil
+        if let errorMessage {
+            let cleaned = errorMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+            cloudAuthError = cleaned.isEmpty ? nil : cleaned
+        } else {
+            cloudAuthError = nil
+        }
         if case .authorizing = cloudAuthState {
             cloudAuthState = .signedOut
         }
     }
 
     public func signInWithAPIKey(_ rawKey: String) async throws {
+        cloudAuthError = nil
         let trimmed = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.utf8.count >= 16, trimmed.utf8.count <= 256,
               !trimmed.contains(where: { $0.isWhitespace || $0.isNewline }) else {
+            cloudAuthError = ZDRTransportError.unauthorized.localizedDescription
             throw ZDRTransportError.unauthorized
         }
-        try await cloudTransport.verifyAPIKey(trimmed)
-        try await completeCloudSignIn(apiKey: trimmed, fallbackName: "zdr.sh")
+        do {
+            try await cloudTransport.verifyAPIKey(trimmed)
+            try await completeCloudSignIn(apiKey: trimmed, fallbackName: "zdr.sh")
+        } catch {
+            cloudAuthError = Self.plainEnglishAuthError(error)
+            throw error
+        }
     }
 
     public func signOutCloud() async {
         deviceLoginTask?.cancel()
         deviceLoginTask = nil
+        activeDeviceLoginCode = nil
+        activeDeviceLoginExpiresAt = nil
         if let key = loadCloudAPIKey() {
             try? await cloudTransport.logout(apiKey: key)
         }
         try? keychain.delete(service: ZDRKeychainService.cloudCredentials, account: Self.cloudAPIKeyAccount)
         await cloudTransport.updateAPIKey(nil)
         cloudAuthState = .signedOut
+        cloudAuthError = nil
+        accountBalanceEur = nil
+        cloudBetaEnabled = false
+        cloudSandboxes = []
         models = ZDRModelCatalog.builtinModels
+        if activeTarget.isCloudSandbox {
+            activeTarget = .zdrCloud
+            activeWorkspaceCwd = nil
+        }
+    }
+
+    public func refreshAccountAndUsage() async {
+        guard loadCloudAPIKey() != nil || isCloudSignedIn else { return }
+        let fallbackEmail: String
+        let fallbackName: String
+        if case .signedIn(let email, let name, _) = cloudAuthState {
+            fallbackEmail = email
+            fallbackName = name
+        } else {
+            fallbackEmail = "Signed in"
+            fallbackName = "zdr.sh"
+        }
+
+        let profile = try? await cloudTransport.fetchAccount()
+        let resolvedBalance = await resolveAccountBalanceEur(from: profile)
+        let email = (profile?.email.isEmpty == false) ? profile!.email : fallbackEmail
+        let name = (profile?.name.isEmpty == false) ? profile!.name : fallbackName
+        accountBalanceEur = resolvedBalance
+        cloudAuthState = .signedIn(email: email, accountName: name, balanceEur: resolvedBalance)
+
+        if let fetchedModels = try? await cloudTransport.fetchModels(), !fetchedModels.isEmpty {
+            models = fetchedModels
+        }
+        await refreshCloudSandboxes()
+    }
+
+    private func resolveAccountBalanceEur(from profile: ZdrAccountProfile?) async -> Double? {
+        if let profile, profile.balanceMicros > 0 {
+            return profile.balanceEur
+        }
+        if let usage = try? await cloudTransport.fetchUsage(),
+           let parsed = Self.parseEuroBalanceString(usage.balanceEur) {
+            return parsed
+        }
+        if let profile {
+            return profile.balanceEur
+        }
+        return nil
+    }
+
+    private static func parseEuroBalanceString(_ raw: String) -> Double? {
+        let cleaned = raw
+            .replacingOccurrences(of: "€", with: "")
+            .replacingOccurrences(of: "EUR", with: "", options: .caseInsensitive)
+            .replacingOccurrences(of: ",", with: ".")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty, let value = Double(cleaned), value.isFinite else {
+            return nil
+        }
+        return value
     }
 
     private func completeCloudSignIn(apiKey: String, fallbackName: String) async throws {
@@ -2816,36 +4304,45 @@ public final class HarnessCoordinator {
             account: Self.cloudAPIKeyAccount
         )
         await cloudTransport.updateAPIKey(apiKey)
+        cloudAuthError = nil
 
         let profile = try? await cloudTransport.fetchAccount()
+        let resolvedBalance = await resolveAccountBalanceEur(from: profile)
         let email = (profile?.email.isEmpty == false) ? profile!.email : fallbackName
         let name = (profile?.name.isEmpty == false) ? profile!.name : fallbackName
-        cloudAuthState = .signedIn(email: email, accountName: name, balanceEur: profile?.balanceEur)
+        accountBalanceEur = resolvedBalance
+        cloudAuthState = .signedIn(email: email, accountName: name, balanceEur: resolvedBalance)
 
         if let fetchedModels = try? await cloudTransport.fetchModels(), !fetchedModels.isEmpty {
             models = fetchedModels
         }
+        await refreshCloudSandboxes()
     }
 
     private func restoreCloudSessionFromKeychain() async {
         guard let key = loadCloudAPIKey() else {
             cloudAuthState = .signedOut
+            accountBalanceEur = nil
             return
         }
         await cloudTransport.updateAPIKey(key)
-        if let profile = try? await cloudTransport.fetchAccount() {
+        let profile = try? await cloudTransport.fetchAccount()
+        let resolvedBalance = await resolveAccountBalanceEur(from: profile)
+        accountBalanceEur = resolvedBalance
+        if let profile {
             let email = profile.email.isEmpty ? "Signed in" : profile.email
             cloudAuthState = .signedIn(
                 email: email,
                 accountName: profile.name.isEmpty ? email : profile.name,
-                balanceEur: profile.balanceEur
+                balanceEur: resolvedBalance
             )
         } else {
-            cloudAuthState = .signedIn(email: "Signed in", accountName: "zdr.sh", balanceEur: nil)
+            cloudAuthState = .signedIn(email: "Signed in", accountName: "zdr.sh", balanceEur: resolvedBalance)
         }
         if let fetched = try? await cloudTransport.fetchModels(), !fetched.isEmpty {
             models = fetched
         }
+        await refreshCloudSandboxes()
     }
 
     private func loadCloudAPIKey() -> String? {
@@ -2995,7 +4492,18 @@ public final class HarnessCoordinator {
                     hydrateIfEmpty: needsHydration
                 )
             }
-        } else if !latest.targetIsHarness && activeTarget.isHarness {
+        } else if !latest.targetIsHarness, let sandboxID = latest.harnessID {
+            activeTarget = .cloudSandbox(id: sandboxID, name: latest.targetName)
+            activeHarnessSessionID = nil
+            activeWorkspaceCwd = "/workspace"
+            activeGitBranch = nil
+            activeGitDirty = false
+            activeTransportMode = nil
+            connectionState = .disconnected
+            Task { [weak self] in
+                await self?.disconnectCurrentHarness()
+            }
+        } else if !latest.targetIsHarness && activeTarget.isAgentTarget {
             activeTarget = .zdrCloud
             activeHarnessSessionID = nil
             activeWorkspaceCwd = nil
@@ -3244,6 +4752,7 @@ public final class HarnessCoordinator {
         bannerError = nil
         dictationError = nil
         activeHarnessSessionID = nil
+        clearHarnessAgentState()
         clearApprovalState()
 
         if shouldCancelHarnessTurn,
@@ -3273,6 +4782,7 @@ public final class HarnessCoordinator {
         await disconnectCurrentHarness()
         await signOutCloud()
         try? await burnService.burnAllAndDisconnect(resetDeviceIdentity: false)
+        pendingApprovalsByHarness.removeAll()
         pairedHarnesses = []
         activeTarget = .zdrCloud
         connectionState = .disconnected
@@ -3308,7 +4818,11 @@ public final class HarnessCoordinator {
             let derivedTitle = Self.deriveSessionTitle(firstPromptHint: firstPromptHint, messages: effectiveMessages)
                 ?? "Conversation"
             let hid: String?
-            if case .pairedHarness(let id) = activeTarget { hid = id } else { hid = nil }
+            switch activeTarget {
+            case .pairedHarness(let id): hid = id
+            case .cloudSandbox(let id, _): hid = id
+            case .zdrCloud, .loopback: hid = nil
+            }
             let newSession = ConversationSession(
                 id: activeSessionID,
                 title: derivedTitle,
@@ -3648,7 +5162,7 @@ public final class HarnessCoordinator {
         var result: [ChatMessage] = []
         for (idx, item) in items.enumerated() {
             switch item {
-            case .user(let text, let attachments, let tsMs):
+            case .user(let text, let attachments, let tsMs, _):
                 result.append(
                     ChatMessage(
                         id: "tr-user-\(idx)-\(tsMs)",
@@ -3658,7 +5172,7 @@ public final class HarnessCoordinator {
                         timestamp: Date(timeIntervalSince1970: TimeInterval(tsMs) / 1000.0)
                     )
                 )
-            case .assistant(let model, let reasoning, let text, let tsMs):
+            case .assistant(let model, let reasoning, let text, let tsMs, _):
                 result.append(
                     ChatMessage(
                         id: "tr-asst-\(idx)-\(tsMs)",
@@ -3669,7 +5183,7 @@ public final class HarnessCoordinator {
                         timestamp: Date(timeIntervalSince1970: TimeInterval(tsMs) / 1000.0)
                     )
                 )
-            case .tool(let callID, let name, let args, let sandbox, let output, let isError, let durationMs, let diff, let tsMs):
+            case .tool(let callID, let name, let args, let sandbox, let output, let isError, let durationMs, let diff, let tsMs, _):
                 let summary: String
                 if let diff {
                     summary = "+\(diff.addedLines) -\(diff.removedLines)"
@@ -3703,16 +5217,26 @@ public final class HarnessCoordinator {
                         )
                     )
                 }
-            case .notice(let title, let text, let tsMs):
+            case .notice(let title, let text, let tsMs, let severity, _):
+                let resolvedTitle: String
+                if !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    resolvedTitle = title
+                } else if severity?.lowercased() == "error" {
+                    resolvedTitle = "Error"
+                } else {
+                    resolvedTitle = "Notice"
+                }
                 result.append(
                     ChatMessage(
                         id: "tr-notice-\(idx)-\(tsMs)",
                         role: .notice,
                         text: text,
                         timestamp: Date(timeIntervalSince1970: TimeInterval(tsMs) / 1000.0),
-                        noticeTitle: title
+                        noticeTitle: resolvedTitle
                     )
                 )
+            case .unknown:
+                continue
             }
         }
         return result
@@ -3737,12 +5261,16 @@ public final class HarnessCoordinator {
         case "edit", "write", "write_file", "patch":
             if let shortTarget { return running ? "Editing \(shortTarget)" : "Edited \(shortTarget)" }
             return running ? "Editing file" : "Edited file"
-        case "bash", "shell":
+        case "bash", "shell", "exec", "run_command":
             if let cmd = args.stringValue(forKey: "command"), !cmd.isEmpty {
                 let compact = String(cmd.prefix(36))
                 return running ? "Running \(compact)" : "Ran \(compact)"
             }
             return running ? "Running command" : "Ran command"
+        case "web_search":
+            return running ? "Searching web" : "Searched web"
+        case "web_browse":
+            return running ? "Reading webpage" : "Read webpage"
         case "glob", "grep", "search":
             return running ? "Searching workspace" : "Searched workspace"
         default:
@@ -3805,6 +5333,21 @@ public final class HarnessCoordinator {
 
         pairedHarnesses = [macbook, studio, linuxBox]
         cloudAuthState = .signedIn(email: "alessandro@zdr.sh", accountName: "alessandro", balanceEur: 24.50)
+        cloudAuthError = nil
+        accountBalanceEur = (scene == .onboarding) ? nil : 24.50
+        cloudBetaEnabled = false
+        cloudSandboxes = []
+        remoteSessions = []
+        activePlan = nil
+        activeGoal = nil
+        todos = []
+        sessionDiffs = []
+        checkpoints = []
+        workspaceFiles = []
+        lastTurnEndReason = nil
+        executionMode = .build
+        permissionMode = .workspaceWrite
+        activeGitDirty = false
         models = ZDRModelCatalog.builtinModels
         selectedModelID = ZDRModelCatalog.defaultModelID
         historyPolicy = .encryptedOnDevice
@@ -3824,6 +5367,92 @@ public final class HarnessCoordinator {
         dictationError = nil
         draftsBySessionID = [:]
         setComposerDraftSilently("")
+
+        let qaCloudSandboxes: [CloudSandboxSummary] = [
+            CloudSandboxSummary(
+                id: "box-dev-sandbox-eu",
+                name: "dev-sandbox-eu",
+                status: "running",
+                image: "ubuntu-24.04-dev",
+                region: "eu-central",
+                updatedAt: "2026-12-07T22:10:00Z"
+            ),
+            CloudSandboxSummary(
+                id: "box-build-runner-eu",
+                name: "build-runner-eu",
+                status: "stopped",
+                image: "rust-1.85-slim",
+                region: "eu-central",
+                updatedAt: "2026-12-07T19:45:00Z"
+            )
+        ]
+
+        let qaRemoteSessions: [SessionSummaryView] = [
+            SessionSummaryView(
+                id: "remote-qa-1",
+                title: "Fix reconnect timeout after sleep",
+                cwd: "~/dev/zdr-ios",
+                model: ZDRModelCatalog.defaultModelID,
+                effort: .high,
+                executionMode: .plan,
+                permissionMode: .readOnly,
+                messageCount: 6,
+                totalTokens: 14_200,
+                costEur: 0.03,
+                savedEur: 0.01,
+                hasPendingApproval: false,
+                activeInMemory: true,
+                createdAtMs: nowMs - 600_000,
+                isPinned: true
+            ),
+            SessionSummaryView(
+                id: "remote-qa-2",
+                title: "Refactor stream delta coalescing",
+                cwd: "~/dev/zdr-ios",
+                model: "glm-5.3",
+                effort: .medium,
+                executionMode: .build,
+                permissionMode: .workspaceWrite,
+                messageCount: 11,
+                totalTokens: 28_900,
+                costEur: 0.07,
+                savedEur: 0.02,
+                hasPendingApproval: true,
+                activeInMemory: true,
+                createdAtMs: nowMs - 3_600_000,
+                isPinned: false
+            ),
+            SessionSummaryView(
+                id: "remote-qa-3",
+                title: "Audit workspace file permissions",
+                cwd: "~/dev/zdr-ios",
+                model: ZDRModelCatalog.defaultModelID,
+                effort: .low,
+                executionMode: .build,
+                permissionMode: .readOnly,
+                messageCount: 4,
+                totalTokens: 5_400,
+                costEur: 0.01,
+                savedEur: 0.0,
+                hasPendingApproval: false,
+                activeInMemory: false,
+                createdAtMs: nowMs - 86_400_000,
+                isPinned: false
+            )
+        ]
+
+        let qaCheckpoints: [CheckpointInfo] = [
+            CheckpointInfo(id: "chk-qa-2", label: "Before reconnect refactor", createdAtMs: nowMs - 420_000),
+            CheckpointInfo(id: "chk-qa-1", label: "Clean workspace baseline", createdAtMs: nowMs - 1_800_000)
+        ]
+
+        let qaWorkspaceFiles: [WorkspaceFileEntry] = [
+            WorkspaceFileEntry(path: "Sources/RelayClient.swift"),
+            WorkspaceFileEntry(path: "Sources/HarnessCoordinator.swift"),
+            WorkspaceFileEntry(path: "Sources/WireTypes.swift"),
+            WorkspaceFileEntry(path: "Tests/RelayReliabilityTests.swift"),
+            WorkspaceFileEntry(path: "Package.swift")
+        ]
 
         let sampleDiff = FileDiffRecord(
             path: "RelayClient.swift",
@@ -4044,11 +5673,137 @@ public final class HarnessCoordinator {
             activeStatusVerb = "Running tests"
             thinkingElapsedSeconds = 4
 
-        case .harnessSwitcher:
+        case .canvasAgentPlan:
             activeTarget = .pairedHarness(id: macbook.id)
-            connectionState = .connected(serverVersion: "0.1.0", zdrEnforced: true)
+            connectionState = .connected(serverVersion: "0.13.0", zdrEnforced: true)
+            activeTransportMode = .remoteLAN(harnessID: macbook.id, endpoint: "192.168.1.42:47832")
+            activeHarnessSessionID = "remote-qa-1"
             activeWorkspaceCwd = "~/dev/zdr-ios"
             activeGitBranch = "main"
+            activeGitDirty = true
+            executionMode = .plan
+            permissionMode = .readOnly
+            cloudBetaEnabled = true
+            cloudSandboxes = qaCloudSandboxes
+            remoteSessions = qaRemoteSessions
+            checkpoints = qaCheckpoints
+            workspaceFiles = qaWorkspaceFiles
+            let secondDiff = FileDiffRecord(
+                path: "SessionReconnect.swift",
+                addedLines: 14,
+                removedLines: 2,
+                unifiedDiff: """
+                --- a/Sources/SessionReconnect.swift
+                +++ b/Sources/SessionReconnect.swift
+                @@ -12,4 +12,16 @@ actor SessionReconnect {
+                -    func resume() async { await fullReload() }
+                +    func resume(after seq: UInt64?) async {
+                +        guard let seq else {
+                +            await fullReload()
+                +            return
+                +        }
+                +        let ok = await requestReplay(after: seq)
+                +        if !ok { await fullReload() }
+                +    }
+                 }
+                """,
+                beforeBlake3: "1122334455667788",
+                afterBlake3: "99aabbccddeeff00"
+            )
+            sessionDiffs = [sampleDiff, secondDiff]
+            activePlan = PlanDocument(
+                title: "Stabilize reconnect recovery",
+                summary: "Preserve active turns and replay missed events across Wi-Fi and cellular handoffs.",
+                steps: [
+                    PlanStep(index: 1, title: "Track last event sequence on transport", files: ["Sources/RelayClient.swift"], verification: "Unit tests confirm monotonic sequence tracking", completed: true),
+                    PlanStep(index: 2, title: "Request gapless replay after reconnect", files: ["Sources/SessionReconnect.swift"], verification: "Reconnect test replays missed turns", completed: true),
+                    PlanStep(index: 3, title: "Hydrate active turn snapshot on resume", files: ["Sources/HarnessCoordinator.swift"], verification: "Mid-turn reconnect restores live stream", completed: false),
+                    PlanStep(index: 4, title: "Run full package test suite", files: ["Tests/RelayReliabilityTests.swift"], verification: "All tests pass with zero warnings", completed: false)
+                ],
+                estimatedTokens: 18_400,
+                estimatedCostEur: 0.04,
+                approved: nil,
+                reviewerFeedback: nil
+            )
+            todos = [
+                TodoItem(id: "todo-1", content: "Track monotonic event sequence", status: .completed),
+                TodoItem(id: "todo-2", content: "Wire gapless resume fallback", status: .completed),
+                TodoItem(id: "todo-3", content: "Hydrate mid-turn active snapshot", status: .inProgress),
+                TodoItem(id: "todo-4", content: "Verify reconnect test coverage", status: .pending)
+            ]
+            messages = richMessages
+
+        case .cloudSandbox:
+            activeTarget = .cloudSandbox(id: "box-dev-sandbox-eu", name: "dev-sandbox-eu")
+            connectionState = .disconnected
+            activeTransportMode = nil
+            activeWorkspaceCwd = "/workspace"
+            activeGitBranch = nil
+            activeGitDirty = false
+            cloudBetaEnabled = true
+            cloudSandboxes = qaCloudSandboxes
+            messages = [
+                ChatMessage(
+                    id: "qa-sb-u1",
+                    role: .user,
+                    text: "Run the test suite and inspect Cargo.toml inside dev-sandbox-eu.",
+                    timestamp: now.addingTimeInterval(-35)
+                ),
+                ChatMessage(
+                    id: "qa-sb-a1",
+                    role: .assistant,
+                    text: "All 42 workspace tests passed cleanly in `dev-sandbox-eu`. The package targets edition 2024 with zero warnings.",
+                    reasoning: "Checked workspace package manifest and ran the test suite inside the isolated cloud sandbox.",
+                    reasoningDurationSeconds: 3,
+                    toolCalls: [
+                        ToolCallItem(
+                            id: "call-sb-read-1",
+                            name: "read_file",
+                            title: "Read Cargo.toml",
+                            summary: "24 lines",
+                            argumentsPretty: "{\n  \"path\" : \"Cargo.toml\"\n}",
+                            output: "[package]\nname = \"zdr-service\"\nversion = \"0.4.2\"\nedition = \"2024\"",
+                            isRunning: false,
+                            isError: false,
+                            durationMs: 140,
+                            diff: nil,
+                            sandbox: .firecrackerMicroVm,
+                            isExpanded: false
+                        ),
+                        ToolCallItem(
+                            id: "call-sb-exec-2",
+                            name: "run_command",
+                            title: "Ran cargo test --workspace",
+                            summary: "Exit 0",
+                            argumentsPretty: "{\n  \"command\" : \"cargo test --workspace\"\n}",
+                            output: "running 42 tests\ntest result: ok. 42 passed; 0 failed; 0 ignored",
+                            isRunning: false,
+                            isError: false,
+                            durationMs: 2_380,
+                            diff: nil,
+                            sandbox: .firecrackerMicroVm,
+                            isExpanded: true
+                        )
+                    ],
+                    modelID: ZDRModelCatalog.defaultModelID,
+                    isStreaming: false,
+                    zdrVerified: true,
+                    timestamp: now.addingTimeInterval(-8),
+                    responseDurationSeconds: 2.6,
+                    approximateOutputTokens: 64
+                )
+            ]
+
+        case .harnessSwitcher:
+            activeTarget = .pairedHarness(id: macbook.id)
+            connectionState = .connected(serverVersion: "0.13.0", zdrEnforced: true)
+            activeWorkspaceCwd = "~/dev/zdr-ios"
+            activeGitBranch = "main"
+            cloudBetaEnabled = true
+            cloudSandboxes = qaCloudSandboxes
+            remoteSessions = qaRemoteSessions
+            checkpoints = qaCheckpoints
+            workspaceFiles = qaWorkspaceFiles
             messages = []
             activeSheet = .harnessSwitcher
 
@@ -4118,9 +5873,15 @@ public final class HarnessCoordinator {
 
         case .sessionDrawer:
             activeTarget = .pairedHarness(id: macbook.id)
-            connectionState = .connected(serverVersion: "0.1.0", zdrEnforced: true)
+            connectionState = .connected(serverVersion: "0.13.0", zdrEnforced: true)
             activeWorkspaceCwd = "~/dev/zdr-ios"
             activeGitBranch = "main"
+            cloudBetaEnabled = true
+            cloudSandboxes = qaCloudSandboxes
+            remoteSessions = qaRemoteSessions
+            checkpoints = qaCheckpoints
+            workspaceFiles = qaWorkspaceFiles
+            sessionDiffs = [sampleDiff]
             messages = richMessages
             activeSheet = .sessionDrawer
 

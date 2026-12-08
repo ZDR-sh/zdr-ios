@@ -144,32 +144,37 @@ public struct CloudChatMessage: Codable, Sendable, Equatable {
     public let content: String
     public let toolCallID: String?
     public let imageDataURLs: [String]
+    public let toolCalls: [CloudToolCall]?
 
     private enum CodingKeys: String, CodingKey {
         case role
         case content
         case toolCallID = "tool_call_id"
         case imageDataURLs = "image_data_urls"
+        case toolCalls = "tool_calls"
     }
 
     public init(
         role: MessageRole,
         content: String,
         toolCallID: String? = nil,
-        imageDataURLs: [String] = []
+        imageDataURLs: [String] = [],
+        toolCalls: [CloudToolCall]? = nil
     ) {
         self.role = role
         self.content = content
         self.toolCallID = toolCallID
         self.imageDataURLs = imageDataURLs
+        self.toolCalls = toolCalls
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.role = try container.decode(MessageRole.self, forKey: .role)
-        self.content = try container.decode(String.self, forKey: .content)
+        self.content = try container.decodeIfPresent(String.self, forKey: .content) ?? ""
         self.toolCallID = try container.decodeIfPresent(String.self, forKey: .toolCallID)
         self.imageDataURLs = try container.decodeIfPresent([String].self, forKey: .imageDataURLs) ?? []
+        self.toolCalls = try container.decodeIfPresent([CloudToolCall].self, forKey: .toolCalls)
     }
 }
 

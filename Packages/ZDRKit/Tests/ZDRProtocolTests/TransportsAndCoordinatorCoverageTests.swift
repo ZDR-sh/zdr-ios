@@ -786,9 +786,19 @@ struct TransportsAndCoordinatorCoverageTests {
             pairedAtMs: 1000
         )
 
-        // Empty candidates -> .notConnected
+        // Empty candidates -> .notConnected (LAN-only pairing forced to .relayOnly)
+        let lanOnlyRecord = PairedHarnessRecord(
+            harnessIDRaw: Data(repeating: 0x11, count: 16),
+            displayName: "test-mac",
+            harnessSigPK: harnessSig.publicKey.rawRepresentation,
+            harnessStaticKemPK: Data(repeating: 0x22, count: 1216),
+            pairPSK: Data(repeating: 0x33, count: 32),
+            lanHint: "100.64.1.10:4195",
+            relayAccountBound: false,
+            pairedAtMs: 1000
+        )
         let emptyTransport = RemotePQCHarnessTransport(
-            pairedHarness: record,
+            pairedHarness: lanOnlyRecord,
             identityStore: identityStore,
             cloudAPIKey: nil,
             connectionPreference: .relayOnly

@@ -74,6 +74,10 @@ struct SettingsSheetView: View {
             .scrollContentBackground(.hidden)
             .background(groupedListBackground)
             .zdrSoftScrollEdge()
+            .refreshable {
+                await coordinator.refreshAccountAndUsage()
+                await coordinator.refreshCloudSandboxes()
+            }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -206,7 +210,9 @@ struct SettingsSheetView: View {
     }
 
     private func signedInHeroRow(email: String) -> some View {
-        VStack(alignment: .leading, spacing: dynamicTypeSize.isAccessibilitySize ? ZDRSpacing.xxs : 2) {
+        let creditLabel = Self.formattedCreditBalance(coordinator.accountBalanceEur)
+
+        return VStack(alignment: .leading, spacing: dynamicTypeSize.isAccessibilitySize ? ZDRSpacing.xxs : 2) {
             Text(email)
                 .font(.headline)
                 .foregroundStyle(ZDRColor.inkPrimary)
@@ -214,15 +220,49 @@ struct SettingsSheetView: View {
                 .truncationMode(.middle)
                 .fixedSize(horizontal: false, vertical: dynamicTypeSize.isAccessibilitySize)
 
-            Text("Zero retention active")
-                .font(.footnote)
-                .foregroundStyle(ZDRColor.positive)
-                .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+            if let creditLabel {
+                if dynamicTypeSize.isAccessibilitySize {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Zero retention active")
+                            .font(.footnote)
+                            .foregroundStyle(ZDRColor.positive)
+                        Text(creditLabel)
+                            .font(.footnote.monospacedDigit())
+                            .foregroundStyle(ZDRColor.inkSecondary)
+                            .accessibilityIdentifier("settings.creditBalanceLabel")
+                    }
+                } else {
+                    HStack(spacing: 5) {
+                        Text("Zero retention active")
+                            .foregroundStyle(ZDRColor.positive)
+                            .lineLimit(1)
+                        Text("·")
+                            .foregroundStyle(ZDRColor.inkTertiary)
+                            .accessibilityHidden(true)
+                        Text(creditLabel)
+                            .foregroundStyle(ZDRColor.inkSecondary)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .accessibilityIdentifier("settings.creditBalanceLabel")
+                    }
+                    .font(.footnote)
+                }
+            } else {
+                Text("Zero retention active")
+                    .font(.footnote)
+                    .foregroundStyle(ZDRColor.positive)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, 4)
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("settings.accountHeroRow")
+    }
+
+    nonisolated static func formattedCreditBalance(_ balanceEur: Double?) -> String? {
+        guard let balanceEur, balanceEur.isFinite else { return nil }
+        return String(format: "€%.2f credit", max(0, balanceEur))
     }
 
     private func authorizingHeroRow(userCode: String) -> some View {
@@ -1057,7 +1097,7 @@ struct CloudModelPickerView: View {
 
         return Button {
             selectionHapticTick += 1
-            Task { await coordinator.selectModel(model.id) }
+            Task { await coordinator.selectModelForActiveTarget(model.id) }
             dismiss()
         } label: {
             HStack(alignment: .center, spacing: ZDRSpacing.sm) {

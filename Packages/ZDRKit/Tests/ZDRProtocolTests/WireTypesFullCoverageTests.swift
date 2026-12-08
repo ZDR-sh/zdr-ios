@@ -115,7 +115,7 @@ struct WireTypesFullCoverageTests {
             toolCallID: "call-1",
             toolName: "read",
             consequenceHeadline: "Read file",
-            commandPreview: "swift test\t--parallel",
+            commandPreview: "cargo test\t--workspace",
             cwd: "/repo",
             riskTier: .low,
             sandboxKind: .readOnlyVfs,
@@ -130,9 +130,9 @@ struct WireTypesFullCoverageTests {
         #expect(readChallenge.allowsRuleGrant)
         #expect(!readChallenge.isExpired())
         try ApprovalRuleGrant.toolOnly(toolName: "read").validate(for: readChallenge)
-        try ApprovalRuleGrant.commandPrefix(prefix: "swift test").validate(for: readChallenge)
+        try ApprovalRuleGrant.commandPrefix(prefix: "cargo test").validate(for: readChallenge)
         #expect(throws: WireValidationError.self) {
-            try ApprovalRuleGrant.commandPrefix(prefix: "cargo test").validate(for: readChallenge)
+            try ApprovalRuleGrant.commandPrefix(prefix: "swift test").validate(for: readChallenge)
         }
 
         let microVMChallenge = ApprovalChallenge(
@@ -461,9 +461,9 @@ struct WireTypesFullCoverageTests {
         for tr in transcripts {
             #expect(try decoder.decode(TranscriptItem.self, from: try encoder.encode(tr)) == tr)
         }
-        #expect(throws: DecodingError.self) {
-            _ = try decoder.decode(TranscriptItem.self, from: Data("{\"kind\":\"bad\"}".utf8))
-        }
+        // Resilient unknown-kind TranscriptItem decoding (never throws dataCorruptedError)
+        let unknownTranscript = try decoder.decode(TranscriptItem.self, from: Data("{\"kind\":\"bad\"}".utf8))
+        #expect(unknownTranscript == .unknown(kind: "bad", tsMs: nil, seq: nil))
 
         // ActiveSessionView, SessionSummaryView, AccountView, ZdrModelInfo, WorkbenchState
         let activeSession = ActiveSessionView(

@@ -749,11 +749,12 @@ public enum ZDRToolRowStatus: Sendable, Equatable {
 }
 
 /// Single-line `44 pt` opaque tool disclosure row expanding smoothly into
-/// recessed monospace output or an inline unified diff. Zero glass.
+/// an optional recessed command preview, unified diff, or monospace output. Zero glass.
 public struct CollapsibleToolRow: View {
     public let systemImage: String
     public let title: String
     public let status: ZDRToolRowStatus
+    public let commandPreview: String?
     public let output: String?
     public let diffFilePath: String?
     public let unifiedDiff: String?
@@ -765,11 +766,13 @@ public struct CollapsibleToolRow: View {
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
     @State private var isExpanded: Bool
     @State private var copyFeedback: ZDRTransientFeedbackState
+    @State private var commandCopyFeedback: ZDRTransientFeedbackState
 
     public init(
         systemImage: String = "terminal",
         title: String,
         status: ZDRToolRowStatus = .completed(summary: nil),
+        commandPreview: String? = nil,
         output: String? = nil,
         diffFilePath: String? = nil,
         unifiedDiff: String? = nil,
@@ -781,11 +784,13 @@ public struct CollapsibleToolRow: View {
             systemImage: systemImage,
             title: title,
             status: status,
+            commandPreview: commandPreview,
             output: output,
             diffFilePath: diffFilePath,
             unifiedDiff: unifiedDiff,
             initiallyExpanded: initiallyExpanded,
             copyFeedback: ZDRTransientFeedbackState(),
+            commandCopyFeedback: ZDRTransientFeedbackState(),
             onCopy: onCopy,
             onExpandDiff: onExpandDiff
         )
@@ -795,30 +800,54 @@ public struct CollapsibleToolRow: View {
         systemImage: String = "terminal",
         title: String,
         status: ZDRToolRowStatus = .completed(summary: nil),
+        commandPreview: String? = nil,
         output: String? = nil,
         diffFilePath: String? = nil,
         unifiedDiff: String? = nil,
         initiallyExpanded: Bool = false,
         copyFeedback: ZDRTransientFeedbackState,
+        commandCopyFeedback: ZDRTransientFeedbackState = ZDRTransientFeedbackState(),
         onCopy: ((String) -> Void)? = nil,
         onExpandDiff: (() -> Void)? = nil
     ) {
         self.systemImage = systemImage
         self.title = title
         self.status = status
+        self.commandPreview = commandPreview
         self.output = output
         self.diffFilePath = diffFilePath
         self.unifiedDiff = unifiedDiff
         self._isExpanded = State(initialValue: initiallyExpanded)
         self._copyFeedback = State(initialValue: copyFeedback)
+        self._commandCopyFeedback = State(initialValue: commandCopyFeedback)
         self.onCopy = onCopy
         self.onExpandDiff = onExpandDiff
     }
 
+    /// Formats an optional tool command preview, prepending `$ ` exclusively for
+    /// shell tools (`systemImage == "terminal"`) without duplicating an existing prefix.
+    public nonisolated static func formattedCommandPreview(
+        _ commandPreview: String?,
+        systemImage: String
+    ) -> String? {
+        guard let commandPreview else { return nil }
+        let trimmed = commandPreview.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if systemImage == "terminal" {
+            return trimmed.hasPrefix("$ ") ? trimmed : "$ \(trimmed)"
+        }
+        return trimmed
+    }
+
+    private var formattedCommand: String? {
+        Self.formattedCommandPreview(commandPreview, systemImage: systemImage)
+    }
+
     private var hasDetails: Bool {
+        let hasCmd = formattedCommand != nil
         let hasOut = output.map { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? false
         let hasDiff = unifiedDiff.map { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? false
-        return hasOut || hasDiff
+        return hasCmd || hasOut || hasDiff
     }
 
     public var body: some View {
@@ -881,7 +910,15 @@ public struct CollapsibleToolRow: View {
                     .overlay(ZDRColor.hairline)
 
                 VStack(alignment: .leading, spacing: 0) {
+                    if let formattedCommand {
+                        commandWell(formattedCommand)
+                    }
+
                     if let unifiedDiff, !unifiedDiff.isEmpty {
+                        if formattedCommand != nil {
+                            Divider()
+                                .overlay(ZDRColor.hairline)
+                        }
                         UnifiedDiffWell(
                             filePath: diffFilePath ?? "Changes",
                             unifiedDiff: unifiedDiff,
@@ -893,7 +930,7 @@ public struct CollapsibleToolRow: View {
                     }
 
                     if let output, !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        if let unifiedDiff, !unifiedDiff.isEmpty {
+                        if formattedCommand != nil || (unifiedDiff.map { !$0.isEmpty } ?? false) {
                             Divider()
                                 .overlay(ZDRColor.hairline)
                         }
@@ -913,8 +950,12 @@ public struct CollapsibleToolRow: View {
         .sensoryFeedback(trigger: copyFeedback.isActive) {
             (hapticsEnabled && copyFeedback.isActive) ? .selection : nil
         }
+        .sensoryFeedback(trigger: commandCopyFeedback.isActive) {
+            (hapticsEnabled && commandCopyFeedback.isActive) ? .selection : nil
+        }
         .onDisappear {
             copyFeedback.cancel()
+            commandCopyFeedback.cancel()
         }
     }
 
@@ -931,9 +972,7 @@ public struct CollapsibleToolRow: View {
     private var trailingStatusView: some View {
         switch status {
         case .running:
-            ProgressView()
-                .controlSize(.mini)
-                .tint(ZDRColor.inkSecondary)
+            ZDRThinkingPulseMark(size: 12, tint: ZDRColor.inkSecondary, isActive: true)
 
         case let .completed(summary):
             if let summary, !summary.isEmpty {
@@ -966,6 +1005,48 @@ public struct CollapsibleToolRow: View {
         }
     }
 
+    private func commandWell(_ text: String) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("Command")
+                    .font(ZDRTypography.micro)
+                    .foregroundStyle(ZDRColor.inkTertiary)
+                Spacer()
+                Button {
+                    commandCopyFeedback.trigger {
+                        let rawCopy = commandPreview?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        onCopy?(rawCopy?.isEmpty == false ? (rawCopy ?? text) : text)
+                    }
+                } label: {
+                    Image(systemName: commandCopyFeedback.isActive ? "checkmark" : "doc.on.doc")
+                        .font(.caption)
+                        .contentTransition(.symbolEffect(.replace))
+                        .foregroundStyle(commandCopyFeedback.isActive ? ZDRColor.positive : ZDRColor.inkSecondary)
+                        .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: ZDRSpacing.minTouchTarget)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text(commandCopyFeedback.isActive ? "Copied command" : "Copy command"))
+            }
+            .padding(.leading, ZDRSpacing.sm)
+            .padding(.trailing, ZDRSpacing.xxs)
+
+            ScrollView(.vertical, showsIndicators: true) {
+                Text(text)
+                    .font(ZDRTypography.codeBlock)
+                    .lineSpacing(3)
+                    .foregroundStyle(ZDRColor.inkPrimary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                    .padding([.horizontal, .bottom], ZDRSpacing.sm)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .frame(maxHeight: 140)
+        }
+        .background(ZDRColor.codeWell)
+    }
+
     private func outputWell(_ text: String) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
@@ -989,16 +1070,17 @@ public struct CollapsibleToolRow: View {
             .padding(.leading, ZDRSpacing.sm)
             .padding(.trailing, ZDRSpacing.xxs)
 
-            ScrollView([.horizontal, .vertical], showsIndicators: true) {
+            ScrollView(.vertical, showsIndicators: true) {
                 Text(text)
                     .font(ZDRTypography.codeBlock)
                     .lineSpacing(3)
                     .foregroundStyle(ZDRColor.inkPrimary)
-                    .fixedSize(horizontal: true, vertical: false)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
                     .padding([.horizontal, .bottom], ZDRSpacing.sm)
             }
-            .scrollEdgeEffectStyle(.soft, for: .horizontal)
+            .scrollBounceBehavior(.basedOnSize)
             .frame(maxHeight: 220)
         }
         .background(ZDRColor.codeWell)

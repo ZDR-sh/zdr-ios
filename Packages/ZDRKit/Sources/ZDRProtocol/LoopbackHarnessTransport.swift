@@ -343,7 +343,7 @@ public actor LoopbackHarnessTransport: HarnessTransport {
         return request
     }
 
-    private func makeWebSocketRequest() -> URLRequest? {
+    internal func makeWebSocketRequest() -> URLRequest? {
         var components = URLComponents()
         components.scheme = "ws"
         components.host = host
@@ -355,6 +355,8 @@ public actor LoopbackHarnessTransport: HarnessTransport {
         var request = URLRequest(url: url)
         request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         request.setValue(hostHeaderValue(), forHTTPHeaderField: "Host")
+        request.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
+        request.setValue(authToken, forHTTPHeaderField: "X-Zdr-Token")
         // Explicitly omit Origin header on native iOS requests.
         request.setValue(nil, forHTTPHeaderField: "Origin")
         return request

@@ -10,6 +10,7 @@ struct SessionSidebarView: View {
     @Bindable var coordinator: HarnessCoordinator
     let onClose: () -> Void
     let onSelectSession: (ConversationSession) -> Void
+    let onSelectRemoteSession: ((SessionSummaryView) -> Void)?
     let onNewSession: () -> Void
     let onOpenSettings: () -> Void
     let onOpenSignIn: () -> Void
@@ -26,6 +27,7 @@ struct SessionSidebarView: View {
     @State private var searchQuery: String
     @State private var showBurnAllConfirmation = false
     @State private var renamingSession: ConversationSession?
+    @State private var renamingRemoteSession: SessionSummaryView?
     @State private var renameDraft = ""
     @State private var burnHapticTick = 0
     @State private var selectionHapticTick = 0
@@ -34,6 +36,7 @@ struct SessionSidebarView: View {
         coordinator: HarnessCoordinator,
         onClose: @escaping () -> Void,
         onSelectSession: @escaping (ConversationSession) -> Void,
+        onSelectRemoteSession: ((SessionSummaryView) -> Void)? = nil,
         onNewSession: @escaping () -> Void,
         onOpenSettings: @escaping () -> Void,
         onOpenSignIn: @escaping () -> Void,
@@ -44,6 +47,7 @@ struct SessionSidebarView: View {
         self.coordinator = coordinator
         self.onClose = onClose
         self.onSelectSession = onSelectSession
+        self.onSelectRemoteSession = onSelectRemoteSession
         self.onNewSession = onNewSession
         self.onOpenSettings = onOpenSettings
         self.onOpenSignIn = onOpenSignIn
@@ -66,6 +70,43 @@ struct SessionSidebarView: View {
             if session.targetName.localizedCaseInsensitiveContains(trimmed) { return true }
             return session.messages.contains { $0.text.localizedCaseInsensitiveContains(trimmed) }
         }
+    }
+
+    static func filterRemoteSessions(_ sessions: [SessionSummaryView], query: String) -> [SessionSummaryView] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return sessions }
+        return sessions.filter { summary in
+            summary.title.localizedCaseInsensitiveContains(trimmed)
+                || summary.cwd.localizedCaseInsensitiveContains(trimmed)
+                || summary.model.localizedCaseInsensitiveContains(trimmed)
+        }
+    }
+
+    static func rowPreviewSubtitle(for session: ConversationSession) -> String {
+        let snippet = session.previewSnippet.trimmingCharacters(in: .whitespacesAndNewlines)
+        let target = session.targetName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if session.targetIsHarness && !target.isEmpty {
+            if snippet.isEmpty {
+                return target
+            }
+            return "\(target) · \(snippet)"
+        }
+        return snippet.isEmpty ? target : snippet
+    }
+
+    static func remoteSessionSubtitle(for summary: SessionSummaryView) -> String {
+        if summary.hasPendingApproval {
+            return "Approval waiting"
+        }
+        let messageLabel = summary.messageCount == 1 ? "1 message" : "\(summary.messageCount) messages"
+        if summary.activeInMemory {
+            return "Active · \(messageLabel)"
+        }
+        let compactCwd = ZDRAgentControlBar.compactWorkspacePath(summary.cwd)
+        if !compactCwd.isEmpty && compactCwd != "~" {
+            return "\(compactCwd) · \(messageLabel)"
+        }
+        return messageLabel
     }
 
     static func groupSessions(_ sessions: [ConversationSession], now: Date = Date()) -> [SessionGroup] {
@@ -118,6 +159,15 @@ struct SessionSidebarView: View {
 
     private var groupedSessions: [SessionGroup] {
         Self.groupSessions(filteredSessions)
+    }
+
+    private var showsRemoteSessions: Bool {
+        coordinator.activeTarget.isHarness && !coordinator.remoteSessions.isEmpty
+    }
+
+    private var filteredRemoteSessions: [SessionSummaryView] {
+        guard showsRemoteSessions else { return [] }
+        return Self.filterRemoteSessions(coordinator.remoteSessions, query: searchQuery)
     }
 
     var body: some View {
@@ -188,6 +238,33 @@ struct SessionSidebarView: View {
             }
             Button("Cancel", role: .cancel) {
                 renamingSession = nil
+                renameDraft = ""
+            }
+        }
+        .alert(
+            "Rename remote session",
+            isPresented: Binding(
+                get: { renamingRemoteSession != nil },
+                set: {
+                    if !$0 {
+                        renamingRemoteSession = nil
+                        renameDraft = ""
+                    }
+                }
+            ),
+            presenting: renamingRemoteSession
+        ) { remote in
+            TextField("Session title", text: $renameDraft)
+            Button("Save") {
+                let updated = renameDraft
+                renamingRemoteSession = nil
+                renameDraft = ""
+                Task {
+                    await coordinator.renameRemoteSession(id: remote.id, title: updated)
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                renamingRemoteSession = nil
                 renameDraft = ""
             }
         }
@@ -273,12 +350,37 @@ struct SessionSidebarView: View {
 
     @ViewBuilder
     private var conversationListArea: some View {
-        if coordinator.sessions.isEmpty {
+        if coordinator.sessions.isEmpty && !showsRemoteSessions {
             emptySessionsView
-        } else if groupedSessions.isEmpty {
+        } else if groupedSessions.isEmpty && filteredRemoteSessions.isEmpty {
             emptySearchView
         } else {
             List {
+                if !filteredRemoteSessions.isEmpty {
+                    Section {
+                        ForEach(filteredRemoteSessions) { summary in
+                            remoteSessionRow(summary)
+                                .listRowInsets(
+                                    EdgeInsets(
+                                        top: 2,
+                                        leading: ZDRSpacing.sm,
+                                        bottom: 2,
+                                        trailing: ZDRSpacing.sm
+                                    )
+                                )
+                                .listRowSeparator(.hidden)
+                                .listRowBackground(Color.clear)
+                        }
+                    } header: {
+                        Text("On \(coordinator.targetDisplayName)")
+                            .font(ZDRTypography.micro.weight(.medium))
+                            .foregroundStyle(ZDRColor.inkTertiary)
+                            .textCase(nil)
+                            .accessibilityIdentifier("sessions.group.remote")
+                            .accessibilityAddTraits(.isHeader)
+                    }
+                }
+
                 ForEach(groupedSessions) { group in
                     Section {
                         ForEach(group.sessions) { session in
@@ -312,10 +414,125 @@ struct SessionSidebarView: View {
         }
     }
 
+    private func remoteSessionRow(_ summary: SessionSummaryView) -> some View {
+        let isActive = summary.id == coordinator.activeHarnessSessionID
+        let rowShape = RoundedRectangle(cornerRadius: ZDRRadius.tool, style: .continuous)
+        let activeFill: Color = colorScheme == .dark ? ZDRColor.surfaceElevated : ZDRColor.surface
+        let subtitle = Self.remoteSessionSubtitle(for: summary)
+        let title = summary.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "Untitled session"
+            : summary.title
+        let iconName: String = if summary.hasPendingApproval {
+            "hand.raised.fill"
+        } else if summary.activeInMemory {
+            "bolt.horizontal.circle.fill"
+        } else {
+            "terminal"
+        }
+        let iconColor: Color = if summary.hasPendingApproval {
+            ZDRColor.warning
+        } else if isActive {
+            ZDRColor.positive
+        } else {
+            ZDRColor.inkSecondary
+        }
+
+        return Button {
+            isSearchFocused = false
+            selectionHapticTick += 1
+            if let onSelectRemoteSession {
+                onSelectRemoteSession(summary)
+            } else {
+                Task { await coordinator.openRemoteSession(summary) }
+                onClose()
+            }
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: iconName)
+                    .font(.callout)
+                    .foregroundStyle(iconColor)
+                    .frame(width: 22, alignment: .center)
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 4) {
+                        if summary.isPinned {
+                            Image(systemName: "pin.fill")
+                                .font(.caption2)
+                                .foregroundStyle(ZDRColor.brandAccentText)
+                                .accessibilityHidden(true)
+                        }
+                        Text(title)
+                            .font(.subheadline.weight(isActive ? .medium : .regular))
+                            .foregroundStyle(ZDRColor.inkPrimary)
+                            .lineLimit(1)
+                    }
+
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(summary.hasPendingApproval ? ZDRColor.warning : ZDRColor.inkSecondary)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                if summary.createdAtMs > 0 {
+                    Text(
+                        Self.compactRelativeTimestamp(
+                            Date(timeIntervalSince1970: Double(summary.createdAtMs) / 1000.0)
+                        )
+                    )
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(isActive ? ZDRColor.inkSecondary : ZDRColor.inkTertiary)
+                    .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 9)
+            .frame(minHeight: 52)
+            .background(
+                isActive ? activeFill : Color.clear,
+                in: rowShape
+            )
+            .overlay {
+                if isActive && contrast == .increased {
+                    rowShape.strokeBorder(ZDRColor.hairlineStrong, lineWidth: 1.0)
+                }
+            }
+            .contentShape(rowShape)
+        }
+        .buttonStyle(.plain)
+        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+            Button(role: .destructive) {
+                burnHapticTick += 1
+                Task { await coordinator.deleteRemoteSession(id: summary.id) }
+            } label: {
+                Label("Delete", systemImage: "trash")
+            }
+        }
+        .contextMenu {
+            Button {
+                renameDraft = title
+                renamingRemoteSession = summary
+            } label: {
+                Label("Rename", systemImage: "pencil")
+            }
+
+            Button(role: .destructive) {
+                burnHapticTick += 1
+                Task { await coordinator.deleteRemoteSession(id: summary.id) }
+            } label: {
+                Label("Delete", systemImage: "trash")
+            }
+        }
+        .accessibilityIdentifier("sessions.remoteRow.\(summary.id)")
+        .accessibilityLabel(Text("\(title), \(subtitle)"))
+        .accessibilityAddTraits(isActive ? [.isSelected] : [])
+    }
+
     private func sessionRow(_ session: ConversationSession) -> some View {
         let isActive = session.id == coordinator.activeSessionID
         let iconName = sessionIconName(for: session)
-        let preview = session.previewSnippet.isEmpty ? session.targetName : session.previewSnippet
+        let preview = Self.rowPreviewSubtitle(for: session)
         let rowShape = RoundedRectangle(cornerRadius: ZDRRadius.tool, style: .continuous)
         let activeFill: Color = colorScheme == .dark ? ZDRColor.surfaceElevated : ZDRColor.surface
 

@@ -2,9 +2,10 @@ import SwiftUI
 import ZDRDesignSystem
 import ZDRProtocol
 
-/// Screen 2: Native 1-Tap Models & Paired Computers Sheet.
-/// Uses the same authentic `List(.insetGrouped)` elevation and borderless SF Symbols
-/// as `SettingsSheetView` and `CloudModelPickerView`.
+/// Screen 2: Native 2-Axis Targets Sheet ("Where it runs" + "Model and reasoning").
+/// Uses authentic `List(.insetGrouped)` elevation and borderless SF Symbols matching
+/// `SettingsSheetView`. Switching models applies to the active target without ever
+/// disconnecting a paired computer or Cloud Sandbox.
 struct TargetsSheetView: View {
     @Bindable var coordinator: HarnessCoordinator
 
@@ -18,6 +19,7 @@ struct TargetsSheetView: View {
 
     @State private var selectionTick = 0
     @State private var showAllModels: Bool
+    @State private var isRefreshingSandboxes = false
 
     init(coordinator: HarnessCoordinator, initialShowAllModels: Bool = false) {
         self.coordinator = coordinator
@@ -45,8 +47,7 @@ struct TargetsSheetView: View {
             return chatModels
         }
         let primary = Array(chatModels.prefix(4))
-        if coordinator.activeTarget == .zdrCloud,
-           !primary.contains(where: { $0.id == coordinator.selectedModelID }),
+        if !primary.contains(where: { $0.id == coordinator.selectedModelID }),
            let active = chatModels.first(where: { $0.id == coordinator.selectedModelID }) {
             return Array(primary.prefix(3)) + [active]
         }
@@ -59,20 +60,31 @@ struct TargetsSheetView: View {
         }
     }
 
+    private var showsCloudSandboxesSection: Bool {
+        coordinator.cloudBetaEnabled || !coordinator.cloudSandboxes.isEmpty
+    }
+
     var body: some View {
         NavigationStack {
             List {
-                cloudModelsSection
+                whereItRunsSection
+                if showsCloudSandboxesSection {
+                    cloudSandboxesSection
+                }
                 pairedComputersSection
                 if !unpairedPeers.isEmpty {
                     nearbyPeersSection
                 }
+                modelAndReasoningSection
             }
             .listStyle(.insetGrouped)
-            .listSectionSpacing(ZDRSpacing.lg)
+            .listSectionSpacing(ZDRSpacing.xs)
             .scrollContentBackground(.hidden)
             .background(groupedListBackground)
             .zdrSoftScrollEdge()
+            .refreshable {
+                await coordinator.refreshCloudSandboxes()
+            }
             .navigationTitle("Targets")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -94,13 +106,12 @@ struct TargetsSheetView: View {
                     } label: {
                         Label("Pair new device", systemImage: "qrcode.viewfinder")
                             .font(ZDRTypography.control)
-                            .frame(maxWidth: .infinity, minHeight: 50)
+                            .frame(maxWidth: .infinity, minHeight: ZDRSpacing.minTouchTarget)
                     }
                     .zdrPrimaryGlassButton()
                     .accessibilityIdentifier("targets.pairNewButton")
                     .padding(.horizontal, ZDRSpacing.screenMargin)
-                    .padding(.top, ZDRSpacing.sm)
-                    .padding(.bottom, ZDRSpacing.sm)
+                    .padding(.vertical, ZDRSpacing.xs)
                 }
                 .background(groupedListBackground)
             }
@@ -112,135 +123,216 @@ struct TargetsSheetView: View {
         }
     }
 
-    // MARK: - Section 1: ZDR Cloud Models (1-Tap Selection)
+    // MARK: - Section 1: Where It Runs
 
-    private var cloudModelsSection: some View {
-        Section {
-            ForEach(Array(displayedModels.enumerated()), id: \.element.id) { index, model in
-                cloudModelRow(model, isFirst: index == 0)
-                    .targetsIconSeparatorInset(iconSeparatorInset)
-            }
+    private var whereItRunsSection: some View {
+        let isCloudSelected = coordinator.activeTarget == .zdrCloud
 
-            if chatModels.count > 4 {
-                Button {
-                    selectionTick += 1
-                    withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
-                        showAllModels.toggle()
+        return Section {
+            Button {
+                selectionTick += 1
+                Task { await coordinator.selectTarget(.zdrCloud) }
+                dismiss()
+            } label: {
+                HStack(alignment: .center, spacing: ZDRSpacing.sm) {
+                    rowIcon("cloud", color: isCloudSelected ? ZDRColor.positive : ZDRColor.inkSecondary)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("ZDR Cloud")
+                            .font(.body.weight(isCloudSelected ? .medium : .regular))
+                            .foregroundStyle(ZDRColor.inkPrimary)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        Text(
+                            coordinator.isCloudSignedIn
+                                ? "Zero data retention active"
+                                : "Sign in for zero-retention chat"
+                        )
+                        .font(.footnote)
+                        .foregroundStyle(
+                            coordinator.isCloudSignedIn && isCloudSelected
+                                ? ZDRColor.positive
+                                : ZDRColor.inkSecondary
+                        )
+                        .fixedSize(horizontal: false, vertical: true)
                     }
-                } label: {
-                    HStack(spacing: ZDRSpacing.sm) {
-                        rowIcon(showAllModels ? "chevron.up" : "chevron.down")
-                        Text(showAllModels ? "Show fewer models" : "Show all models")
-                            .font(.body)
-                            .foregroundStyle(ZDRColor.inkSecondary)
-                        Spacer(minLength: ZDRSpacing.xs)
-                        if !showAllModels {
-                            Text("+\(chatModels.count - displayedModels.count)")
-                                .font(.footnote.monospacedDigit())
-                                .foregroundStyle(ZDRColor.inkTertiary)
-                        }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    if isCloudSelected {
+                        Image(systemName: "checkmark")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(ZDRColor.positive)
+                            .accessibilityLabel(Text("Selected"))
                     }
                 }
-                .targetsIconSeparatorInset(iconSeparatorInset)
-                .accessibilityIdentifier("targets.toggleAllModelsButton")
+                .contentShape(Rectangle())
             }
+            .listRowInsets(EdgeInsets(top: 8, leading: 14, bottom: 8, trailing: 14))
+            .targetsIconSeparatorInset(iconSeparatorInset)
+            .accessibilityIdentifier("targets.zdrCloudRow")
         } header: {
-            sectionHeader("ZDR Cloud models")
-        } footer: {
-            sectionFooter("Zero data retention enforced on every cloud route.")
+            sectionHeader("Where it runs")
         }
         .listRowBackground(groupedRowBackground)
         .listRowSeparatorTint(ZDRColor.hairline)
     }
 
-    func selectCloudModelRow(_ model: ZdrModelInfo) {
-        selectionTick += 1
-        if coordinator.activeTarget == .zdrCloud {
-            Task { await coordinator.selectModel(model.id) }
-        } else {
-            Task { await coordinator.selectCloudModel(model.id) }
+    // MARK: - Section 1b: Cloud Sandboxes
+
+    private var cloudSandboxesSection: some View {
+        Section {
+            if coordinator.cloudSandboxes.isEmpty {
+                HStack(alignment: .top, spacing: ZDRSpacing.sm) {
+                    rowIcon("cube")
+                        .padding(.top, 2)
+                    Text("No cloud sandboxes found on this account yet.")
+                        .font(.footnote)
+                        .foregroundStyle(ZDRColor.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.vertical, 2)
+            } else {
+                ForEach(coordinator.cloudSandboxes) { box in
+                    cloudSandboxRow(box)
+                        .targetsIconSeparatorInset(iconSeparatorInset)
+                }
+            }
+        } header: {
+            HStack(spacing: ZDRSpacing.xs) {
+                sectionHeader("Cloud sandboxes")
+                Spacer(minLength: ZDRSpacing.xs)
+                Button {
+                    selectionTick += 1
+                    Task {
+                        isRefreshingSandboxes = true
+                        await coordinator.refreshCloudSandboxes()
+                        isRefreshingSandboxes = false
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        if isRefreshingSandboxes {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(ZDRColor.inkSecondary)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        Text("Refresh")
+                            .font(.footnote.weight(.medium))
+                    }
+                    .foregroundStyle(ZDRColor.inkSecondary)
+                    .textCase(nil)
+                }
+                .buttonStyle(.plain)
+                .disabled(isRefreshingSandboxes)
+                .accessibilityIdentifier("targets.refreshSandboxesButton")
+            }
         }
-        dismiss()
+        .listRowBackground(groupedRowBackground)
+        .listRowSeparatorTint(ZDRColor.hairline)
     }
 
-    private func cloudModelRow(_ model: ZdrModelInfo, isFirst: Bool) -> some View {
-        let isSelected = coordinator.activeTarget == .zdrCloud && coordinator.selectedModelID == model.id
-        let contextLabel = CloudModelPickerView.compactContextLabel(model.contextWindow)
-        let supportsReasoning = !model.supportedReasoningEfforts.isEmpty
+    private func cloudSandboxRow(_ box: CloudSandboxSummary) -> some View {
+        let isSelected: Bool = {
+            if case .cloudSandbox(let id, _) = coordinator.activeTarget {
+                return id == box.id
+            }
+            return false
+        }()
+        let iconName = box.isRunning ? "cube.fill" : "cube"
+        let iconColor = box.isRunning ? ZDRColor.positive : ZDRColor.inkSecondary
+        let statusColor = box.isRunning ? ZDRColor.positive : ZDRColor.inkTertiary
+        let detailSubtitle = Self.sandboxDetailLine(for: box)
 
         return Button {
-            selectCloudModelRow(model)
+            selectionTick += 1
+            Task { await coordinator.selectTarget(.cloudSandbox(id: box.id, name: box.name)) }
+            dismiss()
         } label: {
-            HStack(alignment: .center, spacing: ZDRSpacing.sm) {
-                rowIcon("cloud", color: isSelected ? ZDRColor.positive : ZDRColor.inkSecondary)
+            HStack(alignment: .top, spacing: ZDRSpacing.sm) {
+                rowIcon(iconName, color: iconColor)
+                    .padding(.top, 2)
 
                 VStack(alignment: .leading, spacing: 3) {
-                    if dynamicTypeSize.isAccessibilitySize {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(model.displayName)
-                                .font(.body.weight(isSelected ? .medium : .regular))
-                                .foregroundStyle(ZDRColor.inkPrimary)
-                                .fixedSize(horizontal: false, vertical: true)
-                            modelMetadataLine(contextLabel: contextLabel, supportsReasoning: supportsReasoning)
-                        }
-                    } else {
-                        ViewThatFits(in: .horizontal) {
-                            HStack(alignment: .firstTextBaseline, spacing: ZDRSpacing.xs) {
-                                Text(model.displayName)
-                                    .font(.body.weight(isSelected ? .medium : .regular))
-                                    .foregroundStyle(ZDRColor.inkPrimary)
-                                    .lineLimit(1)
-                                modelMetadataLine(contextLabel: contextLabel, supportsReasoning: supportsReasoning)
-                            }
+                    HStack(alignment: .firstTextBaseline, spacing: ZDRSpacing.xs) {
+                        Text(box.name)
+                            .font(.body.weight(isSelected ? .medium : .regular))
+                            .foregroundStyle(ZDRColor.inkPrimary)
+                            .fixedSize(horizontal: false, vertical: true)
 
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(model.displayName)
-                                    .font(.body.weight(isSelected ? .medium : .regular))
-                                    .foregroundStyle(ZDRColor.inkPrimary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                modelMetadataLine(contextLabel: contextLabel, supportsReasoning: supportsReasoning)
-                            }
+                        Spacer(minLength: ZDRSpacing.xs)
+
+                        if isSelected {
+                            Image(systemName: "checkmark")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(ZDRColor.positive)
+                                .accessibilityLabel(Text("Selected"))
                         }
                     }
 
-                    Text(model.routeDescription)
+                    if dynamicTypeSize.isAccessibilitySize {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(box.displayStatus)
+                                .font(.footnote)
+                                .foregroundStyle(statusColor)
+                            if let detailSubtitle {
+                                Text(detailSubtitle)
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(ZDRColor.inkSecondary)
+                            }
+                        }
+                    } else {
+                        HStack(spacing: 5) {
+                            Text(box.displayStatus)
+                                .foregroundStyle(statusColor)
+                                .lineLimit(1)
+                            if let detailSubtitle {
+                                Text("·")
+                                    .foregroundStyle(ZDRColor.inkTertiary)
+                                    .accessibilityHidden(true)
+                                Text(detailSubtitle)
+                                    .foregroundStyle(ZDRColor.inkSecondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                        }
                         .font(.footnote)
-                        .foregroundStyle(ZDRColor.inkSecondary)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-
-                if isSelected {
-                    Image(systemName: "checkmark")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(ZDRColor.positive)
-                        .accessibilityLabel(Text("Selected"))
-                }
             }
-            .padding(.vertical, 2)
             .contentShape(Rectangle())
         }
-        .accessibilityIdentifier(isFirst ? "targets.zdrCloudRow" : "targets.model.\(model.id)")
-    }
+        .listRowInsets(EdgeInsets(top: 8, leading: 14, bottom: 8, trailing: 14))
+        .contextMenu {
+            if box.isRunning {
+                Button {
+                    selectionTick += 1
+                    Task { await coordinator.performCloudSandboxLifecycle(name: box.name, action: .suspend) }
+                } label: {
+                    Label("Suspend", systemImage: "pause.circle")
+                }
 
-    private func modelMetadataLine(contextLabel: String, supportsReasoning: Bool) -> some View {
-        HStack(spacing: 5) {
-            Text(contextLabel)
-                .foregroundStyle(ZDRColor.inkTertiary)
-            if supportsReasoning {
-                Text("·")
-                    .foregroundStyle(ZDRColor.inkTertiary)
-                    .accessibilityHidden(true)
-                Text("Reasoning")
-                    .foregroundStyle(ZDRColor.inkSecondary)
+                Button(role: .destructive) {
+                    selectionTick += 1
+                    Task { await coordinator.performCloudSandboxLifecycle(name: box.name, action: .stop) }
+                } label: {
+                    Label("Stop", systemImage: "stop.circle")
+                }
+            } else {
+                Button {
+                    selectionTick += 1
+                    Task { await coordinator.performCloudSandboxLifecycle(name: box.name, action: .start) }
+                } label: {
+                    Label("Start", systemImage: "play.circle")
+                }
             }
         }
-        .font(.caption.monospacedDigit())
-        .fixedSize(horizontal: true, vertical: false)
+        .accessibilityIdentifier("targets.sandbox.\(box.name)")
     }
 
-    // MARK: - Section 2: Paired Computers
+    // MARK: - Section 1c: Paired Computers
 
     private var pairedComputersSection: some View {
         Section {
@@ -306,7 +398,7 @@ struct TargetsSheetView: View {
 
                     harnessStatusLine(harness, statusColor: statusColor)
 
-                    if let location = harness.locationLine {
+                    if harness.isOnline, let location = harness.locationLine {
                         Text(location)
                             .font(.caption.monospaced())
                             .foregroundStyle(ZDRColor.inkSecondary)
@@ -316,9 +408,9 @@ struct TargetsSheetView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(.vertical, 2)
             .contentShape(Rectangle())
         }
+        .listRowInsets(EdgeInsets(top: 8, leading: 14, bottom: 8, trailing: 14))
         .accessibilityIdentifier("targets.harness.\(harness.displayName)")
     }
 
@@ -363,7 +455,7 @@ struct TargetsSheetView: View {
         }
     }
 
-    // MARK: - Section 3: Nearby on Wi-Fi
+    // MARK: - Section 1d: Nearby on Wi-Fi
 
     private var nearbyPeersSection: some View {
         Section {
@@ -394,6 +486,7 @@ struct TargetsSheetView: View {
                     .contentShape(Rectangle())
                 }
                 .targetsIconSeparatorInset(iconSeparatorInset)
+                .accessibilityIdentifier("targets.nearbyPeer.\(peer.id)")
             }
         } header: {
             sectionHeader("Nearby on Wi-Fi")
@@ -402,7 +495,212 @@ struct TargetsSheetView: View {
         .listRowSeparatorTint(ZDRColor.hairline)
     }
 
-    // MARK: - Helpers
+    // MARK: - Section 2: Model and Reasoning (Applies to Active Target)
+
+    private var modelAndReasoningSection: some View {
+        let supportedEfforts = coordinator.activeModelSupportedReasoningEfforts
+
+        return Section {
+            if !supportedEfforts.isEmpty {
+                reasoningPickerRow(supportedEfforts: supportedEfforts)
+                    .targetsIconSeparatorInset(iconSeparatorInset)
+            }
+
+            ForEach(displayedModels) { model in
+                activeTargetModelRow(model)
+                    .targetsIconSeparatorInset(iconSeparatorInset)
+            }
+
+            if chatModels.count > 4 {
+                Button {
+                    selectionTick += 1
+                    withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+                        showAllModels.toggle()
+                    }
+                } label: {
+                    HStack(spacing: ZDRSpacing.sm) {
+                        rowIcon(showAllModels ? "chevron.up" : "chevron.down")
+                        Text(showAllModels ? "Show fewer models" : "Show all models")
+                            .font(.body)
+                            .foregroundStyle(ZDRColor.inkSecondary)
+                        Spacer(minLength: ZDRSpacing.xs)
+                        if !showAllModels {
+                            Text("+\(chatModels.count - displayedModels.count)")
+                                .font(.footnote.monospacedDigit())
+                                .foregroundStyle(ZDRColor.inkTertiary)
+                        }
+                    }
+                }
+                .targetsIconSeparatorInset(iconSeparatorInset)
+                .accessibilityIdentifier("targets.toggleAllModelsButton")
+            }
+        } header: {
+            sectionHeader("Model and reasoning")
+        } footer: {
+            sectionFooter(Self.modelSectionFooter(for: coordinator.activeTarget, targetName: coordinator.targetDisplayName))
+        }
+        .listRowBackground(groupedRowBackground)
+        .listRowSeparatorTint(ZDRColor.hairline)
+    }
+
+    func selectActiveTargetModelRow(_ model: ZdrModelInfo) {
+        selectionTick += 1
+        Task { await coordinator.selectModelForActiveTarget(model.id) }
+        dismiss()
+    }
+
+    private func reasoningPickerRow(supportedEfforts: [ReasoningEffort]) -> some View {
+        let currentEffort = coordinator.effectiveCloudReasoningEffort(for: coordinator.selectedModelID)
+        return Menu {
+            ForEach(supportedEfforts, id: \.self) { effort in
+                Button {
+                    selectionTick += 1
+                    Task { await coordinator.setReasoningEffort(effort) }
+                } label: {
+                    if currentEffort == effort {
+                        Label(effort.displayName, systemImage: "checkmark")
+                    } else {
+                        Text(effort.displayName)
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: ZDRSpacing.sm) {
+                rowIcon("lightbulb")
+                Text("Reasoning")
+                    .font(.body)
+                    .foregroundStyle(ZDRColor.inkPrimary)
+                Spacer(minLength: ZDRSpacing.xs)
+                HStack(spacing: 4) {
+                    Text(currentEffort.displayName)
+                        .font(.subheadline)
+                        .foregroundStyle(ZDRColor.inkSecondary)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(ZDRColor.inkTertiary)
+                        .accessibilityHidden(true)
+                }
+            }
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
+        }
+        .accessibilityIdentifier("targets.reasoningPicker")
+    }
+
+    private func activeTargetModelRow(_ model: ZdrModelInfo) -> some View {
+        let isSelected = coordinator.selectedModelID == model.id
+        let contextLabel = Self.displayedContextLabel(for: model.contextWindow)
+        let supportsReasoning = !model.supportedReasoningEfforts.isEmpty
+
+        return Button {
+            selectActiveTargetModelRow(model)
+        } label: {
+            HStack(alignment: .center, spacing: ZDRSpacing.sm) {
+                rowIcon("cpu", color: isSelected ? ZDRColor.positive : ZDRColor.inkSecondary)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    if dynamicTypeSize.isAccessibilitySize {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(model.displayName)
+                                .font(.body.weight(isSelected ? .medium : .regular))
+                                .foregroundStyle(ZDRColor.inkPrimary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if contextLabel != nil || supportsReasoning {
+                                modelMetadataLine(contextLabel: contextLabel, supportsReasoning: supportsReasoning)
+                            }
+                        }
+                    } else {
+                        ViewThatFits(in: .horizontal) {
+                            HStack(alignment: .firstTextBaseline, spacing: ZDRSpacing.xs) {
+                                Text(model.displayName)
+                                    .font(.body.weight(isSelected ? .medium : .regular))
+                                    .foregroundStyle(ZDRColor.inkPrimary)
+                                    .lineLimit(1)
+                                if contextLabel != nil || supportsReasoning {
+                                    modelMetadataLine(contextLabel: contextLabel, supportsReasoning: supportsReasoning)
+                                }
+                            }
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(model.displayName)
+                                    .font(.body.weight(isSelected ? .medium : .regular))
+                                    .foregroundStyle(ZDRColor.inkPrimary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                if contextLabel != nil || supportsReasoning {
+                                    modelMetadataLine(contextLabel: contextLabel, supportsReasoning: supportsReasoning)
+                                }
+                            }
+                        }
+                    }
+
+                    Text(model.routeDescription)
+                        .font(.footnote)
+                        .foregroundStyle(ZDRColor.inkSecondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                if isSelected {
+                    Image(systemName: "checkmark")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(ZDRColor.positive)
+                        .accessibilityLabel(Text("Selected"))
+                }
+            }
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
+        }
+        .accessibilityIdentifier("targets.model.\(model.id)")
+    }
+
+    private func modelMetadataLine(contextLabel: String?, supportsReasoning: Bool) -> some View {
+        HStack(spacing: 5) {
+            if let contextLabel {
+                Text(contextLabel)
+                    .foregroundStyle(ZDRColor.inkTertiary)
+            }
+            if contextLabel != nil && supportsReasoning {
+                Text("·")
+                    .foregroundStyle(ZDRColor.inkTertiary)
+                    .accessibilityHidden(true)
+            }
+            if supportsReasoning {
+                Text("Reasoning")
+                    .foregroundStyle(ZDRColor.inkSecondary)
+            }
+        }
+        .font(.caption.monospacedDigit())
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    // MARK: - Pure Formatting Helpers
+
+    nonisolated static func displayedContextLabel(for contextWindow: UInt64) -> String? {
+        guard contextWindow < 1_000_000 else { return nil }
+        return CloudModelPickerView.compactContextLabel(contextWindow)
+    }
+
+    nonisolated static func sandboxDetailLine(for box: CloudSandboxSummary) -> String? {
+        let parts = [box.region, box.image]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !parts.isEmpty else { return nil }
+        return parts.joined(separator: " · ")
+    }
+
+    nonisolated static func modelSectionFooter(for target: TargetSelection, targetName: String) -> String {
+        switch target {
+        case .zdrCloud:
+            return "Applies to ZDR Cloud. Zero data retention enforced on every route."
+        case .cloudSandbox(_, let name):
+            return "Applies to \(name) without disconnecting your sandbox."
+        case .pairedHarness, .loopback:
+            return "Applies to \(targetName) without disconnecting your computer."
+        }
+    }
+
+    // MARK: - Native Section Chrome Helpers
 
     private func sectionHeader(_ title: String) -> some View {
         Text(title)

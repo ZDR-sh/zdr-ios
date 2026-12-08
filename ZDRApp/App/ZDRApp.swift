@@ -144,7 +144,10 @@ final class ZDRAppSessionController {
             if isAppLocked {
                 Task { await unlockApp(scenePhase: newPhase) }
             } else {
-                Task { await drainPendingIntentIfUnlocked() }
+                Task {
+                    await coordinator.pollDeviceLoginNow()
+                    await drainPendingIntentIfUnlocked()
+                }
             }
         @unknown default:
             syncPrivacyOverlay(scenePhase: newPhase)
@@ -167,6 +170,7 @@ final class ZDRAppSessionController {
                 isAppLocked = false
                 syncPrivacyOverlay(scenePhase: scenePhase)
                 await bootstrapIfUnlocked()
+                await coordinator.pollDeviceLoginNow()
                 if let deferredURL = pendingIncomingURL {
                     pendingIncomingURL = nil
                     handleIncomingURL(deferredURL)

@@ -81,7 +81,14 @@ final class ZDRAppUITests: XCTestCase {
 
         XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 8))
         XCTAssertTrue(app.staticTexts["alessandro@zdr.sh"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.staticTexts["Zero retention active"].exists)
+        XCTAssertTrue(
+            app.staticTexts["Zero retention active"].exists
+                || app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'Zero retention active'")).firstMatch.exists
+        )
+        XCTAssertTrue(
+            app.staticTexts["settings.creditBalanceLabel"].exists
+                || app.staticTexts.matching(NSPredicate(format: "label CONTAINS '€24.50 credit'")).firstMatch.exists
+        )
         XCTAssertTrue(app.staticTexts["Paired devices"].exists)
         XCTAssertTrue(app.staticTexts["Privacy and security"].exists)
 
@@ -149,6 +156,13 @@ final class ZDRAppUITests: XCTestCase {
             app.sheets.buttons["Burn all local data"].tap()
         }
         XCTAssertTrue(app.staticTexts["Appearance"].waitForExistence(timeout: 5))
+        for _ in 0..<3 where !app.staticTexts["About"].exists {
+            if settingsList.exists {
+                settingsList.swipeUp()
+            } else {
+                app.swipeUp()
+            }
+        }
         XCTAssertTrue(app.staticTexts["About"].waitForExistence(timeout: 5))
         if settingsList.exists {
             settingsList.swipeUp()
@@ -249,26 +263,46 @@ final class ZDRAppUITests: XCTestCase {
         app.launch()
 
         XCTAssertTrue(app.navigationBars["Targets"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["Where it runs"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Cloud sandboxes"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["targets.sandbox.dev-sandbox-eu"].waitForExistence(timeout: 5))
+
+        // Scroll to Model and reasoning section, expand models, and switch model on paired computer without disconnecting
+        let listView = app.collectionViews.firstMatch
+        for _ in 0..<3 where !app.buttons["targets.toggleAllModelsButton"].isHittable {
+            if listView.exists {
+                listView.swipeUp()
+            } else {
+                app.swipeUp()
+            }
+        }
         let toggleAll = app.buttons["targets.toggleAllModelsButton"]
         if toggleAll.waitForExistence(timeout: 5) {
             toggleAll.tap()
+            for _ in 0..<3 where !app.staticTexts["Show fewer models"].exists {
+                if listView.exists {
+                    listView.swipeUp()
+                } else {
+                    app.swipeUp()
+                }
+            }
             XCTAssertTrue(app.staticTexts["Show fewer models"].waitForExistence(timeout: 5))
-            toggleAll.tap()
-        }
-        // Switch to a paired computer, then reopen Targets and switch back to ZDR Cloud
-        let pairedHarnessRow = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'targets.harness.'")).firstMatch
-        if pairedHarnessRow.waitForExistence(timeout: 5) {
-            pairedHarnessRow.tap()
-            XCTAssertTrue(app.navigationBars["Targets"].waitForNonExistence(timeout: 5))
-            let targetPill = app.buttons["topBar.targetPill"]
-            XCTAssertTrue(targetPill.waitForExistence(timeout: 5))
-            targetPill.tap()
-            XCTAssertTrue(app.navigationBars["Targets"].waitForExistence(timeout: 5))
+            if toggleAll.exists && toggleAll.isHittable {
+                toggleAll.tap()
+            }
         }
 
-        let firstModel = app.buttons["targets.zdrCloudRow"]
-        XCTAssertTrue(firstModel.waitForExistence(timeout: 5))
-        firstModel.tap()
+        // Scroll back up to Where it runs and switch cleanly to ZDR Cloud
+        for _ in 0..<3 where !app.buttons["targets.zdrCloudRow"].isHittable {
+            if listView.exists {
+                listView.swipeDown()
+            } else {
+                app.swipeDown()
+            }
+        }
+        let cloudRow = app.buttons["targets.zdrCloudRow"]
+        XCTAssertTrue(cloudRow.waitForExistence(timeout: 5))
+        cloudRow.tap()
         XCTAssertTrue(app.navigationBars["Targets"].waitForNonExistence(timeout: 5))
     }
 
@@ -554,6 +588,10 @@ final class ZDRAppUITests: XCTestCase {
             let manualKeyBtn = app.buttons["deviceLogin.manualKeyButton"]
             if manualKeyBtn.waitForExistence(timeout: 5) {
                 manualKeyBtn.tap()
+                let pasteBtn = app.buttons["manualAPIKey.pasteButton"]
+                if pasteBtn.waitForExistence(timeout: 3) {
+                    pasteBtn.tap()
+                }
                 let keyField = app.secureTextFields.firstMatch
                 if keyField.waitForExistence(timeout: 5) {
                     keyField.tap()
@@ -707,12 +745,12 @@ final class ZDRAppUITests: XCTestCase {
         newChatButton.tap()
         XCTAssertTrue(app.buttons["composer.micButton"].waitForExistence(timeout: 5))
 
-        let modelCapsule = app.buttons["canvas.modelCapsule"]
-        if modelCapsule.waitForExistence(timeout: 5) {
-            modelCapsule.tap()
-            XCTAssertTrue(app.navigationBars["Targets"].waitForExistence(timeout: 5))
-            app.buttons["Close"].firstMatch.tap()
-        }
+        // Redesigned empty canvas uses quiet non-button status subtitle (zero duplicate model capsule button)
+        XCTAssertFalse(app.buttons["canvas.modelCapsule"].exists)
+        XCTAssertTrue(
+            app.staticTexts["canvas.statusSubtitle"].waitForExistence(timeout: 5)
+                || app.otherElements["canvas.statusSubtitle"].exists
+        )
 
         // Exercise Cloud Reasoning submenu inside composer attach menu
         let cloudAttachMenu = app.buttons["composer.attachMenu"]
@@ -730,13 +768,10 @@ final class ZDRAppUITests: XCTestCase {
             }
         }
 
-        // Tap a non-image starter card to exercise send + stop generation flow
-        let pictureCard = app.buttons["canvas.starter.cloud-picture"]
-        if pictureCard.waitForExistence(timeout: 3), pictureCard.isHittable {
-            pictureCard.swipeLeft()
-        }
+        // Balanced 2x2 starter grid keeps both cloud-picture and cloud-review directly visible and tappable
         let reviewStarter = app.buttons["canvas.starter.cloud-review"]
-        if reviewStarter.waitForExistence(timeout: 4), reviewStarter.isHittable {
+        XCTAssertTrue(reviewStarter.waitForExistence(timeout: 5))
+        if reviewStarter.isHittable {
             reviewStarter.tap()
             let stopBtn = app.buttons["composer.actionButton"]
             if stopBtn.waitForExistence(timeout: 3) {
@@ -939,5 +974,181 @@ final class ZDRAppUITests: XCTestCase {
         XCTAssertTrue(skipForNow.waitForExistence(timeout: 5))
         skipForNow.tap()
         XCTAssertTrue(app.buttons["topBar.sessionsButton"].waitForExistence(timeout: 6))
+    }
+
+    @MainActor
+    func testBuild12AgentPlanControlsChangesSheetWorkspaceFilesAndRemoteSidebar() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--qa-scene", "canvas-agent-plan"]
+        app.launch()
+
+        // 1. Agent Control Bar + Plan Tasks Strip rendered on active paired computer
+        let controlBar = app.scrollViews["agent.controlBar"].exists
+            ? app.scrollViews["agent.controlBar"]
+            : app.descendants(matching: .any)["agent.controlBar"]
+        XCTAssertTrue(controlBar.waitForExistence(timeout: 8))
+        let modeMenu = app.buttons["agent.modeMenu"]
+        XCTAssertTrue(modeMenu.waitForExistence(timeout: 5))
+        modeMenu.tap()
+        let buildOption = app.buttons["Build"].firstMatch
+        if buildOption.waitForExistence(timeout: 3) {
+            buildOption.tap()
+        } else {
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        }
+        let permissionMenu = app.buttons["agent.permissionMenu"]
+        XCTAssertTrue(permissionMenu.exists)
+        permissionMenu.tap()
+        let workspaceWriteOption = app.buttons["Workspace write"].firstMatch
+        if workspaceWriteOption.waitForExistence(timeout: 3) {
+            workspaceWriteOption.tap()
+        } else {
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        }
+        let changesButton = app.buttons["agent.changesButton"]
+        XCTAssertTrue(changesButton.waitForExistence(timeout: 5))
+
+        XCTAssertTrue(app.otherElements["agent.planStrip"].waitForExistence(timeout: 5))
+        let approveButton = app.buttons["agent.planApproveButton"]
+        let reviseButton = app.buttons["agent.planReviseButton"]
+        XCTAssertTrue(approveButton.waitForExistence(timeout: 5))
+        XCTAssertTrue(reviseButton.exists)
+
+        // 2. Open Session Changes Sheet -> inspect diffs & checkpoints + rewind confirmation dialog
+        changesButton.tap()
+        XCTAssertTrue(app.navigationBars["Session changes"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Changed files"].waitForExistence(timeout: 5))
+        let rewindBtn = app.buttons["changes.rewindButton.chk-qa-2"]
+        for _ in 0..<4 where !rewindBtn.isHittable {
+            app.swipeUp()
+        }
+        if rewindBtn.waitForExistence(timeout: 4), rewindBtn.isHittable {
+            rewindBtn.tap()
+            let confirmRewind = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Rewind to'")).firstMatch
+            if confirmRewind.waitForExistence(timeout: 3) {
+                confirmRewind.tap()
+            } else {
+                let cancelRewind = app.buttons["Cancel"].firstMatch
+                if cancelRewind.waitForExistence(timeout: 2) {
+                    cancelRewind.tap()
+                }
+            }
+        }
+        app.buttons["Close"].firstMatch.tap()
+        XCTAssertTrue(app.navigationBars["Session changes"].waitForNonExistence(timeout: 5))
+
+        // 3. Approve plan via ZDRPlanTasksStrip native CTA
+        if approveButton.waitForExistence(timeout: 4) {
+            approveButton.tap()
+        }
+
+        // 4. Inline @file workspace autocomplete inside composer
+        let textField = app.textViews["composer.textField"].exists
+            ? app.textViews["composer.textField"]
+            : app.textFields["composer.textField"]
+        XCTAssertTrue(textField.waitForExistence(timeout: 5))
+        textField.tap()
+        textField.typeText("@Rel")
+        let workspaceFileRow = app.buttons["workspaceFile.Sources/RelayClient.swift"]
+        XCTAssertTrue(workspaceFileRow.waitForExistence(timeout: 5))
+        workspaceFileRow.tap()
+        XCTAssertTrue(workspaceFileRow.waitForNonExistence(timeout: 4))
+
+        // 5. Sidebar displays On <computer> remote sessions section with Rename + Open
+        let sessionsButton = app.buttons["topBar.sessionsButton"]
+        XCTAssertTrue(sessionsButton.waitForExistence(timeout: 5))
+        sessionsButton.tap()
+        XCTAssertTrue(app.otherElements["sessions.sidebar"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["On macbook-pro"].waitForExistence(timeout: 5))
+        let remoteRow1 = app.buttons["sessions.remoteRow.remote-qa-1"]
+        XCTAssertTrue(remoteRow1.waitForExistence(timeout: 5))
+        remoteRow1.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).press(forDuration: 1.0)
+        let renameRemote = app.buttons["Rename"].firstMatch
+        if renameRemote.waitForExistence(timeout: 4) {
+            renameRemote.tap()
+            let renameAlert = app.alerts["Rename remote session"]
+            if renameAlert.waitForExistence(timeout: 4) {
+                let field = renameAlert.textFields.firstMatch
+                if field.exists {
+                    field.tap()
+                    field.typeText(" B12")
+                }
+                renameAlert.buttons["Save"].tap()
+                _ = renameAlert.waitForNonExistence(timeout: 4)
+            }
+        }
+        let remoteRow2 = app.buttons["sessions.remoteRow.remote-qa-2"]
+        if remoteRow2.waitForExistence(timeout: 4) {
+            remoteRow2.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+            _ = app.otherElements["sessions.sidebar"].waitForNonExistence(timeout: 5)
+        }
+    }
+
+    @MainActor
+    func testBuild12CloudSandboxActiveTargetModelSwitchAndPairingCountdown() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--qa-scene", "cloud-sandbox"]
+        app.launch()
+
+        // 1. Cloud Sandbox top bar pill + ZDRAgentControlBar with lifecycle button
+        let targetPill = app.buttons["topBar.targetPill"]
+        XCTAssertTrue(targetPill.waitForExistence(timeout: 8))
+        XCTAssertTrue(targetPill.label.contains("dev-sandbox-eu"))
+        let controlBar = app.scrollViews["agent.controlBar"].exists
+            ? app.scrollViews["agent.controlBar"]
+            : app.descendants(matching: .any)["agent.controlBar"]
+        XCTAssertTrue(controlBar.waitForExistence(timeout: 5))
+        let lifecycleButton = app.buttons["agent.sandboxLifecycleButton"]
+        XCTAssertTrue(lifecycleButton.waitForExistence(timeout: 5))
+        lifecycleButton.tap()
+
+        // 2. Open Targets -> verify Refresh + Reasoning picker + switch model without disconnecting sandbox
+        targetPill.tap()
+        XCTAssertTrue(app.navigationBars["Targets"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["targets.sandbox.dev-sandbox-eu"].waitForExistence(timeout: 5))
+        let refreshSandboxes = app.buttons["targets.refreshSandboxesButton"]
+        if refreshSandboxes.waitForExistence(timeout: 3) {
+            refreshSandboxes.tap()
+        }
+
+        let listView = app.collectionViews.firstMatch
+        let reasoningPicker = app.buttons["targets.reasoningPicker"].firstMatch
+        for _ in 0..<3 where !reasoningPicker.isHittable {
+            if listView.exists {
+                listView.swipeUp()
+            } else {
+                app.swipeUp()
+            }
+        }
+        if reasoningPicker.waitForExistence(timeout: 3), reasoningPicker.isHittable {
+            reasoningPicker.tap()
+            let highOption = app.buttons["High"].firstMatch
+            if highOption.waitForExistence(timeout: 3) {
+                highOption.tap()
+            }
+        }
+
+        let modelButton = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'targets.model.'")).element(boundBy: 1)
+        for _ in 0..<3 where !modelButton.isHittable {
+            if listView.exists {
+                listView.swipeUp()
+            } else {
+                app.swipeUp()
+            }
+        }
+        XCTAssertTrue(modelButton.waitForExistence(timeout: 5))
+        modelButton.tap()
+        XCTAssertTrue(app.navigationBars["Targets"].waitForNonExistence(timeout: 5))
+        // Still on dev-sandbox-eu after changing model!
+        XCTAssertTrue(targetPill.waitForExistence(timeout: 5))
+        XCTAssertTrue(targetPill.label.contains("dev-sandbox-eu"))
+
+        // 3. Verify Pairing verification countdown and guidance
+        app.terminate()
+        app.launchArguments = ["--qa-scene", "pairing-verify"]
+        app.launch()
+        XCTAssertTrue(app.navigationBars["Pair device"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["pairing.countdownLabel"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["pairing.confirmButton"].exists)
     }
 }

@@ -1,5 +1,8 @@
+import Darwin
 import Foundation
 import Network
+import os
+import ZDRCrypto
 
 // MARK: - Discovered Bonjour Peer (Untrusted Discovery Hint)
 
@@ -27,6 +30,7 @@ public struct DiscoveredHarnessPeer: Sendable, Equatable, Identifiable {
     public let serviceName: String
     public let endpointDescription: String
     public let endpoint: NWEndpoint?
+    public let resolvedEndpoint: String?
     public let lastSeenAt: Date
 
     public init(
@@ -38,6 +42,7 @@ public struct DiscoveredHarnessPeer: Sendable, Equatable, Identifiable {
         serviceName: String,
         endpointDescription: String,
         endpoint: NWEndpoint? = nil,
+        resolvedEndpoint: String? = nil,
         lastSeenAt: Date = Date()
     ) {
         self.harnessID = harnessID
@@ -48,7 +53,23 @@ public struct DiscoveredHarnessPeer: Sendable, Equatable, Identifiable {
         self.serviceName = serviceName
         self.endpointDescription = endpointDescription
         self.endpoint = endpoint
+        self.resolvedEndpoint = resolvedEndpoint
         self.lastSeenAt = lastSeenAt
+    }
+
+    public func withResolvedEndpoint(_ endpointString: String?) -> DiscoveredHarnessPeer {
+        DiscoveredHarnessPeer(
+            harnessID: harnessID,
+            harnessIDBase64URL: harnessIDBase64URL,
+            fingerprintPrefix8: fingerprintPrefix8,
+            kind: kind,
+            displayName: displayName,
+            serviceName: serviceName,
+            endpointDescription: endpointDescription,
+            endpoint: endpoint,
+            resolvedEndpoint: endpointString,
+            lastSeenAt: lastSeenAt
+        )
     }
 
     public static func == (lhs: DiscoveredHarnessPeer, rhs: DiscoveredHarnessPeer) -> Bool {
@@ -59,6 +80,7 @@ public struct DiscoveredHarnessPeer: Sendable, Equatable, Identifiable {
             && lhs.displayName == rhs.displayName
             && lhs.serviceName == rhs.serviceName
             && lhs.endpointDescription == rhs.endpointDescription
+            && lhs.resolvedEndpoint == rhs.resolvedEndpoint
     }
 }
 
@@ -68,22 +90,41 @@ public actor BonjourHarnessDiscovery {
     public static let serviceType = "_zdr-harness._tcp"
     public static let serviceDomain = "local."
 
+    public typealias EndpointResolver = @Sendable (NWEndpoint) async -> String?
+
     public nonisolated let peersStream: AsyncStream<[DiscoveredHarnessPeer]>
     private let peersContinuation: AsyncStream<[DiscoveredHarnessPeer]>.Continuation
 
+    private let endpointResolver: EndpointResolver
+    private let allowLoopbackForTesting: Bool
     private var browser: NWBrowser?
     private let queue = DispatchQueue(label: "sh.zdr.ios.bonjour-discovery", qos: .utility)
     private var peersByHarnessID: [String: DiscoveredHarnessPeer] = [:]
+    private var resolvedEndpointsByHarnessID: [String: String] = [:]
+    private var resolutionTasks: [String: Task<Void, Never>] = [:]
     private var isBrowsing = false
 
-    public init() {
+    public init(
+        endpointResolver: EndpointResolver? = nil,
+        allowLoopbackForTesting: Bool = false
+    ) {
         let (stream, cont) = AsyncStream<[DiscoveredHarnessPeer]>.makeStream()
         self.peersStream = stream
         self.peersContinuation = cont
+        self.allowLoopbackForTesting = allowLoopbackForTesting
+        self.endpointResolver = endpointResolver ?? { endpoint in
+            await Self.resolveEndpointViaNWConnection(
+                endpoint,
+                allowLoopback: allowLoopbackForTesting
+            )
+        }
     }
 
     deinit {
         browser?.cancel()
+        for task in resolutionTasks.values {
+            task.cancel()
+        }
     }
 
     public func currentPeers() -> [DiscoveredHarnessPeer] {
@@ -137,17 +178,198 @@ public actor BonjourHarnessDiscovery {
         browser?.cancel()
         browser = nil
         isBrowsing = false
+        for task in resolutionTasks.values {
+            task.cancel()
+        }
+        resolutionTasks.removeAll()
         peersByHarnessID.removeAll()
+        resolvedEndpointsByHarnessID.removeAll()
         peersContinuation.yield([])
     }
 
     internal func replacePeers(_ peers: [DiscoveredHarnessPeer]) {
         var next: [String: DiscoveredHarnessPeer] = [:]
+        var activeIDs: Set<String> = []
         for peer in peers {
-            next[peer.harnessID] = peer
+            activeIDs.insert(peer.harnessID)
+            let resolved: String?
+            if let existing = peer.resolvedEndpoint,
+               PairingQRParser.isAllowedLocalEndpoint(existing, allowLoopback: allowLoopbackForTesting) {
+                resolved = existing
+                resolvedEndpointsByHarnessID[peer.harnessID] = existing
+            } else if let cached = resolvedEndpointsByHarnessID[peer.harnessID] {
+                resolved = cached
+            } else {
+                resolved = nil
+            }
+            next[peer.harnessID] = peer.withResolvedEndpoint(resolved)
         }
+
+        // Cancel in-flight resolutions for peers that vanished from the LAN.
+        for (hid, task) in resolutionTasks where !activeIDs.contains(hid) {
+            task.cancel()
+            resolutionTasks.removeValue(forKey: hid)
+            resolvedEndpointsByHarnessID.removeValue(forKey: hid)
+        }
+
         peersByHarnessID = next
         peersContinuation.yield(sortedPeers())
+
+        // Resolve newly discovered unresolved endpoints off-main.
+        for peer in next.values where peer.resolvedEndpoint == nil {
+            guard let endpoint = peer.endpoint, resolutionTasks[peer.harnessID] == nil else {
+                continue
+            }
+            let hid = peer.harnessID
+            let resolver = endpointResolver
+            let allowLoopback = allowLoopbackForTesting
+            resolutionTasks[hid] = Task.detached(priority: .utility) { [weak self] in
+                let candidate = await resolver(endpoint)
+                guard !Task.isCancelled, let self else { return }
+                let validated: String?
+                if let candidate,
+                   PairingQRParser.isAllowedLocalEndpoint(candidate, allowLoopback: allowLoopback) {
+                    validated = candidate
+                } else {
+                    validated = nil
+                }
+                await self.applyResolvedEndpoint(validated, forHarnessID: hid)
+            }
+        }
+    }
+
+    internal func applyResolvedEndpoint(_ resolved: String?, forHarnessID harnessID: String) {
+        resolutionTasks.removeValue(forKey: harnessID)
+        guard let resolved else { return }
+        resolvedEndpointsByHarnessID[harnessID] = resolved
+        guard let peer = peersByHarnessID[harnessID] else { return }
+        if peer.resolvedEndpoint != resolved {
+            peersByHarnessID[harnessID] = peer.withResolvedEndpoint(resolved)
+            peersContinuation.yield(sortedPeers())
+        }
+    }
+
+    /// Formats a resolved `NWEndpoint.Host` and `NWEndpoint.Port` into a validated local `host:port` string.
+    public static func formatHostPort(
+        host: NWEndpoint.Host,
+        port: NWEndpoint.Port,
+        allowLoopback: Bool = false
+    ) -> String? {
+        let portVal = port.rawValue
+        guard portVal > 0 else { return nil }
+
+        let candidate: String?
+        switch host {
+        case .ipv4(let addr):
+            let bytes = Array(addr.rawValue)
+            guard bytes.count == 4 else { return nil }
+            candidate = "\(bytes[0]).\(bytes[1]).\(bytes[2]).\(bytes[3]):\(portVal)"
+
+        case .ipv6(let addr):
+            let bytes = Array(addr.rawValue)
+            guard bytes.count == 16 else { return nil }
+            // Unwrap IPv4-mapped IPv6 (`::ffff:a.b.c.d`) to plain IPv4 for universal LAN compatibility.
+            let isIPv4Mapped = bytes[0..<10].allSatisfy { $0 == 0 }
+                && bytes[10] == 0xFF && bytes[11] == 0xFF
+            if isIPv4Mapped {
+                candidate = "\(bytes[12]).\(bytes[13]).\(bytes[14]).\(bytes[15]):\(portVal)"
+            } else {
+                var rawAddr = in6_addr()
+                withUnsafeMutableBytes(of: &rawAddr) { dst in
+                    dst.copyBytes(from: bytes)
+                }
+                var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                guard inet_ntop(AF_INET6, &rawAddr, &buffer, socklen_t(buffer.count)) != nil else {
+                    return nil
+                }
+                let formatted = buffer.withUnsafeBufferPointer { ptr -> String in
+                    guard let base = ptr.baseAddress else { return "" }
+                    return String(cString: base)
+                }
+                guard !formatted.isEmpty else { return nil }
+                candidate = "[\(formatted)]:\(portVal)"
+            }
+
+        case .name(let hostName, _):
+            var cleaned = hostName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let pctIdx = cleaned.firstIndex(of: "%") {
+                cleaned = String(cleaned[..<pctIdx])
+            }
+            while cleaned.hasSuffix(".") {
+                cleaned.removeLast()
+            }
+            guard !cleaned.isEmpty else { return nil }
+            candidate = cleaned.contains(":") ? "[\(cleaned)]:\(portVal)" : "\(cleaned):\(portVal)"
+
+        @unknown default:
+            candidate = nil
+        }
+
+        guard let candidate,
+              PairingQRParser.isAllowedLocalEndpoint(candidate, allowLoopback: allowLoopback) else {
+            return nil
+        }
+        return candidate
+    }
+
+    /// Resolves a Bonjour `NWEndpoint.service` (or direct `.hostPort`) off-main via `NWConnection`
+    /// and validates the resolved address against `PairingQRParser.isAllowedLocalEndpoint`.
+    public static func resolveEndpointViaNWConnection(
+        _ endpoint: NWEndpoint,
+        allowLoopback: Bool = false,
+        timeoutSeconds: TimeInterval = 3.0
+    ) async -> String? {
+        if case .hostPort(let host, let port) = endpoint {
+            return formatHostPort(host: host, port: port, allowLoopback: allowLoopback)
+        }
+
+        let resolveQueue = DispatchQueue(label: "sh.zdr.ios.bonjour-resolve", qos: .utility)
+        let params = NWParameters.tcp
+        params.includePeerToPeer = false
+        let connection = NWConnection(to: endpoint, using: params)
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let finished = OSAllocatedUnfairLock(initialState: false)
+                let finishOnce: @Sendable (String?) -> Void = { value in
+                    let shouldResume = finished.withLock { done -> Bool in
+                        guard !done else { return false }
+                        done = true
+                        return true
+                    }
+                    guard shouldResume else { return }
+                    connection.stateUpdateHandler = nil
+                    connection.cancel()
+                    continuation.resume(returning: value)
+                }
+
+                let timeoutNs = UInt64(max(0.2, timeoutSeconds) * 1_000_000_000)
+                let timeoutTask = Task.detached(priority: .utility) {
+                    try? await Task.sleep(nanoseconds: timeoutNs)
+                    finishOnce(nil)
+                }
+
+                connection.stateUpdateHandler = { state in
+                    switch state {
+                    case .ready:
+                        timeoutTask.cancel()
+                        if case .hostPort(let host, let port) = connection.currentPath?.remoteEndpoint {
+                            finishOnce(formatHostPort(host: host, port: port, allowLoopback: allowLoopback))
+                        } else {
+                            finishOnce(nil)
+                        }
+                    case .failed, .cancelled:
+                        timeoutTask.cancel()
+                        finishOnce(nil)
+                    default:
+                        break
+                    }
+                }
+                connection.start(queue: resolveQueue)
+            }
+        } onCancel: {
+            connection.cancel()
+        }
     }
 
     internal func handleStopped() {

@@ -1,4 +1,5 @@
 import AuthenticationServices
+import AuthenticationServices
 import Foundation
 import SwiftUI
 import Testing
@@ -2408,6 +2409,653 @@ struct ZDRAppViewCoverageTests {
         renderInLiveWindow(SettingsSheetView(coordinator: settingsCoord), colorScheme: .dark)
         settingsCoord.presentOnboarding()
         #expect(settingsCoord.shouldPresentOnboarding)
+        #endif
+    }
+
+    // MARK: - Build 12: Remote Agent Controls, Cloud Sandboxes, 2-Axis Targets & Craft
+
+    @Test @MainActor func build12AgentControlsCloudSandboxesTargetsAndCraft() async throws {
+        // 1. RootAgentView pure helpers: toolCommandPreview, toolSearchText, toolCallMatchesQuery, cloudSandboxState, plan/todo mapping
+        let bashTool = ToolCallItem(
+            id: "t-bash",
+            name: "bash",
+            title: "Ran swift test",
+            summary: "Exit 0",
+            argumentsPretty: "{\"command\": \"swift test --filter ZDRAppTests\"}",
+            output: "Test run passed."
+        )
+        #expect(RootAgentView.toolCommandPreview(for: bashTool) == "swift test --filter ZDRAppTests")
+
+        let pathTool = ToolCallItem(
+            id: "t-path",
+            name: "read_file",
+            title: "Read WireTypes.swift",
+            summary: "40 lines",
+            argumentsPretty: "{\"file_path\": \"Sources/WireTypes.swift\"}"
+        )
+        #expect(RootAgentView.toolCommandPreview(for: pathTool) == "Sources/WireTypes.swift")
+
+        let queriesTool = ToolCallItem(
+            id: "t-search",
+            name: "web_search",
+            title: "Searched docs",
+            summary: "3 results",
+            argumentsPretty: "{\"queries\": [\"SwiftUI Liquid Glass\", \"iOS 26\"]}"
+        )
+        #expect(RootAgentView.toolCommandPreview(for: queriesTool) == "SwiftUI Liquid Glass, iOS 26")
+
+        let emptyTool = ToolCallItem(id: "t-empty", name: "noop", title: "Noop", summary: "", argumentsPretty: "{}")
+        #expect(RootAgentView.toolCommandPreview(for: emptyTool) == nil)
+        let invalidJSONTool = ToolCallItem(id: "t-bad", name: "noop", title: "Bad", summary: "", argumentsPretty: "not-json")
+        #expect(RootAgentView.toolCommandPreview(for: invalidJSONTool) == nil)
+        let unknownKeyTool = ToolCallItem(id: "t-unk", name: "noop", title: "Unk", summary: "", argumentsPretty: "{\"foo\": 42}")
+        #expect(RootAgentView.toolCommandPreview(for: unknownKeyTool) == nil)
+
+        #expect(RootAgentView.toolSearchText(for: []) == nil)
+        let searchText = RootAgentView.toolSearchText(for: [bashTool, pathTool])
+        #expect(searchText?.contains("Ran swift test") == true)
+        #expect(searchText?.contains("Test run passed.") == true)
+        #expect(searchText?.contains("Sources/WireTypes.swift") == true)
+        #expect(RootAgentView.toolCallMatchesQuery(bashTool, query: "passed"))
+        #expect(RootAgentView.toolCallMatchesQuery(pathTool, query: "WireTypes"))
+        #expect(!RootAgentView.toolCallMatchesQuery(bashTool, query: ""))
+        #expect(!RootAgentView.toolCallMatchesQuery(emptyTool, query: "nonexistent"))
+
+        #expect(RootAgentView.cloudSandboxState(for: nil) == .running)
+        #expect(RootAgentView.cloudSandboxState(for: CloudSandboxSummary(id: "b1", name: "box", status: "running")) == .running)
+        #expect(RootAgentView.cloudSandboxState(for: CloudSandboxSummary(id: "b1", name: "box", status: "starting")) == .starting)
+        #expect(RootAgentView.cloudSandboxState(for: CloudSandboxSummary(id: "b1", name: "box", status: "stopping")) == .stopping)
+        #expect(RootAgentView.cloudSandboxState(for: CloudSandboxSummary(id: "b1", name: "box", status: "failed")) == .failed(nil))
+        #expect(RootAgentView.cloudSandboxState(for: CloudSandboxSummary(id: "b1", name: "box", status: "stopped")) == .stopped)
+
+        let planCoord = makeCoordinator(scene: .canvasAgentPlan)
+        let planSteps = RootAgentView.planStepDisplayItems(from: planCoord.activePlan)
+        #expect(planSteps.count == 4)
+        #expect(RootAgentView.planStepDisplayItems(from: nil).isEmpty)
+        let todoItems = RootAgentView.todoDisplayItems(from: planCoord.todos)
+        #expect(todoItems.count == 4)
+        #expect(todoItems.contains(where: { $0.status == .completed }))
+        #expect(todoItems.contains(where: { $0.status == .inProgress }))
+        #expect(todoItems.contains(where: { $0.status == .pending }))
+
+        // RootCanvasUIState session changes latching + reset
+        let uiState = RootCanvasUIState()
+        #expect(!uiState.hasSessionChanges)
+        uiState.updateHasSessionChanges(true)
+        #expect(uiState.hasSessionChanges)
+        uiState.showSessionChanges = true
+        uiState.resetTransientOverlays()
+        #expect(!uiState.showSessionChanges)
+
+        // 2. TargetsSheetView 2-axis helpers & active-target model switching preservation
+        #expect(TargetsSheetView.displayedContextLabel(for: 1_048_576) == nil)
+        #expect(TargetsSheetView.displayedContextLabel(for: 1_000_000) == nil)
+        #expect(TargetsSheetView.displayedContextLabel(for: 262_144) == "262k")
+        #expect(
+            TargetsSheetView.sandboxDetailLine(
+                for: CloudSandboxSummary(id: "s1", name: "dev", status: "running", image: "ubuntu", region: "eu-central")
+            ) == "eu-central · ubuntu"
+        )
+        #expect(
+            TargetsSheetView.sandboxDetailLine(
+                for: CloudSandboxSummary(id: "s2", name: "dev", status: "stopped", image: nil, region: nil)
+            ) == nil
+        )
+        #expect(TargetsSheetView.modelSectionFooter(for: .zdrCloud, targetName: "ZDR Cloud").contains("ZDR Cloud"))
+        #expect(
+            TargetsSheetView.modelSectionFooter(for: .cloudSandbox(id: "b1", name: "dev-eu"), targetName: "dev-eu")
+                .contains("dev-eu")
+        )
+        #expect(
+            TargetsSheetView.modelSectionFooter(for: .pairedHarness(id: "h1"), targetName: "macbook-pro")
+                .contains("macbook-pro")
+        )
+
+        // Selecting a model while on pairedHarness keeps activeTarget pinned to the harness
+        let harnessTargetBefore = planCoord.activeTarget
+        let targetsView = TargetsSheetView(coordinator: planCoord)
+        if let altModel = planCoord.models.first(where: { !$0.isEmbedding && $0.id != planCoord.selectedModelID }) {
+            targetsView.selectActiveTargetModelRow(altModel)
+            await Task.yield()
+            #expect(planCoord.activeTarget == harnessTargetBefore)
+        }
+
+        // 3. SessionSidebarView Build 12 remote session filtering & preview subtitle helpers
+        #expect(SessionSidebarView.filterRemoteSessions(planCoord.remoteSessions, query: "").count == 3)
+        #expect(SessionSidebarView.filterRemoteSessions(planCoord.remoteSessions, query: "reconnect").count == 1)
+        #expect(SessionSidebarView.filterRemoteSessions(planCoord.remoteSessions, query: "glm-5.3").count == 1)
+        #expect(SessionSidebarView.filterRemoteSessions(planCoord.remoteSessions, query: "no-match-xyz").isEmpty)
+
+        let harnessSession = ConversationSession(
+            id: "s-h1",
+            title: "Build check",
+            targetName: "macbook-pro",
+            targetIsHarness: true,
+            harnessID: "h1",
+            modelID: "m1",
+            messages: [ChatMessage(role: .user, text: "Run unit tests")]
+        )
+        #expect(SessionSidebarView.rowPreviewSubtitle(for: harnessSession).contains("macbook-pro"))
+        #expect(SessionSidebarView.rowPreviewSubtitle(for: harnessSession).contains("Run unit tests"))
+
+        let emptyHarnessSession = ConversationSession(
+            id: "s-h2",
+            title: "Fresh",
+            targetName: "mac-studio",
+            targetIsHarness: true,
+            harnessID: "h2",
+            modelID: "m1",
+            messages: []
+        )
+        #expect(SessionSidebarView.rowPreviewSubtitle(for: emptyHarnessSession) == "mac-studio")
+
+        let pendingRemote = SessionSummaryView(
+            id: "r1", title: "T1", cwd: "~/dev/app", model: "m",
+            messageCount: 1, hasPendingApproval: true, activeInMemory: true
+        )
+        #expect(SessionSidebarView.remoteSessionSubtitle(for: pendingRemote) == "Approval waiting")
+        let activeRemote = SessionSummaryView(
+            id: "r2", title: "T2", cwd: "~/dev/app", model: "m",
+            messageCount: 1, hasPendingApproval: false, activeInMemory: true
+        )
+        #expect(SessionSidebarView.remoteSessionSubtitle(for: activeRemote) == "Active · 1 message")
+        let archivedRemote = SessionSummaryView(
+            id: "r3", title: "T3", cwd: "/Users/dev/zdr-ios", model: "m",
+            messageCount: 4, hasPendingApproval: false, activeInMemory: false
+        )
+        #expect(SessionSidebarView.remoteSessionSubtitle(for: archivedRemote) == "~/zdr-ios · 4 messages")
+        let homeOnlyRemote = SessionSummaryView(
+            id: "r4", title: "T4", cwd: "~", model: "m",
+            messageCount: 2, hasPendingApproval: false, activeInMemory: false
+        )
+        #expect(SessionSidebarView.remoteSessionSubtitle(for: homeOnlyRemote) == "2 messages")
+
+        // 4. SessionChangesSheetView timestamp formatting
+        let now = Date()
+        let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+        #expect(SessionChangesSheetView.formattedCheckpointTime(createdAtMs: 0, now: now) == "Saved checkpoint")
+        #expect(SessionChangesSheetView.formattedCheckpointTime(createdAtMs: nowMs - 15_000, now: now) == "Just now")
+        #expect(SessionChangesSheetView.formattedCheckpointTime(createdAtMs: nowMs - 420_000, now: now) == "7m ago")
+        #expect(SessionChangesSheetView.formattedCheckpointTime(createdAtMs: nowMs - 7_200_000, now: now) == "2h ago")
+        #expect(SessionChangesSheetView.formattedCheckpointTime(createdAtMs: nowMs - 172_800_000, now: now) == "2d ago")
+
+        // 5. DeviceLoginSheetView, WebAuthSessionPresenter, PairingSheetView, ApprovalSheetView, SettingsSheetView helpers
+        let cancelErr = NSError(
+            domain: ASWebAuthenticationSessionErrorDomain,
+            code: ASWebAuthenticationSessionError.canceledLogin.rawValue
+        )
+        let otherAuthErr = NSError(
+            domain: ASWebAuthenticationSessionErrorDomain,
+            code: ASWebAuthenticationSessionError.presentationContextNotProvided.rawValue
+        )
+        #expect(WebAuthSessionPresenter.isUserCancellationError(cancelErr))
+        #expect(!WebAuthSessionPresenter.isUserCancellationError(otherAuthErr))
+        #expect(!WebAuthSessionPresenter.isUserCancellationError(nil))
+
+        // Verify WebAuthSessionPresenter completion callback invokes onCancel only on user cancel
+        let presenter = WebAuthSessionPresenter()
+        var cancelInvocations = 0
+        presenter.handleCompletion(error: cancelErr) {
+            cancelInvocations += 1
+        }
+        #expect(cancelInvocations == 1)
+        presenter.handleCompletion(error: otherAuthErr) {
+            cancelInvocations += 1
+        }
+        #expect(cancelInvocations == 1)
+        presenter.close()
+
+        // DeviceLoginFlowController full lifecycle (copyCodeBriefly + reset, copyAndOpenBrowser, cancelSignIn, autoDismiss, beginSignIn error + success)
+        let deviceFlow = DeviceLoginFlowController()
+        deviceFlow.copyCodeBriefly("WXYZ-1234", resetDelay: .milliseconds(25))
+        #expect(deviceFlow.copiedCode)
+        try? await Task.sleep(for: .milliseconds(60))
+        #expect(!deviceFlow.copiedCode)
+
+        var openedURLs: [URL] = []
+        let deviceCoord = makeCoordinator(scene: .canvasEmpty)
+        let verifyURL = URL(string: "https://zdr.sh/app/device")!
+        deviceFlow.copyAndOpenBrowser(
+            userCode: "ABCD-5678",
+            verificationURL: verifyURL,
+            coordinator: deviceCoord,
+            openBrowser: { openedURLs.append($0) }
+        )
+        #expect(openedURLs == [verifyURL])
+        deviceFlow.cancelSignIn(coordinator: deviceCoord)
+        var didDismiss = false
+        deviceFlow.scheduleAutoDismissIfSignedIn(
+            state: .signedIn(email: "a@zdr.sh", accountName: "a", balanceEur: 10),
+            delay: .milliseconds(20)
+        ) {
+            didDismiss = true
+        }
+        try? await Task.sleep(for: .milliseconds(60))
+        #expect(didDismiss)
+
+        final class DeviceOfflineProto: URLProtocol {
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+            }
+            override func stopLoading() {}
+        }
+        let offCfg = URLSessionConfiguration.ephemeral
+        offCfg.protocolClasses = [DeviceOfflineProto.self]
+        let offTransport = try ZDRCloudTransport(session: URLSession(configuration: offCfg))
+        let offSuite = "zdr.b12.devicelogin.off.\(UUID().uuidString)"
+        let offDefaults = UserDefaults(suiteName: offSuite) ?? .standard
+        defer { offDefaults.removePersistentDomain(forName: offSuite) }
+        let offCoord = HarnessCoordinator(
+            keychain: InMemoryKeychainStorage(),
+            userDefaults: offDefaults,
+            cloudTransport: offTransport,
+            allowLoopbackForTesting: true
+        )
+        await deviceFlow.beginSignIn(coordinator: offCoord, openBrowser: { openedURLs.append($0) })
+        #expect(deviceFlow.errorMessage != nil)
+
+        final class DeviceOKProto: URLProtocol {
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                let url = request.url ?? URL(string: "https://zdr.sh/api/cli/device")!
+                let body: String
+                let statusCode: Int
+                if url.path.contains("/device/token") {
+                    statusCode = 428
+                    body = "{\"error\":\"authorization_pending\"}"
+                } else {
+                    statusCode = 200
+                    body = "{\"device_code\":\"dev-code-b12\",\"user_code\":\"B12X-9999\",\"verification_uri\":\"https://zdr.sh/app/device\",\"verification_uri_complete\":\"https://zdr.sh/app/device?code=B12X-9999\",\"expires_in\":300,\"interval\":60}"
+                }
+                let resp = HTTPURLResponse(
+                    url: url,
+                    statusCode: statusCode,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Type": "application/json"]
+                )!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: Data(body.utf8))
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            override func stopLoading() {}
+        }
+        let okCfg = URLSessionConfiguration.ephemeral
+        okCfg.protocolClasses = [DeviceOKProto.self]
+        let okTransport = try ZDRCloudTransport(session: URLSession(configuration: okCfg))
+        let okSuite = "zdr.b12.devicelogin.ok.\(UUID().uuidString)"
+        let okDefaults = UserDefaults(suiteName: okSuite) ?? .standard
+        defer { okDefaults.removePersistentDomain(forName: okSuite) }
+        let okCoord = HarnessCoordinator(
+            keychain: InMemoryKeychainStorage(),
+            userDefaults: okDefaults,
+            cloudTransport: okTransport,
+            allowLoopbackForTesting: true
+        )
+        let priorOpened = openedURLs.count
+        await deviceFlow.beginSignIn(coordinator: okCoord, openBrowser: { openedURLs.append($0) })
+        #expect(openedURLs.count == priorOpened + 1)
+        deviceFlow.startSignInTask(coordinator: offCoord)
+        await Task.yield()
+        deviceFlow.cancelSignIn(coordinator: okCoord)
+        deviceFlow.cleanup()
+
+        #expect(DeviceLoginSheetView.remainingSeconds(until: now.addingTimeInterval(272), at: now) == 272)
+        #expect(DeviceLoginSheetView.remainingSeconds(until: now.addingTimeInterval(-10), at: now) == 0)
+        #expect(DeviceLoginSheetView.formatRemaining(272) == "04:32 remaining")
+        #expect(DeviceLoginSheetView.formatRemaining(0) == "Code expired")
+
+        #expect(PairingSheetView.trimmedClipboardPairingURI(from: { "  zdr://pair/v1?pt=abc \n" }) == "zdr://pair/v1?pt=abc")
+        #expect(PairingSheetView.trimmedClipboardPairingURI(from: { "   " }) == nil)
+        #expect(PairingSheetView.trimmedClipboardPairingURI(from: { nil }) == nil)
+        #expect(PairingSheetView.remainingSeconds(until: now.addingTimeInterval(102), at: now) == 102)
+        #expect(PairingSheetView.formatRemaining(102) == "01:42 remaining")
+        #expect(PairingSheetView.formatRemaining(0) == "Code expired")
+
+        // ApprovalSheetView shell vs file-edit formatting & H10 safe prefix grants
+        #expect(ApprovalSheetView.isShellTool("bash"))
+        #expect(ApprovalSheetView.isShellTool("microvm_exec"))
+        #expect(!ApprovalSheetView.isShellTool("edit"))
+        #expect(!ApprovalSheetView.isShellTool("write_file"))
+        #expect(ApprovalSheetView.formattedCommandText("cargo test", toolName: "bash") == "$ cargo test")
+        #expect(ApprovalSheetView.formattedCommandText("Sources/App.swift", toolName: "edit") == "Sources/App.swift")
+
+        let approvalView = ApprovalSheetView(coordinator: planCoord)
+        let safeShellChallenge = ApprovalChallenge(
+            challengeID: "c-safe-shell",
+            sessionID: "s1",
+            toolCallID: "t1",
+            toolName: "bash",
+            consequenceHeadline: "Run Cargo tests",
+            commandPreview: "cargo test --workspace",
+            cwd: "/Users/dev/project",
+            riskTier: .low,
+            sandboxKind: .seatbeltOrLandlock,
+            argsBlake3: "abcd",
+            issuedAtMs: nowMs,
+            expiresAtMs: nowMs + 120_000,
+            minHoldMs: 0,
+            macHex: "1234"
+        )
+        #expect(!approvalView.allowsToolOnlyRuleGrant(for: safeShellChallenge))
+        #expect(approvalView.suggestedCommandPrefixGrant(for: safeShellChallenge) == "cargo test")
+        #expect(approvalView.allowsSessionRuleGrant(for: safeShellChallenge))
+
+        let interpreterChallenge = ApprovalChallenge(
+            challengeID: "c-py",
+            sessionID: "s1",
+            toolCallID: "t2",
+            toolName: "bash",
+            consequenceHeadline: "Run Python script",
+            commandPreview: "python3 deploy.py",
+            cwd: "/Users/dev/project",
+            riskTier: .low,
+            sandboxKind: .seatbeltOrLandlock,
+            argsBlake3: "abcd",
+            issuedAtMs: nowMs,
+            expiresAtMs: nowMs + 120_000,
+            minHoldMs: 0,
+            macHex: "1234"
+        )
+        #expect(approvalView.suggestedCommandPrefixGrant(for: interpreterChallenge) == nil)
+        #expect(!approvalView.allowsSessionRuleGrant(for: interpreterChallenge))
+
+        let editChallenge = ApprovalChallenge(
+            challengeID: "c-edit",
+            sessionID: "s1",
+            toolCallID: "t3",
+            toolName: "edit",
+            consequenceHeadline: "Update RelayClient.swift",
+            commandPreview: "Sources/RelayClient.swift",
+            cwd: "/Users/dev/project",
+            riskTier: .low,
+            sandboxKind: .seatbeltOrLandlock,
+            argsBlake3: "abcd",
+            issuedAtMs: nowMs,
+            expiresAtMs: nowMs + 120_000,
+            minHoldMs: 0,
+            macHex: "1234"
+        )
+        #expect(approvalView.allowsToolOnlyRuleGrant(for: editChallenge))
+        #expect(approvalView.suggestedCommandPrefixGrant(for: editChallenge) == nil)
+        #expect(approvalView.allowsSessionRuleGrant(for: editChallenge))
+
+        // SettingsSheetView read-only credit balance formatting
+        #expect(SettingsSheetView.formattedCreditBalance(24.50) == "€24.50 credit")
+        #expect(SettingsSheetView.formattedCreditBalance(0) == "€0.00 credit")
+        #expect(SettingsSheetView.formattedCreditBalance(-5) == "€0.00 credit")
+        #expect(SettingsSheetView.formattedCreditBalance(nil) == nil)
+        #expect(SettingsSheetView.formattedCreditBalance(.nan) == nil)
+        #expect(SettingsSheetView.formattedCreditBalance(.infinity) == nil)
+
+        // OnboardingFlowController Build 12 unified copy-and-open path
+        let onboardingFlow = OnboardingFlowController(initialStep: .connect)
+        let onboardingCoord = makeCoordinator(scene: .onboarding)
+        onboardingFlow.openVerificationURL(URL(string: "https://zdr.sh/app/device")!)
+        onboardingFlow.copyCodeAndOpenVerificationURL(
+            userCode: "ABCD-EFGH",
+            verificationURL: URL(string: "https://zdr.sh/app/device")!,
+            coordinator: onboardingCoord
+        )
+        #expect(onboardingFlow.copiedUserCode)
+        onboardingFlow.cleanup()
+
+        // ZDRAppSessionController foreground active transition triggers pollDeviceLoginNow cleanly
+        let activeCoord = makeCoordinator(scene: .canvasEmpty)
+        let sessionController = ZDRAppSessionController(
+            coordinator: activeCoord,
+            overlayPresenter: { _, _ in },
+            processArgumentsProvider: { [] }
+        )
+        sessionController.handleScenePhaseChange(.active)
+        await Task.yield()
+
+        // 6. Live-window renders covering all new Build 12 surfaces across Dark, Light, and AX2
+        #if canImport(UIKit)
+        // Canvas Agent Plan (ZDRAgentControlBar + ZDRPlanTasksStrip + @file autocomplete + Find match badge)
+        renderInLiveWindow(RootAgentView(coordinator: planCoord), colorScheme: .dark)
+        renderInLiveWindow(RootAgentView(coordinator: planCoord), colorScheme: .light, dynamicTypeSize: .accessibility2)
+        planCoord.composerDraft = "Review @Rel"
+        renderInLiveWindow(RootAgentView(coordinator: planCoord), colorScheme: .dark)
+        planCoord.composerDraft = ""
+        planCoord.activePlan = PlanDocument(
+            title: "Stabilize reconnect recovery",
+            summary: "Approved plan",
+            steps: planCoord.activePlan?.steps ?? [],
+            estimatedTokens: 1000,
+            estimatedCostEur: 0.01,
+            approved: true,
+            reviewerFeedback: nil
+        )
+        renderInLiveWindow(RootAgentView(coordinator: planCoord), colorScheme: .dark)
+
+        // Cloud Sandbox Canvas (active + empty with tailored starter grid + stopped sandbox state)
+        let sandboxCoord = makeCoordinator(scene: .cloudSandbox)
+        renderInLiveWindow(RootAgentView(coordinator: sandboxCoord), colorScheme: .dark)
+        renderInLiveWindow(RootAgentView(coordinator: sandboxCoord), colorScheme: .light, dynamicTypeSize: .accessibility2)
+        sandboxCoord.messages = []
+        renderInLiveWindow(RootAgentView(coordinator: sandboxCoord), colorScheme: .dark)
+        renderInLiveWindow(RootAgentView(coordinator: sandboxCoord), colorScheme: .light, dynamicTypeSize: .accessibility2)
+        sandboxCoord.cloudSandboxes = [
+            CloudSandboxSummary(id: "box-dev-sandbox-eu", name: "dev-sandbox-eu", status: "stopped")
+        ]
+        renderInLiveWindow(RootAgentView(coordinator: sandboxCoord), colorScheme: .dark)
+
+        // SessionChangesSheetView (populated & empty)
+        renderInLiveWindow(SessionChangesSheetView(coordinator: planCoord), colorScheme: .dark)
+        renderInLiveWindow(SessionChangesSheetView(coordinator: planCoord), colorScheme: .light, dynamicTypeSize: .accessibility2)
+        let emptyChangesCoord = makeCoordinator(scene: .canvasEmpty)
+        renderInLiveWindow(SessionChangesSheetView(coordinator: emptyChangesCoord), colorScheme: .dark)
+
+        // TargetsSheetView 2-axis with Cloud Sandboxes (running/stopped/empty beta), Paired, Nearby, Reasoning, and <1M context model
+        let targetsCoord = makeCoordinator(scene: .harnessSwitcher)
+        targetsCoord.models.append(
+            ZdrModelInfo(
+                id: "compact-reason-256k",
+                displayName: "Compact Reason 256K",
+                seriesColorHex: "#7C5CFF",
+                contextWindow: 262_144,
+                maxOutputTokens: 32_768,
+                inputEurPer1m: 0.4,
+                outputEurPer1m: 1.2,
+                routeDescription: "Compact context reasoning route",
+                isEmbedding: false,
+                zeroDataRetention: true,
+                supportedReasoningEfforts: ["low", "medium", "high"]
+            )
+        )
+        targetsCoord.discoveredPeers = [
+            DiscoveredHarnessPeer(
+                harnessID: "hns-new-peer",
+                harnessIDBase64URL: "aG5zLW5ldy1wZWVy",
+                fingerprintPrefix8: "a1b2c3d4",
+                kind: .desktop,
+                displayName: "studio-mini",
+                serviceName: "studio-mini._zdr-harness._tcp",
+                endpointDescription: "studio-mini.local:47832",
+                resolvedEndpoint: "192.168.1.99:47832"
+            )
+        ]
+        renderInLiveWindow(TargetsSheetView(coordinator: targetsCoord), colorScheme: .dark)
+        renderInLiveWindow(TargetsSheetView(coordinator: targetsCoord, initialShowAllModels: true), colorScheme: .light, dynamicTypeSize: .accessibility2)
+        targetsCoord.activeTarget = .cloudSandbox(id: "box-dev-sandbox-eu", name: "dev-sandbox-eu")
+        renderInLiveWindow(TargetsSheetView(coordinator: targetsCoord), colorScheme: .dark)
+        targetsCoord.cloudSandboxes = []
+        targetsCoord.cloudBetaEnabled = true
+        renderInLiveWindow(TargetsSheetView(coordinator: targetsCoord), colorScheme: .dark)
+
+        // SessionSidebarView with On <computer> remote sessions (populated + search + remote-only)
+        renderInLiveWindow(
+            SessionSidebarView(
+                coordinator: planCoord,
+                onClose: {},
+                onSelectSession: { _ in },
+                onSelectRemoteSession: { _ in },
+                onNewSession: {},
+                onOpenSettings: {},
+                onOpenSignIn: {},
+                onCloseDragChanged: { _ in },
+                onCloseDragEnded: { _, _ in }
+            ),
+            colorScheme: .dark
+        )
+        renderInLiveWindow(
+            SessionSidebarView(
+                coordinator: planCoord,
+                onClose: {},
+                onSelectSession: { _ in },
+                onNewSession: {},
+                onOpenSettings: {},
+                onOpenSignIn: {},
+                onCloseDragChanged: { _ in },
+                onCloseDragEnded: { _, _ in },
+                initialSearchQuery: "reconnect"
+            ),
+            colorScheme: .light,
+            dynamicTypeSize: .accessibility2
+        )
+        let remoteOnlyCoord = makeCoordinator(scene: .canvasAgentPlan)
+        remoteOnlyCoord.sessions = []
+        remoteOnlyCoord.remoteSessions = [
+            SessionSummaryView(
+                id: "rem-untitled",
+                title: "",
+                cwd: "~",
+                model: "m",
+                messageCount: 1,
+                hasPendingApproval: false,
+                activeInMemory: false,
+                createdAtMs: 0,
+                isPinned: false
+            )
+        ]
+        renderInLiveWindow(
+            SessionSidebarView(
+                coordinator: remoteOnlyCoord,
+                onClose: {},
+                onSelectSession: { _ in },
+                onNewSession: {},
+                onOpenSettings: {},
+                onOpenSignIn: {},
+                onCloseDragChanged: { _ in },
+                onCloseDragEnded: { _, _ in }
+            ),
+            colorScheme: .dark
+        )
+
+        // DeviceLoginSheetView with cloudAuthError + authorizing active/warning/expired countdown
+        let authCoord = makeCoordinator(scene: .canvasEmpty)
+        authCoord.cloudAuthState = .signedOut
+        authCoord.cloudAuthError = "Sign-in expired. Please try again."
+        renderInLiveWindow(DeviceLoginSheetView(coordinator: authCoord), colorScheme: .dark)
+        authCoord.cloudAuthState = .authorizing(
+            userCode: "WXYZ-1234",
+            verificationURL: URL(string: "https://zdr.sh/app/device")!,
+            expiresAt: now.addingTimeInterval(45)
+        )
+        renderInLiveWindow(DeviceLoginSheetView(coordinator: authCoord), colorScheme: .dark)
+        authCoord.cloudAuthState = .authorizing(
+            userCode: "WXYZ-1234",
+            verificationURL: URL(string: "https://zdr.sh/app/device")!,
+            expiresAt: now.addingTimeInterval(-10)
+        )
+        renderInLiveWindow(DeviceLoginSheetView(coordinator: authCoord), colorScheme: .light)
+
+        // OnboardingSetupView with cloudAuthError + authorizing + Nearby on Wi-Fi discovered peers (desktop + cli)
+        let obCoord = makeCoordinator(scene: .onboarding)
+        obCoord.cloudAuthError = "Browser sign-in timed out."
+        obCoord.pairedHarnesses = [
+            PairedHarnessStatus(id: "hns-existing", displayName: "Existing Mac")
+        ]
+        obCoord.discoveredPeers = [
+            DiscoveredHarnessPeer(
+                harnessID: "hns-ob-1",
+                harnessIDBase64URL: "aG5zLW9iLTE",
+                fingerprintPrefix8: "11223344",
+                kind: .desktop,
+                displayName: "MacBook Pro",
+                serviceName: "macbook._zdr-harness._tcp",
+                endpointDescription: "macbook.local:47832",
+                resolvedEndpoint: "192.168.1.50:47832"
+            ),
+            DiscoveredHarnessPeer(
+                harnessID: "hns-ob-2",
+                harnessIDBase64URL: "aG5zLW9iLTI",
+                fingerprintPrefix8: "55667788",
+                kind: .cli,
+                displayName: "Linux Dev Box",
+                serviceName: "linux._zdr-harness._tcp",
+                endpointDescription: "linux.local:47832",
+                resolvedEndpoint: "192.168.1.51:47832"
+            )
+        ]
+        renderInLiveWindow(
+            OnboardingSetupView(
+                coordinator: obCoord,
+                onPairComputer: {},
+                onComplete: {},
+                initialStep: .connect,
+                initialHasAppeared: true
+            ),
+            colorScheme: .dark
+        )
+        obCoord.cloudAuthState = .authorizing(
+            userCode: "ABCD-9876",
+            verificationURL: URL(string: "https://zdr.sh/app/device")!,
+            expiresAt: now.addingTimeInterval(180)
+        )
+        renderInLiveWindow(
+            OnboardingSetupView(
+                coordinator: obCoord,
+                onPairComputer: {},
+                onComplete: {},
+                initialStep: .connect,
+                initialHasAppeared: true
+            ),
+            colorScheme: .light,
+            dynamicTypeSize: .accessibility2
+        )
+
+        // PairingSheetView scanning (tap-to-copy + Desktop tip), manualEntry (Paste pill), verifying (active + expired), paired
+        let pairCoord = makeCoordinator(scene: .canvasEmpty)
+        pairCoord.pairingState = .verifying(
+            PendingPairingVerification(
+                harnessID: "h-exp",
+                displayName: "mac-studio",
+                verificationCode: "482 910",
+                connectionLabel: "Direct on Wi-Fi",
+                expiresAt: now.addingTimeInterval(-5)
+            )
+        )
+        renderInLiveWindow(PairingSheetView(coordinator: pairCoord), colorScheme: .dark)
+        pairCoord.pairingState = .verifying(
+            PendingPairingVerification(
+                harnessID: "h-warn",
+                displayName: "mac-studio",
+                verificationCode: "482 910",
+                connectionLabel: "Direct on Wi-Fi",
+                expiresAt: now.addingTimeInterval(20)
+            )
+        )
+        renderInLiveWindow(PairingSheetView(coordinator: pairCoord), colorScheme: .light)
+
+        // ApprovalSheetView with safe shell command prefix + non-shell file edit
+        let shellApprovalCoord = makeCoordinator(scene: .canvasAgentPlan)
+        shellApprovalCoord.pendingApproval = safeShellChallenge
+        shellApprovalCoord.approvalState = .pending
+        renderInLiveWindow(ApprovalSheetView(coordinator: shellApprovalCoord), colorScheme: .dark)
+        shellApprovalCoord.pendingApproval = editChallenge
+        renderInLiveWindow(ApprovalSheetView(coordinator: shellApprovalCoord), colorScheme: .light)
+
+        // SettingsSheetView with read-only credit balance (dark, light, AX2) and nil balance
+        let creditSettingsCoord = makeCoordinator(scene: .settings)
+        creditSettingsCoord.accountBalanceEur = 24.50
+        renderInLiveWindow(SettingsSheetView(coordinator: creditSettingsCoord), colorScheme: .dark)
+        renderInLiveWindow(SettingsSheetView(coordinator: creditSettingsCoord), colorScheme: .light, dynamicTypeSize: .accessibility2)
+        creditSettingsCoord.accountBalanceEur = nil
+        renderInLiveWindow(SettingsSheetView(coordinator: creditSettingsCoord), colorScheme: .dark)
         #endif
     }
 }

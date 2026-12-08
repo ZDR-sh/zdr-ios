@@ -1,0 +1,918 @@
+import SwiftUI
+
+// MARK: - Agent Control Value Types
+
+/// Execution mode displayed and toggled inside `ZDRAgentControlBar`.
+public enum ZDRAgentExecutionMode: String, Equatable, Hashable, Sendable, CaseIterable {
+    case build
+    case plan
+
+    public var displayName: String {
+        switch self {
+        case .build: "Build"
+        case .plan: "Plan"
+        }
+    }
+
+    public var systemImage: String {
+        switch self {
+        case .build: "hammer"
+        case .plan: "list.bullet.clipboard"
+        }
+    }
+}
+
+/// Permission mode displayed and toggled inside `ZDRAgentControlBar`.
+public enum ZDRAgentPermissionMode: String, Equatable, Hashable, Sendable, CaseIterable {
+    case readOnly
+    case workspaceWrite
+
+    public var displayName: String {
+        switch self {
+        case .readOnly: "Read only"
+        case .workspaceWrite: "Workspace write"
+        }
+    }
+
+    public var systemImage: String {
+        switch self {
+        case .readOnly: "lock"
+        case .workspaceWrite: "pencil.line"
+        }
+    }
+}
+
+/// Lifecycle state for a hosted Cloud Sandbox shown in `ZDRAgentControlBar`.
+public enum ZDRCloudSandboxState: Equatable, Hashable, Sendable {
+    case running
+    case stopped
+    case starting
+    case stopping
+    case failed(String?)
+
+    public var statusLabel: String {
+        switch self {
+        case .running: "Running"
+        case .stopped: "Stopped"
+        case .starting: "Starting"
+        case .stopping: "Stopping"
+        case .failed: "Unavailable"
+        }
+    }
+
+    public var statusSymbol: String {
+        switch self {
+        case .running: "checkmark.circle.fill"
+        case .stopped: "pause.circle"
+        case .starting, .stopping: "circle.dotted"
+        case .failed: "exclamationmark.triangle.fill"
+        }
+    }
+
+    public var isTransitioning: Bool {
+        switch self {
+        case .starting, .stopping: true
+        case .running, .stopped, .failed: false
+        }
+    }
+
+    public var lifecycleActionLabel: String? {
+        switch self {
+        case .running: "Stop"
+        case .stopped, .failed: "Start"
+        case .starting, .stopping: nil
+        }
+    }
+
+    public var lifecycleActionSymbol: String? {
+        switch self {
+        case .running: "stop.fill"
+        case .stopped: "play.fill"
+        case .failed: "arrow.clockwise"
+        case .starting, .stopping: nil
+        }
+    }
+
+    internal var tone: ZDRStatusTone {
+        switch self {
+        case .running: .positive
+        case .stopped: .neutral
+        case .starting, .stopping: .warning
+        case .failed: .danger
+        }
+    }
+}
+
+/// Active environment context rendered on the leading side of `ZDRAgentControlBar`.
+public enum ZDRAgentControlContext: Equatable, Hashable, Sendable {
+    case pairedComputer(workspacePath: String, gitBranch: String?, isGitDirty: Bool)
+    case cloudSandbox(name: String, state: ZDRCloudSandboxState)
+}
+
+// MARK: - Layer-1 Opaque Agent Control Bar
+
+/// Compact, single-row horizontally adaptive Layer-1 opaque hairline bar (`ZDRColor.surface`
+/// on `ZDRColor.canvas`) surfacing remote workspace context (or Cloud Sandbox lifecycle),
+/// 1-tap `Build / Plan` and `Read only / Workspace write` menus, and session changes.
+/// Zero glass, zero gradients.
+public struct ZDRAgentControlBar: View {
+    public let context: ZDRAgentControlContext
+    public let executionMode: ZDRAgentExecutionMode
+    public let permissionMode: ZDRAgentPermissionMode
+    public let changedFilesCount: Int
+    public let checkpointsCount: Int
+    public let onSelectExecutionMode: ((ZDRAgentExecutionMode) -> Void)?
+    public let onSelectPermissionMode: ((ZDRAgentPermissionMode) -> Void)?
+    public let onTapChanges: (() -> Void)?
+    public let onToggleSandboxLifecycle: (() -> Void)?
+
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
+    @State private var selectionTick = 0
+
+    public init(
+        context: ZDRAgentControlContext,
+        executionMode: ZDRAgentExecutionMode = .build,
+        permissionMode: ZDRAgentPermissionMode = .workspaceWrite,
+        changedFilesCount: Int = 0,
+        checkpointsCount: Int = 0,
+        onSelectExecutionMode: ((ZDRAgentExecutionMode) -> Void)? = nil,
+        onSelectPermissionMode: ((ZDRAgentPermissionMode) -> Void)? = nil,
+        onTapChanges: (() -> Void)? = nil,
+        onToggleSandboxLifecycle: (() -> Void)? = nil
+    ) {
+        self.context = context
+        self.executionMode = executionMode
+        self.permissionMode = permissionMode
+        self.changedFilesCount = max(0, changedFilesCount)
+        self.checkpointsCount = max(0, checkpointsCount)
+        self.onSelectExecutionMode = onSelectExecutionMode
+        self.onSelectPermissionMode = onSelectPermissionMode
+        self.onTapChanges = onTapChanges
+        self.onToggleSandboxLifecycle = onToggleSandboxLifecycle
+    }
+
+    public nonisolated static func effectivePermissionMode(
+        executionMode: ZDRAgentExecutionMode,
+        permissionMode: ZDRAgentPermissionMode
+    ) -> ZDRAgentPermissionMode {
+        executionMode == .plan ? .readOnly : permissionMode
+    }
+
+    public nonisolated static func compactWorkspacePath(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "~" }
+        if trimmed.hasPrefix("~/") || trimmed == "~" {
+            return trimmed
+        }
+        for homePrefix in ["/Users/", "/home/"] where trimmed.hasPrefix(homePrefix) {
+            let afterPrefix = trimmed.dropFirst(homePrefix.count)
+            if let slashIdx = afterPrefix.firstIndex(of: "/") {
+                let remainder = afterPrefix[slashIdx...]
+                return remainder == "/" ? "~" : "~\(remainder)"
+            }
+            return "~"
+        }
+        return trimmed
+    }
+
+    public nonisolated static func changesButtonTitle(
+        changedFilesCount: Int,
+        checkpointsCount: Int
+    ) -> String? {
+        if changedFilesCount > 0 {
+            return "Changes (\(changedFilesCount))"
+        }
+        if checkpointsCount > 0 {
+            return "Checkpoints (\(checkpointsCount))"
+        }
+        return nil
+    }
+
+    private var displayedPermissionMode: ZDRAgentPermissionMode {
+        Self.effectivePermissionMode(executionMode: executionMode, permissionMode: permissionMode)
+    }
+
+    private var changesLabel: String? {
+        Self.changesButtonTitle(
+            changedFilesCount: changedFilesCount,
+            checkpointsCount: checkpointsCount
+        )
+    }
+
+    private var usesStackedPairedLayout: Bool {
+        if case .pairedComputer = context, hasTrailingControls {
+            return true
+        }
+        return false
+    }
+
+    public var body: some View {
+        let shape = RoundedRectangle(cornerRadius: ZDRRadius.tool, style: .continuous)
+
+        Group {
+            if usesStackedPairedLayout {
+                VStack(alignment: .leading, spacing: 0) {
+                    contextCluster
+                        .padding(.horizontal, ZDRSpacing.sm)
+                        .padding(.vertical, ZDRSpacing.xs)
+
+                    ZDRHairlineDivider()
+
+                    if dynamicTypeSize.isAccessibilitySize {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: ZDRSpacing.xs) {
+                                trailingControlChips
+                            }
+                            .padding(.horizontal, ZDRSpacing.sm)
+                            .padding(.vertical, 2)
+                        }
+                        .scrollEdgeEffectStyle(.soft, for: .horizontal)
+                        .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        HStack(spacing: ZDRSpacing.xs) {
+                            if let onSelectExecutionMode {
+                                executionModeMenu(onSelect: onSelectExecutionMode)
+                            }
+                            if let onSelectPermissionMode {
+                                permissionModeMenu(onSelect: onSelectPermissionMode)
+                            }
+                            Spacer(minLength: 4)
+                            if let changesLabel, let onTapChanges {
+                                changesButton(title: changesLabel, action: onTapChanges)
+                            }
+                        }
+                        .padding(.horizontal, ZDRSpacing.sm)
+                    }
+                }
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: ZDRSpacing.xs) {
+                        contextCluster
+
+                        if hasTrailingControls {
+                            verticalSeparator
+                            trailingControlChips
+                        }
+                    }
+                    .padding(.horizontal, ZDRSpacing.sm)
+                }
+                .scrollEdgeEffectStyle(.soft, for: .horizontal)
+                .frame(minHeight: ZDRSpacing.minTouchTarget)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .background(ZDRColor.surface, in: shape)
+        .clipShape(shape)
+        .zdrHairlineBorder(in: shape)
+        .sensoryFeedback(trigger: selectionTick) {
+            hapticsEnabled ? .selection : nil
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("agent.controlBar")
+    }
+
+    @ViewBuilder
+    private var trailingControlChips: some View {
+        if let onSelectExecutionMode {
+            executionModeMenu(onSelect: onSelectExecutionMode)
+        }
+
+        if let onSelectPermissionMode {
+            permissionModeMenu(onSelect: onSelectPermissionMode)
+        }
+
+        if let changesLabel, let onTapChanges {
+            changesButton(title: changesLabel, action: onTapChanges)
+        }
+    }
+
+    private var hasTrailingControls: Bool {
+        onSelectExecutionMode != nil
+            || onSelectPermissionMode != nil
+            || (changesLabel != nil && onTapChanges != nil)
+    }
+
+    private var verticalSeparator: some View {
+        Rectangle()
+            .fill(ZDRColor.hairline)
+            .frame(width: 1, height: 18)
+            .accessibilityHidden(true)
+    }
+
+    @ViewBuilder
+    private var contextCluster: some View {
+        switch context {
+        case let .pairedComputer(workspacePath, gitBranch, isGitDirty):
+            pairedComputerCluster(
+                workspacePath: workspacePath,
+                gitBranch: gitBranch,
+                isGitDirty: isGitDirty
+            )
+
+        case let .cloudSandbox(name, state):
+            cloudSandboxCluster(name: name, state: state)
+        }
+    }
+
+    private func pairedComputerCluster(
+        workspacePath: String,
+        gitBranch: String?,
+        isGitDirty: Bool
+    ) -> some View {
+        let compactPath = Self.compactWorkspacePath(workspacePath)
+        let cleanBranch = gitBranch?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let pathView = HStack(spacing: ZDRSpacing.xxs) {
+            Image(systemName: "folder")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(ZDRColor.inkTertiary)
+                .accessibilityHidden(true)
+            Text(compactPath)
+                .font(ZDRTypography.micro.monospaced())
+                .foregroundStyle(ZDRColor.inkPrimary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+
+        return Group {
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 3) {
+                    pathView
+                    if let cleanBranch, !cleanBranch.isEmpty {
+                        branchLabel(cleanBranch, isGitDirty: isGitDirty)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                HStack(spacing: ZDRSpacing.xs) {
+                    pathView
+                    if usesStackedPairedLayout {
+                        Spacer(minLength: ZDRSpacing.xs)
+                    }
+                    if let cleanBranch, !cleanBranch.isEmpty {
+                        branchLabel(cleanBranch, isGitDirty: isGitDirty)
+                    }
+                }
+                .frame(maxWidth: usesStackedPairedLayout ? .infinity : nil, alignment: .leading)
+            }
+        }
+        .frame(minHeight: usesStackedPairedLayout ? 24 : ZDRSpacing.minTouchTarget)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(Text(pairedComputerAccessibilityLabel(
+            path: compactPath,
+            branch: cleanBranch,
+            isDirty: isGitDirty
+        )))
+    }
+
+    private func branchLabel(_ branch: String, isGitDirty: Bool) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: "arrow.triangle.branch")
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(ZDRColor.inkTertiary)
+                .accessibilityHidden(true)
+            Text(branch)
+                .font(ZDRTypography.micro.monospaced())
+                .foregroundStyle(ZDRColor.inkSecondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            if isGitDirty {
+                Circle()
+                    .fill(ZDRColor.warning)
+                    .frame(width: 6, height: 6)
+                    .accessibilityHidden(true)
+            }
+        }
+    }
+
+    private func pairedComputerAccessibilityLabel(
+        path: String,
+        branch: String?,
+        isDirty: Bool
+    ) -> String {
+        var parts = ["Workspace \(path)"]
+        if let branch, !branch.isEmpty {
+            parts.append("branch \(branch)")
+            if isDirty {
+                parts.append("uncommitted changes")
+            }
+        }
+        return parts.joined(separator: ", ")
+    }
+
+    private func cloudSandboxCluster(name: String, state: ZDRCloudSandboxState) -> some View {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return HStack(spacing: ZDRSpacing.xs) {
+            HStack(spacing: 4) {
+                if state.isTransitioning {
+                    ZDRThinkingPulseMark(size: 10, tint: state.tone.foreground, isActive: true)
+                } else {
+                    Image(systemName: state.statusSymbol)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(state.tone.foreground)
+                        .accessibilityHidden(true)
+                }
+                Text(state.statusLabel)
+                    .font(ZDRTypography.micro.weight(.medium))
+                    .foregroundStyle(state.tone.foreground)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, ZDRSpacing.xs)
+            .padding(.vertical, 4)
+            .background(state.tone.background, in: Capsule())
+            .zdrHairlineBorder(in: Capsule(), color: state.tone.border, strongColor: state.tone.foreground)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(Text("Cloud sandbox \(state.statusLabel)"))
+
+            if !trimmedName.isEmpty {
+                Text(trimmedName)
+                    .font(ZDRTypography.micro.monospaced())
+                    .foregroundStyle(ZDRColor.inkPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+
+            if let onToggleSandboxLifecycle {
+                sandboxLifecycleButton(state: state, action: onToggleSandboxLifecycle)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func sandboxLifecycleButton(
+        state: ZDRCloudSandboxState,
+        action: @escaping () -> Void
+    ) -> some View {
+        let label = state.lifecycleActionLabel ?? state.statusLabel
+        let symbol = state.lifecycleActionSymbol
+        Button {
+            selectionTick += 1
+            action()
+        } label: {
+            chipChrome(
+                systemImage: symbol,
+                label: label,
+                foreground: state == .running ? ZDRColor.inkPrimary : ZDRColor.primaryActionInk,
+                background: state == .running ? ZDRColor.surfaceElevated : ZDRColor.primaryActionFill,
+                borderColor: state == .running ? ZDRColor.hairlineStrong : ZDRColor.primaryActionFill,
+                showMenuIndicator: false,
+                showPulse: state.isTransitioning
+            )
+        }
+        .buttonStyle(ZDRPressScaleButtonStyle())
+        .disabled(state.isTransitioning)
+        .accessibilityIdentifier("agent.sandboxLifecycleButton")
+        .accessibilityLabel(Text(state.isTransitioning ? state.statusLabel : "\(label) cloud sandbox"))
+    }
+
+    internal struct ExecutionModeMenuOption: Identifiable, Equatable, Sendable {
+        var id: ZDRAgentExecutionMode { mode }
+        let mode: ZDRAgentExecutionMode
+        let title: String
+        let systemImage: String
+    }
+
+    internal struct PermissionModeMenuOption: Identifiable, Equatable, Sendable {
+        var id: ZDRAgentPermissionMode { mode }
+        let mode: ZDRAgentPermissionMode
+        let title: String
+        let systemImage: String
+        let isEnabled: Bool
+    }
+
+    internal nonisolated static func executionModeMenuOptions(
+        current: ZDRAgentExecutionMode
+    ) -> [ExecutionModeMenuOption] {
+        ZDRAgentExecutionMode.allCases.map { mode in
+            ExecutionModeMenuOption(
+                mode: mode,
+                title: mode.displayName,
+                systemImage: mode == current ? "checkmark" : mode.systemImage
+            )
+        }
+    }
+
+    internal nonisolated static func permissionModeMenuOptions(
+        executionMode: ZDRAgentExecutionMode,
+        permissionMode: ZDRAgentPermissionMode
+    ) -> [PermissionModeMenuOption] {
+        let effective = effectivePermissionMode(
+            executionMode: executionMode,
+            permissionMode: permissionMode
+        )
+        let lockedByPlan = executionMode == .plan
+        return ZDRAgentPermissionMode.allCases.map { mode in
+            let isLockedWrite = lockedByPlan && mode == .workspaceWrite
+            return PermissionModeMenuOption(
+                mode: mode,
+                title: isLockedWrite ? "Workspace write (available in Build mode)" : mode.displayName,
+                systemImage: mode == effective ? "checkmark" : mode.systemImage,
+                isEnabled: !isLockedWrite
+            )
+        }
+    }
+
+    private func executionModeMenu(
+        onSelect: @escaping (ZDRAgentExecutionMode) -> Void
+    ) -> some View {
+        let isPlan = executionMode == .plan
+        let options = Self.executionModeMenuOptions(current: executionMode)
+        return Menu {
+            ForEach(options) { option in
+                Button {
+                    selectionTick += 1
+                    onSelect(option.mode)
+                } label: {
+                    Label(option.title, systemImage: option.systemImage)
+                }
+            }
+        } label: {
+            chipChrome(
+                systemImage: executionMode.systemImage,
+                label: executionMode.displayName,
+                foreground: isPlan ? ZDRColor.brandAccentText : ZDRColor.inkPrimary,
+                background: ZDRColor.surfaceElevated,
+                borderColor: isPlan ? ZDRColor.brandAccent.opacity(0.50) : ZDRColor.hairline,
+                showMenuIndicator: true
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("agent.modeMenu")
+        .accessibilityLabel(Text("Execution mode, \(executionMode.displayName)"))
+    }
+
+    private func permissionModeMenu(
+        onSelect: @escaping (ZDRAgentPermissionMode) -> Void
+    ) -> some View {
+        let effective = displayedPermissionMode
+        let options = Self.permissionModeMenuOptions(
+            executionMode: executionMode,
+            permissionMode: permissionMode
+        )
+
+        return Menu {
+            ForEach(options) { option in
+                Button {
+                    selectionTick += 1
+                    onSelect(option.mode)
+                } label: {
+                    Label(option.title, systemImage: option.systemImage)
+                }
+                .disabled(!option.isEnabled)
+            }
+        } label: {
+            chipChrome(
+                systemImage: effective.systemImage,
+                label: effective.displayName,
+                foreground: ZDRColor.inkPrimary,
+                background: ZDRColor.surfaceElevated,
+                borderColor: ZDRColor.hairline,
+                showMenuIndicator: true
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("agent.permissionMenu")
+        .accessibilityLabel(Text("Permission mode, \(effective.displayName)"))
+    }
+
+    private func changesButton(title: String, action: @escaping () -> Void) -> some View {
+        Button {
+            selectionTick += 1
+            action()
+        } label: {
+            chipChrome(
+                systemImage: "doc.text.magnifyingglass",
+                label: title,
+                foreground: ZDRColor.inkPrimary,
+                background: ZDRColor.surfaceElevated,
+                borderColor: ZDRColor.hairlineStrong,
+                showMenuIndicator: false
+            )
+        }
+        .buttonStyle(ZDRPressScaleButtonStyle())
+        .accessibilityIdentifier("agent.changesButton")
+        .accessibilityLabel(Text(title))
+    }
+
+    private func chipChrome(
+        systemImage: String?,
+        label: String,
+        foreground: Color,
+        background: Color,
+        borderColor: Color,
+        showMenuIndicator: Bool,
+        showPulse: Bool = false
+    ) -> some View {
+        HStack(spacing: 4) {
+            if showPulse {
+                ZDRThinkingPulseMark(size: 10, tint: foreground, isActive: true)
+            } else if let systemImage {
+                Image(systemName: systemImage)
+                    .font(.caption2.weight(.medium))
+                    .accessibilityHidden(true)
+            }
+
+            Text(label)
+                .font(ZDRTypography.micro.weight(.medium).monospacedDigit())
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+
+            if showMenuIndicator {
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(ZDRColor.inkTertiary)
+                    .accessibilityHidden(true)
+            }
+        }
+        .foregroundStyle(foreground)
+        .padding(.horizontal, ZDRSpacing.xs + 2)
+        .frame(minHeight: 36)
+        .background(background, in: Capsule())
+        .zdrHairlineBorder(in: Capsule(), color: borderColor, strongColor: ZDRColor.hairlineStrong)
+        .frame(minHeight: ZDRSpacing.minTouchTarget)
+        .contentShape(Rectangle())
+    }
+}
+
+// MARK: - Remote Workspace File Mention (@file) Engine & Bar
+
+/// Descriptor for a remote workspace file or folder suggested when typing `@file` in the composer.
+public struct ZDRWorkspaceFileItem: Identifiable, Equatable, Hashable, Sendable {
+    public var id: String { path }
+    public let path: String
+    public let isDirectory: Bool
+    public let sizeBytes: UInt64?
+
+    public init(
+        path: String,
+        isDirectory: Bool = false,
+        sizeBytes: UInt64? = nil
+    ) {
+        self.path = path
+        self.isDirectory = isDirectory
+        self.sizeBytes = sizeBytes
+    }
+
+    public var fileName: String {
+        let trimmed = path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !trimmed.isEmpty else { return path }
+        if let lastSlash = trimmed.lastIndex(of: "/") {
+            return String(trimmed[trimmed.index(after: lastSlash)...])
+        }
+        return trimmed
+    }
+
+    public var directoryPath: String? {
+        let trimmed = path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let lastSlash = trimmed.lastIndex(of: "/") else { return nil }
+        let dir = String(trimmed[..<lastSlash])
+        return dir.isEmpty ? nil : dir
+    }
+
+    public var fileExtension: String {
+        guard !isDirectory else { return "" }
+        let name = fileName
+        guard let dot = name.lastIndex(of: "."), dot != name.startIndex else {
+            return ""
+        }
+        let ext = String(name[name.index(after: dot)...])
+        return ext.lowercased()
+    }
+
+    public var systemImage: String {
+        if isDirectory {
+            return "folder"
+        }
+        switch fileExtension {
+        case "swift":
+            return "swift"
+        case "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "c", "cc", "cpp", "h", "hpp", "m", "mm", "java", "kt", "rb", "sh", "zsh", "bash":
+            return "chevron.left.forwardslash.chevron.right"
+        case "md", "markdown", "txt", "rst":
+            return "doc.text"
+        case "json", "yaml", "yml", "toml", "plist", "xml":
+            return "curlybraces"
+        case "png", "jpg", "jpeg", "gif", "webp", "svg", "heic", "pdf":
+            return "photo"
+        case "lock", "sum":
+            return "lock.doc"
+        default:
+            return "doc"
+        }
+    }
+}
+
+/// Pure, deterministic `@file` draft query extractor, ranker, and replacement helper.
+public enum ZDRWorkspaceFileMatcher: Sendable {
+    /// Extracts the active `@query` token at the end of `draft`, or returns `nil`
+    /// when the cursor is not currently inside a leading or whitespace-delimited `@` mention.
+    public static func activeQuery(in draft: String) -> String? {
+        guard let tokenStart = activeMentionTokenStart(in: draft) else {
+            return nil
+        }
+        let afterAt = draft.index(after: tokenStart)
+        let query = String(draft[afterAt..<draft.endIndex])
+        guard !query.contains("@") else { return nil }
+        return query
+    }
+
+    /// Filters and ranks workspace files prioritizing filename prefix matches over
+    /// path prefix, filename substring, and path substring matches.
+    public static func filter(
+        query: String,
+        files: [ZDRWorkspaceFileItem],
+        limit: Int = 6
+    ) -> [ZDRWorkspaceFileItem] {
+        guard limit > 0, !files.isEmpty else { return [] }
+        let rawTrimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedQuery: String
+        if rawTrimmed.hasPrefix("./") {
+            normalizedQuery = String(rawTrimmed.dropFirst(2)).lowercased()
+        } else if rawTrimmed.hasPrefix("/") {
+            normalizedQuery = String(rawTrimmed.dropFirst()).lowercased()
+        } else {
+            normalizedQuery = rawTrimmed.lowercased()
+        }
+
+        if normalizedQuery.isEmpty {
+            return Array(files.prefix(limit))
+        }
+
+        var fileNamePrefixMatches: [ZDRWorkspaceFileItem] = []
+        var pathPrefixMatches: [ZDRWorkspaceFileItem] = []
+        var fileNameSubstringMatches: [ZDRWorkspaceFileItem] = []
+        var pathSubstringMatches: [ZDRWorkspaceFileItem] = []
+
+        for file in files {
+            let lowerName = file.fileName.lowercased()
+            let lowerPath = normalizedPath(file.path)
+
+            if lowerName.hasPrefix(normalizedQuery) {
+                fileNamePrefixMatches.append(file)
+            } else if lowerPath.hasPrefix(normalizedQuery) {
+                pathPrefixMatches.append(file)
+            } else if lowerName.contains(normalizedQuery) {
+                fileNameSubstringMatches.append(file)
+            } else if lowerPath.contains(normalizedQuery) {
+                pathSubstringMatches.append(file)
+            }
+        }
+
+        let ordered = fileNamePrefixMatches
+            + pathPrefixMatches
+            + fileNameSubstringMatches
+            + pathSubstringMatches
+        return Array(ordered.prefix(limit))
+    }
+
+    /// Cleanly replaces the trailing `@query` token in `draft` with `@<path> `.
+    public static func applyingSelection(_ path: String, to draft: String) -> String {
+        let cleanPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanPath.isEmpty else { return draft }
+
+        if let tokenStart = activeMentionTokenStart(in: draft) {
+            let prefix = draft[..<tokenStart]
+            return "\(prefix)@\(cleanPath) "
+        }
+
+        if draft.isEmpty {
+            return "@\(cleanPath) "
+        }
+        if let last = draft.last, last.isWhitespace || last.isNewline {
+            return "\(draft)@\(cleanPath) "
+        }
+        return "\(draft) @\(cleanPath) "
+    }
+
+    private static func activeMentionTokenStart(in draft: String) -> String.Index? {
+        guard !draft.isEmpty else { return nil }
+        if let last = draft.last, last.isWhitespace || last.isNewline {
+            return nil
+        }
+
+        var idx = draft.endIndex
+        while idx > draft.startIndex {
+            let prev = draft.index(before: idx)
+            let ch = draft[prev]
+            if ch.isWhitespace || ch.isNewline {
+                break
+            }
+            idx = prev
+        }
+
+        guard idx < draft.endIndex, draft[idx] == "@" else {
+            return nil
+        }
+        return idx
+    }
+
+    private static func normalizedPath(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("./") {
+            return String(trimmed.dropFirst(2)).lowercased()
+        }
+        if trimmed.hasPrefix("/") {
+            return String(trimmed.dropFirst()).lowercased()
+        }
+        return trimmed.lowercased()
+    }
+}
+
+/// Opaque elevated floating card (matching `ZDRSlashCommandBar`'s contrast-safe opaque style)
+/// listing matched remote workspace files with extension SF Symbols and 44pt tap-to-insert rows.
+public struct ZDRWorkspaceFileBar: View {
+    public nonisolated static let defaultMaxVisibleRows: Int = 5
+
+    public let files: [ZDRWorkspaceFileItem]
+    public let maxVisibleRows: Int
+    public let onSelect: (ZDRWorkspaceFileItem) -> Void
+
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
+
+    @State private var selectionTick = 0
+
+    public init(
+        files: [ZDRWorkspaceFileItem],
+        maxVisibleRows: Int = defaultMaxVisibleRows,
+        onSelect: @escaping (ZDRWorkspaceFileItem) -> Void
+    ) {
+        self.files = files
+        self.maxVisibleRows = max(1, maxVisibleRows)
+        self.onSelect = onSelect
+    }
+
+    public nonisolated static func rowAccessibilityLabel(for item: ZDRWorkspaceFileItem) -> String {
+        if let dir = item.directoryPath, !dir.isEmpty {
+            return "\(item.fileName), in \(dir)"
+        }
+        return item.fileName
+    }
+
+    public var body: some View {
+        let visibleFiles = Array(files.prefix(maxVisibleRows))
+        let shape = RoundedRectangle(cornerRadius: ZDRRadius.card, style: .continuous)
+
+        if !visibleFiles.isEmpty {
+            VStack(spacing: 0) {
+                ForEach(Array(visibleFiles.enumerated()), id: \.element.id) { index, item in
+                    if index > 0 {
+                        ZDRHairlineDivider(leadingInset: 44)
+                    }
+                    fileRow(for: item)
+                }
+            }
+            .background(ZDRColor.surfaceElevated, in: shape)
+            .clipShape(shape)
+            .zdrHairlineBorder(in: shape)
+            .sensoryFeedback(trigger: selectionTick) {
+                hapticsEnabled ? .selection : nil
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("composer.workspaceFileBar")
+        }
+    }
+
+    private func fileRow(for item: ZDRWorkspaceFileItem) -> some View {
+        Button {
+            selectionTick += 1
+            onSelect(item)
+        } label: {
+            HStack(spacing: ZDRSpacing.sm) {
+                Image(systemName: item.systemImage)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(ZDRColor.inkSecondary)
+                    .frame(width: 20, alignment: .center)
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.fileName)
+                        .font(ZDRTypography.inlineCode.weight(.medium))
+                        .foregroundStyle(ZDRColor.inkPrimary)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                        .truncationMode(.middle)
+
+                    if let dir = item.directoryPath, !dir.isEmpty {
+                        Text(dir)
+                            .font(ZDRTypography.metadata)
+                            .foregroundStyle(ZDRColor.inkTertiary)
+                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                            .truncationMode(.head)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.horizontal, ZDRSpacing.sm)
+            .padding(.vertical, ZDRSpacing.xs)
+            .frame(maxWidth: .infinity, minHeight: ZDRSpacing.minTouchTarget, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(ZDRPressScaleButtonStyle(pressedScale: 0.99, pressedOpacity: 0.86))
+        .accessibilityIdentifier("workspaceFile.\(item.id)")
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(Text(Self.rowAccessibilityLabel(for: item)))
+        .accessibilityHint(Text("Double tap to mention file."))
+    }
+}

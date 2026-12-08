@@ -361,21 +361,102 @@ public enum ApprovalRuleGrant: Codable, Sendable, Equatable, Hashable {
         }
     }
 
-    /// Validates client-side parity with server `ApprovalBroker` rule grant restrictions.
+    /// Shells and script interpreters forbidden as reusable command-prefix grants (v0.13.0 H10 parity).
+    public static let forbiddenCommandPrefixExecutables: Set<String> = [
+        "bash", "sh", "zsh", "python", "python3", "node", "ruby", "perl", "php", "swift", "osascript"
+    ]
+
+    /// True if a tool name is disallowed for `tool-only` reusable rules.
+    public static func isForbiddenToolOnlyName(_ raw: String) -> Bool {
+        let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return normalized.isEmpty
+            || normalized == "bash"
+            || normalized == "shell"
+            || normalized == "exec"
+            || normalized == "microvm_exec"
+            || normalized == "mcpfs_invoke"
+            || normalized.hasPrefix("mcp_")
+            || normalized.hasPrefix("plugin_")
+    }
+
+    /// Extracts the effective leading executable basename from a shell command preview, skipping
+    /// leading environment assignments (`FOO=bar`) and `env` wrappers.
+    public static func leadingExecutableBasename(from command: String) -> String? {
+        let tokens = command.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        var index = 0
+        while index < tokens.count {
+            let token = tokens[index]
+            if token.contains("="), !token.hasPrefix("="), !token.hasPrefix("-") {
+                index += 1
+                continue
+            }
+            let base = (token as NSString).lastPathComponent.lowercased()
+            if base == "env" {
+                index += 1
+                while index < tokens.count, tokens[index].hasPrefix("-") {
+                    index += 1
+                }
+                continue
+            }
+            return base.isEmpty ? nil : base
+        }
+        return nil
+    }
+
+    /// Computes a safe 1-2 token command-prefix suggestion for low/medium-risk shell commands,
+    /// returning `nil` for shells, script interpreters, or chained commands.
+    public static func suggestedSafeCommandPrefix(for commandPreview: String) -> String? {
+        let trimmed = commandPreview.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 4 else { return nil }
+        let forbiddenShellChars = CharacterSet(charactersIn: ";&|`$><\n\r")
+        guard trimmed.rangeOfCharacter(from: forbiddenShellChars) == nil else { return nil }
+        guard let executable = leadingExecutableBasename(from: trimmed),
+              !forbiddenCommandPrefixExecutables.contains(executable) else {
+            return nil
+        }
+        let tokens = trimmed.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard !tokens.isEmpty else { return nil }
+        let candidate: String
+        if tokens.count >= 2 && !tokens[1].hasPrefix("-") {
+            candidate = "\(tokens[0]) \(tokens[1])"
+        } else {
+            candidate = tokens[0]
+        }
+        guard candidate.count >= 4, candidate.count <= 80 else { return nil }
+        return candidate
+    }
+
+    /// Validates client-side parity with server `ApprovalBroker` rule grant restrictions (incl. H10).
     public func validate(for challenge: ApprovalChallenge) throws {
         if challenge.riskTier >= .high {
             throw WireValidationError.invalidRuleGrant(
                 "Reusable rules are not allowed for high-risk actions."
             )
         }
-        if challenge.toolName == "microvm_exec" {
+        let challengeTool = challenge.toolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if challengeTool == "microvm_exec" {
             throw WireValidationError.invalidRuleGrant(
                 "Reusable rules are not allowed for this tool."
             )
         }
         switch self {
         case .toolOnly(let toolName):
-            if toolName == "bash" || toolName == "microvm_exec" || toolName.isEmpty {
+            let normalizedTool = toolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if normalizedTool == "mcpfs_invoke"
+                || normalizedTool.hasPrefix("mcp_")
+                || normalizedTool.hasPrefix("plugin_")
+                || challengeTool == "mcpfs_invoke"
+                || challengeTool.hasPrefix("mcp_")
+                || challengeTool.hasPrefix("plugin_") {
+                throw WireValidationError.invalidRuleGrant(
+                    "Reusable rules are not allowed for plugin or external tools."
+                )
+            }
+            if normalizedTool == "bash"
+                || normalizedTool == "shell"
+                || normalizedTool == "exec"
+                || normalizedTool == "microvm_exec"
+                || normalizedTool.isEmpty {
                 throw WireValidationError.invalidRuleGrant(
                     "Shell commands require a specific command prefix rule."
                 )
@@ -391,6 +472,12 @@ public enum ApprovalRuleGrant: Codable, Sendable, Equatable, Hashable {
             guard trimmed.rangeOfCharacter(from: forbiddenShellChars) == nil else {
                 throw WireValidationError.invalidRuleGrant(
                     "Command prefix cannot contain shell chaining operators."
+                )
+            }
+            if let executable = Self.leadingExecutableBasename(from: trimmed),
+               Self.forbiddenCommandPrefixExecutables.contains(executable) {
+                throw WireValidationError.invalidRuleGrant(
+                    "Reusable command prefix rules are not allowed for shells or script interpreters."
                 )
             }
             let preview = challenge.commandPreview.trimmingCharacters(in: .whitespaces)
@@ -486,6 +573,25 @@ public enum SlashInvocation: Codable, Sendable, Equatable, Hashable {
     }
 }
 
+/// Inline image attachment forwarded on `ClientCommand.submitPrompt` (`zdr-harness` v0.13.0+).
+public struct WireImageAttachment: Codable, Sendable, Equatable, Hashable {
+    public let mediaType: String
+    public let dataBase64: String
+    public let filename: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case mediaType = "media_type"
+        case dataBase64 = "data_base64"
+        case filename
+    }
+
+    public init(mediaType: String, dataBase64: String, filename: String? = nil) {
+        self.mediaType = mediaType
+        self.dataBase64 = dataBase64
+        self.filename = filename
+    }
+}
+
 /// Wire-exact `zdr-types::ClientCommand` (`#[serde(deny_unknown_fields, tag = "kind", rename_all = "kebab-case")]`).
 public enum ClientCommand: Codable, Sendable, Equatable {
     case ping
@@ -494,8 +600,19 @@ public enum ClientCommand: Codable, Sendable, Equatable {
     case createSession(cwd: String?, model: String?, title: String?)
     case resumeSession(sessionID: String)
     case forkSession(sessionID: String, upToSeq: UInt64?)
-    case submitPrompt(sessionID: String, prompt: String, attachments: [String])
+    case submitPrompt(
+        sessionID: String,
+        prompt: String,
+        attachments: [String],
+        imageAttachments: [WireImageAttachment]? = nil
+    )
     case cancelTurn(sessionID: String)
+    case editMessage(sessionID: String, messageIndex: Int, newText: String)
+    case regenerateTurn(sessionID: String)
+    case deleteSession(sessionID: String)
+    case renameSession(sessionID: String, title: String)
+    case resumeFromSeq(lastSeq: UInt64)
+    case getGitDiff(sessionID: String)
     case resolveApproval(
         sessionID: String,
         challengeID: String,
@@ -523,6 +640,10 @@ public enum ClientCommand: Codable, Sendable, Equatable {
         case upToSeq = "up_to_seq"
         case prompt
         case attachments
+        case imageAttachments = "image_attachments"
+        case messageIndex = "message_index"
+        case newText = "new_text"
+        case lastSeq = "last_seq"
         case challengeID = "challenge_id"
         case macHex = "mac_hex"
         case decision
@@ -564,10 +685,30 @@ public enum ClientCommand: Codable, Sendable, Equatable {
             self = .submitPrompt(
                 sessionID: try container.decode(String.self, forKey: .sessionID),
                 prompt: try container.decode(String.self, forKey: .prompt),
-                attachments: try container.decode([String].self, forKey: .attachments)
+                attachments: try container.decode([String].self, forKey: .attachments),
+                imageAttachments: try container.decodeIfPresent([WireImageAttachment].self, forKey: .imageAttachments)
             )
         case "cancel-turn":
             self = .cancelTurn(sessionID: try container.decode(String.self, forKey: .sessionID))
+        case "edit-message":
+            self = .editMessage(
+                sessionID: try container.decode(String.self, forKey: .sessionID),
+                messageIndex: try container.decode(Int.self, forKey: .messageIndex),
+                newText: try container.decode(String.self, forKey: .newText)
+            )
+        case "regenerate-turn":
+            self = .regenerateTurn(sessionID: try container.decode(String.self, forKey: .sessionID))
+        case "delete-session":
+            self = .deleteSession(sessionID: try container.decode(String.self, forKey: .sessionID))
+        case "rename-session":
+            self = .renameSession(
+                sessionID: try container.decode(String.self, forKey: .sessionID),
+                title: try container.decode(String.self, forKey: .title)
+            )
+        case "resume-from-seq":
+            self = .resumeFromSeq(lastSeq: try container.decode(UInt64.self, forKey: .lastSeq))
+        case "get-git-diff":
+            self = .getGitDiff(sessionID: try container.decode(String.self, forKey: .sessionID))
         case "resolve-approval":
             self = .resolveApproval(
                 sessionID: try container.decode(String.self, forKey: .sessionID),
@@ -656,13 +797,38 @@ public enum ClientCommand: Codable, Sendable, Equatable {
             try container.encode("fork-session", forKey: .kind)
             try container.encode(sessionID, forKey: .sessionID)
             try container.encode(upToSeq, forKey: .upToSeq)
-        case .submitPrompt(let sessionID, let prompt, let attachments):
+        case .submitPrompt(let sessionID, let prompt, let attachments, let imageAttachments):
             try container.encode("submit-prompt", forKey: .kind)
             try container.encode(sessionID, forKey: .sessionID)
             try container.encode(prompt, forKey: .prompt)
             try container.encode(attachments, forKey: .attachments)
+            // Omit `image_attachments` when nil or empty for strict v0.12.x `deny_unknown_fields` compatibility.
+            if let imageAttachments, !imageAttachments.isEmpty {
+                try container.encode(imageAttachments, forKey: .imageAttachments)
+            }
         case .cancelTurn(let sessionID):
             try container.encode("cancel-turn", forKey: .kind)
+            try container.encode(sessionID, forKey: .sessionID)
+        case .editMessage(let sessionID, let messageIndex, let newText):
+            try container.encode("edit-message", forKey: .kind)
+            try container.encode(sessionID, forKey: .sessionID)
+            try container.encode(messageIndex, forKey: .messageIndex)
+            try container.encode(newText, forKey: .newText)
+        case .regenerateTurn(let sessionID):
+            try container.encode("regenerate-turn", forKey: .kind)
+            try container.encode(sessionID, forKey: .sessionID)
+        case .deleteSession(let sessionID):
+            try container.encode("delete-session", forKey: .kind)
+            try container.encode(sessionID, forKey: .sessionID)
+        case .renameSession(let sessionID, let title):
+            try container.encode("rename-session", forKey: .kind)
+            try container.encode(sessionID, forKey: .sessionID)
+            try container.encode(title, forKey: .title)
+        case .resumeFromSeq(let lastSeq):
+            try container.encode("resume-from-seq", forKey: .kind)
+            try container.encode(lastSeq, forKey: .lastSeq)
+        case .getGitDiff(let sessionID):
+            try container.encode("get-git-diff", forKey: .kind)
             try container.encode(sessionID, forKey: .sessionID)
         case .resolveApproval(let sessionID, let challengeID, let macHex, let decision, let ruleGrant):
             try container.encode("resolve-approval", forKey: .kind)
@@ -717,7 +883,7 @@ public enum ClientCommand: Codable, Sendable, Equatable {
     /// Validates command bounds matching `zdr-types::ClientEnvelope::validate_bounds()`.
     public func validateBounds() throws {
         switch self {
-        case .ping, .getSnapshot, .verifyAuditChain:
+        case .ping, .getSnapshot, .verifyAuditChain, .resumeFromSeq:
             break
         case .getState(let sessionID):
             if let sid = sessionID, !ZDRBrandedID.isValid(sid) {
@@ -725,15 +891,42 @@ public enum ClientCommand: Codable, Sendable, Equatable {
             }
         case .createSession:
             break
-        case .resumeSession(let sessionID), .cancelTurn(let sessionID):
+        case .resumeSession(let sessionID),
+             .cancelTurn(let sessionID),
+             .regenerateTurn(let sessionID),
+             .deleteSession(let sessionID),
+             .getGitDiff(let sessionID):
             guard ZDRBrandedID.isValid(sessionID) else {
                 throw WireValidationError.invalidIdentifier("session_id")
+            }
+        case .editMessage(let sessionID, let messageIndex, let newText):
+            guard ZDRBrandedID.isValid(sessionID) else {
+                throw WireValidationError.invalidIdentifier("session_id")
+            }
+            guard messageIndex >= 0 else {
+                throw WireValidationError.invalidIdentifier("message_index")
+            }
+            if newText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                throw WireValidationError.emptyPrompt
+            }
+            if newText.utf8.count > 256 * 1024 {
+                throw WireValidationError.promptTooLarge
+            }
+        case .renameSession(let sessionID, let title):
+            guard ZDRBrandedID.isValid(sessionID) else {
+                throw WireValidationError.invalidIdentifier("session_id")
+            }
+            if title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                throw WireValidationError.emptyPrompt
+            }
+            if title.utf8.count > 256 {
+                throw WireValidationError.promptTooLarge
             }
         case .forkSession(let sessionID, _):
             guard ZDRBrandedID.isValid(sessionID) else {
                 throw WireValidationError.invalidIdentifier("session_id")
             }
-        case .submitPrompt(let sessionID, let prompt, let attachments):
+        case .submitPrompt(let sessionID, let prompt, let attachments, let imageAttachments):
             guard ZDRBrandedID.isValid(sessionID) else {
                 throw WireValidationError.invalidIdentifier("session_id")
             }
@@ -743,7 +936,7 @@ public enum ClientCommand: Codable, Sendable, Equatable {
             if prompt.utf8.count > 256 * 1024 {
                 throw WireValidationError.promptTooLarge
             }
-            if attachments.count > 32 {
+            if attachments.count > 32 || (imageAttachments?.count ?? 0) > 32 {
                 throw WireValidationError.tooManyAttachments
             }
         case .resolveApproval(let sessionID, let challengeID, _, _, _):
@@ -873,16 +1066,33 @@ public struct RemoteCommandEnvelope: Codable, Sendable, Equatable {
 /// Mode B (`zdr-remote/v1`, frame_type `0x03`) server event envelope.
 public struct RemoteEventEnvelope: Codable, Sendable, Equatable {
     public let replyTo: String?
+    public let seq: UInt64?
     public let event: ServerEvent
 
     private enum CodingKeys: String, CodingKey {
         case replyTo = "reply_to"
+        case seq
         case event
     }
 
-    public init(replyTo: String? = nil, event: ServerEvent) {
+    public init(replyTo: String? = nil, seq: UInt64? = nil, event: ServerEvent) {
         self.replyTo = replyTo
+        self.seq = seq
         self.event = event
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.replyTo = try c.decodeIfPresent(String.self, forKey: .replyTo)
+        self.seq = try c.decodeIfPresent(UInt64.self, forKey: .seq)
+        self.event = try c.decode(ServerEvent.self, forKey: .event)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(replyTo, forKey: .replyTo)
+        try c.encodeIfPresent(seq, forKey: .seq)
+        try c.encode(event, forKey: .event)
     }
 }
 
@@ -1726,7 +1936,15 @@ public struct ApprovalChallenge: Codable, Sendable, Equatable, Hashable, Identif
 
     /// True if server policy permits `allow-with-rule` on this challenge.
     public var allowsRuleGrant: Bool {
-        riskTier < .high && toolName != "microvm_exec"
+        let normalizedTool = toolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard riskTier < .high else { return false }
+        if normalizedTool == "microvm_exec"
+            || normalizedTool == "mcpfs_invoke"
+            || normalizedTool.hasPrefix("mcp_")
+            || normalizedTool.hasPrefix("plugin_") {
+            return false
+        }
+        return true
     }
 
     public func isExpired(at now: Date = Date()) -> Bool {
@@ -2347,8 +2565,8 @@ public struct SessionUsageSummary: Codable, Sendable, Equatable {
 }
 
 public enum TranscriptItem: Codable, Sendable, Equatable {
-    case user(text: String, attachments: [String], tsMs: Int64)
-    case assistant(model: String, reasoning: String?, text: String, tsMs: Int64)
+    case user(text: String, attachments: [String], tsMs: Int64, seq: UInt64? = nil)
+    case assistant(model: String, reasoning: String?, text: String, tsMs: Int64, seq: UInt64? = nil)
     case tool(
         callID: String,
         name: String,
@@ -2358,12 +2576,25 @@ public enum TranscriptItem: Codable, Sendable, Equatable {
         isError: Bool,
         durationMs: UInt64,
         diff: FileDiffRecord?,
-        tsMs: Int64
+        tsMs: Int64,
+        seq: UInt64? = nil
     )
-    case notice(title: String, text: String, tsMs: Int64)
+    case notice(title: String, text: String, tsMs: Int64, severity: String? = nil, seq: UInt64? = nil)
+    case unknown(kind: String, tsMs: Int64? = nil, seq: UInt64? = nil)
+
+    public var seq: UInt64? {
+        switch self {
+        case .user(_, _, _, let seq): return seq
+        case .assistant(_, _, _, _, let seq): return seq
+        case .tool(_, _, _, _, _, _, _, _, _, let seq): return seq
+        case .notice(_, _, _, _, let seq): return seq
+        case .unknown(_, _, let seq): return seq
+        }
+    }
 
     private enum CodingKeys: String, CodingKey {
         case kind
+        case seq
         case text
         case attachments
         case tsMs = "ts_ms"
@@ -2378,24 +2609,28 @@ public enum TranscriptItem: Codable, Sendable, Equatable {
         case durationMs = "duration_ms"
         case diff
         case title
+        case severity
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let kind = try c.decode(String.self, forKey: .kind)
+        let itemSeq = try c.decodeIfPresent(UInt64.self, forKey: .seq)
         switch kind {
         case "user":
             self = .user(
                 text: try c.decode(String.self, forKey: .text),
                 attachments: try c.decodeIfPresent([String].self, forKey: .attachments) ?? [],
-                tsMs: try c.decode(Int64.self, forKey: .tsMs)
+                tsMs: try c.decode(Int64.self, forKey: .tsMs),
+                seq: itemSeq
             )
         case "assistant":
             self = .assistant(
                 model: try c.decodeIfPresent(String.self, forKey: .model) ?? "",
                 reasoning: try c.decodeIfPresent(String.self, forKey: .reasoning),
                 text: try c.decode(String.self, forKey: .text),
-                tsMs: try c.decode(Int64.self, forKey: .tsMs)
+                tsMs: try c.decode(Int64.self, forKey: .tsMs),
+                seq: itemSeq
             )
         case "tool":
             self = .tool(
@@ -2407,19 +2642,31 @@ public enum TranscriptItem: Codable, Sendable, Equatable {
                 isError: try c.decode(Bool.self, forKey: .isError),
                 durationMs: try c.decode(UInt64.self, forKey: .durationMs),
                 diff: try c.decodeIfPresent(FileDiffRecord.self, forKey: .diff),
-                tsMs: try c.decode(Int64.self, forKey: .tsMs)
+                tsMs: try c.decode(Int64.self, forKey: .tsMs),
+                seq: itemSeq
             )
         case "notice":
             self = .notice(
-                title: try c.decode(String.self, forKey: .title),
-                text: try c.decode(String.self, forKey: .text),
-                tsMs: try c.decode(Int64.self, forKey: .tsMs)
+                title: try c.decodeIfPresent(String.self, forKey: .title) ?? "Notice",
+                text: try c.decodeIfPresent(String.self, forKey: .text) ?? "",
+                tsMs: try c.decodeIfPresent(Int64.self, forKey: .tsMs) ?? 0,
+                severity: try c.decodeIfPresent(String.self, forKey: .severity),
+                seq: itemSeq
+            )
+        case "error":
+            self = .notice(
+                title: try c.decodeIfPresent(String.self, forKey: .title) ?? "Error",
+                text: try c.decodeIfPresent(String.self, forKey: .text) ?? "",
+                tsMs: try c.decodeIfPresent(Int64.self, forKey: .tsMs) ?? 0,
+                severity: try c.decodeIfPresent(String.self, forKey: .severity) ?? "error",
+                seq: itemSeq
             )
         default:
-            throw DecodingError.dataCorruptedError(
-                forKey: .kind,
-                in: c,
-                debugDescription: "Unknown TranscriptItem kind: \(kind)"
+            // Resilient forward-compatibility: never kill the remote session on unknown future item kinds.
+            self = .unknown(
+                kind: kind,
+                tsMs: try c.decodeIfPresent(Int64.self, forKey: .tsMs),
+                seq: itemSeq
             )
         }
     }
@@ -2427,18 +2674,20 @@ public enum TranscriptItem: Codable, Sendable, Equatable {
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         switch self {
-        case .user(let text, let attachments, let tsMs):
+        case .user(let text, let attachments, let tsMs, let seq):
             try c.encode("user", forKey: .kind)
             try c.encode(text, forKey: .text)
             try c.encode(attachments, forKey: .attachments)
             try c.encode(tsMs, forKey: .tsMs)
-        case .assistant(let model, let reasoning, let text, let tsMs):
+            try c.encodeIfPresent(seq, forKey: .seq)
+        case .assistant(let model, let reasoning, let text, let tsMs, let seq):
             try c.encode("assistant", forKey: .kind)
             try c.encode(model, forKey: .model)
             try c.encode(reasoning, forKey: .reasoning)
             try c.encode(text, forKey: .text)
             try c.encode(tsMs, forKey: .tsMs)
-        case .tool(let callID, let name, let arguments, let sandbox, let output, let isError, let durationMs, let diff, let tsMs):
+            try c.encodeIfPresent(seq, forKey: .seq)
+        case .tool(let callID, let name, let arguments, let sandbox, let output, let isError, let durationMs, let diff, let tsMs, let seq):
             try c.encode("tool", forKey: .kind)
             try c.encode(callID, forKey: .callID)
             try c.encode(name, forKey: .name)
@@ -2449,11 +2698,18 @@ public enum TranscriptItem: Codable, Sendable, Equatable {
             try c.encode(durationMs, forKey: .durationMs)
             try c.encode(diff, forKey: .diff)
             try c.encode(tsMs, forKey: .tsMs)
-        case .notice(let title, let text, let tsMs):
+            try c.encodeIfPresent(seq, forKey: .seq)
+        case .notice(let title, let text, let tsMs, let severity, let seq):
             try c.encode("notice", forKey: .kind)
             try c.encode(title, forKey: .title)
             try c.encode(text, forKey: .text)
             try c.encode(tsMs, forKey: .tsMs)
+            try c.encodeIfPresent(severity, forKey: .severity)
+            try c.encodeIfPresent(seq, forKey: .seq)
+        case .unknown(let kind, let tsMs, let seq):
+            try c.encode(kind, forKey: .kind)
+            try c.encodeIfPresent(tsMs, forKey: .tsMs)
+            try c.encodeIfPresent(seq, forKey: .seq)
         }
     }
 }
@@ -2547,6 +2803,119 @@ public struct SessionSummaryView: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
+/// Tool call snapshot carried inside `ActiveTurnSnapshot` for mid-turn reconnect recovery.
+public struct ActiveTurnToolCallSnapshot: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { callID }
+    public let callID: String
+    public let name: String
+    public let arguments: JSONValue
+    public let sandbox: SandboxKind
+    public let output: String?
+    public let isRunning: Bool
+    public let isError: Bool
+    public let durationMs: UInt64
+
+    private enum CodingKeys: String, CodingKey {
+        case callID = "call_id"
+        case name
+        case arguments
+        case sandbox
+        case output
+        case isRunning = "is_running"
+        case isError = "is_error"
+        case durationMs = "duration_ms"
+    }
+
+    public init(
+        callID: String,
+        name: String,
+        arguments: JSONValue = .object([:]),
+        sandbox: SandboxKind = .seatbeltOrLandlock,
+        output: String? = nil,
+        isRunning: Bool = true,
+        isError: Bool = false,
+        durationMs: UInt64 = 0
+    ) {
+        self.callID = callID
+        self.name = name
+        self.arguments = arguments
+        self.sandbox = sandbox
+        self.output = output
+        self.isRunning = isRunning
+        self.isError = isError
+        self.durationMs = durationMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        callID = try c.decode(String.self, forKey: .callID)
+        name = try c.decode(String.self, forKey: .name)
+        arguments = try c.decodeIfPresent(JSONValue.self, forKey: .arguments) ?? .object([:])
+        sandbox = try c.decodeIfPresent(SandboxKind.self, forKey: .sandbox) ?? .seatbeltOrLandlock
+        output = try c.decodeIfPresent(String.self, forKey: .output)
+        isRunning = try c.decodeIfPresent(Bool.self, forKey: .isRunning) ?? true
+        isError = try c.decodeIfPresent(Bool.self, forKey: .isError) ?? false
+        durationMs = try c.decodeIfPresent(UInt64.self, forKey: .durationMs) ?? 0
+    }
+}
+
+/// Live in-progress turn state emitted by `zdr-harness` v0.13.0+ for seamless mid-turn reconnect recovery.
+public struct ActiveTurnSnapshot: Codable, Sendable, Equatable {
+    public let turnID: String
+    public let mode: ExecutionMode
+    public let model: String?
+    public let text: String
+    public let reasoning: String?
+    public let status: String?
+    public let startedAtMs: Int64?
+    public let toolCalls: [ActiveTurnToolCallSnapshot]
+
+    private enum CodingKeys: String, CodingKey {
+        case turnID = "turn_id"
+        case mode
+        case model
+        case text
+        case reasoning
+        case status
+        case startedAtMs = "started_at_ms"
+        case toolCalls = "tool_calls"
+    }
+
+    public init(
+        turnID: String,
+        mode: ExecutionMode = .build,
+        model: String? = nil,
+        text: String = "",
+        reasoning: String? = nil,
+        status: String? = nil,
+        startedAtMs: Int64? = nil,
+        toolCalls: [ActiveTurnToolCallSnapshot] = []
+    ) {
+        self.turnID = turnID
+        self.mode = mode
+        self.model = model
+        self.text = text
+        self.reasoning = reasoning
+        self.status = status
+        self.startedAtMs = startedAtMs
+        self.toolCalls = toolCalls
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        turnID = try c.decodeIfPresent(String.self, forKey: .turnID) ?? ""
+        mode = try c.decodeIfPresent(ExecutionMode.self, forKey: .mode) ?? .build
+        model = try c.decodeIfPresent(String.self, forKey: .model)
+        text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+        reasoning = try c.decodeIfPresent(String.self, forKey: .reasoning)
+        status = try c.decodeIfPresent(String.self, forKey: .status)
+        startedAtMs = try c.decodeIfPresent(Int64.self, forKey: .startedAtMs)
+        toolCalls = try c.decodeIfPresent([ActiveTurnToolCallSnapshot].self, forKey: .toolCalls) ?? []
+    }
+}
+
+public typealias ActiveSessionSnapshot = ActiveSessionView
+
 public struct ActiveSessionView: Codable, Sendable, Equatable, Identifiable {
     public let id: String
     public let title: String
@@ -2566,6 +2935,9 @@ public struct ActiveSessionView: Codable, Sendable, Equatable, Identifiable {
     public let todos: [TodoItem]
     public let swarm: SwarmView?
     public let pendingApproval: ApprovalChallenge?
+    public let activeTurn: ActiveTurnSnapshot?
+    public let lastEventSeq: UInt64?
+    public let lastTurnEndReason: String?
 
     private enum CodingKeys: String, CodingKey {
         case id
@@ -2586,6 +2958,9 @@ public struct ActiveSessionView: Codable, Sendable, Equatable, Identifiable {
         case todos
         case swarm
         case pendingApproval = "pending_approval"
+        case activeTurn = "active_turn"
+        case lastEventSeq = "last_event_seq"
+        case lastTurnEndReason = "last_turn_end_reason"
     }
 
     public init(
@@ -2606,7 +2981,10 @@ public struct ActiveSessionView: Codable, Sendable, Equatable, Identifiable {
         activeGoal: GoalState? = nil,
         todos: [TodoItem] = [],
         swarm: SwarmView? = nil,
-        pendingApproval: ApprovalChallenge? = nil
+        pendingApproval: ApprovalChallenge? = nil,
+        activeTurn: ActiveTurnSnapshot? = nil,
+        lastEventSeq: UInt64? = nil,
+        lastTurnEndReason: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -2626,6 +3004,9 @@ public struct ActiveSessionView: Codable, Sendable, Equatable, Identifiable {
         self.todos = todos
         self.swarm = swarm
         self.pendingApproval = pendingApproval
+        self.activeTurn = activeTurn
+        self.lastEventSeq = lastEventSeq
+        self.lastTurnEndReason = lastTurnEndReason
     }
 
     public init(from decoder: Decoder) throws {
@@ -2648,6 +3029,23 @@ public struct ActiveSessionView: Codable, Sendable, Equatable, Identifiable {
         todos = try c.decodeIfPresent([TodoItem].self, forKey: .todos) ?? []
         swarm = try c.decodeIfPresent(SwarmView.self, forKey: .swarm)
         pendingApproval = try c.decodeIfPresent(ApprovalChallenge.self, forKey: .pendingApproval)
+        activeTurn = try c.decodeIfPresent(ActiveTurnSnapshot.self, forKey: .activeTurn)
+        lastEventSeq = try c.decodeIfPresent(UInt64.self, forKey: .lastEventSeq)
+        if let str = try? c.decodeIfPresent(String.self, forKey: .lastTurnEndReason) {
+            lastTurnEndReason = str
+        } else if let reasonObj = try? c.decodeIfPresent(TurnEndReason.self, forKey: .lastTurnEndReason) {
+            switch reasonObj {
+            case .completed: lastTurnEndReason = "completed"
+            case .aborted(let reason): lastTurnEndReason = reason.isEmpty ? "aborted" : "aborted: \(reason)"
+            case .blocked(let reason): lastTurnEndReason = reason.isEmpty ? "blocked" : "blocked: \(reason)"
+            case .error(let msg): lastTurnEndReason = msg.isEmpty ? "error" : "error: \(msg)"
+            case .maxTokens: lastTurnEndReason = "max-tokens"
+            case .interrupted: lastTurnEndReason = "interrupted"
+            case .forked: lastTurnEndReason = "forked"
+            }
+        } else {
+            lastTurnEndReason = nil
+        }
     }
 }
 
@@ -2698,10 +3096,20 @@ public struct ZdrModelInfo: Codable, Sendable, Equatable, Hashable, Identifiable
     public let zeroDataRetention: Bool
     public let supportedReasoningEfforts: [String]
     public let outputModalities: [String]
+    public let inputModalities: [String]
+    public let supportsTools: Bool
+    public let reasoning: Bool
 
     public var supportsImageOutput: Bool {
         outputModalities.contains {
             $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "image"
+        }
+    }
+
+    public var supportsVisionInput: Bool {
+        inputModalities.contains {
+            let lower = $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return lower == "image" || lower == "vision"
         }
     }
 
@@ -2718,6 +3126,9 @@ public struct ZdrModelInfo: Codable, Sendable, Equatable, Hashable, Identifiable
         case zeroDataRetention = "zero_data_retention"
         case supportedReasoningEfforts = "supported_reasoning_efforts"
         case outputModalities = "output_modalities"
+        case inputModalities = "input_modalities"
+        case supportsTools = "supports_tools"
+        case reasoning
     }
 
     public init(
@@ -2732,7 +3143,10 @@ public struct ZdrModelInfo: Codable, Sendable, Equatable, Hashable, Identifiable
         isEmbedding: Bool = false,
         zeroDataRetention: Bool = true,
         supportedReasoningEfforts: [String] = [],
-        outputModalities: [String] = ["text"]
+        outputModalities: [String] = ["text"],
+        inputModalities: [String] = [],
+        supportsTools: Bool = false,
+        reasoning: Bool = false
     ) {
         self.id = id
         self.displayName = displayName
@@ -2746,6 +3160,9 @@ public struct ZdrModelInfo: Codable, Sendable, Equatable, Hashable, Identifiable
         self.zeroDataRetention = zeroDataRetention
         self.supportedReasoningEfforts = supportedReasoningEfforts
         self.outputModalities = outputModalities
+        self.inputModalities = inputModalities
+        self.supportsTools = supportsTools
+        self.reasoning = reasoning
     }
 
     public init(from decoder: Decoder) throws {
@@ -2760,8 +3177,12 @@ public struct ZdrModelInfo: Codable, Sendable, Equatable, Hashable, Identifiable
         routeDescription = try c.decode(String.self, forKey: .routeDescription)
         isEmbedding = try c.decodeIfPresent(Bool.self, forKey: .isEmbedding) ?? false
         zeroDataRetention = try c.decodeIfPresent(Bool.self, forKey: .zeroDataRetention) ?? true
-        supportedReasoningEfforts = try c.decodeIfPresent([String].self, forKey: .supportedReasoningEfforts) ?? []
+        let efforts = try c.decodeIfPresent([String].self, forKey: .supportedReasoningEfforts) ?? []
+        supportedReasoningEfforts = efforts
         outputModalities = try c.decodeIfPresent([String].self, forKey: .outputModalities) ?? ["text"]
+        inputModalities = try c.decodeIfPresent([String].self, forKey: .inputModalities) ?? []
+        supportsTools = try c.decodeIfPresent(Bool.self, forKey: .supportsTools) ?? false
+        reasoning = try c.decodeIfPresent(Bool.self, forKey: .reasoning) ?? !efforts.isEmpty
     }
 }
 
@@ -2779,7 +3200,10 @@ public enum ZDRModelCatalog: Sendable {
             inputEurPer1m: 0.18,
             outputEurPer1m: 0.52,
             routeDescription: "Fast everyday coding, reasoning, and tool use",
-            supportedReasoningEfforts: ["low", "high", "max"]
+            supportedReasoningEfforts: ["low", "high", "max"],
+            inputModalities: ["text", "image"],
+            supportsTools: true,
+            reasoning: true
         ),
         ZdrModelInfo(
             id: "deepseek-dgx",
@@ -2790,7 +3214,10 @@ public enum ZDRModelCatalog: Sendable {
             inputEurPer1m: 0.06,
             outputEurPer1m: 0.24,
             routeDescription: "Dedicated self-hosted operator GPUs",
-            supportedReasoningEfforts: ["low", "high", "max"]
+            supportedReasoningEfforts: ["low", "high", "max"],
+            inputModalities: ["text"],
+            supportsTools: true,
+            reasoning: true
         ),
         ZdrModelInfo(
             id: "glm-5.3",
@@ -2801,7 +3228,10 @@ public enum ZDRModelCatalog: Sendable {
             inputEurPer1m: 0.42,
             outputEurPer1m: 1.30,
             routeDescription: "Long-horizon reasoning, architecture, and tool use",
-            supportedReasoningEfforts: ["low", "high", "max"]
+            supportedReasoningEfforts: ["low", "high", "max"],
+            inputModalities: ["text", "image"],
+            supportsTools: true,
+            reasoning: true
         ),
         ZdrModelInfo(
             id: "glm-5.3-flash",
@@ -2812,7 +3242,10 @@ public enum ZDRModelCatalog: Sendable {
             inputEurPer1m: 0.09,
             outputEurPer1m: 0.28,
             routeDescription: "Low-latency subagent and multimodal tasks",
-            supportedReasoningEfforts: []
+            supportedReasoningEfforts: [],
+            inputModalities: ["text", "image"],
+            supportsTools: true,
+            reasoning: false
         ),
         ZdrModelInfo(
             id: "deepseek-v4.1-flash-abliterated",
@@ -2823,7 +3256,10 @@ public enum ZDRModelCatalog: Sendable {
             inputEurPer1m: 0.12,
             outputEurPer1m: 0.48,
             routeDescription: "DeepSeek V4.1 Flash with refusals removed",
-            supportedReasoningEfforts: ["low", "high", "max"]
+            supportedReasoningEfforts: ["low", "high", "max"],
+            inputModalities: ["text"],
+            supportsTools: true,
+            reasoning: true
         ),
         ZdrModelInfo(
             id: "glm-5.3-abliterated",
@@ -2834,7 +3270,10 @@ public enum ZDRModelCatalog: Sendable {
             inputEurPer1m: 0.54,
             outputEurPer1m: 1.85,
             routeDescription: "GLM 5.3 with refusals removed",
-            supportedReasoningEfforts: ["low", "high", "max"]
+            supportedReasoningEfforts: ["low", "high", "max"],
+            inputModalities: ["text"],
+            supportsTools: true,
+            reasoning: true
         ),
         ZdrModelInfo(
             id: "glm-5.3-flash-abliterated",
@@ -2845,7 +3284,10 @@ public enum ZDRModelCatalog: Sendable {
             inputEurPer1m: 0.09,
             outputEurPer1m: 0.48,
             routeDescription: "Fast GLM 5.3 Flash with refusals removed",
-            supportedReasoningEfforts: []
+            supportedReasoningEfforts: [],
+            inputModalities: ["text"],
+            supportsTools: true,
+            reasoning: false
         )
     ]
 
@@ -2863,6 +3305,35 @@ public struct CheckpointSummary: Codable, Sendable, Equatable, Identifiable {
         case id
         case label
         case createdAtMs = "created_at_ms"
+    }
+
+    public init(id: String, label: String, createdAtMs: Int64) {
+        self.id = id
+        self.label = label
+        self.createdAtMs = createdAtMs
+    }
+}
+
+public typealias CheckpointInfo = CheckpointSummary
+
+public struct WorkspaceFileEntry: Codable, Sendable, Equatable, Hashable, Identifiable {
+    public var id: String { path }
+    public let path: String
+    public let name: String
+    public let isDirectory: Bool
+
+    public init(path: String, name: String? = nil, isDirectory: Bool? = nil) {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.path = trimmed
+        let computedDir = isDirectory ?? trimmed.hasSuffix("/")
+        self.isDirectory = computedDir
+        if let name, !name.isEmpty {
+            self.name = name
+        } else {
+            let cleanPath = trimmed.hasSuffix("/") ? String(trimmed.dropLast()) : trimmed
+            let last = (cleanPath as NSString).lastPathComponent
+            self.name = last.isEmpty ? trimmed : last
+        }
     }
 }
 
@@ -3307,5 +3778,266 @@ public struct ZdrUsageSummary: Codable, Sendable, Equatable {
         plan = try c.decodeIfPresent(ZdrUsagePlan.self, forKey: .plan)
         today = try c.decodeIfPresent(ZdrUsageToday.self, forKey: .today) ?? ZdrUsageToday()
         offlineFallback = try c.decodeIfPresent(Bool.self, forKey: .offlineFallback) ?? false
+    }
+}
+
+// MARK: - Cloud Sandboxes (MicroVMs) & Platform Tools Types (`api.zdr.sh/v1`)
+
+public struct CloudBetaStatus: Codable, Sendable, Equatable {
+    public let enabled: Bool
+    public let microvm: Bool
+    public let features: [String]
+
+    private enum CodingKeys: String, CodingKey {
+        case enabled
+        case beta
+        case microvm
+        case boxes
+        case features
+    }
+
+    public init(enabled: Bool, microvm: Bool = false, features: [String] = []) {
+        self.enabled = enabled
+        self.microvm = microvm
+        self.features = features
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawEnabled = try c.decodeIfPresent(Bool.self, forKey: .enabled)
+        let rawBeta = try c.decodeIfPresent(Bool.self, forKey: .beta)
+        let rawMicrovm = try c.decodeIfPresent(Bool.self, forKey: .microvm)
+        let rawBoxes = try c.decodeIfPresent(Bool.self, forKey: .boxes)
+        let rawFeatures = try c.decodeIfPresent([String].self, forKey: .features) ?? []
+        let featuresHasBox = rawFeatures.contains { f in
+            let low = f.lowercased()
+            return low.contains("microvm") || low.contains("box") || low.contains("sandbox")
+        }
+        self.features = rawFeatures
+        self.microvm = (rawMicrovm ?? false) || (rawBoxes ?? false) || featuresHasBox
+        self.enabled = (rawEnabled ?? false) || (rawBeta ?? false) || self.microvm
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(enabled, forKey: .enabled)
+        try c.encode(microvm, forKey: .microvm)
+        try c.encode(features, forKey: .features)
+    }
+}
+
+public struct CloudSandboxSummary: Codable, Sendable, Equatable, Hashable, Identifiable {
+    public let id: String
+    public let name: String
+    public let status: String
+    public let image: String?
+    public let region: String?
+    public let updatedAt: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case status
+        case state
+        case image
+        case region
+        case updatedAt = "updated_at"
+        case createdAt = "created_at"
+    }
+
+    public init(
+        id: String,
+        name: String,
+        status: String,
+        image: String? = nil,
+        region: String? = nil,
+        updatedAt: String? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.status = status
+        self.image = image
+        self.region = region
+        self.updatedAt = updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedID = try c.decodeIfPresent(String.self, forKey: .id)
+        let decodedName = try c.decodeIfPresent(String.self, forKey: .name)
+        let resolvedName = decodedName ?? decodedID ?? ""
+        let resolvedID = decodedID ?? resolvedName
+        self.id = resolvedID
+        self.name = resolvedName
+        let rawStatus = try c.decodeIfPresent(String.self, forKey: .status)
+            ?? c.decodeIfPresent(String.self, forKey: .state)
+            ?? "unknown"
+        self.status = rawStatus
+        self.image = try c.decodeIfPresent(String.self, forKey: .image)
+        self.region = try c.decodeIfPresent(String.self, forKey: .region)
+        self.updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt)
+            ?? c.decodeIfPresent(String.self, forKey: .createdAt)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        try c.encode(status, forKey: .status)
+        try c.encodeIfPresent(image, forKey: .image)
+        try c.encodeIfPresent(region, forKey: .region)
+        try c.encodeIfPresent(updatedAt, forKey: .updatedAt)
+    }
+
+    public var isRunning: Bool {
+        status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "running"
+    }
+
+    public var displayStatus: String {
+        let cleaned = status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch cleaned {
+        case "running": return "Running"
+        case "stopped": return "Stopped"
+        case "suspended": return "Suspended"
+        case "starting": return "Starting"
+        case "stopping": return "Stopping"
+        default:
+            return cleaned.isEmpty ? "Unknown" : cleaned.prefix(1).uppercased() + cleaned.dropFirst()
+        }
+    }
+}
+
+public enum CloudSandboxLifecycleAction: String, Codable, Sendable, Equatable, CaseIterable, Hashable {
+    case start
+    case stop
+    case suspend
+    case resume
+
+    public var displayName: String {
+        switch self {
+        case .start: "Start"
+        case .stop: "Stop"
+        case .suspend: "Suspend"
+        case .resume: "Resume"
+        }
+    }
+}
+
+public struct CloudSandboxExecResult: Codable, Sendable, Equatable {
+    public let stdout: String
+    public let stderr: String
+    public let exitCode: Int32
+    public let running: Bool
+    public let jobID: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case stdout
+        case stderr
+        case exitCode = "exit_code"
+        case running
+        case job
+        case jobID = "job_id"
+    }
+
+    public init(
+        stdout: String = "",
+        stderr: String = "",
+        exitCode: Int32 = 0,
+        running: Bool = false,
+        jobID: String? = nil
+    ) {
+        self.stdout = stdout
+        self.stderr = stderr
+        self.exitCode = exitCode
+        self.running = running
+        self.jobID = jobID
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.stdout = try c.decodeIfPresent(String.self, forKey: .stdout) ?? ""
+        self.stderr = try c.decodeIfPresent(String.self, forKey: .stderr) ?? ""
+        self.exitCode = try c.decodeIfPresent(Int32.self, forKey: .exitCode) ?? 0
+        self.running = try c.decodeIfPresent(Bool.self, forKey: .running) ?? false
+        self.jobID = try c.decodeIfPresent(String.self, forKey: .job)
+            ?? c.decodeIfPresent(String.self, forKey: .jobID)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(stdout, forKey: .stdout)
+        try c.encode(stderr, forKey: .stderr)
+        try c.encode(exitCode, forKey: .exitCode)
+        try c.encode(running, forKey: .running)
+        try c.encodeIfPresent(jobID, forKey: .jobID)
+    }
+}
+
+public typealias CloudBoxExecResult = CloudSandboxExecResult
+
+public struct CloudWebSearchResult: Codable, Sendable, Equatable, Hashable {
+    public let title: String
+    public let url: String
+    public let snippet: String
+
+    public init(title: String, url: String, snippet: String) {
+        self.title = title
+        self.url = url
+        self.snippet = snippet
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        self.url = try c.decodeIfPresent(String.self, forKey: .url) ?? ""
+        self.snippet = try c.decodeIfPresent(String.self, forKey: .snippet) ?? ""
+    }
+}
+
+public struct CloudWebBrowseResult: Codable, Sendable, Equatable {
+    public let url: String
+    public let title: String
+    public let content: String
+    public let truncated: Bool
+
+    public init(url: String, title: String, content: String, truncated: Bool = false) {
+        self.url = url
+        self.title = title
+        self.content = content
+        self.truncated = truncated
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.url = try c.decodeIfPresent(String.self, forKey: .url) ?? ""
+        self.title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        self.content = try c.decodeIfPresent(String.self, forKey: .content) ?? ""
+        self.truncated = try c.decodeIfPresent(Bool.self, forKey: .truncated) ?? false
+    }
+}
+
+public struct CloudToolCall: Codable, Sendable, Equatable, Hashable, Identifiable {
+    public let id: String
+    public let name: String
+    public let argumentsJSON: String
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case argumentsJSON = "arguments"
+    }
+
+    public init(id: String, name: String, argumentsJSON: String) {
+        self.id = id
+        self.name = name
+        self.argumentsJSON = argumentsJSON
+    }
+
+    public var parsedArguments: JSONValue {
+        guard let data = argumentsJSON.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode(JSONValue.self, from: data) else {
+            return .object([:])
+        }
+        return decoded
     }
 }
