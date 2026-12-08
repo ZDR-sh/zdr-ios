@@ -236,10 +236,12 @@ struct Build12DesignSystemTests {
         #expect(buildPermOptions.first(where: { $0.id == .workspaceWrite })?.systemImage == "checkmark")
 
         // Cloud Sandbox states
-        let allStates: [ZDRCloudSandboxState] = [.running, .stopped, .starting, .stopping, .failed("Timeout")]
-        #expect(allStates.map(\.statusLabel) == ["Running", "Stopped", "Starting", "Stopping", "Unavailable"])
-        #expect(ZDRCloudSandboxState.running.lifecycleActionLabel == "Stop")
-        #expect(ZDRCloudSandboxState.running.lifecycleActionSymbol == "stop.fill")
+        let allStates: [ZDRCloudSandboxState] = [.running, .suspended, .stopped, .starting, .stopping, .failed("Timeout")]
+        #expect(allStates.map(\.statusLabel) == ["Running", "Suspended", "Stopped", "Starting", "Stopping", "Failed"])
+        #expect(ZDRCloudSandboxState.running.lifecycleActionLabel == "Suspend")
+        #expect(ZDRCloudSandboxState.running.lifecycleActionSymbol == "pause.fill")
+        #expect(ZDRCloudSandboxState.suspended.lifecycleActionLabel == "Resume")
+        #expect(ZDRCloudSandboxState.suspended.lifecycleActionSymbol == "play.fill")
         #expect(ZDRCloudSandboxState.stopped.lifecycleActionLabel == "Start")
         #expect(ZDRCloudSandboxState.stopped.lifecycleActionSymbol == "play.fill")
         #expect(ZDRCloudSandboxState.failed(nil).lifecycleActionLabel == "Start")
@@ -247,15 +249,18 @@ struct Build12DesignSystemTests {
         #expect(ZDRCloudSandboxState.starting.isTransitioning)
         #expect(ZDRCloudSandboxState.stopping.isTransitioning)
         #expect(!ZDRCloudSandboxState.running.isTransitioning)
+        #expect(!ZDRCloudSandboxState.suspended.isTransitioning)
         #expect(ZDRCloudSandboxState.starting.lifecycleActionLabel == nil)
         #expect(ZDRCloudSandboxState.stopping.lifecycleActionSymbol == nil)
         #expect(ZDRCloudSandboxState.running.statusSymbol == "checkmark.circle.fill")
-        #expect(ZDRCloudSandboxState.stopped.statusSymbol == "pause.circle")
+        #expect(ZDRCloudSandboxState.suspended.statusSymbol == "pause.circle.fill")
+        #expect(ZDRCloudSandboxState.stopped.statusSymbol == "stop.circle")
         #expect(ZDRCloudSandboxState.starting.statusSymbol == "circle.dotted")
         #expect(ZDRCloudSandboxState.failed(nil).statusSymbol == "exclamationmark.triangle.fill")
         #expect(ZDRCloudSandboxState.running.tone == .positive)
+        #expect(ZDRCloudSandboxState.suspended.tone == .warning)
         #expect(ZDRCloudSandboxState.stopped.tone == .neutral)
-        #expect(ZDRCloudSandboxState.starting.tone == .warning)
+        #expect(ZDRCloudSandboxState.starting.tone == .neutral)
         #expect(ZDRCloudSandboxState.failed(nil).tone == .danger)
     }
 

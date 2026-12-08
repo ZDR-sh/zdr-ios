@@ -315,6 +315,115 @@ struct ZDRCryptoVaultAndSecurityTests {
         }
     }
 
+    private final class CountingKeychainStorage: KeychainStorage, @unchecked Sendable {
+        private let backing = InMemoryKeychainStorage()
+        private let lock = NSLock()
+        private var loadCounts: [String: Int] = [:]
+
+        func loadCount(service: String, account: String) -> Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return loadCounts["\(service)::\(account)", default: 0]
+        }
+
+        func resetLoadCounts() {
+            lock.lock()
+            defer { lock.unlock() }
+            loadCounts.removeAll()
+        }
+
+        func save(_ data: Data, service: String, account: String) throws {
+            try backing.save(data, service: service, account: account)
+        }
+
+        func load(service: String, account: String) throws -> Data? {
+            lock.lock()
+            loadCounts["\(service)::\(account)", default: 0] += 1
+            lock.unlock()
+            return try backing.load(service: service, account: account)
+        }
+
+        func delete(service: String, account: String) throws {
+            try backing.delete(service: service, account: account)
+        }
+
+        func listAccounts(service: String) throws -> [String] {
+            try backing.listAccounts(service: service)
+        }
+
+        func deleteAll(service: String) throws {
+            try backing.deleteAll(service: service)
+        }
+    }
+
+    @Test("EphemeralLocalVault caches ML-KEM-768 key across repeated save/load without redundant Keychain tier reads and resets across burnAll")
+    func vaultKEMKeyCachingAndBurnReset() async throws {
+        let keychain = CountingKeychainStorage()
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("zdr-vault-cache-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let vault = EphemeralLocalVault(
+            mode: .encryptedOnDevice,
+            keychain: keychain,
+            vaultDirectoryURL: tempDir,
+            allowSecureEnclave: false
+        )
+
+        // First save checks tier lock once (absent), provisions software ML-KEM-768 key, and protects directory once.
+        let p1 = Data("payload-one".utf8)
+        let p2 = Data("payload-two".utf8)
+        let p3 = Data("payload-three".utf8)
+        try await vault.save(id: "rec-1", plaintext: p1)
+        #expect(keychain.loadCount(service: ZDRKeychainService.localVault, account: ZDRVaultKeychainAccount.mlkem768Tier) == 1)
+        #expect(keychain.loadCount(service: ZDRKeychainService.localVault, account: ZDRVaultKeychainAccount.mlkem768SoftwareIC) == 0)
+        #expect(await vault.isDirectoryExcludedFromBackup())
+
+        // Repeated saves and loads MUST use cachedKEMKey with ZERO additional Keychain reads.
+        try await vault.save(id: "rec-2", plaintext: p2)
+        try await vault.save(id: "rec-3", plaintext: p3)
+        try await vault.save(id: "rec-1", plaintext: p1)
+        #expect(try await vault.load(id: "rec-1") == p1)
+        #expect(try await vault.load(id: "rec-2") == p2)
+        #expect(try await vault.load(id: "rec-3") == p3)
+        #expect(try await vault.load(id: "rec-1") == p1)
+        #expect(keychain.loadCount(service: ZDRKeychainService.localVault, account: ZDRVaultKeychainAccount.mlkem768Tier) == 1)
+        #expect(keychain.loadCount(service: ZDRKeychainService.localVault, account: ZDRVaultKeychainAccount.mlkem768SoftwareIC) == 0)
+
+        // Cold reopen on a fresh vault actor verifies anti-downgrade tier pinning ONCE on first load, then caches.
+        keychain.resetLoadCounts()
+        let reopened = EphemeralLocalVault(
+            mode: .encryptedOnDevice,
+            keychain: keychain,
+            vaultDirectoryURL: tempDir,
+            allowSecureEnclave: false
+        )
+        #expect(try await reopened.load(id: "rec-1") == p1)
+        #expect(try await reopened.load(id: "rec-2") == p2)
+        #expect(try await reopened.load(id: "rec-3") == p3)
+        try await reopened.save(id: "rec-4", plaintext: Data("payload-four".utf8))
+        #expect(try await reopened.load(id: "rec-4") == Data("payload-four".utf8))
+        #expect(keychain.loadCount(service: ZDRKeychainService.localVault, account: ZDRVaultKeychainAccount.mlkem768Tier) == 1)
+        #expect(keychain.loadCount(service: ZDRKeychainService.localVault, account: ZDRVaultKeychainAccount.mlkem768SoftwareIC) == 1)
+
+        // burnAll() clears cachedKEMKey and directoryProtected so post-burn save re-provisions key & re-protects directory.
+        try await vault.burnAll()
+        #expect(!FileManager.default.fileExists(atPath: tempDir.path))
+        #expect(await vault.activeProtectionTier == nil)
+
+        keychain.resetLoadCounts()
+        let postBurnPayload = Data("post-burn-fresh-payload".utf8)
+        try await vault.save(id: "after-burn-1", plaintext: postBurnPayload)
+        #expect(keychain.loadCount(service: ZDRKeychainService.localVault, account: ZDRVaultKeychainAccount.mlkem768Tier) == 1)
+        #expect(await vault.isDirectoryExcludedFromBackup())
+        #expect(try await vault.load(id: "after-burn-1") == postBurnPayload)
+
+        // Subsequent post-burn save/load stay cached with zero extra Keychain reads.
+        try await vault.save(id: "after-burn-2", plaintext: p2)
+        #expect(try await vault.load(id: "after-burn-2") == p2)
+        #expect(keychain.loadCount(service: ZDRKeychainService.localVault, account: ZDRVaultKeychainAccount.mlkem768Tier) == 1)
+    }
+
     @Test("VaultBurnService wipes local sessions and credentials cleanly")
     func vaultBurnServiceFullDisconnect() async throws {
         let keychain = InMemoryKeychainStorage()

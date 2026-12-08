@@ -27,14 +27,26 @@ public enum TargetSelection: Hashable, Sendable, Codable {
     }
 }
 
-public enum ActiveCoordinatorSheet: String, Identifiable, Sendable, Equatable {
+public enum ActiveCoordinatorSheet: Identifiable, Sendable, Equatable, Hashable {
     case harnessSwitcher
     case pairing
     case sessionDrawer
     case settings
     case approval
+    case cloudSandboxDetail(boxID: String)
+    case createCloudSandbox
 
-    public var id: String { rawValue }
+    public var id: String {
+        switch self {
+        case .harnessSwitcher: "harnessSwitcher"
+        case .pairing: "pairing"
+        case .sessionDrawer: "sessionDrawer"
+        case .settings: "settings"
+        case .approval: "approval"
+        case .cloudSandboxDetail(let boxID): "cloudSandboxDetail:\(boxID)"
+        case .createCloudSandbox: "createCloudSandbox"
+        }
+    }
 }
 
 public enum CloudAuthState: Sendable, Equatable {
@@ -152,7 +164,13 @@ public struct ToolCallItem: Identifiable, Sendable, Equatable, Codable {
     public let name: String
     public var title: String
     public var summary: String
-    public var argumentsPretty: String
+    public var argumentsPretty: String {
+        didSet {
+            commandPreview = Self.extractCommandPreview(from: argumentsPretty)
+        }
+    }
+    /// Precomputed command/path/url preview derived once at init/mutation (zero `JSONSerialization` in SwiftUI `body`).
+    public private(set) var commandPreview: String?
     public var output: String
     public var isRunning: Bool
     public var isError: Bool
@@ -160,6 +178,21 @@ public struct ToolCallItem: Identifiable, Sendable, Equatable, Codable {
     public var diff: FileDiffRecord?
     public var sandbox: SandboxKind
     public var isExpanded: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case title
+        case summary
+        case argumentsPretty
+        case output
+        case isRunning
+        case isError
+        case durationMs
+        case diff
+        case sandbox
+        case isExpanded
+    }
 
     public init(
         id: String,
@@ -180,6 +213,7 @@ public struct ToolCallItem: Identifiable, Sendable, Equatable, Codable {
         self.title = title
         self.summary = summary
         self.argumentsPretty = argumentsPretty
+        self.commandPreview = Self.extractCommandPreview(from: argumentsPretty)
         self.output = output
         self.isRunning = isRunning
         self.isError = isError
@@ -187,6 +221,52 @@ public struct ToolCallItem: Identifiable, Sendable, Equatable, Codable {
         self.diff = diff
         self.sandbox = sandbox
         self.isExpanded = isExpanded
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.name = try c.decode(String.self, forKey: .name)
+        self.title = try c.decode(String.self, forKey: .title)
+        self.summary = try c.decode(String.self, forKey: .summary)
+        let args = try c.decodeIfPresent(String.self, forKey: .argumentsPretty) ?? "{}"
+        self.argumentsPretty = args
+        self.commandPreview = Self.extractCommandPreview(from: args)
+        self.output = try c.decodeIfPresent(String.self, forKey: .output) ?? ""
+        self.isRunning = try c.decodeIfPresent(Bool.self, forKey: .isRunning) ?? false
+        self.isError = try c.decodeIfPresent(Bool.self, forKey: .isError) ?? false
+        self.durationMs = try c.decodeIfPresent(UInt64.self, forKey: .durationMs) ?? 0
+        self.diff = try c.decodeIfPresent(FileDiffRecord.self, forKey: .diff)
+        self.sandbox = try c.decodeIfPresent(SandboxKind.self, forKey: .sandbox) ?? .seatbeltOrLandlock
+        self.isExpanded = try c.decodeIfPresent(Bool.self, forKey: .isExpanded) ?? false
+    }
+
+    public static func extractCommandPreview(from argumentsPretty: String) -> String? {
+        let trimmedArgs = argumentsPretty.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedArgs.isEmpty,
+              trimmedArgs != "{}",
+              let data = trimmedArgs.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        let priorityKeys = ["command", "cmd", "path", "file_path", "filePath", "url", "pattern", "query"]
+        for key in priorityKeys {
+            if let value = object[key] as? String {
+                let cleaned = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleaned.isEmpty {
+                    return cleaned
+                }
+            }
+        }
+        if let queries = object["queries"] as? [String] {
+            let cleaned = queries
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            if !cleaned.isEmpty {
+                return cleaned.joined(separator: ", ")
+            }
+        }
+        return nil
     }
 
     public var sfSymbolName: String {
@@ -211,7 +291,13 @@ public struct ChatMessage: Identifiable, Sendable, Equatable, Codable {
     public let id: String
     public let role: ChatMessageRole
     public var text: String
-    public var reasoning: String?
+    public var reasoning: String? {
+        didSet {
+            reasoningWordCount = Self.computeWordCount(reasoning)
+        }
+    }
+    /// Precomputed word count of `reasoning` updated on mutation (zero `.split` per SwiftUI frame).
+    public private(set) var reasoningWordCount: Int
     public var reasoningDurationSeconds: Int?
     public var attachments: [String]
     public var toolCalls: [ToolCallItem]
@@ -266,6 +352,7 @@ public struct ChatMessage: Identifiable, Sendable, Equatable, Codable {
         self.role = role
         self.text = text
         self.reasoning = reasoning
+        self.reasoningWordCount = Self.computeWordCount(reasoning)
         self.reasoningDurationSeconds = reasoningDurationSeconds
         self.attachments = attachments
         self.toolCalls = toolCalls
@@ -285,7 +372,9 @@ public struct ChatMessage: Identifiable, Sendable, Equatable, Codable {
         self.id = try container.decode(String.self, forKey: .id)
         self.role = try container.decode(ChatMessageRole.self, forKey: .role)
         self.text = try container.decode(String.self, forKey: .text)
-        self.reasoning = try container.decodeIfPresent(String.self, forKey: .reasoning)
+        let decodedReasoning = try container.decodeIfPresent(String.self, forKey: .reasoning)
+        self.reasoning = decodedReasoning
+        self.reasoningWordCount = Self.computeWordCount(decodedReasoning)
         self.reasoningDurationSeconds = try container.decodeIfPresent(Int.self, forKey: .reasoningDurationSeconds)
         self.attachments = try container.decodeIfPresent([String].self, forKey: .attachments) ?? []
         self.toolCalls = try container.decodeIfPresent([ToolCallItem].self, forKey: .toolCalls) ?? []
@@ -313,6 +402,23 @@ public struct ChatMessage: Identifiable, Sendable, Equatable, Codable {
         return rem == 0 ? "\(mins)m" : "\(mins)m \(rem)s"
     }
 
+    /// Zero-allocation O(N) word counter for reasoning text.
+    public static func computeWordCount(_ text: String?) -> Int {
+        guard let text, !text.isEmpty else { return 0 }
+        var count = 0
+        var inWord = false
+        for scalar in text.unicodeScalars {
+            let isSpace = scalar.properties.isWhitespace
+            if isSpace {
+                inWord = false
+            } else if !inWord {
+                inWord = true
+                count += 1
+            }
+        }
+        return count
+    }
+
     /// Quiet local character/word estimate for approximate output token count.
     public static func estimateApproximateTokens(text: String, reasoning: String? = nil) -> Int {
         let combined = [text, reasoning ?? ""]
@@ -335,8 +441,14 @@ public struct ConversationSession: Identifiable, Sendable, Equatable, Codable {
     public var modelID: String
     public var createdAt: Date
     public var updatedAt: Date
-    public var messages: [ChatMessage]
+    public var messages: [ChatMessage] {
+        didSet {
+            previewSnippet = Self.computePreviewSnippet(from: messages)
+        }
+    }
     public var isPinned: Bool
+    /// Precomputed single-line preview snippet updated on `messages` mutation (zero per-frame regex/replace work).
+    public private(set) var previewSnippet: String
 
     private enum CodingKeys: String, CodingKey {
         case id
@@ -373,6 +485,7 @@ public struct ConversationSession: Identifiable, Sendable, Equatable, Codable {
         self.updatedAt = updatedAt
         self.messages = messages
         self.isPinned = isPinned
+        self.previewSnippet = Self.computePreviewSnippet(from: messages)
     }
 
     public init(from decoder: Decoder) throws {
@@ -385,30 +498,67 @@ public struct ConversationSession: Identifiable, Sendable, Equatable, Codable {
         self.modelID = try container.decode(String.self, forKey: .modelID)
         self.createdAt = try container.decode(Date.self, forKey: .createdAt)
         self.updatedAt = try container.decode(Date.self, forKey: .updatedAt)
-        self.messages = try container.decodeIfPresent([ChatMessage].self, forKey: .messages) ?? []
+        let decodedMessages = try container.decodeIfPresent([ChatMessage].self, forKey: .messages) ?? []
+        self.messages = decodedMessages
         self.isPinned = try container.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
+        self.previewSnippet = Self.computePreviewSnippet(from: decodedMessages)
     }
 
-    /// Clean single-line preview snippet of the latest conversation message.
-    public var previewSnippet: String {
+    /// Clean single-line preview snippet of the latest conversation message (bounded single-pass).
+    public static func computePreviewSnippet(from messages: [ChatMessage]) -> String {
         if let latest = messages.last(where: {
             $0.role != .notice && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }) {
-            var cleaned = latest.text
-                .replacingOccurrences(of: "```", with: " ")
-                .replacingOccurrences(of: "`", with: "")
-                .replacingOccurrences(of: "### ", with: "")
-                .replacingOccurrences(of: "## ", with: "")
-                .replacingOccurrences(of: "# ", with: "")
-                .replacingOccurrences(of: "**", with: "")
-                .replacingOccurrences(of: "\r\n", with: " ")
-                .replacingOccurrences(of: "\n", with: " ")
-            while cleaned.contains("  ") {
-                cleaned = cleaned.replacingOccurrences(of: "  ", with: " ")
+            let prefixWindow = String(latest.text.prefix(400))
+            var out = ""
+            out.reserveCapacity(128)
+            var lastWasSpace = true
+            let chars = Array(prefixWindow)
+            var i = 0
+            while i < chars.count && out.count < 120 {
+                let ch = chars[i]
+                // Skip markdown fences ``` and inline backticks `
+                if ch == "`" {
+                    if i + 2 < chars.count && chars[i + 1] == "`" && chars[i + 2] == "`" {
+                        if !lastWasSpace {
+                            out.append(" ")
+                            lastWasSpace = true
+                        }
+                        i += 3
+                        continue
+                    }
+                    i += 1
+                    continue
+                }
+                // Skip bold ** markers
+                if ch == "*" && i + 1 < chars.count && chars[i + 1] == "*" {
+                    i += 2
+                    continue
+                }
+                // Skip leading markdown heading hashes (`# `, `## `, `### `)
+                if ch == "#" {
+                    var j = i
+                    while j < chars.count && chars[j] == "#" && (j - i) < 3 {
+                        j += 1
+                    }
+                    if j < chars.count && chars[j] == " " {
+                        i = j + 1
+                        continue
+                    }
+                }
+                if ch.isNewline || ch.isWhitespace {
+                    if !lastWasSpace {
+                        out.append(" ")
+                        lastWasSpace = true
+                    }
+                    i += 1
+                    continue
+                }
+                out.append(ch)
+                lastWasSpace = false
+                i += 1
             }
-            let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard trimmed.count > 120 else { return trimmed }
-            return String(trimmed.prefix(120)).trimmingCharacters(in: .whitespaces)
+            return out.trimmingCharacters(in: .whitespaces)
         }
         if let latestImage = messages.last(where: { !$0.generatedImages.isEmpty })?.generatedImages.last {
             let prompt = latestImage.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -480,6 +630,8 @@ public enum ZDRQAScene: String, Sendable, CaseIterable {
     case canvasStreamingTools = "canvas-streaming-tools"
     case canvasAgentPlan = "canvas-agent-plan"
     case cloudSandbox = "cloud-sandbox"
+    case cloudSandboxDetail = "cloud-sandbox-detail"
+    case createCloudSandbox = "create-cloud-sandbox"
     case harnessSwitcher = "harness-switcher"
     case approvalStandard = "approval-standard"
     case approvalDestructive = "approval-destructive"
@@ -500,6 +652,213 @@ public enum ZDRQAScene: String, Sendable, CaseIterable {
         #else
         return nil
         #endif
+    }
+}
+
+// MARK: - Isolated 120 Hz Streaming Draft Store (`P0.3`, `P1.3`)
+
+/// Dedicated `@Observable` store holding live streaming text and reasoning for the active assistant
+/// turn. Keeping 120 Hz deltas isolated here prevents `HarnessCoordinator.messages` from invalidating
+/// settled historical conversation rows on every frame.
+@MainActor
+@Observable
+public final class StreamingDraftStore {
+    public var messageID: String?
+    public var text: String = ""
+    public var reasoning: String = ""
+    public var reasoningWordCount: Int = 0
+    public var isActive: Bool = false
+    public var isThinkingActive: Bool = false
+    public var thinkingElapsedSeconds: Int = 0
+
+    public init() {}
+
+    public func begin(messageID: String, initialText: String = "", initialReasoning: String = "") {
+        self.messageID = messageID
+        self.text = initialText
+        self.reasoning = initialReasoning
+        self.reasoningWordCount = ChatMessage.computeWordCount(initialReasoning)
+        self.isActive = true
+        self.isThinkingActive = initialText.isEmpty
+        self.thinkingElapsedSeconds = 0
+    }
+
+    public func appendReasoning(_ delta: String) {
+        guard !delta.isEmpty else { return }
+        reasoning.append(delta)
+        reasoningWordCount = ChatMessage.computeWordCount(reasoning)
+    }
+
+    public func appendText(_ delta: String) {
+        guard !delta.isEmpty else { return }
+        text.append(delta)
+        if isThinkingActive {
+            isThinkingActive = false
+        }
+    }
+
+    public func reset() {
+        messageID = nil
+        text.removeAll(keepingCapacity: false)
+        reasoning.removeAll(keepingCapacity: false)
+        reasoningWordCount = 0
+        isActive = false
+        isThinkingActive = false
+        thinkingElapsedSeconds = 0
+    }
+}
+
+// MARK: - Off-MainActor Coalesced Vault Persistence Queue (`P0.5`)
+
+/// Off-MainActor persistence queue for `EphemeralLocalVault`:
+/// - Runs `JSONEncoder`/`JSONDecoder` and vault I/O off `@MainActor`.
+/// - Coalesces rapid per-session writes (250ms debounce, latest snapshot wins).
+/// - Enforces a monotonic `burnGeneration` fence so `burnAllSessions()` synchronously drops
+///   any queued or in-flight write before calling `localVault.burnAll()`.
+public actor SessionVaultPersistenceQueue {
+    public static let defaultDebounceNanoseconds: UInt64 = 250_000_000
+
+    private let localVault: EphemeralLocalVault
+    private let debounceNanoseconds: UInt64
+    private let encoder = JSONEncoder()
+
+    private var burnGeneration: UInt64 = 0
+    private var pendingSessions: [String: (session: ConversationSession, generation: UInt64)] = [:]
+    private var scheduledTasks: [String: Task<Void, Never>] = [:]
+    private var deletedIDsAtGeneration: [String: UInt64] = [:]
+    internal private(set) var completedWriteCount: Int = 0
+
+    public init(
+        localVault: EphemeralLocalVault,
+        debounceNanoseconds: UInt64 = SessionVaultPersistenceQueue.defaultDebounceNanoseconds
+    ) {
+        self.localVault = localVault
+        self.debounceNanoseconds = debounceNanoseconds
+    }
+
+    public func currentBurnGeneration() -> UInt64 {
+        burnGeneration
+    }
+
+    public func enqueueSave(_ session: ConversationSession, generation: UInt64) {
+        guard generation == burnGeneration else { return }
+        if let deletedGen = deletedIDsAtGeneration[session.id], deletedGen > generation {
+            return
+        }
+        pendingSessions[session.id] = (session, generation)
+        scheduledTasks[session.id]?.cancel()
+        let sessionID = session.id
+        let delay = debounceNanoseconds
+        scheduledTasks[sessionID] = Task { [weak self] in
+            if delay > 0 {
+                try? await Task.sleep(nanoseconds: delay)
+            }
+            guard !Task.isCancelled, let self else { return }
+            await self.writePendingSession(id: sessionID)
+        }
+    }
+
+    public func saveImmediately(_ session: ConversationSession, generation: UInt64) async {
+        guard generation == burnGeneration else { return }
+        scheduledTasks[session.id]?.cancel()
+        scheduledTasks.removeValue(forKey: session.id)
+        pendingSessions.removeValue(forKey: session.id)
+        await performWrite(session: session, expectedGeneration: generation)
+    }
+
+    public func cancelAndDelete(id sessionID: String) async {
+        scheduledTasks[sessionID]?.cancel()
+        scheduledTasks.removeValue(forKey: sessionID)
+        pendingSessions.removeValue(forKey: sessionID)
+        deletedIDsAtGeneration[sessionID] = burnGeneration
+        try? await localVault.delete(id: sessionID)
+    }
+
+    /// Bumps the monotonic burn generation and cancels all pending debounced writes synchronously
+    /// inside the queue actor before `localVault.burnAll()` executes.
+    @discardableResult
+    public func fenceForBurnAll() -> UInt64 {
+        burnGeneration &+= 1
+        for (_, task) in scheduledTasks {
+            task.cancel()
+        }
+        scheduledTasks.removeAll()
+        pendingSessions.removeAll()
+        deletedIDsAtGeneration.removeAll()
+        return burnGeneration
+    }
+
+    /// Immediately flushes all pending debounced writes (called on `.background` scene phase).
+    public func flushAll() async {
+        for (_, task) in scheduledTasks {
+            task.cancel()
+        }
+        scheduledTasks.removeAll()
+        let snapshot = pendingSessions
+        pendingSessions.removeAll()
+        for (_, entry) in snapshot {
+            await performWrite(session: entry.session, expectedGeneration: entry.generation)
+        }
+    }
+
+    /// Loads and decodes all persisted sessions off `@MainActor` via bounded concurrency (`maxConcurrent = 4`).
+    public func restoreAllSessions(autoBurnCutoff: Date?) async -> [ConversationSession] {
+        guard let ids = try? await localVault.listIDs(), !ids.isEmpty else {
+            return []
+        }
+        let vault = localVault
+        let maxConcurrent = 4
+        return await withTaskGroup(of: ConversationSession?.self) { group in
+            var loaded: [ConversationSession] = []
+            loaded.reserveCapacity(ids.count)
+            var nextIndex = 0
+
+            func addNext() {
+                guard nextIndex < ids.count else { return }
+                let id = ids[nextIndex]
+                nextIndex += 1
+                group.addTask {
+                    guard var data = try? await vault.load(id: id) else { return nil }
+                    defer { zeroize(&data) }
+                    let localDecoder = JSONDecoder()
+                    guard let session = try? localDecoder.decode(ConversationSession.self, from: data) else {
+                        return nil
+                    }
+                    if let cutoff = autoBurnCutoff, session.updatedAt < cutoff {
+                        try? await vault.delete(id: id)
+                        return nil
+                    }
+                    return session
+                }
+            }
+
+            for _ in 0..<min(maxConcurrent, ids.count) {
+                addNext()
+            }
+            for await maybeSession in group {
+                if let session = maybeSession {
+                    loaded.append(session)
+                }
+                addNext()
+            }
+            return loaded
+        }
+    }
+
+    private func writePendingSession(id sessionID: String) async {
+        scheduledTasks.removeValue(forKey: sessionID)
+        guard let entry = pendingSessions.removeValue(forKey: sessionID) else { return }
+        await performWrite(session: entry.session, expectedGeneration: entry.generation)
+    }
+
+    private func performWrite(session: ConversationSession, expectedGeneration: UInt64) async {
+        guard expectedGeneration == burnGeneration else { return }
+        if var encoded = try? encoder.encode(session) {
+            defer { zeroize(&encoded) }
+            guard expectedGeneration == burnGeneration else { return }
+            try? await localVault.save(id: session.id, plaintext: encoded)
+            completedWriteCount += 1
+        }
     }
 }
 
@@ -527,8 +886,19 @@ public final class HarnessCoordinator {
     public var cloudAuthError: String?
     public var accountBalanceEur: Double?
     public var cloudBetaEnabled: Bool = false
+    public var cloudBetaStatus: CloudBetaStatus?
     public var cloudSandboxes: [CloudSandboxSummary] = []
-    public var models: [ZdrModelInfo] = ZDRModelCatalog.builtinModels
+    public var cloudSandboxImages: [CloudSandboxImage] = []
+    public var cloudSandboxSnapshots: [CloudSandboxSnapshot] = []
+    public var cloudSandboxGallerySnapshots: [CloudSandboxSnapshot] = []
+    public var isLoadingCloudSandboxes: Bool = false
+    public var isSubmittingCloudSandboxAction: Bool = false
+    public var cloudSandboxOperationError: String?
+    public var models: [ZdrModelInfo] = ZDRModelCatalog.builtinModels {
+        didSet {
+            modelsByID = Dictionary(uniqueKeysWithValues: models.map { ($0.id, $0) })
+        }
+    }
     public var selectedModelID: String = ZDRModelCatalog.defaultModelID {
         didSet { savePreferences() }
     }
@@ -556,6 +926,8 @@ public final class HarnessCoordinator {
     public var sessions: [ConversationSession] = []
     public var activeSessionID: String = ZDRBrandedID.makeSessionID()
     public var messages: [ChatMessage] = []
+    /// Isolated 120 Hz live streaming text/reasoning store (`P0.3`).
+    public let streamingDraft = StreamingDraftStore()
     public var draftsBySessionID: [String: String] = [:]
     public var composerDraft: String = "" {
         didSet {
@@ -596,25 +968,34 @@ public final class HarnessCoordinator {
     }
 
     public var activeModelInfo: ZdrModelInfo? {
-        models.first(where: { $0.id == selectedModelID })
-            ?? ZDRModelCatalog.builtinModels.first(where: { $0.id == selectedModelID })
+        modelsByID[selectedModelID] ?? ZDRModelCatalog.builtinModelsByID[selectedModelID]
     }
 
     public var activeModelSupportedReasoningEfforts: [ReasoningEffort] {
-        let supported = Set((activeModelInfo?.supportedReasoningEfforts ?? []).map { $0.lowercased() })
-        guard !supported.isEmpty else { return [] }
-        return [.off, .low, .medium, .high, .max].filter { $0 == .off || supported.contains($0.rawValue) }
+        guard let rawEfforts = activeModelInfo?.supportedReasoningEfforts, !rawEfforts.isEmpty else {
+            return []
+        }
+        var result: [ReasoningEffort] = [.off]
+        for effort in [ReasoningEffort.low, .medium, .high, .max] {
+            if rawEfforts.contains(where: { $0.caseInsensitiveCompare(effort.rawValue) == .orderedSame }) {
+                result.append(effort)
+            }
+        }
+        return result.count > 1 ? result : []
     }
 
     public func effectiveCloudReasoningEffort(for modelID: String) -> ReasoningEffort {
-        let info = models.first(where: { $0.id == modelID })
-            ?? ZDRModelCatalog.builtinModels.first(where: { $0.id == modelID })
-        let supported = Set((info?.supportedReasoningEfforts ?? []).map { $0.lowercased() })
-        guard !supported.isEmpty else { return .off }
+        let info = modelsByID[modelID] ?? ZDRModelCatalog.builtinModelsByID[modelID]
+        guard let rawEfforts = info?.supportedReasoningEfforts, !rawEfforts.isEmpty else {
+            return .off
+        }
         if reasoningEffort == .off { return .off }
-        if supported.contains(reasoningEffort.rawValue) { return reasoningEffort }
-        if reasoningEffort == .medium && supported.contains("high") { return .high }
-        if supported.contains("low") { return .low }
+        func supports(_ raw: String) -> Bool {
+            rawEfforts.contains { $0.caseInsensitiveCompare(raw) == .orderedSame }
+        }
+        if supports(reasoningEffort.rawValue) { return reasoningEffort }
+        if reasoningEffort == .medium && supports("high") { return .high }
+        if supports("low") { return .low }
         return .off
     }
 
@@ -691,10 +1072,22 @@ public final class HarnessCoordinator {
     public var pairingState: PairingFlowState = .scanning
 
     // Sheet routing
-    public var activeSheet: ActiveCoordinatorSheet?
+    public var activeSheet: ActiveCoordinatorSheet? {
+        didSet {
+            if oldValue != activeSheet {
+                updateBonjourDiscoveryState()
+            }
+        }
+    }
 
     // First-run onboarding state (smart existing-user migration, isolated in QA scenes)
-    public private(set) var hasCompletedOnboarding: Bool = false
+    public private(set) var hasCompletedOnboarding: Bool = false {
+        didSet {
+            if oldValue != hasCompletedOnboarding {
+                updateBonjourDiscoveryState()
+            }
+        }
+    }
     public private(set) var isRunningQAScene: Bool = false
 
     public var shouldPresentOnboarding: Bool {
@@ -814,7 +1207,7 @@ public final class HarnessCoordinator {
     }
 
     public var activeModelDisplayName: String {
-        ZDRModelCatalog.displayName(for: selectedModelID, catalog: models)
+        ZDRModelCatalog.displayName(for: selectedModelID, catalogByID: modelsByID)
     }
 
     public var isHarnessConnected: Bool {
@@ -851,6 +1244,7 @@ public final class HarnessCoordinator {
     private let identityStore: DeviceIdentityStore
     private let pairedStore: PairedHarnessStore
     private let localVault: EphemeralLocalVault
+    internal let persistenceQueue: SessionVaultPersistenceQueue
     private let burnService: VaultBurnService
     private let biometricGate: any BiometricAuthenticating
     private let bonjourDiscovery: BonjourHarnessDiscovery
@@ -863,6 +1257,18 @@ public final class HarnessCoordinator {
     private let pairingClient: RemotePairingClient
     private let wsConnector: any RemoteWebSocketConnector
     private let allowLoopbackForTesting: Bool
+
+    @ObservationIgnored private var modelsByID: [String: ZdrModelInfo] = ZDRModelCatalog.builtinModelsByID
+    @ObservationIgnored private var vaultBurnGeneration: UInt64 = 0
+    @ObservationIgnored private var redactionAPIKeySnapshot: String?
+    @ObservationIgnored private var hasLoadedRedactionAPIKeySnapshot: Bool = false
+    @ObservationIgnored private var isSceneActive: Bool = true
+    @ObservationIgnored private var hasBootstrapped: Bool = false
+    @ObservationIgnored private var inFlightWorkbenchRefresh: (sessionID: String?, task: Task<Void, Error>)?
+    @ObservationIgnored private var harnessAttachmentGeneration: UInt64 = 0
+    @ObservationIgnored private var sandboxWorkspaceFilesCache: [String: [WorkspaceFileEntry]] = [:]
+    @ObservationIgnored private var activeSandboxEventSubscriptions: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var lastSyncedVaultMode: ZDRStorageMode?
 
     private var activeHarnessTransport: (any HarnessTransport)?
     private var harnessEventTask: Task<Void, Never>?
@@ -897,9 +1303,6 @@ public final class HarnessCoordinator {
     internal var deviceLoginMaxTransientRetries: Int = 4
     public static let maxCloudSandboxToolRounds = 6
 
-    private let jsonEncoder = JSONEncoder()
-    private let jsonDecoder = JSONDecoder()
-
     // MARK: - Initialization
 
     public init(
@@ -924,7 +1327,7 @@ public final class HarnessCoordinator {
         self.allowLoopbackForTesting = allowLoopbackForTesting
         self.customImageGenerator = imageGenerator
         self.svgRasterizer = svgRasterizer ?? { svg, size in
-            try await ZDRSVGRasterizer.rasterize(svg: svg, size: size)
+            try await ZDRSVGRasterizer.rasterize(svg: svg, size: size, alreadySanitized: true)
         }
         self.voiceDictationEngine = voiceDictationEngine
         self.streamCoalesceNanoseconds = max(1_000_000, streamCoalesceNanoseconds)
@@ -935,6 +1338,7 @@ public final class HarnessCoordinator {
             keychain: keychain,
             vaultDirectoryURL: vaultDirectoryURL
         )
+        self.persistenceQueue = SessionVaultPersistenceQueue(localVault: self.localVault)
         self.burnService = VaultBurnService(vault: self.localVault, keychain: keychain)
         self.bonjourDiscovery = BonjourHarnessDiscovery()
         self.pairingClient = RemotePairingClient(
@@ -968,12 +1372,18 @@ public final class HarnessCoordinator {
         }
         #endif
 
+        hasBootstrapped = true
         await syncVaultMode()
-        await restoreCloudSessionFromKeychain()
-        await reloadPairedHarnesses()
-        await restoreLocalSessionsIfPermitted()
+
+        // P0.6: Restore local state (paired harnesses + parallel vault sessions) IMMEDIATELY
+        // in parallel with cloud auth/metadata so local history is visible in <50ms.
+        async let localHarnesses: Void = reloadPairedHarnesses()
+        async let localSessions: Void = restoreLocalSessionsIfPermitted()
+        async let cloudRestore: Void = restoreCloudSessionFromKeychain()
+        _ = await (localHarnesses, localSessions, cloudRestore)
+
         migrateExistingUserOnboardingIfNeeded(includeAsyncRestoredState: true)
-        startBonjourDiscovery()
+        updateBonjourDiscoveryState()
         startNetworkPathMonitoring()
 
         #if DEBUG
@@ -989,6 +1399,17 @@ public final class HarnessCoordinator {
             await selectTarget(.loopback(port: port, token: token))
         }
         #endif
+    }
+
+    /// Updates foreground/background scene activity so mDNS Bonjour pauses when backgrounded (`P1.7`).
+    public func setSceneActive(_ isActive: Bool) {
+        isSceneActive = isActive
+        updateBonjourDiscoveryState()
+    }
+
+    /// Flushes any debounced off-MainActor encrypted vault writes immediately (e.g. on `.background`).
+    public func flushPendingVaultWrites() async {
+        await persistenceQueue.flushAll()
     }
 
     public func shutdownDiscovery() {
@@ -1200,6 +1621,9 @@ public final class HarnessCoordinator {
         pairedHarnessID: String? = nil,
         hydrateStateOnConnect: Bool = true
     ) async throws {
+        harnessAttachmentGeneration &+= 1
+        inFlightWorkbenchRefresh?.task.cancel()
+        inFlightWorkbenchRefresh = nil
         activeHarnessTransport = transport
         connectionState = .connecting
 
@@ -1292,6 +1716,9 @@ public final class HarnessCoordinator {
     }
 
     private func disconnectCurrentHarness() async {
+        harnessAttachmentGeneration &+= 1
+        inFlightWorkbenchRefresh?.task.cancel()
+        inFlightWorkbenchRefresh = nil
         harnessEventTask?.cancel()
         harnessEventTask = nil
         harnessStateTask?.cancel()
@@ -1304,11 +1731,32 @@ public final class HarnessCoordinator {
 
     public func refreshWorkbenchState(sessionID: String? = nil) async throws {
         guard let transport = activeHarnessTransport else { return }
-        let reply = try await transport.send(
-            .getState(sessionID: sessionID ?? activeHarnessSessionID),
-            requestID: ZDRBrandedID.makeRequestID()
-        )
-        handleServerEvent(reply)
+        let resolvedSessionID = sessionID ?? activeHarnessSessionID
+        if let existing = inFlightWorkbenchRefresh, existing.sessionID == resolvedSessionID {
+            try await existing.task.value
+            return
+        }
+        let expectedGeneration = harnessAttachmentGeneration
+        let task = Task<Void, Error> { @MainActor [weak self] in
+            let reply = try await transport.send(
+                .getState(sessionID: resolvedSessionID),
+                requestID: ZDRBrandedID.makeRequestID()
+            )
+            try Task.checkCancellation()
+            guard let self,
+                  self.harnessAttachmentGeneration == expectedGeneration,
+                  self.activeHarnessTransport != nil else {
+                return
+            }
+            self.handleServerEvent(reply)
+        }
+        inFlightWorkbenchRefresh = (resolvedSessionID, task)
+        defer {
+            if inFlightWorkbenchRefresh?.task == task {
+                inFlightWorkbenchRefresh = nil
+            }
+        }
+        try await task.value
     }
 
     // MARK: - Messaging, Picture Creation & Streaming
@@ -1935,17 +2383,18 @@ public final class HarnessCoordinator {
 
     public func cancelActiveGeneration() {
         resolvePendingSandboxApprovalIfNeeded(approved: false)
-        flushStreamingBuffersNow()
+        commitStreamingDraftToMessages()
         activeStreamGeneration &+= 1
         streamingTask?.cancel()
         streamingTask = nil
         stopThinkingTimer()
         let wasGenerating = isGenerating || streamingMessageID != nil
+        streamingDraft.reset()
         isGenerating = false
         activeStatusVerb = nil
 
         if let msgID = streamingMessageID,
-           let idx = messages.firstIndex(where: { $0.id == msgID }) {
+           let idx = messageIndexFastPath(id: msgID) {
             messages[idx].isStreaming = false
             for iIdx in messages[idx].generatedImages.indices {
                 if messages[idx].generatedImages[iIdx].isGenerating {
@@ -1985,6 +2434,8 @@ public final class HarnessCoordinator {
     }
 
     public func setExecutionMode(_ mode: ExecutionMode) async {
+        inFlightWorkbenchRefresh?.task.cancel()
+        inFlightWorkbenchRefresh = nil
         executionMode = mode
         guard let transport = activeHarnessTransport,
               let sessionID = activeHarnessSessionID else { return }
@@ -2009,6 +2460,8 @@ public final class HarnessCoordinator {
             )
             return
         }
+        inFlightWorkbenchRefresh?.task.cancel()
+        inFlightWorkbenchRefresh = nil
         permissionMode = mode
         guard let transport = activeHarnessTransport,
               let sessionID = activeHarnessSessionID else { return }
@@ -2024,6 +2477,8 @@ public final class HarnessCoordinator {
     }
 
     public func selectModel(_ modelID: String) async {
+        inFlightWorkbenchRefresh?.task.cancel()
+        inFlightWorkbenchRefresh = nil
         selectedModelID = modelID
         guard let transport = activeHarnessTransport,
               let sessionID = activeHarnessSessionID else { return }
@@ -2041,6 +2496,8 @@ public final class HarnessCoordinator {
     /// Switches model on the active target (ZDR Cloud, Cloud Sandbox, or Paired Harness)
     /// without disconnecting the active computer or sandbox.
     public func selectModelForActiveTarget(_ modelID: String) async {
+        inFlightWorkbenchRefresh?.task.cancel()
+        inFlightWorkbenchRefresh = nil
         selectedModelID = modelID
         if let idx = sessions.firstIndex(where: { $0.id == activeSessionID }) {
             sessions[idx].modelID = modelID
@@ -2140,10 +2597,53 @@ public final class HarnessCoordinator {
     }
 
     public func requestWorkspaceFiles(query: String? = nil) async {
-        guard let transport = activeHarnessTransport,
-              let sessionID = activeHarnessSessionID else { return }
         let trimmedQuery = query?.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveQuery = (trimmedQuery?.isEmpty == false) ? trimmedQuery : nil
+
+        if case .cloudSandbox(let sandboxID, let sandboxName) = activeTarget {
+            guard isCloudSignedIn else { return }
+            let boxIdentifier = sandboxID.isEmpty ? sandboxName : sandboxID
+            var cached = sandboxWorkspaceFilesCache[sandboxID]
+            if cached == nil {
+                do {
+                    let findCmd = "find /workspace -maxdepth 4 -type f -not -path '*/.git/*' -not -path '*/node_modules/*' -not -path '*/.build/*' 2>/dev/null | head -n 400"
+                    let res = try await cloudTransport.execCloudSandboxCommand(
+                        identifier: boxIdentifier,
+                        command: findCmd,
+                        cwd: "/workspace",
+                        timeoutSeconds: 15
+                    )
+                    let parsed: [WorkspaceFileEntry] = res.stdout
+                        .split(whereSeparator: \.isNewline)
+                        .compactMap { rawLine in
+                            var path = String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !path.isEmpty else { return nil }
+                            if path.hasPrefix("/workspace/") {
+                                path = String(path.dropFirst("/workspace/".count))
+                            } else if path.hasPrefix("./") {
+                                path = String(path.dropFirst(2))
+                            }
+                            return WorkspaceFileEntry(path: path, isDirectory: false)
+                        }
+                    sandboxWorkspaceFilesCache[sandboxID] = parsed
+                    cached = parsed
+                } catch {
+                    return
+                }
+            }
+            guard let allEntries = cached else { return }
+            if let q = effectiveQuery?.lowercased() {
+                workspaceFiles = allEntries.filter {
+                    $0.path.lowercased().contains(q) || $0.name.lowercased().contains(q)
+                }
+            } else {
+                workspaceFiles = allEntries
+            }
+            return
+        }
+
+        guard let transport = activeHarnessTransport,
+              let sessionID = activeHarnessSessionID else { return }
         do {
             let reply = try await transport.send(
                 .listWorkspaceFiles(sessionID: sessionID, query: effectiveQuery),
@@ -2152,6 +2652,14 @@ public final class HarnessCoordinator {
             handleServerEvent(reply)
         } catch {
             handleTransportError(error)
+        }
+    }
+
+    public func invalidateCloudSandboxWorkspaceFilesCache(for sandboxID: String? = nil) {
+        if let sandboxID {
+            sandboxWorkspaceFilesCache.removeValue(forKey: sandboxID)
+        } else {
+            sandboxWorkspaceFilesCache.removeAll()
         }
     }
 
@@ -2240,18 +2748,72 @@ public final class HarnessCoordinator {
 
     // MARK: - Cloud Sandboxes Management
 
+    public func openCloudSandboxDetail(boxID: String) {
+        cloudSandboxOperationError = nil
+        activeSheet = .cloudSandboxDetail(boxID: boxID)
+    }
+
+    public func openCreateCloudSandbox() {
+        cloudSandboxOperationError = nil
+        activeSheet = .createCloudSandbox
+    }
+
+    public func cloudSandbox(forIdentifier identifier: String) -> CloudSandboxSummary? {
+        cloudSandboxes.first(where: { $0.id == identifier || $0.name == identifier })
+    }
+
+    private func spliceCloudSandbox(_ updated: CloudSandboxSummary) {
+        if let idx = cloudSandboxes.firstIndex(where: { $0.id == updated.id || $0.name == updated.name }) {
+            let existing = cloudSandboxes[idx]
+            // Preserve richer existing metadata if a legacy stub returned minimal fields.
+            let merged: CloudSandboxSummary
+            if updated.image == nil && updated.size == nil && updated.vcpus == nil && existing.image != nil {
+                merged = existing.withOptimisticState(updated.state)
+            } else {
+                merged = updated
+            }
+            cloudSandboxes[idx] = merged
+        } else {
+            cloudSandboxes.insert(updated, at: 0)
+        }
+
+        // Bug #10 fix: keep activeTarget & session targetName in sync after renames.
+        if case .cloudSandbox(let activeID, let activeName) = activeTarget,
+           (activeID == updated.id || activeName == updated.name),
+           activeName != updated.name {
+            activeTarget = .cloudSandbox(id: updated.id, name: updated.name)
+        }
+        for idx in sessions.indices where !sessions[idx].targetIsHarness && sessions[idx].harnessID == updated.id {
+            if sessions[idx].targetName != updated.name {
+                sessions[idx].targetName = updated.name
+            }
+        }
+    }
+
     public func refreshCloudSandboxes() async {
         guard isCloudSignedIn else {
+            cloudBetaStatus = nil
             cloudBetaEnabled = false
             cloudSandboxes = []
+            cloudSandboxImages = []
+            cloudSandboxSnapshots = []
+            cloudSandboxGallerySnapshots = []
             return
         }
+        isLoadingCloudSandboxes = true
+        defer { isLoadingCloudSandboxes = false }
         do {
             let beta = try await cloudTransport.fetchBetaStatus()
-            cloudBetaEnabled = beta.enabled
-            if beta.enabled {
+            cloudBetaStatus = beta
+            cloudBetaEnabled = beta.isSandboxesAvailable
+            if beta.isSandboxesAvailable {
                 let list = try await cloudTransport.listCloudSandboxes()
                 cloudSandboxes = list
+                if case .cloudSandbox(let activeID, let activeName) = activeTarget,
+                   let match = list.first(where: { $0.id == activeID }),
+                   match.name != activeName {
+                    activeTarget = .cloudSandbox(id: match.id, name: match.name)
+                }
             } else {
                 cloudSandboxes = []
             }
@@ -2263,16 +2825,463 @@ public final class HarnessCoordinator {
         }
     }
 
+    @discardableResult
+    public func refreshCloudSandbox(identifier: String) async -> CloudSandboxSummary? {
+        guard isCloudSignedIn else { return nil }
+        do {
+            let box = try await cloudTransport.getCloudSandbox(identifier: identifier)
+            spliceCloudSandbox(box)
+            return box
+        } catch {
+            handleTransportError(error)
+            return nil
+        }
+    }
+
+    public func loadCloudSandboxImages() async {
+        guard isCloudSignedIn else { return }
+        do {
+            cloudSandboxImages = try await cloudTransport.listCloudSandboxImages()
+        } catch {
+            cloudSandboxOperationError = error.localizedDescription
+        }
+    }
+
+    public func loadCloudSandboxSnapshots() async {
+        guard isCloudSignedIn else { return }
+        do {
+            let list = try await cloudTransport.listCloudSandboxSnapshots()
+            cloudSandboxSnapshots = list.snapshots
+            cloudSandboxGallerySnapshots = list.gallery
+        } catch {
+            cloudSandboxOperationError = error.localizedDescription
+        }
+    }
+
+    @discardableResult
+    public func createCloudSandbox(
+        _ request: CloudSandboxCreateRequest,
+        selectAsActiveTarget: Bool = true
+    ) async throws -> CloudSandboxSummary {
+        isSubmittingCloudSandboxAction = true
+        cloudSandboxOperationError = nil
+        defer { isSubmittingCloudSandboxAction = false }
+        do {
+            let created = try await cloudTransport.createCloudSandbox(request)
+            spliceCloudSandbox(created)
+            if selectAsActiveTarget {
+                await selectTarget(.cloudSandbox(id: created.id, name: created.name))
+            }
+            if activeSheet == .createCloudSandbox {
+                activeSheet = nil
+            }
+            return created
+        } catch {
+            cloudSandboxOperationError = error.localizedDescription
+            handleTransportError(error)
+            throw error
+        }
+    }
+
+    @discardableResult
+    public func patchCloudSandbox(
+        identifier: String,
+        patch: CloudSandboxPatchRequest
+    ) async throws -> CloudSandboxSummary {
+        isSubmittingCloudSandboxAction = true
+        cloudSandboxOperationError = nil
+        defer { isSubmittingCloudSandboxAction = false }
+        do {
+            let updated = try await cloudTransport.patchCloudSandbox(identifier: identifier, patch: patch)
+            spliceCloudSandbox(updated)
+            return updated
+        } catch {
+            cloudSandboxOperationError = error.localizedDescription
+            handleTransportError(error)
+            throw error
+        }
+    }
+
+    @discardableResult
+    public func renameCloudSandbox(
+        identifier: String,
+        newName: String
+    ) async throws -> CloudSandboxSummary {
+        isSubmittingCloudSandboxAction = true
+        cloudSandboxOperationError = nil
+        defer { isSubmittingCloudSandboxAction = false }
+        do {
+            let updated = try await cloudTransport.renameCloudSandbox(identifier: identifier, newName: newName)
+            spliceCloudSandbox(updated)
+            return updated
+        } catch {
+            cloudSandboxOperationError = error.localizedDescription
+            handleTransportError(error)
+            throw error
+        }
+    }
+
+    @discardableResult
+    public func resizeCloudSandbox(
+        identifier: String,
+        size: CloudSandboxSize
+    ) async throws -> CloudSandboxSummary {
+        isSubmittingCloudSandboxAction = true
+        cloudSandboxOperationError = nil
+        let previous = cloudSandbox(forIdentifier: identifier)
+        if let prev = previous {
+            spliceCloudSandbox(prev.withOptimisticState("resizing"))
+        }
+        defer { isSubmittingCloudSandboxAction = false }
+        do {
+            let updated = try await cloudTransport.resizeCloudSandbox(identifier: identifier, size: size)
+            spliceCloudSandbox(updated)
+            return updated
+        } catch {
+            if let prev = previous {
+                spliceCloudSandbox(prev)
+            }
+            cloudSandboxOperationError = error.localizedDescription
+            handleTransportError(error)
+            throw error
+        }
+    }
+
+    @discardableResult
+    public func forkCloudSandbox(
+        identifier: String,
+        count: Int? = nil,
+        project: String? = nil
+    ) async throws -> [CloudSandboxSummary] {
+        isSubmittingCloudSandboxAction = true
+        cloudSandboxOperationError = nil
+        defer { isSubmittingCloudSandboxAction = false }
+        do {
+            let forked = try await cloudTransport.forkCloudSandbox(
+                identifier: identifier,
+                count: count,
+                project: project
+            )
+            for box in forked.reversed() {
+                spliceCloudSandbox(box)
+            }
+            return forked
+        } catch {
+            cloudSandboxOperationError = error.localizedDescription
+            handleTransportError(error)
+            throw error
+        }
+    }
+
+    public func deleteCloudSandbox(identifier: String) async throws {
+        isSubmittingCloudSandboxAction = true
+        cloudSandboxOperationError = nil
+        let existing = cloudSandbox(forIdentifier: identifier)
+        if let existing {
+            spliceCloudSandbox(existing.withOptimisticState("deleting"))
+        }
+        defer { isSubmittingCloudSandboxAction = false }
+        do {
+            try await cloudTransport.deleteCloudSandbox(identifier: identifier)
+            let deletedID = existing?.id ?? identifier
+            let deletedName = existing?.name ?? identifier
+            cloudSandboxes.removeAll { $0.id == deletedID || $0.name == deletedName }
+            sandboxWorkspaceFilesCache.removeValue(forKey: deletedID)
+            activeSandboxEventSubscriptions[deletedID]?.cancel()
+            activeSandboxEventSubscriptions.removeValue(forKey: deletedID)
+            if case .cloudSandboxDetail(let detailID) = activeSheet,
+               detailID == deletedID || detailID == deletedName {
+                activeSheet = nil
+            }
+            if case .cloudSandbox(let activeID, let activeName) = activeTarget,
+               activeID == deletedID || activeName == deletedName {
+                await selectTarget(.zdrCloud)
+            }
+        } catch {
+            if let existing {
+                spliceCloudSandbox(existing)
+            }
+            cloudSandboxOperationError = error.localizedDescription
+            handleTransportError(error)
+            throw error
+        }
+    }
+
+    public func performCloudSandboxLifecycle(
+        identifier: String,
+        action: CloudSandboxLifecycleAction
+    ) async {
+        let previous = cloudSandbox(forIdentifier: identifier)
+        let resolvedIdentifier = previous?.id.isEmpty == false ? previous!.id : identifier
+        if let prev = previous {
+            spliceCloudSandbox(prev.withOptimisticState(action.optimisticState))
+        }
+        do {
+            let updated = try await cloudTransport.performCloudSandboxAction(
+                identifier: resolvedIdentifier,
+                action: action
+            )
+            spliceCloudSandbox(updated)
+        } catch {
+            if let prev = previous {
+                spliceCloudSandbox(prev)
+            }
+            handleTransportError(error)
+        }
+    }
+
+    /// Backwards-compatible wrapper accepting `name:`.
     public func performCloudSandboxLifecycle(
         name: String,
         action: CloudSandboxLifecycleAction
     ) async {
+        let previous = cloudSandbox(forIdentifier: name)
+        if let prev = previous {
+            spliceCloudSandbox(prev.withOptimisticState(action.optimisticState))
+        }
         do {
-            try await cloudTransport.performCloudSandboxAction(name: name, action: action)
-            await refreshCloudSandboxes()
+            let updated = try await cloudTransport.performCloudSandboxAction(
+                identifier: name,
+                action: action
+            )
+            spliceCloudSandbox(updated)
         } catch {
+            if let prev = previous {
+                spliceCloudSandbox(prev)
+            }
             handleTransportError(error)
         }
+    }
+
+    // MARK: - Cloud Sandbox Tools, Inspection, Snapshots, Ports, Egress & Events
+
+    public func listCloudSandboxDirectory(
+        identifier: String,
+        directory: String = "/workspace"
+    ) async throws -> [CloudSandboxFileEntry] {
+        guard let resolvedDir = CloudSandboxValidator.resolveSandboxPath(directory, baseDirectory: "/workspace") else {
+            throw ZDRTransportError.validationFailed(.invalidIdentifier("path"))
+        }
+        let quoted = CloudSandboxValidator.shellSingleQuote(resolvedDir)
+        let result = try await cloudTransport.execCloudSandboxCommand(
+            identifier: identifier,
+            command: "ls -1Ap -- \(quoted)",
+            cwd: "/workspace",
+            timeoutSeconds: 20
+        )
+        guard result.exitCode == 0 else {
+            let msg = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            throw ZDRTransportError.commandRejected(
+                code: "ls_failed",
+                message: msg.isEmpty ? "Could not list files in \(resolvedDir)." : SecretScanner.redact(msg).redacted
+            )
+        }
+        return CloudSandboxFileEntry.parseLsOutput(result.stdout, directory: resolvedDir)
+    }
+
+    public func readCloudSandboxFile(
+        identifier: String,
+        path: String,
+        maxBytes: Int = 2 * 1024 * 1024
+    ) async throws -> CloudSandboxFileReadResult {
+        try await cloudTransport.readCloudSandboxFileResult(
+            identifier: identifier,
+            path: path,
+            maxBytes: maxBytes
+        )
+    }
+
+    public func writeCloudSandboxFile(
+        identifier: String,
+        path: String,
+        content: String
+    ) async throws {
+        try await cloudTransport.writeCloudSandboxFile(
+            identifier: identifier,
+            path: path,
+            content: content
+        )
+        if let box = cloudSandbox(forIdentifier: identifier) {
+            sandboxWorkspaceFilesCache.removeValue(forKey: box.id)
+        }
+        sandboxWorkspaceFilesCache.removeValue(forKey: identifier)
+    }
+
+    public func streamCloudSandboxQuickCommand(
+        identifier: String,
+        command: String,
+        cwd: String = "/workspace",
+        timeoutSeconds: Int? = nil
+    ) -> AsyncThrowingStream<CloudSandboxExecStreamEvent, Error> {
+        cloudTransport.streamCloudSandboxCommand(
+            identifier: identifier,
+            command: command,
+            cwd: cwd,
+            timeoutSeconds: timeoutSeconds
+        )
+    }
+
+    public func fetchCloudSandboxStats(identifier: String) async throws -> CloudSandboxStats {
+        try await cloudTransport.fetchCloudSandboxStats(identifier: identifier)
+    }
+
+    public func fetchCloudSandboxLogs(identifier: String, tail: Int = 200) async throws -> CloudSandboxLogs {
+        try await cloudTransport.fetchCloudSandboxLogs(identifier: identifier, tail: tail)
+    }
+
+    public func fetchCloudSandboxScreenshot(identifier: String) async throws -> Data {
+        try await cloudTransport.fetchCloudSandboxScreenshot(identifier: identifier)
+    }
+
+    public func listCloudSandboxPorts(identifier: String) async throws -> [CloudSandboxPort] {
+        try await cloudTransport.listCloudSandboxPorts(identifier: identifier)
+    }
+
+    @discardableResult
+    public func setCloudSandboxPort(
+        identifier: String,
+        port: Int,
+        access: CloudSandboxPort.Access
+    ) async throws -> CloudSandboxPort {
+        let updatedPort = try await cloudTransport.setCloudSandboxPort(
+            identifier: identifier,
+            port: port,
+            access: access
+        )
+        if let idx = cloudSandboxes.firstIndex(where: { $0.id == identifier || $0.name == identifier }) {
+            let box = cloudSandboxes[idx]
+            var nextPorts = box.ports.filter { $0.port != updatedPort.port }
+            nextPorts.append(updatedPort)
+            nextPorts.sort { $0.port < $1.port }
+            cloudSandboxes[idx] = Self.replacingPorts(on: box, ports: nextPorts)
+        }
+        return updatedPort
+    }
+
+    public func deleteCloudSandboxPort(identifier: String, port: Int) async throws {
+        try await cloudTransport.deleteCloudSandboxPort(identifier: identifier, port: port)
+        if let idx = cloudSandboxes.firstIndex(where: { $0.id == identifier || $0.name == identifier }) {
+            let box = cloudSandboxes[idx]
+            let nextPorts = box.ports.filter { $0.port != port }
+            cloudSandboxes[idx] = Self.replacingPorts(on: box, ports: nextPorts)
+        }
+    }
+
+    public func fetchCloudSandboxEgress(identifier: String) async throws -> CloudSandboxEgressPolicy {
+        try await cloudTransport.fetchCloudSandboxEgress(identifier: identifier)
+    }
+
+    @discardableResult
+    public func updateCloudSandboxEgress(
+        identifier: String,
+        policy: CloudSandboxEgressPolicy
+    ) async throws -> CloudSandboxEgressPolicy {
+        try await cloudTransport.updateCloudSandboxEgress(identifier: identifier, policy: policy)
+    }
+
+    @discardableResult
+    public func createCloudSandboxSnapshot(
+        identifier: String,
+        name: String? = nil
+    ) async throws -> CloudSandboxSnapshot {
+        let snapshot = try await cloudTransport.createCloudSandboxSnapshot(identifier: identifier, name: name)
+        cloudSandboxSnapshots.removeAll { $0.id == snapshot.id }
+        cloudSandboxSnapshots.insert(snapshot, at: 0)
+        return snapshot
+    }
+
+    @discardableResult
+    public func renameCloudSandboxSnapshot(
+        identifier: String,
+        newName: String
+    ) async throws -> CloudSandboxSnapshot {
+        let updated = try await cloudTransport.renameCloudSandboxSnapshot(identifier: identifier, newName: newName)
+        if let idx = cloudSandboxSnapshots.firstIndex(where: { $0.id == updated.id || $0.name == identifier }) {
+            cloudSandboxSnapshots[idx] = updated
+        }
+        return updated
+    }
+
+    public func deleteCloudSandboxSnapshot(identifier: String) async throws {
+        try await cloudTransport.deleteCloudSandboxSnapshot(identifier: identifier)
+        cloudSandboxSnapshots.removeAll { $0.id == identifier || $0.name == identifier }
+    }
+
+    /// Subscribes to live SSE lifecycle events for a sandbox (never wakes stopped/suspended boxes)
+    /// and reconciles matching sandbox state inside `cloudSandboxes`.
+    public func subscribeToCloudSandboxEvents(
+        identifier: String,
+        after: String? = nil,
+        lastEventID: String? = nil
+    ) -> AsyncThrowingStream<CloudSandboxLifecycleEvent, Error> {
+        let transport = cloudTransport
+        return AsyncThrowingStream { continuation in
+            let task = Task { @MainActor [weak self] in
+                do {
+                    let stream = transport.streamCloudSandboxEvents(
+                        identifier: identifier,
+                        after: after,
+                        lastEventID: lastEventID
+                    )
+                    for try await event in stream {
+                        try Task.checkCancellation()
+                        if let self, let inferred = event.inferredBoxState,
+                           let box = self.cloudSandbox(forIdentifier: identifier) {
+                            if inferred == "deleted" {
+                                self.cloudSandboxes.removeAll { $0.id == box.id }
+                            } else {
+                                self.spliceCloudSandbox(box.withOptimisticState(inferred))
+                            }
+                        }
+                        continuation.yield(event)
+                    }
+                    continuation.finish()
+                } catch is CancellationError {
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
+        }
+    }
+
+    private static func replacingPorts(on box: CloudSandboxSummary, ports: [CloudSandboxPort]) -> CloudSandboxSummary {
+        CloudSandboxSummary(
+            id: box.id,
+            name: box.name,
+            state: box.state,
+            hostname: box.hostname,
+            size: box.size,
+            vcpus: box.vcpus,
+            memMiB: box.memMiB,
+            diskGiB: box.diskGiB,
+            diskBytes: box.diskBytes,
+            ip: box.ip,
+            ipv6: box.ipv6,
+            image: box.image,
+            forkedFrom: box.forkedFrom,
+            createdAt: box.createdAt,
+            updatedAt: box.updatedAt,
+            lastActiveAt: box.lastActiveAt,
+            keepAwake: box.keepAwake,
+            idleTimeoutSeconds: box.idleTimeoutSeconds,
+            wakeOnStopped: box.wakeOnStopped,
+            bootedFromDisk: box.bootedFromDisk,
+            connected: box.connected,
+            desktop: box.desktop,
+            ports: ports,
+            sshKeys: box.sshKeys,
+            project: box.project,
+            exitNode: box.exitNode,
+            stopReason: box.stopReason,
+            hostStatus: box.hostStatus,
+            usage: box.usage,
+            zdr: box.zdr,
+            region: box.region
+        )
     }
 
     private func updateRemoteSessionTitle(id sessionID: String, title: String) {
@@ -2350,6 +3359,7 @@ public final class HarnessCoordinator {
         let streamGeneration = activeStreamGeneration
         let targetSessionID = activeSessionID
         streamingMessageID = assistantMsg.id
+        streamingDraft.begin(messageID: assistantMsg.id)
         streamStartedAt = ContinuousClock.now
         streamingReportedOutputTokens = nil
         isGenerating = true
@@ -2431,7 +3441,7 @@ public final class HarnessCoordinator {
                       self.activeStreamGeneration == streamGeneration else {
                     return
                 }
-                self.finishStreamingMessage(assistantMsg.id)
+                self.finishStreamingMessage(assistantMsg.id, deferPersistenceToCaller: true)
                 await self.persistCurrentSessionIfPermitted()
             } catch is CancellationError {
                 guard let self,
@@ -2446,8 +3456,9 @@ public final class HarnessCoordinator {
                       self.activeStreamGeneration == streamGeneration else {
                     return
                 }
-                self.flushStreamingBuffersNow()
+                self.commitStreamingDraftToMessages()
                 self.stopThinkingTimer()
+                self.streamingDraft.reset()
                 self.isGenerating = false
                 self.activeStatusVerb = nil
                 self.streamingMessageID = nil
@@ -2622,6 +3633,7 @@ public final class HarnessCoordinator {
         let streamGeneration = activeStreamGeneration
         let targetSessionID = activeSessionID
         streamingMessageID = assistantMsg.id
+        streamingDraft.begin(messageID: assistantMsg.id)
         streamStartedAt = ContinuousClock.now
         streamingReportedOutputTokens = nil
         isGenerating = true
@@ -2673,11 +3685,46 @@ public final class HarnessCoordinator {
         let transport = cloudTransport
         let modelID = selectedModelID
         let effort = effectiveCloudReasoningEffort(for: modelID)
+        let resolvedBoxID = sandboxID.isEmpty ? sandboxName : sandboxID
 
         streamingTask?.cancel()
         streamingTask = Task { [weak self] in
             guard let self else { return }
             do {
+                // Bug #7 fix: auto-start stopped or auto-resume suspended sandbox before running tools.
+                if let knownBox = self.cloudSandbox(forIdentifier: resolvedBoxID)
+                    ?? self.cloudSandbox(forIdentifier: sandboxName) {
+                    if knownBox.isStopped {
+                        self.activeStatusVerb = "Starting sandbox..."
+                        self.spliceCloudSandbox(knownBox.withOptimisticState("starting"))
+                        do {
+                            let started = try await transport.performCloudSandboxAction(
+                                identifier: knownBox.id.isEmpty ? knownBox.name : knownBox.id,
+                                action: .start
+                            )
+                            self.spliceCloudSandbox(started)
+                            self.activeStatusVerb = "Thinking"
+                        } catch {
+                            self.spliceCloudSandbox(knownBox)
+                            throw error
+                        }
+                    } else if knownBox.isSuspended {
+                        self.activeStatusVerb = "Resuming sandbox..."
+                        self.spliceCloudSandbox(knownBox.withOptimisticState("resuming"))
+                        do {
+                            let resumed = try await transport.performCloudSandboxAction(
+                                identifier: knownBox.id.isEmpty ? knownBox.name : knownBox.id,
+                                action: .resume
+                            )
+                            self.spliceCloudSandbox(resumed)
+                            self.activeStatusVerb = "Thinking"
+                        } catch {
+                            self.spliceCloudSandbox(knownBox)
+                            throw error
+                        }
+                    }
+                }
+
                 for _ in 0..<Self.maxCloudSandboxToolRounds {
                     try Task.checkCancellation()
                     guard self.activeSessionID == targetSessionID,
@@ -2719,7 +3766,7 @@ public final class HarnessCoordinator {
                         }
                     }
 
-                    self.flushStreamingBuffersNow()
+                    self.commitStreamingDraftToMessages()
                     let toolCalls = accumulator.calls
                     if toolCalls.isEmpty {
                         break
@@ -2760,7 +3807,7 @@ public final class HarnessCoordinator {
                       self.activeStreamGeneration == streamGeneration else {
                     return
                 }
-                self.finishStreamingMessage(assistantMsg.id)
+                self.finishStreamingMessage(assistantMsg.id, deferPersistenceToCaller: true)
                 await self.persistCurrentSessionIfPermitted()
             } catch is CancellationError {
                 guard self.activeSessionID == targetSessionID,
@@ -2773,8 +3820,9 @@ public final class HarnessCoordinator {
                       self.activeStreamGeneration == streamGeneration else {
                     return
                 }
-                self.flushStreamingBuffersNow()
+                self.commitStreamingDraftToMessages()
                 self.stopThinkingTimer()
+                self.streamingDraft.reset()
                 self.isGenerating = false
                 self.activeStatusVerb = nil
                 self.streamingMessageID = nil
@@ -2794,6 +3842,73 @@ public final class HarnessCoordinator {
         }
     }
 
+    private static let maxStreamingToolOutputBytes = 64 * 1024
+
+    private static func appendTailBounded(_ chunk: String, to buffer: inout String, limitBytes: Int = maxStreamingToolOutputBytes) {
+        guard !chunk.isEmpty else { return }
+        buffer.append(chunk)
+        if buffer.utf8.count > limitBytes {
+            let excess = buffer.utf8.count - limitBytes
+            let startIdx = buffer.utf8.index(buffer.utf8.startIndex, offsetBy: excess, limitedBy: buffer.utf8.endIndex) ?? buffer.utf8.startIndex
+            let aligned = startIdx.samePosition(in: buffer) ?? buffer.index(after: buffer.startIndex)
+            buffer = String(buffer[aligned...])
+        }
+    }
+
+    internal static func buildUnifiedDiff(path: String, before: String, after: String) -> FileDiffRecord {
+        let oldLines = before.isEmpty ? [] : before.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let newLines = after.isEmpty ? [] : after.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+
+        var prefixCount = 0
+        while prefixCount < oldLines.count && prefixCount < newLines.count && oldLines[prefixCount] == newLines[prefixCount] {
+            prefixCount += 1
+        }
+        var oldEnd = oldLines.count
+        var newEnd = newLines.count
+        while oldEnd > prefixCount && newEnd > prefixCount && oldLines[oldEnd - 1] == newLines[newEnd - 1] {
+            oldEnd -= 1
+            newEnd -= 1
+        }
+
+        let removedSlice = oldLines[prefixCount..<oldEnd]
+        let addedSlice = newLines[prefixCount..<newEnd]
+        let removedCount = removedSlice.count
+        let addedCount = addedSlice.count
+
+        let contextStart = max(0, prefixCount - 2)
+        let contextEndOld = min(oldLines.count, oldEnd + 2)
+        let contextEndNew = min(newLines.count, newEnd + 2)
+        let hunkOldLen = contextEndOld - contextStart
+        let hunkNewLen = contextEndNew - contextStart
+
+        var lines: [String] = [
+            "--- a/\(path)",
+            "+++ b/\(path)",
+            "@@ -\(contextStart + 1),\(hunkOldLen) +\(contextStart + 1),\(hunkNewLen) @@"
+        ]
+        for idx in contextStart..<prefixCount {
+            lines.append(" \(oldLines[idx])")
+        }
+        for line in removedSlice.prefix(250) {
+            lines.append("-\(line)")
+        }
+        for line in addedSlice.prefix(250) {
+            lines.append("+\(line)")
+        }
+        for idx in oldEnd..<contextEndOld {
+            lines.append(" \(oldLines[idx])")
+        }
+
+        return FileDiffRecord(
+            path: path,
+            addedLines: addedCount,
+            removedLines: removedCount,
+            unifiedDiff: lines.joined(separator: "\n"),
+            beforeBlake3: "",
+            afterBlake3: ""
+        )
+    }
+
     private func executeCloudSandboxToolCall(
         _ toolCall: CloudToolCall,
         sandboxID: String,
@@ -2802,6 +3917,9 @@ public final class HarnessCoordinator {
     ) async -> String {
         let args = toolCall.parsedArguments
         let startedAt = ContinuousClock.now
+        let boxIdentifier = !sandboxID.isEmpty ? sandboxID : sandboxName
+        let isPlanOrReadOnly = (executionMode == .plan || permissionMode == .readOnly)
+
         let runningItem = ToolCallItem(
             id: toolCall.id,
             name: toolCall.name,
@@ -2819,21 +3937,26 @@ public final class HarnessCoordinator {
         activeStatusVerb = runningItem.title
         attachOrUpdateToolCall(runningItem)
 
-        func finishTool(output: String, isError: Bool, summaryOverride: String? = nil) -> String {
+        func finishTool(
+            output: String,
+            isError: Bool,
+            summaryOverride: String? = nil,
+            diff: FileDiffRecord? = nil
+        ) -> String {
             let elapsed = ContinuousClock.now - startedAt
             let durationMs = UInt64(max(0, elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000))
             let summary = summaryOverride ?? String(format: "%.1fs", Double(durationMs) / 1000.0)
             let completed = ToolCallItem(
                 id: toolCall.id,
                 name: toolCall.name,
-                title: Self.toolActionTitle(name: toolCall.name, args: args, running: false),
+                title: Self.toolActionTitle(name: toolCall.name, args: args, running: false, diff: diff),
                 summary: summary,
                 argumentsPretty: args.prettyPrinted,
                 output: output,
                 isRunning: false,
                 isError: isError,
                 durationMs: durationMs,
-                diff: nil,
+                diff: diff,
                 sandbox: .firecrackerMicroVm,
                 isExpanded: false
             )
@@ -2849,51 +3972,145 @@ public final class HarnessCoordinator {
                 return finishTool(output: "Missing command argument.", isError: true, summaryOverride: "Error")
             }
             let risk = Self.classifySandboxCommandRisk(command)
-            let safeHeadline = ApprovalSanitizer.sanitizeForDisplay("Run command in \(sandboxName)").displayText
-            let safePreview = ApprovalSanitizer.sanitizeForDisplay(command).displayText
-            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-            let challenge = ApprovalChallenge(
-                challengeID: "appr-sandbox-\(UUID().uuidString.lowercased())",
-                sessionID: activeSessionID,
-                toolCallID: toolCall.id,
-                toolName: "run_command",
-                consequenceHeadline: safeHeadline,
-                commandPreview: safePreview,
-                cwd: "/workspace",
-                riskTier: risk,
-                sandboxKind: .firecrackerMicroVm,
-                argsBlake3: String(repeating: "0", count: 64),
-                issuedAtMs: nowMs,
-                expiresAtMs: nowMs + 300_000,
-                minHoldMs: risk.requiredHoldMs,
-                macHex: String(repeating: "0", count: 64)
-            )
-            let approved = await requestLocalSandboxApproval(challenge)
-            guard approved else {
-                return finishTool(output: "Action denied by user.", isError: true, summaryOverride: "Denied")
-            }
-            do {
-                let res = try await transport.execCloudSandboxCommand(name: sandboxName, command: command)
-                var parts: [String] = []
-                if !res.stdout.isEmpty { parts.append(res.stdout) }
-                if !res.stderr.isEmpty { parts.append("stderr:\n\(res.stderr)") }
-                let combined = parts.isEmpty ? "(no output, exit code \(res.exitCode))" : parts.joined(separator: "\n")
-                let redacted = SecretScanner.redact(combined).redacted
+            if isPlanOrReadOnly && risk != .low {
                 return finishTool(
-                    output: redacted,
-                    isError: res.exitCode != 0,
-                    summaryOverride: res.exitCode == 0 ? "Exit 0" : "Exit \(res.exitCode)"
+                    output: "Running modifying commands is blocked in Plan or Read-only mode.",
+                    isError: true,
+                    summaryOverride: "Blocked"
                 )
+            }
+            // Bug #9 fix: skip approval prompt for low-risk read-only commands in Build + Workspace-write mode.
+            let needsApproval = risk != .low || isPlanOrReadOnly
+            if needsApproval {
+                let safeHeadline = ApprovalSanitizer.sanitizeForDisplay("Run command in \(sandboxName)").displayText
+                let safePreview = ApprovalSanitizer.sanitizeForDisplay(command).displayText
+                let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+                let challenge = ApprovalChallenge(
+                    challengeID: "appr-sandbox-\(UUID().uuidString.lowercased())",
+                    sessionID: activeSessionID,
+                    toolCallID: toolCall.id,
+                    toolName: "run_command",
+                    consequenceHeadline: safeHeadline,
+                    commandPreview: safePreview,
+                    cwd: "/workspace",
+                    riskTier: risk,
+                    sandboxKind: .firecrackerMicroVm,
+                    argsBlake3: String(repeating: "0", count: 64),
+                    issuedAtMs: nowMs,
+                    expiresAtMs: nowMs + 300_000,
+                    minHoldMs: risk.requiredHoldMs,
+                    macHex: String(repeating: "0", count: 64)
+                )
+                let approved = await requestLocalSandboxApproval(challenge)
+                guard approved else {
+                    return finishTool(output: "Action denied by user.", isError: true, summaryOverride: "Denied")
+                }
+            }
+
+            // Stream live stdout/stderr via /exec/stream (throttled ~100ms, 64 KiB tail-bounded, instant cancel).
+            var liveStdout = ""
+            var liveStderr = ""
+            var exitCode = 0
+            var streamFailedWithUnserved = false
+            var lastUIUpdate = ContinuousClock.now
+
+            func combinedLiveOutput(final: Bool) -> String {
+                var parts: [String] = []
+                if !liveStdout.isEmpty { parts.append(liveStdout) }
+                if !liveStderr.isEmpty { parts.append("stderr:\n\(liveStderr)") }
+                if parts.isEmpty {
+                    return final ? "(no output, exit code \(exitCode))" : ""
+                }
+                return SecretScanner.redact(parts.joined(separator: "\n")).redacted
+            }
+
+            do {
+                let stream = transport.streamCloudSandboxCommand(
+                    identifier: boxIdentifier,
+                    command: command,
+                    cwd: "/workspace"
+                )
+                for try await event in stream {
+                    try Task.checkCancellation()
+                    switch event {
+                    case .stdout(let chunk):
+                        Self.appendTailBounded(chunk, to: &liveStdout)
+                    case .stderr(let chunk):
+                        Self.appendTailBounded(chunk, to: &liveStderr)
+                    case .exit(let code, _, _, _, _):
+                        exitCode = code
+                    case .error(let msg):
+                        Self.appendTailBounded("\n\(msg)", to: &liveStderr)
+                        exitCode = exitCode == 0 ? 1 : exitCode
+                    }
+                    let now = ContinuousClock.now
+                    if now - lastUIUpdate >= .milliseconds(100) {
+                        lastUIUpdate = now
+                        var interim = runningItem
+                        interim.output = combinedLiveOutput(final: false)
+                        attachOrUpdateToolCall(interim)
+                    }
+                }
+                return finishTool(
+                    output: combinedLiveOutput(final: true),
+                    isError: exitCode != 0,
+                    summaryOverride: exitCode == 0 ? "Exit 0" : "Exit \(exitCode)"
+                )
+            } catch is CancellationError {
+                let partial = combinedLiveOutput(final: false)
+                let finalText = partial.isEmpty ? "Command canceled." : "\(partial)\n(canceled)"
+                return finishTool(output: finalText, isError: true, summaryOverride: "Canceled")
+            } catch let transportErr as ZDRTransportError {
+                switch transportErr {
+                case .serverError(let code) where code == 404 || code == 501:
+                    streamFailedWithUnserved = true
+                case .commandRejected(let code, _) where code == "not_found" || code == "unsupported":
+                    streamFailedWithUnserved = true
+                default:
+                    let errText = SecretScanner.redact(transportErr.localizedDescription).redacted
+                    return finishTool(output: errText, isError: true, summaryOverride: "Error")
+                }
             } catch {
                 let errText = SecretScanner.redact(error.localizedDescription).redacted
                 return finishTool(output: errText, isError: true, summaryOverride: "Error")
             }
+
+            if streamFailedWithUnserved {
+                do {
+                    let res = try await transport.execCloudSandboxCommand(
+                        identifier: boxIdentifier,
+                        command: command,
+                        cwd: "/workspace"
+                    )
+                    var parts: [String] = []
+                    if !res.stdout.isEmpty { parts.append(res.stdout) }
+                    if !res.stderr.isEmpty { parts.append("stderr:\n\(res.stderr)") }
+                    let combined = parts.isEmpty ? "(no output, exit code \(res.exitCode))" : parts.joined(separator: "\n")
+                    let redacted = SecretScanner.redact(combined).redacted
+                    return finishTool(
+                        output: redacted,
+                        isError: res.exitCode != 0,
+                        summaryOverride: res.exitCode == 0 ? "Exit 0" : "Exit \(res.exitCode)"
+                    )
+                } catch {
+                    let errText = SecretScanner.redact(error.localizedDescription).redacted
+                    return finishTool(output: errText, isError: true, summaryOverride: "Error")
+                }
+            }
+            return finishTool(output: "Command failed.", isError: true, summaryOverride: "Error")
 
         case "write_file":
             let path = args.stringValue(forKey: "path")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let content = args.stringValue(forKey: "content") ?? ""
             guard !path.isEmpty else {
                 return finishTool(output: "Missing file path argument.", isError: true, summaryOverride: "Error")
+            }
+            if isPlanOrReadOnly {
+                return finishTool(
+                    output: "Writing files is blocked in Plan or Read-only mode.",
+                    isError: true,
+                    summaryOverride: "Blocked"
+                )
             }
             let risk = Self.classifySandboxWriteRisk(path)
             let safeHeadline = ApprovalSanitizer.sanitizeForDisplay("Write file in \(sandboxName)").displayText
@@ -2920,8 +4137,25 @@ public final class HarnessCoordinator {
                 return finishTool(output: "Action denied by user.", isError: true, summaryOverride: "Denied")
             }
             do {
-                try await transport.writeCloudSandboxFile(name: sandboxName, path: path, content: content)
-                return finishTool(output: "Wrote \(content.utf8.count) bytes to \(path).", isError: false, summaryOverride: "Saved")
+                let priorResult = try? await transport.readCloudSandboxFileResult(
+                    identifier: boxIdentifier,
+                    path: path,
+                    maxBytes: 512 * 1024
+                )
+                let priorText = (priorResult?.isBinary == false) ? (priorResult?.content ?? "") : ""
+                try await transport.writeCloudSandboxFile(identifier: boxIdentifier, path: path, content: content)
+                sandboxWorkspaceFilesCache.removeValue(forKey: sandboxID)
+                let diff = Self.buildUnifiedDiff(path: path, before: priorText, after: content)
+                upsertSessionDiff(diff)
+                let summary = (diff.addedLines > 0 || diff.removedLines > 0)
+                    ? "+\(diff.addedLines) -\(diff.removedLines)"
+                    : "Saved"
+                return finishTool(
+                    output: "Wrote \(content.utf8.count) bytes to \(path).",
+                    isError: false,
+                    summaryOverride: summary,
+                    diff: diff
+                )
             } catch {
                 let errText = SecretScanner.redact(error.localizedDescription).redacted
                 return finishTool(output: errText, isError: true, summaryOverride: "Error")
@@ -2933,10 +4167,18 @@ public final class HarnessCoordinator {
                 return finishTool(output: "Missing file path argument.", isError: true, summaryOverride: "Error")
             }
             do {
-                let body = try await transport.readCloudSandboxFile(name: sandboxName, path: path)
-                let redacted = SecretScanner.redact(body).redacted
+                let readRes = try await transport.readCloudSandboxFileResult(identifier: boxIdentifier, path: path)
+                if readRes.isBinary {
+                    return finishTool(
+                        output: "Binary file (\(readRes.totalBytes) bytes) cannot be displayed as text.",
+                        isError: false,
+                        summaryOverride: "Binary"
+                    )
+                }
+                let redacted = SecretScanner.redact(readRes.content).redacted
                 let lineCount = redacted.split(separator: "\n", omittingEmptySubsequences: false).count
-                return finishTool(output: redacted, isError: false, summaryOverride: "\(lineCount) lines")
+                let summary = readRes.isTruncated ? "\(lineCount) lines (truncated)" : "\(lineCount) lines"
+                return finishTool(output: redacted, isError: false, summaryOverride: summary)
             } catch {
                 let errText = SecretScanner.redact(error.localizedDescription).redacted
                 return finishTool(output: errText, isError: true, summaryOverride: "Error")
@@ -2978,7 +4220,6 @@ public final class HarnessCoordinator {
             }
 
         default:
-            _ = sandboxID
             return finishTool(output: "Unsupported tool: \(toolCall.name)", isError: true, summaryOverride: "Error")
         }
     }
@@ -3134,6 +4375,7 @@ public final class HarnessCoordinator {
         let streamGeneration = activeStreamGeneration
         let targetSessionID = activeSessionID
         streamingMessageID = assistantMsg.id
+        streamingDraft.begin(messageID: assistantMsg.id)
         streamStartedAt = ContinuousClock.now
         streamingReportedOutputTokens = nil
         isGenerating = true
@@ -3189,6 +4431,10 @@ public final class HarnessCoordinator {
         case .textDelta(_, let delta):
             pendingTextBuffer.append(delta)
             activeStatusVerb = nil
+            // P1.3: stop thinking timer as soon as the first answer text token arrives.
+            if thinkingTimerTask != nil {
+                stopThinkingTimer()
+            }
             scheduleCoalescedFlush()
 
         case .toolCallDelta(_, _, let name, _):
@@ -3205,7 +4451,7 @@ public final class HarnessCoordinator {
             }
 
         case .finish:
-            flushStreamingBuffersNow()
+            commitStreamingDraftToMessages()
         }
     }
 
@@ -3214,19 +4460,20 @@ public final class HarnessCoordinator {
         let targetSessionID = activeSessionID
         let streamGeneration = activeStreamGeneration
         let delayNs = streamCoalesceNanoseconds
+        // P1.3: Task inherits @MainActor directly without redundant inner `await MainActor.run`.
         flushTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: delayNs)
-            await MainActor.run {
-                guard let self,
-                      self.activeSessionID == targetSessionID,
-                      self.activeStreamGeneration == streamGeneration else {
-                    return
-                }
-                self.flushStreamingBuffersNow()
+            guard let self,
+                  self.activeSessionID == targetSessionID,
+                  self.activeStreamGeneration == streamGeneration else {
+                return
             }
+            self.flushStreamingBuffersNow()
         }
     }
 
+    /// Flushes pending 120 Hz text/reasoning buffers into the isolated `streamingDraft` store
+    /// without mutating `messages` (so historical rows never re-evaluate during token bursts).
     public func flushStreamingBuffersNow() {
         flushTask?.cancel()
         flushTask = nil
@@ -3237,20 +4484,29 @@ public final class HarnessCoordinator {
             let msg = ChatMessage(role: .assistant, text: "", modelID: selectedModelID, isStreaming: true)
             messages.append(msg)
             streamingMessageID = msg.id
+            streamingDraft.begin(messageID: msg.id)
+        } else if let msgID = streamingMessageID, streamingDraft.messageID != msgID {
+            let existing = messageIndexFastPath(id: msgID).map { messages[$0] }
+            streamingDraft.begin(
+                messageID: msgID,
+                initialText: existing?.text ?? "",
+                initialReasoning: existing?.reasoning ?? ""
+            )
         }
 
-        if let msgID = streamingMessageID,
-           let idx = messages.firstIndex(where: { $0.id == msgID }) {
+        if let msgID = streamingMessageID, messageIndexFastPath(id: msgID) != nil {
             if !pendingReasoningBuffer.isEmpty {
-                let existing = messages[idx].reasoning ?? ""
-                messages[idx].reasoning = existing + pendingReasoningBuffer
+                streamingDraft.appendReasoning(pendingReasoningBuffer)
                 if thinkingElapsedSeconds > 0 {
-                    messages[idx].reasoningDurationSeconds = thinkingElapsedSeconds
+                    streamingDraft.thinkingElapsedSeconds = thinkingElapsedSeconds
                 }
                 pendingReasoningBuffer.removeAll(keepingCapacity: true)
             }
             if !pendingTextBuffer.isEmpty {
-                messages[idx].text.append(pendingTextBuffer)
+                streamingDraft.appendText(pendingTextBuffer)
+                if thinkingTimerTask != nil {
+                    stopThinkingTimer()
+                }
                 pendingTextBuffer.removeAll(keepingCapacity: true)
             }
             streamFlushCount += 1
@@ -3260,12 +4516,43 @@ public final class HarnessCoordinator {
         }
     }
 
-    private func finishStreamingMessage(_ messageID: String) {
+    /// Commits buffered live text/reasoning from `streamingDraft` back into `messages[idx]`
+    /// cleanly at tool boundaries, `.finish`, turn completion, cancel, snapshot, or export.
+    public func commitStreamingDraftToMessages() {
         flushStreamingBuffersNow()
+        guard let msgID = streamingDraft.messageID ?? streamingMessageID,
+              let idx = messageIndexFastPath(id: msgID) else {
+            return
+        }
+        if streamingDraft.messageID == msgID {
+            if !streamingDraft.reasoning.isEmpty {
+                messages[idx].reasoning = streamingDraft.reasoning
+                let elapsed = max(streamingDraft.thinkingElapsedSeconds, thinkingElapsedSeconds)
+                if elapsed > 0 {
+                    messages[idx].reasoningDurationSeconds = elapsed
+                }
+            }
+            if !streamingDraft.text.isEmpty {
+                messages[idx].text = streamingDraft.text
+            }
+        }
+    }
+
+    /// O(1) fast-path lookup checking `messages.last` before falling back to linear scan (`P1.3`).
+    private func messageIndexFastPath(id: String) -> Int? {
+        if let last = messages.last, last.id == id {
+            return messages.count - 1
+        }
+        return messages.firstIndex(where: { $0.id == id })
+    }
+
+    private func finishStreamingMessage(_ messageID: String, deferPersistenceToCaller: Bool = false) {
+        commitStreamingDraftToMessages()
         stopThinkingTimer()
+        streamingDraft.reset()
         isGenerating = false
         activeStatusVerb = nil
-        if let idx = messages.firstIndex(where: { $0.id == messageID }) {
+        if let idx = messageIndexFastPath(id: messageID) {
             messages[idx].isStreaming = false
             if Self.isEmptyGhostAssistantMessage(messages[idx]) {
                 messages.remove(at: idx)
@@ -3279,7 +4566,11 @@ public final class HarnessCoordinator {
         streamingMessageID = nil
         streamStartedAt = nil
         streamingReportedOutputTokens = nil
-        saveCurrentSessionSnapshot()
+        saveCurrentSessionSnapshot(
+            firstPromptHint: nil,
+            pruneEmptyAssistantPlaceholders: true,
+            persistInBackground: !deferPersistenceToCaller
+        )
     }
 
     private func applyFinalResponseTelemetry(to index: Int) {
@@ -3308,13 +4599,13 @@ public final class HarnessCoordinator {
     private func startThinkingTimer() {
         stopThinkingTimer()
         thinkingElapsedSeconds = 0
+        streamingDraft.thinkingElapsedSeconds = 0
         thinkingTimerTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
-                await MainActor.run {
-                    guard let self, self.isGenerating else { return }
-                    self.thinkingElapsedSeconds += 1
-                }
+                guard !Task.isCancelled, let self, self.isGenerating else { return }
+                self.thinkingElapsedSeconds += 1
+                self.streamingDraft.thinkingElapsedSeconds = self.thinkingElapsedSeconds
             }
         }
     }
@@ -3360,7 +4651,7 @@ public final class HarnessCoordinator {
             workspaceFiles = files.map { WorkspaceFileEntry(path: $0) }
 
         case .boostComparison(_, let winnerModel, let candidates):
-            let displayWinner = ZDRModelCatalog.displayName(for: winnerModel, catalog: models)
+            let displayWinner = ZDRModelCatalog.displayName(for: winnerModel, catalogByID: modelsByID)
             messages.append(
                 ChatMessage(
                     role: .notice,
@@ -3484,7 +4775,7 @@ public final class HarnessCoordinator {
             }
 
         case .toolCallStarted(let callID, let name, let args, let sandbox):
-            flushStreamingBuffersNow()
+            commitStreamingDraftToMessages()
             let item = ToolCallItem(
                 id: callID,
                 name: name,
@@ -3689,6 +4980,11 @@ public final class HarnessCoordinator {
                 )
                 reconstructed.append(liveMsg)
                 streamingMessageID = liveMsg.id
+                streamingDraft.begin(
+                    messageID: liveMsg.id,
+                    initialText: liveTurn.text,
+                    initialReasoning: liveTurn.reasoning ?? ""
+                )
                 isGenerating = true
                 activeStatusVerb = liveTurn.status ?? (liveTurn.text.isEmpty ? "Thinking" : nil)
                 startThinkingTimer()
@@ -3731,7 +5027,7 @@ public final class HarnessCoordinator {
 
     private func attachOrUpdateToolCall(_ item: ToolCallItem) {
         if let msgID = streamingMessageID,
-           let mIdx = messages.firstIndex(where: { $0.id == msgID }) {
+           let mIdx = messageIndexFastPath(id: msgID) {
             if let tIdx = messages[mIdx].toolCalls.firstIndex(where: { $0.id == item.id }) {
                 var existing = messages[mIdx].toolCalls[tIdx]
                 existing.summary = item.summary
@@ -3757,6 +5053,7 @@ public final class HarnessCoordinator {
             )
             messages.append(msg)
             streamingMessageID = msg.id
+            streamingDraft.begin(messageID: msg.id)
         }
     }
 
@@ -4229,25 +5526,42 @@ public final class HarnessCoordinator {
         deviceLoginTask = nil
         activeDeviceLoginCode = nil
         activeDeviceLoginExpiresAt = nil
+        for (_, task) in activeSandboxEventSubscriptions {
+            task.cancel()
+        }
+        activeSandboxEventSubscriptions.removeAll()
         if let key = loadCloudAPIKey() {
             try? await cloudTransport.logout(apiKey: key)
         }
         try? keychain.delete(service: ZDRKeychainService.cloudCredentials, account: Self.cloudAPIKeyAccount)
+        redactionAPIKeySnapshot = nil
+        hasLoadedRedactionAPIKeySnapshot = true
         await cloudTransport.updateAPIKey(nil)
         cloudAuthState = .signedOut
         cloudAuthError = nil
         accountBalanceEur = nil
+        cloudBetaStatus = nil
         cloudBetaEnabled = false
         cloudSandboxes = []
+        cloudSandboxImages = []
+        cloudSandboxSnapshots = []
+        cloudSandboxGallerySnapshots = []
+        sandboxWorkspaceFilesCache.removeAll()
+        cloudSandboxOperationError = nil
         models = ZDRModelCatalog.builtinModels
         if activeTarget.isCloudSandbox {
             activeTarget = .zdrCloud
             activeWorkspaceCwd = nil
         }
+        if case .cloudSandboxDetail = activeSheet {
+            activeSheet = nil
+        } else if activeSheet == .createCloudSandbox {
+            activeSheet = nil
+        }
     }
 
     public func refreshAccountAndUsage() async {
-        guard loadCloudAPIKey() != nil || isCloudSignedIn else { return }
+        guard resolvedRedactionAPIKey() != nil || isCloudSignedIn else { return }
         let fallbackEmail: String
         let fallbackName: String
         if case .signedIn(let email, let name, _) = cloudAuthState {
@@ -4257,32 +5571,83 @@ public final class HarnessCoordinator {
             fallbackEmail = "Signed in"
             fallbackName = "zdr.sh"
         }
+        await refreshCloudMetadataConcurrently(fallbackEmail: fallbackEmail, fallbackName: fallbackName)
+    }
 
-        let profile = try? await cloudTransport.fetchAccount()
-        let resolvedBalance = await resolveAccountBalanceEur(from: profile)
+    /// Fans out `fetchAccount`, `fetchUsage`, `fetchModels`, and `fetchBetaStatus` concurrently (`P0.6`),
+    /// eliminating the 4-5 RTT serial cloud refresh waterfall.
+    private func refreshCloudMetadataConcurrently(
+        fallbackEmail: String,
+        fallbackName: String
+    ) async {
+        let transport = cloudTransport
+        enum CloudMetadataItem: Sendable {
+            case account(ZdrAccountProfile?)
+            case usage(ZdrUsageSummary?)
+            case models([ZdrModelInfo]?)
+            case beta(CloudBetaStatus?)
+        }
+
+        var profile: ZdrAccountProfile?
+        var usage: ZdrUsageSummary?
+        var fetchedModels: [ZdrModelInfo]?
+        var betaStatus: CloudBetaStatus?
+
+        await withTaskGroup(of: CloudMetadataItem.self) { group in
+            group.addTask {
+                .account(try? await transport.fetchAccount())
+            }
+            group.addTask {
+                .usage(try? await transport.fetchUsage())
+            }
+            group.addTask {
+                .models(try? await transport.fetchModels())
+            }
+            group.addTask {
+                .beta(try? await transport.fetchBetaStatus())
+            }
+
+            for await item in group {
+                switch item {
+                case .account(let p): profile = p
+                case .usage(let u): usage = u
+                case .models(let m): fetchedModels = m
+                case .beta(let b): betaStatus = b
+                }
+            }
+        }
+
+        let resolvedBalance: Double?
+        if let profile, profile.balanceMicros > 0 {
+            resolvedBalance = profile.balanceEur
+        } else if let usage, let parsed = Self.parseEuroBalanceString(usage.balanceEur) {
+            resolvedBalance = parsed
+        } else if let profile {
+            resolvedBalance = profile.balanceEur
+        } else {
+            resolvedBalance = nil
+        }
+
         let email = (profile?.email.isEmpty == false) ? profile!.email : fallbackEmail
         let name = (profile?.name.isEmpty == false) ? profile!.name : fallbackName
         accountBalanceEur = resolvedBalance
         cloudAuthState = .signedIn(email: email, accountName: name, balanceEur: resolvedBalance)
 
-        if let fetchedModels = try? await cloudTransport.fetchModels(), !fetchedModels.isEmpty {
+        if let fetchedModels, !fetchedModels.isEmpty {
             models = fetchedModels
         }
-        await refreshCloudSandboxes()
-    }
 
-    private func resolveAccountBalanceEur(from profile: ZdrAccountProfile?) async -> Double? {
-        if let profile, profile.balanceMicros > 0 {
-            return profile.balanceEur
+        if let beta = betaStatus {
+            cloudBetaStatus = beta
+            cloudBetaEnabled = beta.isSandboxesAvailable
+            if beta.isSandboxesAvailable {
+                if let list = try? await transport.listCloudSandboxes() {
+                    cloudSandboxes = list
+                }
+            } else {
+                cloudSandboxes = []
+            }
         }
-        if let usage = try? await cloudTransport.fetchUsage(),
-           let parsed = Self.parseEuroBalanceString(usage.balanceEur) {
-            return parsed
-        }
-        if let profile {
-            return profile.balanceEur
-        }
-        return nil
     }
 
     private static func parseEuroBalanceString(_ raw: String) -> Double? {
@@ -4303,46 +5668,38 @@ public final class HarnessCoordinator {
             service: ZDRKeychainService.cloudCredentials,
             account: Self.cloudAPIKeyAccount
         )
+        redactionAPIKeySnapshot = apiKey
+        hasLoadedRedactionAPIKeySnapshot = true
         await cloudTransport.updateAPIKey(apiKey)
         cloudAuthError = nil
 
-        let profile = try? await cloudTransport.fetchAccount()
-        let resolvedBalance = await resolveAccountBalanceEur(from: profile)
-        let email = (profile?.email.isEmpty == false) ? profile!.email : fallbackName
-        let name = (profile?.name.isEmpty == false) ? profile!.name : fallbackName
-        accountBalanceEur = resolvedBalance
-        cloudAuthState = .signedIn(email: email, accountName: name, balanceEur: resolvedBalance)
-
-        if let fetchedModels = try? await cloudTransport.fetchModels(), !fetchedModels.isEmpty {
-            models = fetchedModels
-        }
-        await refreshCloudSandboxes()
+        await refreshCloudMetadataConcurrently(fallbackEmail: fallbackName, fallbackName: fallbackName)
     }
 
     private func restoreCloudSessionFromKeychain() async {
         guard let key = loadCloudAPIKey() else {
+            redactionAPIKeySnapshot = nil
+            hasLoadedRedactionAPIKeySnapshot = true
             cloudAuthState = .signedOut
             accountBalanceEur = nil
             return
         }
+        redactionAPIKeySnapshot = key
+        hasLoadedRedactionAPIKeySnapshot = true
         await cloudTransport.updateAPIKey(key)
-        let profile = try? await cloudTransport.fetchAccount()
-        let resolvedBalance = await resolveAccountBalanceEur(from: profile)
-        accountBalanceEur = resolvedBalance
-        if let profile {
-            let email = profile.email.isEmpty ? "Signed in" : profile.email
-            cloudAuthState = .signedIn(
-                email: email,
-                accountName: profile.name.isEmpty ? email : profile.name,
-                balanceEur: resolvedBalance
-            )
-        } else {
-            cloudAuthState = .signedIn(email: "Signed in", accountName: "zdr.sh", balanceEur: resolvedBalance)
+        await refreshCloudMetadataConcurrently(fallbackEmail: "Signed in", fallbackName: "zdr.sh")
+    }
+
+    /// Returns the active API key snapshot for in-memory secret redaction without triggering
+    /// repeated Keychain IPC inside SwiftUI render or share paths (`P0.1`).
+    private func resolvedRedactionAPIKey() -> String? {
+        if hasLoadedRedactionAPIKeySnapshot {
+            return redactionAPIKeySnapshot
         }
-        if let fetched = try? await cloudTransport.fetchModels(), !fetched.isEmpty {
-            models = fetched
-        }
-        await refreshCloudSandboxes()
+        let loaded = loadCloudAPIKey()
+        redactionAPIKeySnapshot = loaded
+        hasLoadedRedactionAPIKeySnapshot = true
+        return loaded
     }
 
     private func loadCloudAPIKey() -> String? {
@@ -4354,7 +5711,10 @@ public final class HarnessCoordinator {
         }
         defer { zeroize(&data) }
         let str = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (str?.isEmpty == false) ? str : nil
+        let resolved = (str?.isEmpty == false) ? str : nil
+        redactionAPIKeySnapshot = resolved
+        hasLoadedRedactionAPIKeySnapshot = true
+        return resolved
     }
 
     // MARK: - Sessions, Local Encrypted Vault & One-Tap Burn
@@ -4371,7 +5731,7 @@ public final class HarnessCoordinator {
         pruneEmptyAssistantPlaceholders: Bool,
         persistInBackground: Bool = true
     ) {
-        flushStreamingBuffersNow()
+        commitStreamingDraftToMessages()
 
         var snapshotMessages: [ChatMessage] = []
         snapshotMessages.reserveCapacity(messages.count)
@@ -4403,8 +5763,10 @@ public final class HarnessCoordinator {
         }
 
         if persistInBackground && historyPolicy != .ephemeralRAMOnly {
-            Task { [weak self] in
-                await self?.persistSessionRecordIfPermitted(savedSession)
+            let gen = vaultBurnGeneration
+            let queue = persistenceQueue
+            Task {
+                await queue.enqueueSave(savedSession, generation: gen)
             }
         }
     }
@@ -4576,16 +5938,17 @@ public final class HarnessCoordinator {
     }
 
     /// Redacts detected secrets and the active ZDR Cloud API key before sharing text externally.
+    /// Reads the zeroized-on-signOut/Burn in-memory snapshot with zero Keychain IPC (`P0.1`).
     public func redactedShareText(_ rawText: String) -> String {
         var cleaned = SecretScanner.redact(rawText).redacted
-        if let key = loadCloudAPIKey(), !key.isEmpty {
+        if let key = resolvedRedactionAPIKey(), !key.isEmpty {
             cleaned = cleaned.replacingOccurrences(of: key, with: "[REDACTED:zdr-key]")
         }
         return cleaned
     }
 
     /// Exports a clean, readable Markdown transcript of user prompts, assistant replies, and code blocks.
-    /// Always redacts secrets and API keys before returning.
+    /// Always redacts secrets and API keys before returning without hitting Keychain IPC (`P0.1`).
     public func exportSessionMarkdown(id sessionID: String) -> String {
         let storedSession = sessions.first(where: { $0.id == sessionID })
         let exportMessages: [ChatMessage]
@@ -4594,7 +5957,7 @@ public final class HarnessCoordinator {
         let fallbackModelID: String
 
         if sessionID == activeSessionID {
-            flushStreamingBuffersNow()
+            commitStreamingDraftToMessages()
             exportMessages = messages.isEmpty ? (storedSession?.messages ?? []) : messages
             rawTitle = storedSession?.title ?? "Conversation"
             targetLabel = storedSession?.targetName ?? targetDisplayName
@@ -4608,7 +5971,7 @@ public final class HarnessCoordinator {
             return ""
         }
 
-        let activeAPIKey = loadCloudAPIKey()
+        let activeAPIKey = resolvedRedactionAPIKey()
         func redactForExport(_ value: String) -> String {
             var cleaned = SecretScanner.redact(value).redacted
             if let key = activeAPIKey, !key.isEmpty {
@@ -4618,7 +5981,7 @@ public final class HarnessCoordinator {
         }
 
         let safeTitle = redactForExport(rawTitle).trimmingCharacters(in: .whitespacesAndNewlines)
-        let modelName = ZDRModelCatalog.displayName(for: fallbackModelID, catalog: models)
+        let modelName = ZDRModelCatalog.displayName(for: fallbackModelID, catalogByID: modelsByID)
         var sections: [String] = [
             "# \(safeTitle.isEmpty ? "Conversation" : safeTitle)",
             "Target: \(redactForExport(targetLabel)) | Model: \(redactForExport(modelName))"
@@ -4657,7 +6020,7 @@ public final class HarnessCoordinator {
                 if !bodyParts.isEmpty {
                     let heading: String
                     if let msgModel = msg.modelID, !msgModel.isEmpty {
-                        let name = ZDRModelCatalog.displayName(for: msgModel, catalog: models)
+                        let name = ZDRModelCatalog.displayName(for: msgModel, catalogByID: modelsByID)
                         heading = "## Assistant (\(redactForExport(name)))"
                     } else {
                         heading = "## Assistant"
@@ -4674,13 +6037,13 @@ public final class HarnessCoordinator {
     }
 
     public func burnSession(id sessionID: String) async {
-        sessions.removeAll(where: { $0.id == sessionID })
-        draftsBySessionID.removeValue(forKey: sessionID)
-        try? await localVault.delete(id: sessionID)
-        if activeSessionID == sessionID {
+        let wasActive = (activeSessionID == sessionID)
+        var shouldCancelHarnessTurn = false
+        var harnessSessionToCancel: String?
+        if wasActive {
             cancelVoiceDictation()
-            let shouldCancelHarnessTurn = isGenerating
-            let harnessSessionToCancel = activeHarnessSessionID
+            shouldCancelHarnessTurn = isGenerating
+            harnessSessionToCancel = activeHarnessSessionID
             activeStreamGeneration &+= 1
             streamingTask?.cancel()
             streamingTask = nil
@@ -4688,6 +6051,7 @@ public final class HarnessCoordinator {
             flushTask = nil
             pendingTextBuffer.removeAll(keepingCapacity: false)
             pendingReasoningBuffer.removeAll(keepingCapacity: false)
+            streamingDraft.reset()
             stopThinkingTimer()
             isGenerating = false
             activeStatusVerb = nil
@@ -4706,16 +6070,24 @@ public final class HarnessCoordinator {
             lastResponseMeta = nil
             if activeTarget.isHarness {
                 activeHarnessSessionID = nil
-                if shouldCancelHarnessTurn,
-                   let transport = activeHarnessTransport,
-                   let sid = harnessSessionToCancel {
-                    Task.detached(priority: .utility) {
-                        _ = try? await transport.send(
-                            .cancelTurn(sessionID: sid),
-                            requestID: ZDRBrandedID.makeRequestID()
-                        )
-                    }
-                }
+            }
+        }
+        sessions.removeAll(where: { $0.id == sessionID })
+        draftsBySessionID.removeValue(forKey: sessionID)
+        await persistenceQueue.cancelAndDelete(id: sessionID)
+        sessions.removeAll(where: { $0.id == sessionID })
+        draftsBySessionID.removeValue(forKey: sessionID)
+
+        if wasActive,
+           activeTarget.isHarness,
+           shouldCancelHarnessTurn,
+           let transport = activeHarnessTransport,
+           let sid = harnessSessionToCancel {
+            Task.detached(priority: .utility) {
+                _ = try? await transport.send(
+                    .cancelTurn(sessionID: sid),
+                    requestID: ZDRBrandedID.makeRequestID()
+                )
             }
         }
         onVaultBurned?()
@@ -4723,6 +6095,8 @@ public final class HarnessCoordinator {
 
     /// One-tap cryptographic Burn of all local conversations, buffers, and caches.
     public func burnAllSessions() async {
+        // P0.5 Burn-Safety Fence: synchronously bump generation and cancel active tasks BEFORE any await.
+        vaultBurnGeneration &+= 1
         cancelVoiceDictation()
         let shouldCancelHarnessTurn = isGenerating
         let harnessSessionToCancel = activeHarnessSessionID
@@ -4732,6 +6106,7 @@ public final class HarnessCoordinator {
         flushTask?.cancel()
         flushTask = nil
         stopThinkingTimer()
+        streamingDraft.reset()
         isGenerating = false
         activeStatusVerb = nil
         streamingMessageID = nil
@@ -4740,6 +6115,9 @@ public final class HarnessCoordinator {
         pendingTextBuffer.removeAll(keepingCapacity: false)
         pendingReasoningBuffer.removeAll(keepingCapacity: false)
         draftsBySessionID.removeAll()
+        sandboxWorkspaceFilesCache.removeAll()
+        redactionAPIKeySnapshot = nil
+        hasLoadedRedactionAPIKeySnapshot = false
         editingUserMessageID = nil
         setComposerDraftSilently("")
         pendingAttachments = []
@@ -4755,6 +6133,9 @@ public final class HarnessCoordinator {
         clearHarnessAgentState()
         clearApprovalState()
 
+        _ = await persistenceQueue.fenceForBurnAll()
+        await cloudTransport.clearCaches()
+
         if shouldCancelHarnessTurn,
            let transport = activeHarnessTransport,
            let sid = harnessSessionToCancel {
@@ -4769,6 +6150,7 @@ public final class HarnessCoordinator {
         try? await burnService.burnLocalSessions()
         isVaultHardwareProtected = await localVault.isHardwareProtected
         activeSessionID = ZDRBrandedID.makeSessionID()
+        draftsBySessionID.removeAll()
         onVaultBurned?()
     }
 
@@ -4780,12 +6162,16 @@ public final class HarnessCoordinator {
             try? await remote.sendRevokePairing()
         }
         await disconnectCurrentHarness()
+        if let pooledConnector = wsConnector as? URLSessionRemoteWebSocketConnector {
+            pooledConnector.invalidateSessions()
+        }
         await signOutCloud()
         try? await burnService.burnAllAndDisconnect(resetDeviceIdentity: false)
         pendingApprovalsByHarness.removeAll()
         pairedHarnesses = []
         activeTarget = .zdrCloud
         connectionState = .disconnected
+        updateBonjourDiscoveryState()
     }
 
     @discardableResult
@@ -4874,9 +6260,16 @@ public final class HarnessCoordinator {
 
     internal func syncVaultMode() async {
         if !messages.isEmpty {
-            saveCurrentSessionSnapshot(firstPromptHint: nil, pruneEmptyAssistantPlaceholders: !isGenerating)
+            saveCurrentSessionSnapshot(
+                firstPromptHint: nil,
+                pruneEmptyAssistantPlaceholders: !isGenerating,
+                persistInBackground: false
+            )
         }
-        try? await localVault.setMode(historyPolicy.vaultMode)
+        let targetMode = historyPolicy.vaultMode
+        let modeChanged = (lastSyncedVaultMode != targetMode)
+        try? await localVault.setMode(targetMode)
+        lastSyncedVaultMode = targetMode
         if historyPolicy != .ephemeralRAMOnly {
             try? await localVault.prepareKeyIfNeeded()
         }
@@ -4884,10 +6277,12 @@ public final class HarnessCoordinator {
         if historyPolicy == .autoBurn24Hours {
             await pruneExpiredSessions()
         }
-        if historyPolicy != .ephemeralRAMOnly {
+        // Only write in-memory sessions when switching into persistent mode or when sessions exist.
+        if historyPolicy != .ephemeralRAMOnly && !sessions.isEmpty && modeChanged {
             let snapshotSessions = sessions
+            let gen = vaultBurnGeneration
             for session in snapshotSessions {
-                await persistSessionRecordIfPermitted(session)
+                await persistenceQueue.saveImmediately(session, generation: gen)
             }
         }
     }
@@ -4900,10 +6295,7 @@ public final class HarnessCoordinator {
 
     private func persistSessionRecordIfPermitted(_ session: ConversationSession) async {
         guard historyPolicy != .ephemeralRAMOnly else { return }
-        if var encoded = try? jsonEncoder.encode(session) {
-            defer { zeroize(&encoded) }
-            try? await localVault.save(id: session.id, plaintext: encoded)
-        }
+        await persistenceQueue.saveImmediately(session, generation: vaultBurnGeneration)
     }
 
     private func restoreLocalSessionsIfPermitted() async {
@@ -4911,21 +6303,12 @@ public final class HarnessCoordinator {
             sessions = []
             return
         }
-        guard let ids = try? await localVault.listIDs() else { return }
-        var loaded: [ConversationSession] = []
-        let cutoff = Date().addingTimeInterval(-Self.autoBurnIntervalSeconds)
-
-        for id in ids {
-            guard var data = try? await localVault.load(id: id) else { continue }
-            defer { zeroize(&data) }
-            if let session = try? jsonDecoder.decode(ConversationSession.self, from: data) {
-                if historyPolicy == .autoBurn24Hours && session.updatedAt < cutoff {
-                    try? await localVault.delete(id: id)
-                } else {
-                    loaded.append(session)
-                }
-            }
-        }
+        let cutoff: Date? = historyPolicy == .autoBurn24Hours
+            ? Date().addingTimeInterval(-Self.autoBurnIntervalSeconds)
+            : nil
+        let loaded = await persistenceQueue.restoreAllSessions(autoBurnCutoff: cutoff)
+        // Guard against Burn racing while restore was in flight.
+        guard historyPolicy != .ephemeralRAMOnly else { return }
         sessions = loaded
         sortSessions()
     }
@@ -4934,12 +6317,44 @@ public final class HarnessCoordinator {
         let cutoff = Date().addingTimeInterval(-Self.autoBurnIntervalSeconds)
         let expired = sessions.filter { $0.updatedAt < cutoff }
         for item in expired {
-            try? await localVault.delete(id: item.id)
+            await persistenceQueue.cancelAndDelete(id: item.id)
         }
         sessions.removeAll { $0.updatedAt < cutoff }
     }
 
     // MARK: - Bonjour & Paired Harnesses
+
+    private var shouldRunBonjourDiscovery: Bool {
+        guard hasBootstrapped, !isRunningQAScene, isSceneActive else {
+            return false
+        }
+        return !pairedHarnesses.isEmpty
+            || activeSheet == .harnessSwitcher
+            || activeSheet == .pairing
+            || shouldPresentOnboarding
+    }
+
+    internal var isBonjourDiscoveryRunningForTesting: Bool {
+        bonjourTask != nil
+    }
+
+    private func updateBonjourDiscoveryState() {
+        if shouldRunBonjourDiscovery {
+            if bonjourTask == nil {
+                startBonjourDiscovery()
+            }
+        } else {
+            pauseBonjourDiscovery()
+        }
+    }
+
+    private func pauseBonjourDiscovery() {
+        guard bonjourTask != nil else { return }
+        bonjourTask?.cancel()
+        bonjourTask = nil
+        let discovery = bonjourDiscovery
+        Task { await discovery.stop() }
+    }
 
     private func startBonjourDiscovery() {
         bonjourTask?.cancel()
@@ -4984,6 +6399,7 @@ public final class HarnessCoordinator {
                 pairedAt: Date(timeIntervalSince1970: TimeInterval(rec.pairedAtMs) / 1000.0)
             )
         }
+        updateBonjourDiscoveryState()
     }
 
     internal func reconcileDiscoveredPeers(_ peers: [DiscoveredHarnessPeer]) {
@@ -5336,7 +6752,13 @@ public final class HarnessCoordinator {
         cloudAuthError = nil
         accountBalanceEur = (scene == .onboarding) ? nil : 24.50
         cloudBetaEnabled = false
+        cloudBetaStatus = nil
         cloudSandboxes = []
+        cloudSandboxImages = []
+        cloudSandboxSnapshots = []
+        cloudSandboxGallerySnapshots = []
+        cloudSandboxOperationError = nil
+        streamingDraft.reset()
         remoteSessions = []
         activePlan = nil
         activeGoal = nil
@@ -5372,18 +6794,145 @@ public final class HarnessCoordinator {
             CloudSandboxSummary(
                 id: "box-dev-sandbox-eu",
                 name: "dev-sandbox-eu",
-                status: "running",
-                image: "ubuntu-24.04-dev",
-                region: "eu-central",
-                updatedAt: "2026-12-07T22:10:00Z"
+                state: "running",
+                hostname: "dev-sandbox-eu.box.zdr.sh",
+                size: "s",
+                vcpus: 2,
+                memMiB: 4096,
+                diskGiB: 64,
+                diskBytes: 2_576_980_377,
+                ip: "10.24.0.12",
+                image: "agent",
+                createdAt: "2026-12-06T10:00:00Z",
+                updatedAt: "2026-12-07T22:10:00Z",
+                lastActiveAt: "2026-12-07T22:09:40Z",
+                keepAwake: false,
+                idleTimeoutSeconds: 300,
+                wakeOnStopped: false,
+                connected: true,
+                desktop: false,
+                ports: [
+                    CloudSandboxPort(port: 3000, url: "https://3000-dev-sandbox-eu.box.zdr.sh", access: .private)
+                ],
+                project: "default",
+                hostStatus: "online",
+                usage: CloudSandboxUsage(computeSeconds: 4_320, storageGiB: 2.4, costEur: 0.04),
+                zdr: CloudSandboxZDRMeta(dataResidency: "eu", retentionDays: 0)
+            ),
+            CloudSandboxSummary(
+                id: "box-py-research-eu",
+                name: "py-research-eu",
+                state: "suspended",
+                hostname: "py-research-eu.box.zdr.sh",
+                size: "m",
+                vcpus: 4,
+                memMiB: 8192,
+                diskGiB: 64,
+                diskBytes: 3_328_599_654,
+                ip: "10.24.0.18",
+                image: "python",
+                createdAt: "2026-12-05T14:20:00Z",
+                updatedAt: "2026-12-07T20:15:00Z",
+                lastActiveAt: "2026-12-07T20:10:00Z",
+                keepAwake: false,
+                idleTimeoutSeconds: 900,
+                wakeOnStopped: false,
+                connected: false,
+                desktop: false,
+                ports: [],
+                project: "default",
+                hostStatus: "online",
+                usage: CloudSandboxUsage(computeSeconds: 1_850, storageGiB: 3.1, costEur: 0.03),
+                zdr: CloudSandboxZDRMeta(dataResidency: "eu", retentionDays: 0)
             ),
             CloudSandboxSummary(
                 id: "box-build-runner-eu",
                 name: "build-runner-eu",
-                status: "stopped",
-                image: "rust-1.85-slim",
-                region: "eu-central",
-                updatedAt: "2026-12-07T19:45:00Z"
+                state: "stopped",
+                hostname: "build-runner-eu.box.zdr.sh",
+                size: "l",
+                vcpus: 8,
+                memMiB: 16384,
+                diskGiB: 64,
+                diskBytes: 1_932_735_283,
+                ip: "10.24.0.21",
+                image: "dev",
+                createdAt: "2026-12-04T09:00:00Z",
+                updatedAt: "2026-12-07T19:45:00Z",
+                lastActiveAt: "2026-12-07T19:30:00Z",
+                keepAwake: false,
+                idleTimeoutSeconds: 300,
+                wakeOnStopped: true,
+                connected: false,
+                desktop: false,
+                ports: [],
+                project: "default",
+                stopReason: "user",
+                hostStatus: "online",
+                usage: CloudSandboxUsage(computeSeconds: 920, storageGiB: 1.8, costEur: 0.02),
+                zdr: CloudSandboxZDRMeta(dataResidency: "eu", retentionDays: 0)
+            )
+        ]
+
+        let qaCloudSandboxImages: [CloudSandboxImage] = [
+            CloudSandboxImage(
+                name: "agent",
+                displayName: "Agent",
+                description: "Preconfigured coding environment with Git, compilers, and shell tools.",
+                desktop: false,
+                isDefault: true,
+                sizes: ["micro", "s", "m", "l"],
+                tags: ["default", "coding"],
+                warmSizes: ["s", "m"],
+                readyHosts: 4
+            ),
+            CloudSandboxImage(
+                name: "python",
+                displayName: "Python",
+                description: "Python 3.13 with uv, pytest, and scientific packages.",
+                desktop: false,
+                isDefault: false,
+                sizes: ["micro", "s", "m", "l"],
+                tags: ["python"],
+                warmSizes: ["s"],
+                readyHosts: 4
+            ),
+            CloudSandboxImage(
+                name: "node",
+                displayName: "Node.js",
+                description: "Node.js LTS, TypeScript, and modern web toolchains.",
+                desktop: false,
+                isDefault: false,
+                sizes: ["micro", "s", "m", "l"],
+                tags: ["node"],
+                warmSizes: ["s"],
+                readyHosts: 4
+            ),
+            CloudSandboxImage(
+                name: "desktop",
+                displayName: "Desktop",
+                description: "Graphical Linux desktop with live screen preview.",
+                desktop: true,
+                isDefault: false,
+                sizes: ["s", "m", "l"],
+                tags: ["gui"],
+                warmSizes: ["m"],
+                readyHosts: 2
+            )
+        ]
+
+        let qaCloudSandboxSnapshots: [CloudSandboxSnapshot] = [
+            CloudSandboxSnapshot(
+                id: "snap-qa-1",
+                name: "dev-baseline-v1",
+                alias: "Dev Baseline",
+                gallery: false,
+                createdAt: "2026-12-07T18:00:00Z",
+                size: "s",
+                project: "default",
+                sourceBox: "dev-sandbox-eu",
+                diskBytes: 1_850_000_000,
+                memoryBytes: 640_000_000
             )
         ]
 
@@ -5741,7 +7290,11 @@ public final class HarnessCoordinator {
             activeGitBranch = nil
             activeGitDirty = false
             cloudBetaEnabled = true
+            cloudBetaStatus = CloudBetaStatus(enabled: true, member: true, product: true, tier: "payg", betaOnly: true)
             cloudSandboxes = qaCloudSandboxes
+            cloudSandboxImages = qaCloudSandboxImages
+            cloudSandboxSnapshots = qaCloudSandboxSnapshots
+            workspaceFiles = qaWorkspaceFiles
             messages = [
                 ChatMessage(
                     id: "qa-sb-u1",
@@ -5794,13 +7347,41 @@ public final class HarnessCoordinator {
                 )
             ]
 
+        case .cloudSandboxDetail:
+            activeTarget = .cloudSandbox(id: "box-dev-sandbox-eu", name: "dev-sandbox-eu")
+            connectionState = .disconnected
+            activeTransportMode = nil
+            activeWorkspaceCwd = "/workspace"
+            cloudBetaEnabled = true
+            cloudBetaStatus = CloudBetaStatus(enabled: true, member: true, product: true, tier: "payg", betaOnly: true)
+            cloudSandboxes = qaCloudSandboxes
+            cloudSandboxImages = qaCloudSandboxImages
+            cloudSandboxSnapshots = qaCloudSandboxSnapshots
+            messages = []
+            activeSheet = .cloudSandboxDetail(boxID: "box-dev-sandbox-eu")
+
+        case .createCloudSandbox:
+            activeTarget = .zdrCloud
+            connectionState = .disconnected
+            activeTransportMode = nil
+            cloudBetaEnabled = true
+            cloudBetaStatus = CloudBetaStatus(enabled: true, member: true, product: true, tier: "payg", betaOnly: true)
+            cloudSandboxes = qaCloudSandboxes
+            cloudSandboxImages = qaCloudSandboxImages
+            cloudSandboxSnapshots = qaCloudSandboxSnapshots
+            messages = []
+            activeSheet = .createCloudSandbox
+
         case .harnessSwitcher:
             activeTarget = .pairedHarness(id: macbook.id)
             connectionState = .connected(serverVersion: "0.13.0", zdrEnforced: true)
             activeWorkspaceCwd = "~/dev/zdr-ios"
             activeGitBranch = "main"
             cloudBetaEnabled = true
+            cloudBetaStatus = CloudBetaStatus(enabled: true, member: true, product: true, tier: "payg", betaOnly: true)
             cloudSandboxes = qaCloudSandboxes
+            cloudSandboxImages = qaCloudSandboxImages
+            cloudSandboxSnapshots = qaCloudSandboxSnapshots
             remoteSessions = qaRemoteSessions
             checkpoints = qaCheckpoints
             workspaceFiles = qaWorkspaceFiles

@@ -1,8 +1,8 @@
 import AuthenticationServices
-import AuthenticationServices
 import Foundation
 import SwiftUI
 import Testing
+import UniformTypeIdentifiers
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -2493,13 +2493,13 @@ struct ZDRAppViewCoverageTests {
         #expect(TargetsSheetView.displayedContextLabel(for: 262_144) == "262k")
         #expect(
             TargetsSheetView.sandboxDetailLine(
-                for: CloudSandboxSummary(id: "s1", name: "dev", status: "running", image: "ubuntu", region: "eu-central")
-            ) == "eu-central · ubuntu"
+                for: CloudSandboxSummary(id: "s1", name: "dev", state: "running", size: "s", vcpus: 2, memMiB: 4096, image: "agent")
+            ) == "Agent · 2 vCPU · 4 GB"
         )
         #expect(
             TargetsSheetView.sandboxDetailLine(
                 for: CloudSandboxSummary(id: "s2", name: "dev", status: "stopped", image: nil, region: nil)
-            ) == nil
+            ) == "Agent"
         )
         #expect(TargetsSheetView.modelSectionFooter(for: .zdrCloud, targetName: "ZDR Cloud").contains("ZDR Cloud"))
         #expect(
@@ -2609,7 +2609,9 @@ struct ZDRAppViewCoverageTests {
         let deviceFlow = DeviceLoginFlowController()
         deviceFlow.copyCodeBriefly("WXYZ-1234", resetDelay: .milliseconds(25))
         #expect(deviceFlow.copiedCode)
-        try? await Task.sleep(for: .milliseconds(60))
+        for _ in 0..<15 where deviceFlow.copiedCode {
+            try? await Task.sleep(for: .milliseconds(25))
+        }
         #expect(!deviceFlow.copiedCode)
 
         var openedURLs: [URL] = []
@@ -3058,4 +3060,1035 @@ struct ZDRAppViewCoverageTests {
         renderInLiveWindow(SettingsSheetView(coordinator: creditSettingsCoord), colorScheme: .dark)
         #endif
     }
+
+    // MARK: - Build 13 Cloud Sandbox Manager, Create Sheet & Performance Overhaul Coverage
+
+    @Test @MainActor func build13CloudSandboxHelpersTransferablesAndScrollTracker() async throws {
+        // 1. RootCanvasUIState modal sheet routing for new Build 13 sheets
+        #expect(RootCanvasUIState.modalSheet(from: .cloudSandboxDetail(boxID: "box-1")) == .cloudSandboxDetail(boxID: "box-1"))
+        #expect(RootCanvasUIState.modalSheet(from: .createCloudSandbox) == .createCloudSandbox)
+
+        // 2. Full 13-state mapping on RootAgentView.cloudSandboxState(for:)
+        let stateCases: [(String, ZDRCloudSandboxState)] = [
+            ("creating", .creating),
+            ("starting", .starting),
+            ("running", .running),
+            ("suspending", .suspending),
+            ("suspended", .suspended),
+            ("resuming", .resuming),
+            ("stopping", .stopping),
+            ("stopped", .stopped),
+            ("snapshotting", .snapshotting),
+            ("forking", .forking),
+            ("resizing", .resizing),
+            ("deleting", .deleting),
+            ("failed", .failed("host error"))
+        ]
+        for (raw, expected) in stateCases {
+            let box = CloudSandboxSummary(id: "b-\(raw)", name: "box-\(raw)", state: raw, stopReason: raw == "failed" ? "host error" : nil)
+            #expect(RootAgentView.cloudSandboxState(for: box) == expected)
+            _ = TargetsSheetView.statusColor(for: expected)
+        }
+
+        // 3. CreateCloudSandboxSheetView pure helpers
+        #expect(CreateCloudSandboxSheetView.isNameInputValid(""))
+        #expect(CreateCloudSandboxSheetView.isNameInputValid("my-box-1"))
+        #expect(!CreateCloudSandboxSheetView.isNameInputValid("Bad_Name"))
+        #expect(!CreateCloudSandboxSheetView.isNameInputValid("-leading"))
+        #expect(CreateCloudSandboxSheetView.sizeSpecDescription(for: .micro) == "1 vCPU · 2 GB RAM · 64 GB disk")
+        #expect(CreateCloudSandboxSheetView.sizeSpecDescription(for: .s) == "2 vCPU · 4 GB RAM · 64 GB disk · Default")
+        #expect(CreateCloudSandboxSheetView.sizeSpecDescription(for: .m) == "4 vCPU · 8 GB RAM · 64 GB disk")
+        #expect(CreateCloudSandboxSheetView.sizeSpecDescription(for: .l) == "8 vCPU · 16 GB RAM · 64 GB disk")
+
+        for image in CreateCloudSandboxSheetView.fallbackImages {
+            #expect(!CreateCloudSandboxSheetView.iconName(for: image).isEmpty)
+        }
+        let now = Date()
+        let iso = ISO8601DateFormatter()
+        let snap1 = CloudSandboxSnapshot(
+            id: "snap-1",
+            name: "baseline",
+            alias: "Baseline",
+            createdAt: iso.string(from: now.addingTimeInterval(-120)),
+            size: "m"
+        )
+        let snapSub = CreateCloudSandboxSheetView.snapshotSubtitle(for: snap1, now: now)
+        #expect(snapSub.contains("Medium"))
+        #expect(snapSub.contains("2m ago"))
+        #expect(CreateCloudSandboxSheetView.relativeTimestamp(iso.string(from: now.addingTimeInterval(-10)), now: now) == "Just now")
+        #expect(CreateCloudSandboxSheetView.relativeTimestamp(iso.string(from: now.addingTimeInterval(-7200)), now: now) == "2h ago")
+        #expect(CreateCloudSandboxSheetView.relativeTimestamp(iso.string(from: now.addingTimeInterval(-172_800)), now: now) == "2d ago")
+        #expect(CreateCloudSandboxSheetView.relativeTimestamp("invalid", now: now) == nil)
+        #expect(CreateCloudSandboxSheetView.relativeTimestamp("", now: now) == nil)
+
+        let imgReq = CreateCloudSandboxSheetView.buildCreateRequest(
+            name: "dev-box",
+            startingPoint: .image,
+            imageName: "python",
+            snapshotName: nil,
+            size: .m,
+            autoSleep: .fifteenMinutes,
+            wakeOnStopped: true
+        )
+        #expect(imgReq.name == "dev-box")
+        #expect(imgReq.image == "python")
+        #expect(imgReq.size == .m)
+        #expect(imgReq.fromSnapshot == nil)
+        #expect(imgReq.keepAwake == false)
+        #expect(imgReq.idleTimeoutSeconds == 900)
+        #expect(imgReq.wakeOnStopped == true)
+
+        let snapReq = CreateCloudSandboxSheetView.buildCreateRequest(
+            name: "  ",
+            startingPoint: .snapshot,
+            imageName: "agent",
+            snapshotName: "baseline",
+            size: .l,
+            autoSleep: .never,
+            wakeOnStopped: false
+        )
+        #expect(snapReq.name == nil)
+        #expect(snapReq.fromSnapshot == "baseline")
+        #expect(snapReq.image == nil)
+        #expect(snapReq.size == nil)
+        #expect(snapReq.keepAwake == true)
+        #expect(snapReq.idleTimeoutSeconds == nil)
+
+        // 4. CloudSandboxDetailSheetView & Subview pure helpers
+        #expect(CloudSandboxDetailSheetView.normalizedIdleTimeoutSelection(nil) == 300)
+        #expect(CloudSandboxDetailSheetView.normalizedIdleTimeoutSelection(120) == 300)
+        #expect(CloudSandboxDetailSheetView.normalizedIdleTimeoutSelection(900) == 900)
+        #expect(CloudSandboxDetailSheetView.normalizedIdleTimeoutSelection(3600) == 3600)
+        #expect(CloudSandboxDetailSheetView.formatDuration(seconds: 45) == "45s")
+        #expect(CloudSandboxDetailSheetView.formatDuration(seconds: 180) == "3m")
+        #expect(CloudSandboxDetailSheetView.formatDuration(seconds: 3600) == "1h")
+        #expect(CloudSandboxDetailSheetView.formatDuration(seconds: 5400) == "1h 30m")
+        #expect(!CloudSandboxDetailSheetView.formatByteCount(1_048_576).isEmpty)
+
+        let metaBox = CloudSandboxSummary(
+            id: "b-meta",
+            name: "meta-box",
+            state: "running",
+            forkedFrom: "source-box",
+            lastActiveAt: iso.string(from: now.addingTimeInterval(-300)),
+            usage: CloudSandboxUsage(computeSeconds: 4200, storageGiB: 2.5, costEur: 0.05)
+        )
+        let metaLine = try #require(CloudSandboxDetailSheetView.quietMetadataLine(for: metaBox, now: now))
+        #expect(metaLine.contains("Active 5m ago"))
+        #expect(metaLine.contains("Forked from source-box"))
+        let usageLine = try #require(CloudSandboxDetailSheetView.quietUsageLine(for: metaBox.usage))
+        #expect(usageLine.contains("1h 10m"))
+        #expect(usageLine.contains("2.5 GB stored"))
+        #expect(!usageLine.contains("€"))
+        #expect(CloudSandboxDetailSheetView.quietUsageLine(for: nil) == nil)
+
+        // Shell, Files & Telemetry pure helpers
+        let longChunk = String(repeating: "a", count: 100)
+        #expect(SandboxShellSubView.appendingBoundedOutput(existing: "hi", chunk: "", maxBytes: 10) == "hi")
+        #expect(SandboxShellSubView.appendingBoundedOutput(existing: "abc", chunk: longChunk, maxBytes: 32).utf8.count == 32)
+        #expect(SandboxShellSubView.exitBadgeText(exitCode: 0, durationMs: 120, timedOut: false) == "Exit 0 · 120 ms")
+        #expect(SandboxShellSubView.exitBadgeText(exitCode: 124, durationMs: 2500, timedOut: true) == "Timed out (exit 124) · 2.5s")
+        let crumbs = SandboxFilesSubView.breadcrumbs(for: "/workspace/src/app")
+        #expect(crumbs.map(\.path) == ["/", "/workspace", "/workspace/src", "/workspace/src/app"])
+        #expect(SandboxFilesSubView.breadcrumbs(for: "/").count == 1)
+        #expect(SandboxTelemetrySubView.clampedFraction(used: 50, total: 100) == 0.5)
+        #expect(SandboxTelemetrySubView.clampedFraction(used: 200, total: 100) == 1.0)
+        #expect(SandboxTelemetrySubView.clampedFraction(used: 10, total: 0) == 0.0)
+
+        // 5. Lazy Transferable ShareLinks (`P0.1`)
+        let shareCoord = makeCoordinator(scene: .canvasStreamingTools)
+        let rawSecret = "Token zdr_secret_1234567890abcdef1234567890"
+        let textTransfer = ZDRRedactedTextTransferable(rawText: rawSecret, coordinator: shareCoord)
+        let exportedTextData = await textTransfer.exportData()
+        let exportedText = String(decoding: exportedTextData, as: UTF8.self)
+        #expect(!exportedText.contains("zdr_secret_1234567890abcdef1234567890"))
+
+        if let firstSession = shareCoord.sessions.first {
+            let mdTransfer = ZDRSessionMarkdownTransferable(
+                sessionID: firstSession.id,
+                sessionTitle: firstSession.title,
+                coordinator: shareCoord
+            )
+            let exportedMDData = await mdTransfer.exportData()
+            let exportedMD = String(decoding: exportedMDData, as: UTF8.self)
+            #expect(exportedMD.contains(firstSession.title))
+        }
+
+        // 6. StreamScrollTracker (`P0.3`)
+        let scrollTracker = StreamScrollTracker(isAutoFollowing: true)
+        scrollTracker.latestMetrics = StreamScrollMetrics(
+            contentHeight: 1200,
+            contentOffsetY: 100,
+            containerHeight: 700,
+            topInset: 0,
+            bottomInset: 0
+        )
+        scrollTracker.autoFollow.isAutoFollowing = false
+        scrollTracker.hapticTracker.activeStreamMessageID = "msg-1"
+        scrollTracker.resetForSessionSwitch()
+        #expect(scrollTracker.latestMetrics == .zero)
+        #expect(scrollTracker.autoFollow.isAutoFollowing)
+        #expect(scrollTracker.hapticTracker.activeStreamMessageID == nil)
+
+        // 7. Off-MainActor single-pass photo bounding & async file import (`P1.1`)
+        let samplePNG = makeSamplePNGData()
+        let boundedJPEG = RootAgentView.encodePickedPhotoJPEG(samplePNG)
+        #expect(!boundedJPEG.isEmpty)
+        #expect(boundedJPEG.count <= AttachedPhotoItem.maxJPEGBytes)
+
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("zdr-b13-import-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let txtFile = tmpDir.appendingPathComponent("hello.swift")
+        try "let x = 1\n".write(to: txtFile, atomically: true, encoding: .utf8)
+        let asyncImportCoord = makeCoordinator(scene: .canvasEmpty)
+        await RootAgentView.importAttachedFilesAsync(from: [txtFile], into: asyncImportCoord)
+        #expect(asyncImportCoord.pendingAttachments.contains("hello.swift"))
+    }
+
+    @Test @MainActor func build13CloudSandboxSheetsAndStreamingLeafLiveWindowCoverage() {
+        #if canImport(UIKit)
+        // 1. CreateCloudSandboxSheetView (Image mode, Snapshot mode, Error banner, Fallback images, Dark/Light/AX2)
+        let createCoord = makeCoordinator(scene: .createCloudSandbox)
+        renderInLiveWindow(CreateCloudSandboxSheetView(coordinator: createCoord), colorScheme: .dark)
+        renderInLiveWindow(
+            CreateCloudSandboxSheetView(
+                coordinator: createCoord,
+                initialFromSnapshot: createCoord.cloudSandboxSnapshots.first,
+                initialErrorMessage: "Quota limit reached for this account."
+            ),
+            colorScheme: .light,
+            dynamicTypeSize: .accessibility2
+        )
+        let fallbackCreateCoord = makeCoordinator(scene: .canvasEmpty)
+        fallbackCreateCoord.cloudBetaEnabled = true
+        renderInLiveWindow(CreateCloudSandboxSheetView(coordinator: fallbackCreateCoord), colorScheme: .dark)
+
+        // 2. CloudSandboxDetailSheetView across all lifecycle states + Desktop + missing box
+        let detailCoord = makeCoordinator(scene: .cloudSandboxDetail)
+        renderInLiveWindow(
+            CloudSandboxDetailSheetView(
+                coordinator: detailCoord,
+                boxID: "box-dev-sandbox-eu",
+                initialOperationError: "Temporary error",
+                initialStatusBanner: "Updated power settings."
+            ),
+            colorScheme: .dark
+        )
+        renderInLiveWindow(
+            CloudSandboxDetailSheetView(coordinator: detailCoord, boxID: "box-py-research-eu"),
+            colorScheme: .light,
+            dynamicTypeSize: .accessibility2
+        )
+        renderInLiveWindow(
+            CloudSandboxDetailSheetView(coordinator: detailCoord, boxID: "box-build-runner-eu"),
+            colorScheme: .dark
+        )
+        detailCoord.cloudSandboxes.append(
+            CloudSandboxSummary(
+                id: "box-desktop-qa",
+                name: "desktop-qa",
+                state: "resuming",
+                size: "m",
+                vcpus: 4,
+                memMiB: 8192,
+                diskGiB: 64,
+                image: "desktop",
+                desktop: true
+            )
+        )
+        renderInLiveWindow(
+            CloudSandboxDetailSheetView(coordinator: detailCoord, boxID: "box-desktop-qa"),
+            colorScheme: .dark
+        )
+        renderInLiveWindow(
+            CloudSandboxDetailSheetView(coordinator: detailCoord, boxID: "box-missing"),
+            colorScheme: .light
+        )
+
+        // 3. Rename & Upgrade Size modal helpers (normal + error states)
+        let errRenameVM = SandboxRenameViewModel(currentName: "dev-sandbox-eu") { _ in detailCoord.cloudSandboxes[0] }
+        errRenameVM.draft = "BAD_NAME"
+        errRenameVM.errorMessage = "Name already in use."
+        renderInLiveWindow(SandboxRenameSheet(model: errRenameVM), colorScheme: .dark)
+        renderInLiveWindow(
+            SandboxRenameSheet(currentName: "dev-sandbox-eu") { _ in detailCoord.cloudSandboxes[0] },
+            colorScheme: .light
+        )
+        renderInLiveWindow(
+            SandboxUpgradeSizeSheet(currentBox: detailCoord.cloudSandboxes[0]) { _ in },
+            colorScheme: .light
+        )
+
+        // 4. All 7 pushed inspection/management subviews (populated + error/loading/empty/running states)
+        renderInLiveWindow(
+            NavigationStack {
+                SandboxShellSubView(
+                    coordinator: detailCoord,
+                    boxID: "box-dev-sandbox-eu",
+                    initialCommand: "git status",
+                    initialOutput: "On branch main\nnothing to commit",
+                    initialExitCode: 0,
+                    initialDurationMs: 85
+                )
+            },
+            colorScheme: .dark
+        )
+        let runningShellVM = SandboxShellViewModel(coordinator: detailCoord, boxID: "box-dev-sandbox-eu")
+        runningShellVM.isRunning = true
+        runningShellVM.truncated = true
+        runningShellVM.errorMessage = "Stream interrupted."
+        renderInLiveWindow(NavigationStack { SandboxShellSubView(model: runningShellVM) }, colorScheme: .light)
+        renderInLiveWindow(NavigationStack { SandboxShellSubView(coordinator: detailCoord, boxID: "box-dev-sandbox-eu") }, colorScheme: .dark)
+
+        renderInLiveWindow(
+            NavigationStack {
+                SandboxFilesSubView(
+                    coordinator: detailCoord,
+                    boxID: "box-dev-sandbox-eu",
+                    initialDirectory: "/workspace/src",
+                    initialEntries: [
+                        CloudSandboxFileEntry(name: "core", path: "/workspace/src/core", isDirectory: true),
+                        CloudSandboxFileEntry(name: "main.rs", path: "/workspace/src/main.rs", isDirectory: false)
+                    ]
+                )
+            },
+            colorScheme: .light
+        )
+        let loadingFilesVM = SandboxFilesViewModel(coordinator: detailCoord, boxID: "box-dev-sandbox-eu")
+        loadingFilesVM.isLoading = true
+        loadingFilesVM.errorMessage = "Directory read failed."
+        renderInLiveWindow(NavigationStack { SandboxFilesSubView(model: loadingFilesVM) }, colorScheme: .dark)
+        let emptyFilesVM = SandboxFilesViewModel(coordinator: detailCoord, boxID: "box-dev-sandbox-eu")
+        renderInLiveWindow(NavigationStack { SandboxFilesSubView(model: emptyFilesVM) }, colorScheme: .light)
+
+        renderInLiveWindow(
+            NavigationStack {
+                SandboxFileEditorSubView(
+                    coordinator: detailCoord,
+                    boxID: "box-dev-sandbox-eu",
+                    filePath: "/workspace/Cargo.toml",
+                    initialReadResult: CloudSandboxFileReadResult(content: "[package]\nname = \"app\"", totalBytes: 24, isTruncated: false, isBinary: false)
+                )
+            },
+            colorScheme: .dark
+        )
+        let editorAlertVM = SandboxFileEditorViewModel(
+            coordinator: detailCoord,
+            boxID: "box-dev-sandbox-eu",
+            filePath: "/workspace/Cargo.toml",
+            initialReadResult: CloudSandboxFileReadResult(content: "abc", totalBytes: 3, isTruncated: false, isBinary: false)
+        )
+        editorAlertVM.errorMessage = "Write failed."
+        editorAlertVM.statusMessage = "Copied."
+        editorAlertVM.isLoading = true
+        renderInLiveWindow(NavigationStack { SandboxFileEditorSubView(model: editorAlertVM) }, colorScheme: .dark)
+        renderInLiveWindow(
+            NavigationStack {
+                SandboxFileEditorSubView(
+                    coordinator: detailCoord,
+                    boxID: "box-dev-sandbox-eu",
+                    filePath: "/workspace/blob.bin",
+                    initialReadResult: CloudSandboxFileReadResult(content: "", totalBytes: 4096, isTruncated: true, isBinary: true)
+                )
+            },
+            colorScheme: .light
+        )
+        let errNewFileVM = SandboxNewFileViewModel(directory: "/workspace") { _, _ in }
+        errNewFileVM.errorMessage = "Invalid filename."
+        renderInLiveWindow(SandboxNewFileSheet(model: errNewFileVM), colorScheme: .dark)
+        renderInLiveWindow(SandboxNewFileSheet(directory: "/workspace") { _, _ in }, colorScheme: .light)
+
+        renderInLiveWindow(
+            NavigationStack {
+                SandboxTelemetrySubView(
+                    coordinator: detailCoord,
+                    boxID: "box-dev-sandbox-eu",
+                    initialStats: CloudSandboxStats(
+                        boxID: "box-dev-sandbox-eu",
+                        state: "running",
+                        guest: CloudSandboxStats.GuestStats(
+                            memoryUsedBytes: 1_500_000_000,
+                            memoryTotalBytes: 4_294_967_296,
+                            diskUsedBytes: 2_000_000_000,
+                            processes: 22,
+                            loadAvg1m: 0.35,
+                            uptimeSeconds: 3660
+                        )
+                    ),
+                    initialLogLines: ["boot ok", "agent listening"]
+                )
+            },
+            colorScheme: .dark
+        )
+        let loadingTelemetryVM = SandboxTelemetryViewModel(coordinator: detailCoord, boxID: "box-dev-sandbox-eu")
+        loadingTelemetryVM.isLoading = true
+        loadingTelemetryVM.errorMessage = "Telemetry timeout."
+        renderInLiveWindow(NavigationStack { SandboxTelemetrySubView(model: loadingTelemetryVM) }, colorScheme: .light)
+        let emptyTelemetryVM = SandboxTelemetryViewModel(coordinator: detailCoord, boxID: "box-dev-sandbox-eu")
+        renderInLiveWindow(NavigationStack { SandboxTelemetrySubView(model: emptyTelemetryVM) }, colorScheme: .dark)
+
+        renderInLiveWindow(
+            NavigationStack {
+                SandboxDesktopPreviewSubView(
+                    coordinator: detailCoord,
+                    boxID: "box-desktop-qa",
+                    initialPNGData: makeSamplePNGData()
+                )
+            },
+            colorScheme: .dark
+        )
+        let errDesktopVM = SandboxDesktopPreviewViewModel(coordinator: detailCoord, boxID: "box-desktop-qa")
+        errDesktopVM.isLoading = true
+        errDesktopVM.errorMessage = "Desktop unavailable."
+        renderInLiveWindow(NavigationStack { SandboxDesktopPreviewSubView(model: errDesktopVM) }, colorScheme: .light)
+        renderInLiveWindow(
+            NavigationStack {
+                SandboxDesktopPreviewSubView(
+                    coordinator: detailCoord,
+                    boxID: "box-desktop-qa",
+                    initialPNGData: nil
+                )
+            },
+            colorScheme: .light
+        )
+        detailCoord.cloudSandboxSnapshots.append(
+            CloudSandboxSnapshot(id: "snap-other-1", name: "other-snap", createdAt: "2026-12-07T11:00:00Z", size: "m", sourceBox: "other-box")
+        )
+        detailCoord.cloudSandboxGallerySnapshots = [
+            CloudSandboxSnapshot(id: "gal-1", name: "gallery-py", gallery: true, createdAt: "2026-12-07T12:00:00Z", size: "s")
+        ]
+        let errSnapVM = SandboxSnapshotsViewModel(coordinator: detailCoord, boxID: "box-dev-sandbox-eu", boxName: "dev-sandbox-eu")
+        errSnapVM.isWorking = true
+        errSnapVM.errorMessage = "Snapshot limit reached."
+        renderInLiveWindow(NavigationStack { SandboxSnapshotsSubView(model: errSnapVM) }, colorScheme: .dark)
+        renderInLiveWindow(
+            NavigationStack {
+                SandboxSnapshotsSubView(
+                    coordinator: detailCoord,
+                    boxID: "box-empty-snaps",
+                    boxName: "empty-snaps"
+                )
+            },
+            colorScheme: .light
+        )
+        renderInLiveWindow(
+            NavigationStack {
+                SandboxPortsSubView(
+                    coordinator: detailCoord,
+                    boxID: "box-dev-sandbox-eu",
+                    initialPorts: [
+                        CloudSandboxPort(port: 3000, url: "https://3000-dev.box.zdr.sh", access: .public),
+                        CloudSandboxPort(port: 5900, url: "https://5900-dev.box.zdr.sh", access: .private)
+                    ]
+                )
+            },
+            colorScheme: .dark
+        )
+        let loadingPortsVM = SandboxPortsViewModel(coordinator: detailCoord, boxID: "box-dev-sandbox-eu", initialPorts: [])
+        loadingPortsVM.isLoading = true
+        loadingPortsVM.errorMessage = "Port conflict."
+        renderInLiveWindow(NavigationStack { SandboxPortsSubView(model: loadingPortsVM) }, colorScheme: .light)
+        renderInLiveWindow(
+            NavigationStack { SandboxPortsSubView(coordinator: detailCoord, boxID: "box-py-research-eu", initialPorts: []) },
+            colorScheme: .dark
+        )
+        let errExposeVM = SandboxExposePortViewModel { _, _ in }
+        errExposeVM.portText = "22"
+        errExposeVM.errorMessage = "Port not allowed."
+        renderInLiveWindow(SandboxExposePortSheet(model: errExposeVM), colorScheme: .dark)
+        renderInLiveWindow(SandboxExposePortSheet { _, _ in }, colorScheme: .light)
+
+        let alertNetVM = SandboxNetworkViewModel(
+            coordinator: detailCoord,
+            boxID: "box-dev-sandbox-eu",
+            initialPolicy: CloudSandboxEgressPolicy(
+                mode: .blockAll,
+                allow: ["api.github.com"],
+                deny: ["tracker.example"]
+            )
+        )
+        alertNetVM.errorMessage = "Rule syntax invalid."
+        alertNetVM.statusMessage = "Network rules saved."
+        renderInLiveWindow(NavigationStack { SandboxNetworkSubView(model: alertNetVM) }, colorScheme: .dark)
+        renderInLiveWindow(
+            NavigationStack {
+                SandboxNetworkSubView(
+                    coordinator: detailCoord,
+                    boxID: "box-dev-sandbox-eu",
+                    initialPolicy: CloudSandboxEgressPolicy(mode: .allowAll, allow: [], deny: [])
+                )
+            },
+            colorScheme: .light
+        )
+
+        // 5. LiveStreamingMessageRow & LiveThinkingContainerView via active StreamingDraftStore
+        let streamCoord = makeCoordinator(scene: .cloudSandbox)
+        let liveMsg = ChatMessage(
+            id: "msg-live-b13",
+            role: .assistant,
+            text: "",
+            toolCalls: [
+                ToolCallItem(
+                    id: "tc-live-1",
+                    name: "run_command",
+                    title: "Ran swift test",
+                    summary: "Exit 0",
+                    argumentsPretty: "{\"command\":\"swift test\"}",
+                    output: "All tests passed",
+                    isRunning: false,
+                    diff: FileDiffRecord(
+                        path: "App.swift",
+                        addedLines: 2,
+                        removedLines: 1,
+                        unifiedDiff: "--- a/App.swift\n+++ b/App.swift\n@@ -1 +1 @@\n-old\n+new\n",
+                        beforeBlake3: "aaa",
+                        afterBlake3: "bbb"
+                    ),
+                    isExpanded: true
+                )
+            ],
+            generatedImages: [
+                GeneratedImageItem(
+                    id: "img-live-1",
+                    prompt: "Minimal studio workspace",
+                    style: .illustration,
+                    pngData: makeSamplePNGData(),
+                    isGenerating: false
+                )
+            ],
+            modelID: ZDRModelCatalog.defaultModelID,
+            isStreaming: true
+        )
+        streamCoord.messages.append(liveMsg)
+        streamCoord.isGenerating = true
+        streamCoord.activeStatusVerb = "Writing code"
+        streamCoord.streamingDraft.begin(
+            messageID: liveMsg.id,
+            initialText: "Streaming live tokens via isolated store.",
+            initialReasoning: "Checking sandbox state before applying changes."
+        )
+        streamCoord.streamingDraft.thinkingElapsedSeconds = 3
+        renderInLiveWindow(RootAgentView(coordinator: streamCoord), colorScheme: .dark)
+        // Also test reasoning-only draft so LiveThinkingContainerView suppresses thinking row
+        streamCoord.streamingDraft.begin(
+            messageID: liveMsg.id,
+            initialText: "",
+            initialReasoning: "Reasoning before first prose token."
+        )
+        renderInLiveWindow(RootAgentView(coordinator: streamCoord), colorScheme: .light)
+        streamCoord.streamingDraft.reset()
+        streamCoord.isGenerating = false
+
+        // 6. Suspended & transitioning Cloud Sandbox control bar + RootAgentView sheet presentations
+        let suspendedCoord = makeCoordinator(scene: .cloudSandbox)
+        suspendedCoord.activeTarget = .cloudSandbox(id: "box-py-research-eu", name: "py-research-eu")
+        renderInLiveWindow(RootAgentView(coordinator: suspendedCoord), colorScheme: .dark)
+        suspendedCoord.composerDraft = "Inspect @Cargo"
+        renderInLiveWindow(RootAgentView(coordinator: suspendedCoord), colorScheme: .light)
+        suspendedCoord.activeSheet = .cloudSandboxDetail(boxID: "box-py-research-eu")
+        renderInLiveWindow(RootAgentView(coordinator: suspendedCoord), colorScheme: .dark)
+        suspendedCoord.activeSheet = .createCloudSandbox
+        renderInLiveWindow(RootAgentView(coordinator: suspendedCoord), colorScheme: .light)
+
+        // 7. Live Find-in-conversation cache, match badge, session switch & scroll-to-bottom on IsolatedConversationStreamView
+        struct IsolatedStreamTestHost: View {
+            let coordinator: HarnessCoordinator
+            let canvasState: RootCanvasUIState
+            @FocusState private var isComposerFocused: Bool
+            var body: some View {
+                IsolatedConversationStreamView(
+                    coordinator: coordinator,
+                    canvasState: canvasState,
+                    isComposerFocused: $isComposerFocused,
+                    initialIsNearBottom: false
+                )
+            }
+        }
+        let findCoord = makeCoordinator(scene: .cloudSandbox)
+        let findCanvas = RootCanvasUIState()
+        if let windowScene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
+            let findWindow = UIWindow(windowScene: windowScene)
+            findWindow.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+            let findHost = UIHostingController(
+                rootView: IsolatedStreamTestHost(coordinator: findCoord, canvasState: findCanvas)
+                    .preferredColorScheme(.dark)
+            )
+            findWindow.rootViewController = findHost
+            findWindow.makeKeyAndVisible()
+            findHost.view.layoutIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+            // Trigger Find with a query matching existing sandbox messages (hits buildSearchableMessages & findMatchBadge)
+            findCanvas.requestFindInConversation(initialQuery: "sandbox")
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            // Append a matching message while Find is active (hits messages.count onChange recompute)
+            findCoord.messages.append(ChatMessage(id: "find-extra", role: .assistant, text: "Additional sandbox detail"))
+            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+            // Trigger scrollToBottom token & activeSessionID switch
+            findCanvas.requestScrollToBottom()
+            findCoord.activeSessionID = "sess-switch-b13"
+            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+            // Clear messages while Find is presented (hits closeAndWipe branch)
+            findCoord.messages.removeAll()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+            findWindow.isHidden = true
+            findWindow.rootViewController = nil
+        }
+        #endif
+    }
+
+    @Test @MainActor func build13AllCloudSandboxViewModelsAndTargetsActionsEndToEnd() async throws {
+        // Test Transferable CoreTransferable representations (`DataRepresentation`)
+        let transferCoord = makeCoordinator(scene: .canvasStreamingTools)
+        let textItem = ZDRRedactedTextTransferable(rawText: "Safe text", coordinator: transferCoord)
+        let exportedText = try await textItem.exported(as: .utf8PlainText)
+        #expect(String(decoding: exportedText, as: UTF8.self) == "Safe text")
+        if let first = transferCoord.sessions.first {
+            let mdItem = ZDRSessionMarkdownTransferable(sessionID: first.id, sessionTitle: first.title, coordinator: transferCoord)
+            let exportedMD = try await mdItem.exported(as: .utf8PlainText)
+            #expect(String(decoding: exportedMD, as: UTF8.self).contains(first.title))
+        }
+
+        // Mock HTTP session driving every Cloud Sandbox endpoint (success & error branches)
+        let pngBytes = makeSamplePNGData()
+        let failMode = ZDRAppTestAtomicFlag()
+        let protoID = "b13-app-vm-\(UUID().uuidString)"
+        ZDRAppMockURLProtocol.register(id: protoID) { req in
+            let url = req.url!
+            let path = url.path
+            let method = req.httpMethod ?? "GET"
+            let headers = ["Content-Type": "application/json", "X-ZDR-Retention": "0"]
+
+            if failMode.value {
+                let errBody = Data("{\"error\":\"Simulated gateway failure\",\"code\":\"conflict\"}".utf8)
+                return (HTTPURLResponse(url: url, statusCode: 409, httpVersion: "HTTP/1.1", headerFields: headers)!, errBody)
+            }
+
+            let okBoxJSON = """
+            {"id":"box-vm-1","name":"vm-box-1","hostname":"vm-box-1.box.zdr.sh","state":"running","size":"s","vcpus":2,"mem_mib":4096,"disk_gib":64,"image":"agent","keep_awake":true,"idle_timeout_s":900,"wake_on_stopped":true,"desktop":true,"ports":[{"port":3000,"url":"https://3000-vm.box.zdr.sh","access":"private"}]}
+            """
+
+            if path == "/v1/images" {
+                let body = """
+                {"images":[{"name":"agent","display_name":"Agent","description":"Coding image","desktop":false,"is_default":true,"sizes":["micro","s","m","l"],"warm_sizes":["s"]},{"name":"desktop","display_name":"Desktop","description":"GUI","desktop":true,"is_default":false,"sizes":["s","m","l"],"warm_sizes":["m"]}]}
+                """
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!, Data(body.utf8))
+            }
+            if path == "/v1/snapshots" {
+                let body = """
+                {"snapshots":[{"id":"snap-1","name":"snap-v1","gallery":false,"created_at":"2026-12-07T12:00:00Z","size":"s","source_box":"vm-box-1"}],"gallery":[{"id":"gal-1","name":"gal-py","gallery":true,"created_at":"2026-12-07T10:00:00Z","size":"s"}]}
+                """
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!, Data(body.utf8))
+            }
+            if path == "/v1/boxes" && method == "POST" {
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!, Data(okBoxJSON.utf8))
+            }
+            if path.hasSuffix("/fork") {
+                let body = "{\"boxes\":[{\"id\":\"box-fork-1\",\"name\":\"vm-box-fork\",\"state\":\"running\",\"size\":\"s\",\"image\":\"agent\"}]}"
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!, Data(body.utf8))
+            }
+            if path.hasSuffix("/rename") && path.contains("/snapshots/") {
+                let body = "{\"id\":\"snap-1\",\"name\":\"snap-v2\",\"gallery\":false,\"created_at\":\"2026-12-07T12:00:00Z\",\"size\":\"s\",\"source_box\":\"vm-box-1\"}"
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!, Data(body.utf8))
+            }
+            if path.contains("/snapshots/") && method == "DELETE" {
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!, Data("{}".utf8))
+            }
+            if path.hasSuffix("/snapshot") {
+                let body = "{\"id\":\"snap-new\",\"name\":\"checkpoint-1\",\"gallery\":false,\"created_at\":\"2026-12-07T13:00:00Z\",\"size\":\"s\",\"source_box\":\"vm-box-1\"}"
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!, Data(body.utf8))
+            }
+            if path.hasSuffix("/exec/stream") {
+                let sse = "event: stdout\ndata: {\"stream\":\"stdout\",\"data\":\"hello\\n\"}\n\nevent: stderr\ndata: {\"stream\":\"stderr\",\"data\":\"warn\\n\"}\n\nevent: exit\ndata: {\"exit_code\":0,\"timed_out\":false,\"duration_ms\":55,\"stdout_truncated\":false,\"stderr_truncated\":false}\n\n"
+                let sseHeaders = ["Content-Type": "text/event-stream", "X-ZDR-Retention": "0"]
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: sseHeaders)!, Data(sse.utf8))
+            }
+            if path.hasSuffix("/exec") {
+                let body = "{\"exit_code\":0,\"stdout\":\"src/\\nREADME.md\\n\",\"stderr\":\"\",\"timed_out\":false}"
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!, Data(body.utf8))
+            }
+            if path.hasSuffix("/files") && method == "GET" {
+                let body = "{\"size\":11,\"offset\":0,\"bytes\":11,\"encoding\":\"utf-8\",\"content\":\"hello world\"}"
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!, Data(body.utf8))
+            }
+            if path.hasSuffix("/files") && method == "PUT" {
+                let body = "{\"path\":\"/workspace/notes.md\",\"bytes\":5}"
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!, Data(body.utf8))
+            }
+            if path.hasSuffix("/stats") {
+                let body = "{\"box_id\":\"box-vm-1\",\"state\":\"running\",\"guest\":{\"memory_used_bytes\":1000,\"memory_total_bytes\":4000,\"disk_used_bytes\":2000,\"processes\":10,\"load_avg_1m\":0.2,\"uptime_s\":120}}"
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!, Data(body.utf8))
+            }
+            if path.hasSuffix("/logs") {
+                let body = "{\"lines\":[\"ready\",\"ok\"]}"
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!, Data(body.utf8))
+            }
+            if path.hasSuffix("/screenshot") {
+                let pngHeaders = ["Content-Type": "image/png", "X-ZDR-Retention": "0"]
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: pngHeaders)!, pngBytes)
+            }
+            if path.hasSuffix("/ports") && method == "GET" {
+                let body = "[{\"port\":3000,\"url\":\"https://3000-vm.box.zdr.sh\",\"access\":\"private\"}]"
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!, Data(body.utf8))
+            }
+            if path.contains("/ports/") && method == "PUT" {
+                let body = "{\"port\":8080,\"url\":\"https://8080-vm.box.zdr.sh\",\"access\":\"public\"}"
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!, Data(body.utf8))
+            }
+            if path.contains("/ports/") && method == "DELETE" {
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!, Data("{}".utf8))
+            }
+            if path.hasSuffix("/egress") {
+                let body = "{\"mode\":\"block_all\",\"allow\":[\"api.github.com\"],\"deny\":[\"bad.test\"]}"
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!, Data(body.utf8))
+            }
+            if path.hasSuffix("/events") {
+                let sse = "id: 1:ev1\nevent: lifecycle\ndata: {\"id\":\"ev1\",\"at\":\"2026-12-07T12:00:00Z\",\"type\":\"resumed\"}\n\n"
+                let sseHeaders = ["Content-Type": "text/event-stream", "X-ZDR-Retention": "0"]
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: sseHeaders)!, Data(sse.utf8))
+            }
+            if method == "DELETE" {
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!, Data("{}".utf8))
+            }
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!, Data(okBoxJSON.utf8))
+        }
+        defer { ZDRAppMockURLProtocol.unregister(id: protoID) }
+
+        let session = ZDRAppMockURLProtocol.makeSession(handlerID: protoID)
+        let transport = try ZDRCloudTransport(apiKey: "zdr_test_b13_app_key_0123456789", session: session)
+        let suite = "zdr.test.b13.vm.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite) ?? .standard
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let coord = HarnessCoordinator(
+            keychain: InMemoryKeychainStorage(),
+            userDefaults: defaults,
+            cloudTransport: transport,
+            allowLoopbackForTesting: true
+        )
+        coord.cloudAuthState = .signedIn(email: "dev@zdr.sh", accountName: "dev", balanceEur: 10)
+        coord.cloudBetaEnabled = true
+
+        // 1. CreateCloudSandboxViewModel
+        let createVM = CreateCloudSandboxViewModel(coordinator: coord)
+        await createVM.loadCatalogIfNeeded()
+        #expect(createVM.availableImages.count == 2)
+        #expect(createVM.allSnapshots.count == 2)
+        createVM.selectSize(.micro)
+        createVM.selectImage("desktop")
+        #expect(createVM.selectedSize == .s) // Desktop excludes micro
+        createVM.selectSnapshot("snap-1")
+        createVM.startingPoint = .image
+        createVM.selectImage("agent")
+        createVM.nameInput = "vm-box-1"
+        let created = await createVM.submitCreate()
+        #expect(created?.id == "box-vm-1")
+        createVM.dismissError()
+
+        failMode.value = true
+        let failedCreate = await createVM.submitCreate()
+        #expect(failedCreate == nil)
+        #expect(createVM.errorMessage != nil)
+        failMode.value = false
+
+        // 2. CloudSandboxDetailViewModel
+        let detailVM = CloudSandboxDetailViewModel(coordinator: coord, boxID: "box-vm-1")
+        detailVM.copyHostname("vm-box-1.box.zdr.sh")
+        #expect(detailVM.copiedHostname)
+        await detailVM.refreshBox()
+        await detailVM.subscribeToLifecycleEvents()
+        await detailVM.triggerLifecycle(action: .suspend)
+        await detailVM.applyPowerPatch(CloudSandboxPatchRequest(keepAwake: true))
+        await detailVM.performResize(to: .m)
+        #expect(detailVM.statusBannerMessage?.contains("Medium") == true)
+        await detailVM.performFork()
+        if let forked = detailVM.forkedBoxToSwitch {
+            await detailVM.switchToForkedSandbox(forked)
+        }
+        // Error branches
+        failMode.value = true
+        await detailVM.applyPowerPatch(CloudSandboxPatchRequest(keepAwake: false))
+        #expect(detailVM.operationError != nil)
+        await detailVM.performResize(to: .l)
+        await detailVM.performFork()
+        #expect(await detailVM.performDelete() == false)
+        failMode.value = false
+
+        // 3. SandboxRenameViewModel & SandboxNewFileViewModel & SandboxExposePortViewModel
+        let renameVM = SandboxRenameViewModel(currentName: "vm-box-1") { newName in
+            try await coord.renameCloudSandbox(identifier: "box-vm-1", newName: newName)
+        }
+        renameVM.draft = "vm-box-renamed"
+        #expect(renameVM.isValid)
+        #expect(await renameVM.save() == true)
+        failMode.value = true
+        renameVM.draft = "vm-box-fail"
+        #expect(await renameVM.save() == false)
+        #expect(renameVM.errorMessage != nil)
+        failMode.value = false
+
+        let newFileVM = SandboxNewFileViewModel(directory: "/workspace") { name, body in
+            try await coord.writeCloudSandboxFile(identifier: "box-vm-1", path: "/workspace/\(name)", content: body)
+        }
+        newFileVM.filename = "notes.md"
+        newFileVM.fileContent = "hello"
+        #expect(newFileVM.isValidName)
+        #expect(await newFileVM.create() == true)
+        failMode.value = true
+        #expect(await newFileVM.create() == false)
+        failMode.value = false
+
+        let exposeVM = SandboxExposePortViewModel { port, access in
+            _ = try await coord.setCloudSandboxPort(identifier: "box-vm-1", port: port, access: access)
+        }
+        exposeVM.portText = "5900"
+        exposeVM.access = .public
+        exposeVM.reconcilePrivateOnly()
+        #expect(exposeVM.access == .private)
+        exposeVM.portText = "8080"
+        exposeVM.access = .public
+        #expect(await exposeVM.submit() == true)
+        failMode.value = true
+        #expect(await exposeVM.submit() == false)
+        failMode.value = false
+
+        // 4. SandboxShellViewModel
+        let shellVM = SandboxShellViewModel(coordinator: coord, boxID: "box-vm-1")
+        await shellVM.executeStream(command: "echo hello")
+        #expect(shellVM.outputText.contains("hello"))
+        #expect(shellVM.exitCode == 0)
+        shellVM.copyOutput()
+        #expect(shellVM.copiedOutput)
+        shellVM.run("ls -la")
+        shellVM.cancel()
+
+        // 5. SandboxFilesViewModel & SandboxFileEditorViewModel
+        let filesVM = SandboxFilesViewModel(coordinator: coord, boxID: "box-vm-1")
+        await filesVM.navigate(to: "/workspace")
+        #expect(filesVM.entries.count == 2)
+        try await filesVM.createNewFile(name: "notes.md", content: "hello")
+        let editorVM = SandboxFileEditorViewModel(coordinator: coord, boxID: "box-vm-1", filePath: "/workspace/README.md")
+        await editorVM.loadFile()
+        #expect(editorVM.content == "hello world")
+        editorVM.copyContent()
+        editorVM.content = "updated"
+        await editorVM.saveFile()
+        #expect(editorVM.statusMessage == "File saved.")
+        failMode.value = true
+        await filesVM.loadDirectory("/workspace")
+        await editorVM.loadFile()
+        editorVM.content = "will fail"
+        await editorVM.saveFile()
+        failMode.value = false
+
+        // 6. SandboxTelemetryViewModel & SandboxDesktopPreviewViewModel
+        let telemetryVM = SandboxTelemetryViewModel(coordinator: coord, boxID: "box-vm-1")
+        await telemetryVM.refreshTelemetry()
+        #expect(telemetryVM.stats?.effectiveProcessCount == 10)
+        #expect(telemetryVM.logLines == ["ready", "ok"])
+        telemetryVM.logSearchQuery = "ok"
+        #expect(telemetryVM.filteredLogLines == ["ok"])
+
+        let desktopVM = SandboxDesktopPreviewViewModel(coordinator: coord, boxID: "box-vm-1")
+        await desktopVM.refreshScreenshot()
+        #expect(desktopVM.pngData == pngBytes)
+        desktopVM.openZoomLightbox()
+        #expect(desktopVM.lightboxPayload != nil)
+
+        // 7. SandboxSnapshotsViewModel
+        let snapVM = SandboxSnapshotsViewModel(coordinator: coord, boxID: "box-vm-1", boxName: "vm-box-1")
+        await snapVM.loadSnapshotsIfNeeded()
+        await snapVM.takeSnapshot(name: "bad name!!")
+        #expect(snapVM.errorMessage != nil)
+        await snapVM.takeSnapshot(name: "checkpoint-1")
+        if let firstSnap = coord.cloudSandboxSnapshots.first {
+            await snapVM.renameSnapshot(firstSnap, newName: "bad name!!")
+            await snapVM.renameSnapshot(firstSnap, newName: "snap-v2")
+            await snapVM.deleteSnapshot(firstSnap)
+        }
+
+        // 8. SandboxPortsViewModel
+        let portsVM = SandboxPortsViewModel(coordinator: coord, boxID: "box-vm-1")
+        await portsVM.refreshPorts()
+        #expect(portsVM.ports.count == 1)
+        portsVM.copyURL(for: portsVM.ports[0])
+        try await portsVM.exposePort(8080, access: .public)
+        await portsVM.updateAccess(for: portsVM.ports[0], makePublic: true)
+        await portsVM.deletePort(8080)
+
+        // 9. SandboxNetworkViewModel
+        let netVM = SandboxNetworkViewModel(coordinator: coord, boxID: "box-vm-1")
+        await netVM.loadPolicy()
+        #expect(netVM.mode == .blockAll)
+        netVM.newAllowEntry = "docs.zdr.sh"
+        netVM.appendAllowEntry()
+        netVM.newDenyEntry = "ads.test"
+        netVM.appendDenyEntry()
+        netVM.removeAllowEntry("docs.zdr.sh")
+        netVM.removeDenyEntry("ads.test")
+        await netVM.savePolicy()
+        #expect(netVM.statusMessage == "Network rules saved.")
+
+        // 10. TargetsSheetView static sandbox actions + final delete
+        if let box = coord.cloudSandbox(forIdentifier: "box-vm-1") {
+            let snapMsg = await TargetsSheetView.executeSandboxSnapshot(box, coordinator: coord)
+            #expect(snapMsg.contains("Saved snapshot"))
+            let forkMsg = await TargetsSheetView.executeSandboxFork(box, coordinator: coord)
+            #expect(forkMsg?.contains("Forked") == true)
+            let delErr = await TargetsSheetView.executeSandboxDelete(box, coordinator: coord)
+            #expect(delErr == nil)
+        }
+        // Verify QA-scene branches of VMs as well
+        let qaCoord = makeCoordinator(scene: .cloudSandboxDetail)
+        let qaShellVM = SandboxShellViewModel(coordinator: qaCoord, boxID: "box-dev-sandbox-eu")
+        qaShellVM.run("ls -la")
+        #expect(qaShellVM.exitCode == 0)
+        let qaFilesVM = SandboxFilesViewModel(coordinator: qaCoord, boxID: "box-dev-sandbox-eu")
+        await qaFilesVM.loadDirectory("/workspace")
+        try await qaFilesVM.createNewFile(name: "qa.txt", content: "qa")
+        let qaEditorVM = SandboxFileEditorViewModel(coordinator: qaCoord, boxID: "box-dev-sandbox-eu", filePath: "/workspace/Cargo.toml")
+        await qaEditorVM.loadFile()
+        qaEditorVM.content = "edited"
+        await qaEditorVM.saveFile()
+        let qaTelemetryVM = SandboxTelemetryViewModel(coordinator: qaCoord, boxID: "box-dev-sandbox-eu")
+        await qaTelemetryVM.refreshTelemetry()
+        let qaNetVM = SandboxNetworkViewModel(coordinator: qaCoord, boxID: "box-dev-sandbox-eu")
+        await qaNetVM.savePolicy()
+
+        // Verify statusPillColors all tones
+        for tone in [ZDRStatusTone.positive, .warning, .danger, .neutral] {
+            _ = CloudSandboxDetailSheetView.statusPillColors(for: tone)
+        }
+
+        // Verify RootAgentView shared row action handler, primarySandboxLifecycleAction & file importer helpers
+        #expect(RootAgentView.primarySandboxLifecycleAction(for: .running) == .suspend)
+        #expect(RootAgentView.primarySandboxLifecycleAction(for: .suspended) == .resume)
+        #expect(RootAgentView.primarySandboxLifecycleAction(for: .stopped) == .start)
+        #expect(RootAgentView.primarySandboxLifecycleAction(for: .failed(nil)) == .start)
+        #expect(RootAgentView.primarySandboxLifecycleAction(for: .starting) == nil)
+
+        await RootAgentView.importPickedPhotoItems([], into: qaCoord)
+        await RootAgentView.addPickedPhotosOffMainActor(
+            [pngBytes],
+            originSessionID: qaCoord.activeSessionID,
+            into: qaCoord
+        )
+        #expect(!qaCoord.pendingPhotos.isEmpty)
+        qaCoord.clearPhotos()
+        RootAgentView.handleFileImporterResult(.failure(URLError(.cannotOpenFile)), into: qaCoord)
+        #expect(qaCoord.bannerError?.kind == .general)
+        RootAgentView.handleFileImporterResult(.success([]), into: qaCoord)
+
+        // ApprovalSheetView session rule grant helper
+        let ruleApprovalCoord = makeCoordinator(scene: .approvalStandard)
+        let ruleSheet = ApprovalSheetView(coordinator: ruleApprovalCoord)
+        ruleSheet.grantSessionRule(.commandPrefix(prefix: "swift test"))
+        await Task.yield()
+
+        // TargetsSheetView feedback notice + CloudSandboxDetailSheetView dialog/alert presentations
+        #if canImport(UIKit)
+        let feedbackTargetsCoord = makeCoordinator(scene: .harnessSwitcher)
+        renderInLiveWindow(
+            TargetsSheetView(coordinator: feedbackTargetsCoord, initialSandboxFeedback: "Saved snapshot dev-v1."),
+            colorScheme: .dark
+        )
+        let dialogDetailVM = CloudSandboxDetailViewModel(coordinator: qaCoord, boxID: "box-dev-sandbox-eu")
+        dialogDetailVM.pendingResizeTarget = .m
+        dialogDetailVM.forkedBoxToSwitch = qaCoord.cloudSandboxes.first
+        dialogDetailVM.showDeleteConfirmation = true
+        renderInLiveWindow(CloudSandboxDetailSheetView(model: dialogDetailVM), colorScheme: .dark)
+        #endif
+
+        let rowCoord = makeCoordinator(scene: .canvasStreamingTools)
+        let rowUI = RootCanvasUIState()
+        var selectionTicks = 0
+        var sendTicks = 0
+        var focusCount = 0
+        let handler = ConversationRowActionHandler(
+            coordinator: rowCoord,
+            canvasState: rowUI,
+            onSelectionHaptic: { selectionTicks += 1 },
+            onSendHaptic: { sendTicks += 1 },
+            onFocusComposer: { focusCount += 1 },
+            photoSaver: { _ in .permissionDenied }
+        )
+        let attachedPhoto = AttachedPhotoItem(filename: "p.jpg", jpegData: pngBytes)
+        handler.tapAttachedPhoto(at: 0, in: [attachedPhoto])
+        handler.copySensitiveText("copy me")
+        if let firstUser = rowCoord.messages.first(where: { $0.role == .user }) {
+            handler.beginEditingMessage(id: firstUser.id, reduceMotion: true)
+        }
+        if let firstAsst = rowCoord.messages.first(where: { $0.role == .assistant }) {
+            handler.copyAssistantMessage(firstAsst)
+            handler.regenerateAssistant(id: firstAsst.id)
+            if let diff = firstAsst.toolCalls.compactMap(\.diff).first {
+                handler.expandDiff(diff)
+            }
+            let genImg = GeneratedImageItem(id: "g1", prompt: "Test", style: .illustration, pngData: pngBytes, isGenerating: false)
+            handler.tapGeneratedImage(genImg, messageID: firstAsst.id)
+            await handler.saveGeneratedImage(pngBytes)
+            handler.regenerateGeneratedImage(messageID: firstAsst.id, imageID: genImg.id)
+        }
+        handler.openSafeURL(URL(string: "https://zdr.sh/docs")!)
+        #expect(selectionTicks >= 4)
+        #expect(sendTicks >= 2)
+        #expect(focusCount == 1)
+        #expect(rowCoord.bannerError != nil)
+        #expect(rowUI.expandedDiff != nil)
+        #expect(rowUI.pendingExternalURL != nil)
+    }
+}
+
+private final class ZDRAppTestAtomicFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _value = false
+    var value: Bool {
+        get { lock.withLock { _value } }
+        set { lock.withLock { _value = newValue } }
+    }
+}
+
+private final class ZDRAppMockURLProtocol: URLProtocol, @unchecked Sendable {
+    typealias Handler = @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)
+    private static let lock = NSLock()
+    private nonisolated(unsafe) static var handlers: [String: Handler] = [:]
+
+    static func register(id: String, handler: @escaping Handler) {
+        lock.withLock { handlers[id] = handler }
+    }
+
+    static func unregister(id: String) {
+        _ = lock.withLock { handlers.removeValue(forKey: id) }
+    }
+
+    static func makeSession(handlerID: String) -> URLSession {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [ZDRAppMockURLProtocol.self]
+        cfg.httpAdditionalHeaders = ["X-ZDR-Mock-ID": handlerID]
+        return URLSession(configuration: cfg)
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let id = request.value(forHTTPHeaderField: "X-ZDR-Mock-ID") ?? ""
+        let handler = Self.lock.withLock { Self.handlers[id] }
+        guard let handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        do {
+            let (response, data) = try handler(request)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            if !data.isEmpty {
+                client?.urlProtocol(self, didLoad: data)
+            }
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
 }

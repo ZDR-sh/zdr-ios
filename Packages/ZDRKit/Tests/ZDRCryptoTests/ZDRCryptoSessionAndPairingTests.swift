@@ -455,4 +455,73 @@ struct ZDRCryptoSessionAndPairingTests {
             _ = try session.handleRekeyRequest(wrapPayload)
         }
     }
+
+    @Test("PairedHarnessRecord precomputes fingerprintShort8 across direct init and Codable round-trip without JSON serialization")
+    func pairedHarnessRecordFingerprintShort8RoundTrip() throws {
+        let harnessIDRaw = try zdrRandomBytes(count: 16)
+        let sigKey = try MLDSA65.PrivateKey()
+        let staticKem = try XWingKeypair()
+        let psk = try zdrRandomBytes(count: 32)
+        let sigPK = sigKey.publicKey.rawRepresentation
+        let kemPK = staticKem.publicKeyRaw
+
+        let expectedHex = ZDRHex.encode(
+            PairingCrypto.computeFingerprint(
+                harnessSigPK: sigPK,
+                harnessStaticKemPK: kemPK
+            )
+        )
+        let expectedShort8 = String(expectedHex.prefix(8))
+
+        let record = PairedHarnessRecord(
+            harnessIDRaw: harnessIDRaw,
+            displayName: "Studio Mac",
+            harnessSigPK: sigPK,
+            harnessStaticKemPK: kemPK,
+            pairPSK: psk,
+            lanHint: "192.168.1.42:4195",
+            relayAccountBound: true,
+            pairedAtMs: 1_800_000_000_000
+        )
+
+        #expect(record.fingerprintHex == expectedHex)
+        #expect(record.fingerprintHex.count == 64)
+        #expect(record.fingerprintShort8 == expectedShort8)
+        #expect(record.fingerprintShort8.count == 8)
+
+        // Encode to JSON and confirm derived fingerprint properties are NOT serialized into JSON.
+        let encoded = try JSONEncoder().encode(record)
+        let jsonObject = try #require(
+            try JSONSerialization.jsonObject(with: encoded) as? [String: Any]
+        )
+        #expect(jsonObject["fingerprintShort8"] == nil)
+        #expect(jsonObject["fingerprintHex"] == nil)
+        #expect(jsonObject["harnessID"] as? String == record.harnessID)
+
+        // Codable round-trip preserves equality, Hashable semantics, and derived fingerprintShort8.
+        let decoded = try JSONDecoder().decode(PairedHarnessRecord.self, from: encoded)
+        #expect(decoded == record)
+        #expect(decoded.fingerprintHex == expectedHex)
+        #expect(decoded.fingerprintShort8 == expectedShort8)
+        let uniqueSet: Set<PairedHarnessRecord> = [record, decoded]
+        #expect(uniqueSet.count == 1)
+
+        // Backwards-compatible decoding of legacy Build 12 JSON (with omitted optional lanHint and no fingerprint fields).
+        let legacyJSON: [String: Any] = [
+            "harnessID": record.harnessID,
+            "harnessIDRaw": harnessIDRaw.base64EncodedString(),
+            "displayName": "Legacy Mac",
+            "harnessSigPK": sigPK.base64EncodedString(),
+            "harnessStaticKemPK": kemPK.base64EncodedString(),
+            "pairPSK": psk.base64EncodedString(),
+            "relayAccountBound": false,
+            "pairedAtMs": 1_799_000_000_000
+        ]
+        let legacyData = try JSONSerialization.data(withJSONObject: legacyJSON)
+        let legacyDecoded = try JSONDecoder().decode(PairedHarnessRecord.self, from: legacyData)
+        #expect(legacyDecoded.lanHint == nil)
+        #expect(legacyDecoded.displayName == "Legacy Mac")
+        #expect(legacyDecoded.fingerprintHex == expectedHex)
+        #expect(legacyDecoded.fingerprintShort8 == expectedShort8)
+    }
 }

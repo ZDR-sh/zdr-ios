@@ -9,7 +9,7 @@ import SwiftUI
 /// bold/italic/strikethrough, crisp inline code pills, O(1) cached block & syntax
 /// highlighting across 12 language families, 120 Hz ProMotion token streaming
 /// reveal, and safe `https://`-only link interception.
-public struct EditorialMarkdownView: View {
+public struct EditorialMarkdownView: View, Equatable {
     public let markdown: String
     public let isStreaming: Bool
     public let onCopyCode: ((String) -> Void)?
@@ -27,15 +27,23 @@ public struct EditorialMarkdownView: View {
         self.onOpenSafeURL = onOpenSafeURL
     }
 
+    public nonisolated static func == (lhs: EditorialMarkdownView, rhs: EditorialMarkdownView) -> Bool {
+        lhs.markdown == rhs.markdown && lhs.isStreaming == rhs.isStreaming
+    }
+
     public var body: some View {
-        let blocks = ZDRMarkdownCache.shared.blocks(for: markdown)
+        let (blocks, hasOpenCodeFence): ([MarkdownBlock], Bool) = isStreaming
+            ? ZDRMarkdownCache.shared.streamingBlocks(for: markdown)
+            : (ZDRMarkdownCache.shared.blocks(for: markdown), false)
         let trailingBlockID = Self.streamingBlockID(for: blocks, isStreaming: isStreaming)
 
         VStack(alignment: .leading, spacing: ZDRSpacing.sm) {
             ForEach(blocks) { block in
+                let isTrailingStreaming = block.id == trailingBlockID
                 MarkdownBlockRow(
                     block: block,
-                    isStreamingBlock: block.id == trailingBlockID,
+                    isStreamingBlock: isTrailingStreaming,
+                    deferSyntaxHighlighting: isTrailingStreaming && hasOpenCodeFence,
                     onCopyCode: onCopyCode
                 )
                 .equatable()
@@ -198,12 +206,15 @@ public struct EditorialMarkdownView: View {
 private struct MarkdownBlockRow: View, Equatable {
     let block: MarkdownBlock
     let isStreamingBlock: Bool
+    let deferSyntaxHighlighting: Bool
     let onCopyCode: ((String) -> Void)?
 
     @ScaledMetric(relativeTo: .body) private var bulletSize: CGFloat = 5
 
     nonisolated static func == (lhs: MarkdownBlockRow, rhs: MarkdownBlockRow) -> Bool {
-        lhs.block == rhs.block && lhs.isStreamingBlock == rhs.isStreamingBlock
+        lhs.block == rhs.block
+            && lhs.isStreamingBlock == rhs.isStreamingBlock
+            && lhs.deferSyntaxHighlighting == rhs.deferSyntaxHighlighting
     }
 
     var body: some View {
@@ -225,7 +236,8 @@ private struct MarkdownBlockRow: View, Equatable {
             let attributed = ZDRMarkdownCache.shared.inlineAttributed(
                 text,
                 baseFontKey: fontKey,
-                baseFont: headingFont
+                baseFont: headingFont,
+                cacheResult: !isStreamingBlock
             )
             inlineBlockText(attributed, isStreaming: isStreamingBlock)
                 .font(headingFont)
@@ -238,7 +250,8 @@ private struct MarkdownBlockRow: View, Equatable {
             let attributed = ZDRMarkdownCache.shared.inlineAttributed(
                 text,
                 baseFontKey: "prose",
-                baseFont: ZDRTypography.prose
+                baseFont: ZDRTypography.prose,
+                cacheResult: !isStreamingBlock
             )
             inlineBlockText(attributed, isStreaming: isStreamingBlock)
                 .font(ZDRTypography.prose)
@@ -257,7 +270,8 @@ private struct MarkdownBlockRow: View, Equatable {
                     let attributed = ZDRMarkdownCache.shared.inlineAttributed(
                         item.text,
                         baseFontKey: "prose",
-                        baseFont: ZDRTypography.prose
+                        baseFont: ZDRTypography.prose,
+                        cacheResult: !isItemStreaming
                     )
                     HStack(alignment: .firstTextBaseline, spacing: ZDRSpacing.xs) {
                         unorderedBulletMarker(depth: item.depth)
@@ -284,7 +298,8 @@ private struct MarkdownBlockRow: View, Equatable {
                     let attributed = ZDRMarkdownCache.shared.inlineAttributed(
                         item.text,
                         baseFontKey: "prose",
-                        baseFont: ZDRTypography.prose
+                        baseFont: ZDRTypography.prose,
+                        cacheResult: !isItemStreaming
                     )
                     HStack(alignment: .firstTextBaseline, spacing: ZDRSpacing.xs) {
                         Text("\(item.ordinal).")
@@ -313,7 +328,8 @@ private struct MarkdownBlockRow: View, Equatable {
                     let attributed = ZDRMarkdownCache.shared.inlineAttributed(
                         item.text,
                         baseFontKey: "prose",
-                        baseFont: ZDRTypography.prose
+                        baseFont: ZDRTypography.prose,
+                        cacheResult: !isItemStreaming
                     )
                     HStack(alignment: .firstTextBaseline, spacing: ZDRSpacing.xs) {
                         Image(systemName: item.isChecked ? "checkmark.circle.fill" : "circle")
@@ -335,7 +351,8 @@ private struct MarkdownBlockRow: View, Equatable {
             let attributed = ZDRMarkdownCache.shared.inlineAttributed(
                 text,
                 baseFontKey: "prose",
-                baseFont: ZDRTypography.prose
+                baseFont: ZDRTypography.prose,
+                cacheResult: !isStreamingBlock
             )
             inlineBlockText(attributed, isStreaming: isStreamingBlock)
                 .font(ZDRTypography.prose)
@@ -364,6 +381,7 @@ private struct MarkdownBlockRow: View, Equatable {
             CodeBlockWell(
                 language: language,
                 code: code,
+                deferSyntaxHighlighting: deferSyntaxHighlighting,
                 onCopy: onCopyCode
             )
 
@@ -407,12 +425,73 @@ private struct MarkdownBlockRow: View, Equatable {
     }
 }
 
-// MARK: - Thread-Safe O(1) Markdown & Syntax Highlighting Cache
+// MARK: - Compact Allocation-Free Text Cache Key
+
+/// Compact `NSCache` key avoiding full-text string interpolation/copying on cache hits.
+///
+/// Stores a precomputed 64-bit FNV-1a hash, UTF-8 byte count, variant bitfield, optional
+/// secondary tag (e.g. font/language identifier), and copy-on-write Swift `String` reference.
+/// `isEqual` short-circuits on hash, count, variant, and secondary tag before comparing `text`.
+public final class ZDRTextCacheKey: NSObject, @unchecked Sendable {
+    public let contentHash: UInt64
+    public let utf8Count: Int
+    public let variant: Int
+    public let secondaryTag: String
+    public let text: String
+    private let cachedHash: Int
+
+    public init(text: String, variant: Int = 0, secondaryTag: String = "") {
+        let h = Self.fnv1a64(text)
+        self.contentHash = h
+        self.utf8Count = text.utf8.count
+        self.variant = variant
+        self.secondaryTag = secondaryTag
+        self.text = text
+
+        var mixed = h
+        mixed ^= UInt64(bitPattern: Int64(variant)) &* 0x9E37_79B9_7F4A_7C15
+        mixed ^= UInt64(bitPattern: Int64(text.utf8.count)) &* 0xBF58_476D_1CE4_E5B9
+        if !secondaryTag.isEmpty {
+            mixed ^= Self.fnv1a64(secondaryTag) &* 0x94D0_49BB_1331_11EB
+        }
+        self.cachedHash = Int(truncatingIfNeeded: mixed)
+        super.init()
+    }
+
+    public override var hash: Int {
+        cachedHash
+    }
+
+    public override func isEqual(_ object: Any?) -> Bool {
+        guard let other = object as? ZDRTextCacheKey else { return false }
+        if self === other { return true }
+        return contentHash == other.contentHash
+            && utf8Count == other.utf8Count
+            && variant == other.variant
+            && secondaryTag == other.secondaryTag
+            && text == other.text
+    }
+
+    public static func fnv1a64(_ string: String) -> UInt64 {
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for byte in string.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1_099_511_628_211
+        }
+        return hash
+    }
+}
+
+// MARK: - Thread-Safe O(1) Markdown, Diff & Syntax Highlighting Cache
 
 /// Thread-safe `NSCache`-backed memoizer for parsed Markdown block arrays,
-/// inline `AttributedString` prose/headings/list items, and syntax-highlighted
-/// code trees, ensuring 120 Hz scrolling and long streaming turns never re-parse
-/// settled blocks or code tokens.
+/// inline `AttributedString` prose/headings/list items, parsed unified diffs, and
+/// syntax-highlighted code trees.
+///
+/// Streaming markdown uses a separate volatile incremental slot (never inserting
+/// transient prefixes into shared `NSCache`) so settled historical messages are
+/// never evicted during 120 Hz streaming, and `clearAll()` wipes every cache and
+/// volatile slot instantaneously on Burn.
 public final class ZDRMarkdownCache: @unchecked Sendable {
     public static let shared = ZDRMarkdownCache()
 
@@ -423,10 +502,34 @@ public final class ZDRMarkdownCache: @unchecked Sendable {
         }
     }
 
-    private let blockCache = NSCache<NSString, Box<[MarkdownBlock]>>()
-    private let inlineCache = NSCache<NSString, Box<AttributedString>>()
-    private let highlightCache = NSCache<NSString, Box<AttributedString>>()
-    private let linesCache = NSCache<NSString, Box<[AttributedString]>>()
+    private struct VolatileStreamingState {
+        var settledPrefix: String = ""
+        var settledBlocks: [MarkdownBlock] = []
+        var lastFullMarkdown: String = ""
+        var lastFullBlocks: [MarkdownBlock] = []
+        var lastHasOpenCodeFence: Bool = false
+
+        var isEmpty: Bool {
+            settledPrefix.isEmpty && settledBlocks.isEmpty && lastFullMarkdown.isEmpty && lastFullBlocks.isEmpty
+        }
+    }
+
+    private struct VolatileInlineSlot {
+        var raw: String = ""
+        var baseFontKey: String = ""
+        var attributed: AttributedString = AttributedString()
+        var isPopulated: Bool = false
+    }
+
+    private let blockCache = NSCache<ZDRTextCacheKey, Box<[MarkdownBlock]>>()
+    private let inlineCache = NSCache<ZDRTextCacheKey, Box<AttributedString>>()
+    private let highlightCache = NSCache<ZDRTextCacheKey, Box<AttributedString>>()
+    private let linesCache = NSCache<ZDRTextCacheKey, Box<[AttributedString]>>()
+    private let diffCache = NSCache<ZDRTextCacheKey, Box<ParsedDiff>>()
+
+    private let volatileLock = NSLock()
+    private var streamingState = VolatileStreamingState()
+    private var volatileInline = VolatileInlineSlot()
 
     public init(countLimit: Int = 256, totalCostLimit: Int = 8 * 1024 * 1024) {
         blockCache.countLimit = countLimit
@@ -437,6 +540,8 @@ public final class ZDRMarkdownCache: @unchecked Sendable {
         highlightCache.totalCostLimit = totalCostLimit
         linesCache.countLimit = countLimit
         linesCache.totalCostLimit = totalCostLimit
+        diffCache.countLimit = max(64, countLimit / 2)
+        diffCache.totalCostLimit = totalCostLimit
     }
 
     public func blocks(for markdown: String) -> [MarkdownBlock] {
@@ -459,12 +564,101 @@ public final class ZDRMarkdownCache: @unchecked Sendable {
         return blockCache.object(forKey: blockCacheKey(for: markdown))?.value
     }
 
+    /// Incrementally parses live streaming markdown without inserting transient prefixes
+    /// into the shared `blockCache`, keeping settled historical messages resident in RAM.
+    public func streamingBlocks(for markdown: String) -> (blocks: [MarkdownBlock], hasOpenCodeFence: Bool) {
+        guard !markdown.isEmpty else {
+            return ([], false)
+        }
+
+        volatileLock.lock()
+        if streamingState.lastFullMarkdown == markdown {
+            let result = (streamingState.lastFullBlocks, streamingState.lastHasOpenCodeFence)
+            volatileLock.unlock()
+            return result
+        }
+        let cachedPrefix = streamingState.settledPrefix
+        let cachedPrefixBlocks = streamingState.settledBlocks
+        volatileLock.unlock()
+
+        if markdown.utf8.count > EditorialMarkdownParser.maxParsedBytes {
+            let fallback = EditorialMarkdownParser.parse(markdown)
+            volatileLock.lock()
+            streamingState.settledPrefix = ""
+            streamingState.settledBlocks = []
+            streamingState.lastFullMarkdown = markdown
+            streamingState.lastFullBlocks = fallback
+            streamingState.lastHasOpenCodeFence = false
+            volatileLock.unlock()
+            return (fallback, false)
+        }
+
+        let split = EditorialMarkdownParser.splitForStreaming(markdown)
+        let prefixBlocks: [MarkdownBlock]
+        if split.settledPrefix.isEmpty {
+            prefixBlocks = []
+        } else if split.settledPrefix == cachedPrefix {
+            prefixBlocks = cachedPrefixBlocks
+        } else {
+            prefixBlocks = EditorialMarkdownParser.parse(split.settledPrefix)
+        }
+
+        let tailBlocks: [MarkdownBlock]
+        if split.activeTail.isEmpty {
+            tailBlocks = []
+        } else {
+            let parsedTail = EditorialMarkdownParser.parse(split.activeTail)
+            let baseID = prefixBlocks.count
+            tailBlocks = parsedTail.enumerated().map { offset, block in
+                MarkdownBlock(id: baseID + offset, kind: block.kind)
+            }
+        }
+
+        var combined: [MarkdownBlock] = []
+        combined.reserveCapacity(prefixBlocks.count + tailBlocks.count)
+        combined.append(contentsOf: prefixBlocks)
+        combined.append(contentsOf: tailBlocks)
+
+        volatileLock.lock()
+        streamingState.settledPrefix = split.settledPrefix
+        streamingState.settledBlocks = prefixBlocks
+        streamingState.lastFullMarkdown = markdown
+        streamingState.lastFullBlocks = combined
+        streamingState.lastHasOpenCodeFence = split.hasOpenCodeFence
+        volatileLock.unlock()
+
+        return (combined, split.hasOpenCodeFence)
+    }
+
     public func inlineAttributed(
         _ raw: String,
         baseFontKey: String,
-        baseFont: Font = ZDRTypography.prose
+        baseFont: Font = ZDRTypography.prose,
+        cacheResult: Bool = true
     ) -> AttributedString {
         guard !raw.isEmpty else { return AttributedString() }
+        if !cacheResult {
+            volatileLock.lock()
+            if volatileInline.isPopulated
+                && volatileInline.baseFontKey == baseFontKey
+                && volatileInline.raw == raw
+            {
+                let hit = volatileInline.attributed
+                volatileLock.unlock()
+                return hit
+            }
+            volatileLock.unlock()
+
+            let parsed = EditorialMarkdownView.parseInlineAttributed(raw, baseFont: baseFont)
+            volatileLock.lock()
+            volatileInline.raw = raw
+            volatileInline.baseFontKey = baseFontKey
+            volatileInline.attributed = parsed
+            volatileInline.isPopulated = true
+            volatileLock.unlock()
+            return parsed
+        }
+
         let key = inlineCacheKey(raw: raw, baseFontKey: baseFontKey)
         if let cached = inlineCache.object(forKey: key) {
             return cached.value
@@ -558,19 +752,67 @@ public final class ZDRMarkdownCache: @unchecked Sendable {
         return linesCache.object(forKey: key)?.value
     }
 
+    /// Parses and memoizes a unified diff so multi-file diff sheets open without re-parsing on every pass.
+    public func parsedDiff(for unifiedDiff: String) -> ParsedDiff {
+        guard !unifiedDiff.isEmpty else {
+            return ParsedDiff(lines: [], addedCount: 0, removedCount: 0)
+        }
+        guard unifiedDiff.utf8.count <= EditorialMarkdownParser.maxParsedBytes else {
+            return UnifiedDiffParser.parse(unifiedDiff)
+        }
+        let key = diffCacheKey(for: unifiedDiff)
+        if let cached = diffCache.object(forKey: key) {
+            return cached.value
+        }
+        let parsed = UnifiedDiffParser.parse(unifiedDiff)
+        diffCache.setObject(Box(parsed), forKey: key, cost: max(1, unifiedDiff.utf8.count * 2))
+        return parsed
+    }
+
+    public func cachedParsedDiff(for unifiedDiff: String) -> ParsedDiff? {
+        guard !unifiedDiff.isEmpty, unifiedDiff.utf8.count <= EditorialMarkdownParser.maxParsedBytes else {
+            return nil
+        }
+        return diffCache.object(forKey: diffCacheKey(for: unifiedDiff))?.value
+    }
+
     public func clearAll() {
         blockCache.removeAllObjects()
         inlineCache.removeAllObjects()
         highlightCache.removeAllObjects()
         linesCache.removeAllObjects()
+        diffCache.removeAllObjects()
+
+        volatileLock.lock()
+        streamingState = VolatileStreamingState()
+        volatileInline = VolatileInlineSlot()
+        volatileLock.unlock()
     }
 
-    private func blockCacheKey(for markdown: String) -> NSString {
-        "\(Self.fnv1a64(markdown))|\(markdown.utf8.count)|\(markdown)" as NSString
+    internal var hasVolatileStreamingState: Bool {
+        volatileLock.lock()
+        defer { volatileLock.unlock() }
+        return !streamingState.isEmpty || volatileInline.isPopulated
     }
 
-    private func inlineCacheKey(raw: String, baseFontKey: String) -> NSString {
-        "\(Self.fnv1a64(raw))|\(baseFontKey)|\(raw.utf8.count)|\(raw)" as NSString
+    private func blockCacheKey(for markdown: String) -> ZDRTextCacheKey {
+        ZDRTextCacheKey(text: markdown, variant: 0)
+    }
+
+    private func diffCacheKey(for unifiedDiff: String) -> ZDRTextCacheKey {
+        ZDRTextCacheKey(text: unifiedDiff, variant: 1)
+    }
+
+    private func inlineCacheKey(raw: String, baseFontKey: String) -> ZDRTextCacheKey {
+        let variant: Int = switch baseFontKey {
+        case "prose": 1
+        case "heading1": 2
+        case "heading2": 3
+        case "tableHeader": 4
+        case "tableCell": 5
+        default: 6
+        }
+        return ZDRTextCacheKey(text: raw, variant: variant, secondaryTag: baseFontKey)
     }
 
     private func syntaxCacheKey(
@@ -578,20 +820,10 @@ public final class ZDRMarkdownCache: @unchecked Sendable {
         language: String?,
         colorScheme: ColorScheme,
         isHighContrast: Bool
-    ) -> NSString {
+    ) -> ZDRTextCacheKey {
         let lang = language?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-        let schemeTag = colorScheme == .dark ? "d" : "l"
-        let contrastTag = isHighContrast ? "h" : "s"
-        return "\(Self.fnv1a64(code))|\(lang)|\(schemeTag)|\(contrastTag)|\(code)" as NSString
-    }
-
-    private static func fnv1a64(_ string: String) -> UInt64 {
-        var hash: UInt64 = 14_695_981_039_346_656_037
-        for byte in string.utf8 {
-            hash ^= UInt64(byte)
-            hash &*= 1_099_511_628_211
-        }
-        return hash
+        let variant = (colorScheme == .dark ? 1 : 0) | (isHighContrast ? 2 : 0)
+        return ZDRTextCacheKey(text: code, variant: variant, secondaryTag: lang)
     }
 }
 
@@ -1268,6 +1500,7 @@ public struct CodeBlockWell: View {
     public let language: String?
     public let code: String
     public let isFullScreen: Bool
+    public let deferSyntaxHighlighting: Bool
     public let onCopy: ((String) -> Void)?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1289,12 +1522,14 @@ public struct CodeBlockWell: View {
         language: String? = nil,
         code: String,
         isFullScreen: Bool = false,
+        deferSyntaxHighlighting: Bool = false,
         onCopy: ((String) -> Void)? = nil
     ) {
         self.init(
             language: language,
             code: code,
             isFullScreen: isFullScreen,
+            deferSyntaxHighlighting: deferSyntaxHighlighting,
             copyFeedback: ZDRTransientFeedbackState(),
             initiallyShowingFullScreen: false,
             onCopy: onCopy
@@ -1305,6 +1540,7 @@ public struct CodeBlockWell: View {
         language: String? = nil,
         code: String,
         isFullScreen: Bool = false,
+        deferSyntaxHighlighting: Bool = false,
         copyFeedback: ZDRTransientFeedbackState,
         initiallyShowingFullScreen: Bool = false,
         onCopy: ((String) -> Void)? = nil
@@ -1312,17 +1548,43 @@ public struct CodeBlockWell: View {
         self.language = language
         self.code = code
         self.isFullScreen = isFullScreen
+        self.deferSyntaxHighlighting = deferSyntaxHighlighting
         self._copyFeedback = State(initialValue: copyFeedback)
         self._isShowingFullScreen = State(initialValue: initiallyShowingFullScreen)
         self.onCopy = onCopy
+    }
+
+    public nonisolated static func countLines(in code: String) -> Int {
+        var count = 1
+        for byte in code.utf8 where byte == 0x0A {
+            count += 1
+        }
+        return count
     }
 
     private var languageMetadata: CodeLanguageMetadata {
         CodeLanguageMetadata.resolve(language)
     }
 
-    private var highlightedLines: [AttributedString] {
-        ZDRMarkdownCache.shared.highlightedLines(
+    private var resolvedLines: [AttributedString] {
+        if deferSyntaxHighlighting {
+            return CodeSyntaxHighlighter.plainLines(code: code)
+        }
+        return ZDRMarkdownCache.shared.highlightedLines(
+            code,
+            language: language,
+            colorScheme: colorScheme,
+            isHighContrast: contrast == .increased
+        )
+    }
+
+    private var resolvedFullCode: AttributedString {
+        if deferSyntaxHighlighting {
+            var plain = AttributedString(code)
+            plain.foregroundColor = ZDRColor.inkPrimary
+            return plain
+        }
+        return ZDRMarkdownCache.shared.highlightedCode(
             code,
             language: language,
             colorScheme: colorScheme,
@@ -1331,8 +1593,7 @@ public struct CodeBlockWell: View {
     }
 
     public var body: some View {
-        let lines = highlightedLines
-        let lineCount = lines.count
+        let lineCount = Self.countLines(in: code)
         let showGutter = lineCount >= 4
         let shape = RoundedRectangle(cornerRadius: ZDRRadius.tool, style: .continuous)
 
@@ -1341,7 +1602,7 @@ public struct CodeBlockWell: View {
 
             ZDRHairlineDivider()
 
-            codeBody(lines: lines, showGutter: showGutter)
+            codeBody(lineCount: lineCount, showGutter: showGutter)
         }
         .background(ZDRColor.codeWell, in: shape)
         .clipShape(shape)
@@ -1453,32 +1714,23 @@ public struct CodeBlockWell: View {
     }
 
     @ViewBuilder
-    private func codeBody(lines: [AttributedString], showGutter: Bool) -> some View {
-        let digitCount = max(2, String(lines.count).count)
+    private func codeBody(lineCount: Int, showGutter: Bool) -> some View {
+        let digitCount = max(2, String(lineCount).count)
         let gutterWidth = CGFloat(digitCount) * gutterDigitWidth + 8
 
         if effectiveIsWrapped {
-            codeLinesStack(lines: lines, showGutter: showGutter, gutterWidth: gutterWidth, wrap: true)
+            codeLinesStack(lines: resolvedLines, showGutter: showGutter, gutterWidth: gutterWidth, wrap: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(ZDRSpacing.sm)
         } else if showGutter {
             ScrollView(.horizontal, showsIndicators: true) {
-                codeLinesStack(lines: lines, showGutter: true, gutterWidth: gutterWidth, wrap: false)
+                codeLinesStack(lines: resolvedLines, showGutter: true, gutterWidth: gutterWidth, wrap: false)
                     .padding(.vertical, ZDRSpacing.sm)
-                    .padding(.leading, ZDRSpacing.sm)
-                    .padding(.trailing, ZDRSpacing.xl)
+                    .padding(.horizontal, ZDRSpacing.sm)
             }
             .scrollEdgeEffectStyle(.soft, for: .horizontal)
-            .overlay(alignment: .trailing) {
-                TrailingCodeFadeEdge()
-            }
         } else {
-            let highlighted = ZDRMarkdownCache.shared.highlightedCode(
-                code,
-                language: language,
-                colorScheme: colorScheme,
-                isHighContrast: contrast == .increased
-            )
+            let highlighted = resolvedFullCode
             ScrollView(.horizontal, showsIndicators: true) {
                 Text(highlighted)
                     .font(ZDRTypography.codeBlock)
@@ -1486,58 +1738,71 @@ public struct CodeBlockWell: View {
                     .fixedSize(horizontal: true, vertical: false)
                     .textSelection(.enabled)
                     .padding(.vertical, ZDRSpacing.sm)
-                    .padding(.leading, ZDRSpacing.sm)
-                    .padding(.trailing, ZDRSpacing.xl)
+                    .padding(.horizontal, ZDRSpacing.sm)
             }
             .scrollEdgeEffectStyle(.soft, for: .horizontal)
-            .overlay(alignment: .trailing) {
-                TrailingCodeFadeEdge()
-            }
         }
     }
 
+    @ViewBuilder
     private func codeLinesStack(
         lines: [AttributedString],
         showGutter: Bool,
         gutterWidth: CGFloat,
         wrap: Bool
     ) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
-                HStack(alignment: .firstTextBaseline, spacing: ZDRSpacing.sm) {
-                    if showGutter {
-                        Text("\(index + 1)")
-                            .font(ZDRTypography.micro.monospacedDigit())
-                            .foregroundStyle(ZDRColor.inkTertiary.opacity(0.65))
-                            .lineLimit(1)
-                            .frame(width: gutterWidth, alignment: .trailing)
-                            .accessibilityHidden(true)
-                    }
+        if lines.count > 40 {
+            LazyVStack(alignment: .leading, spacing: 3) {
+                codeLineRows(lines: lines, showGutter: showGutter, gutterWidth: gutterWidth, wrap: wrap)
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 3) {
+                codeLineRows(lines: lines, showGutter: showGutter, gutterWidth: gutterWidth, wrap: wrap)
+            }
+        }
+    }
 
-                    if wrap {
-                        let indentConfig = Self.wrappedIndentConfig(
-                            isAccessibilitySize: dynamicTypeSize.isAccessibilitySize,
-                            gutterDigitWidth: gutterDigitWidth
-                        )
-                        let wrapped = Self.extractWrappedIndentation(line, maxColumns: indentConfig.maxColumns)
-                        Text(wrapped.trimmed)
-                            .font(ZDRTypography.codeBlock)
-                            .lineSpacing(3)
-                            .allowsTightening(false)
-                            .typesettingLanguage(.explicit(Locale.Language(identifier: "zxx")))
-                            .multilineTextAlignment(.leading)
-                            .padding(.leading, CGFloat(wrapped.indentColumns) * indentConfig.columnWidth)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .textSelection(.enabled)
-                    } else {
-                        Text(line.characters.isEmpty ? AttributedString(" ") : line)
-                            .font(ZDRTypography.codeBlock)
-                            .lineSpacing(3)
-                            .allowsTightening(false)
-                            .fixedSize(horizontal: true, vertical: true)
-                            .textSelection(.enabled)
-                    }
+    @ViewBuilder
+    private func codeLineRows(
+        lines: [AttributedString],
+        showGutter: Bool,
+        gutterWidth: CGFloat,
+        wrap: Bool
+    ) -> some View {
+        ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
+            HStack(alignment: .firstTextBaseline, spacing: ZDRSpacing.sm) {
+                if showGutter {
+                    Text("\(index + 1)")
+                        .font(ZDRTypography.micro.monospacedDigit())
+                        .foregroundStyle(ZDRColor.inkTertiary.opacity(0.65))
+                        .lineLimit(1)
+                        .frame(width: gutterWidth, alignment: .trailing)
+                        .accessibilityHidden(true)
+                }
+
+                if wrap {
+                    let indentConfig = Self.wrappedIndentConfig(
+                        isAccessibilitySize: dynamicTypeSize.isAccessibilitySize,
+                        gutterDigitWidth: gutterDigitWidth
+                    )
+                    let wrapped = Self.extractWrappedIndentation(line, maxColumns: indentConfig.maxColumns)
+                    Text(wrapped.trimmed)
+                        .font(ZDRTypography.codeBlock)
+                        .lineSpacing(3)
+                        .allowsTightening(false)
+                        .typesettingLanguage(.explicit(Locale.Language(identifier: "zxx")))
+                        .multilineTextAlignment(.leading)
+                        .padding(.leading, CGFloat(wrapped.indentColumns) * indentConfig.columnWidth)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                } else {
+                    Text(line.characters.isEmpty ? AttributedString(" ") : line)
+                        .font(ZDRTypography.codeBlock)
+                        .lineSpacing(3)
+                        .allowsTightening(false)
+                        .fixedSize(horizontal: true, vertical: true)
+                        .textSelection(.enabled)
                 }
             }
         }
@@ -1639,31 +1904,6 @@ public struct CodeBlockWell: View {
             with: AttributedString(replacement, attributes: prefixAttributes)
         )
         return result
-    }
-}
-
-// MARK: - Subtle Trailing Horizontal Scroll Fade (Opaque Code Well)
-
-private struct TrailingCodeFadeEdge: View {
-    var body: some View {
-        Canvas { context, size in
-            let steps = 24
-            let sliceWidth = size.width / CGFloat(steps)
-            for step in 0..<steps {
-                let progress = Double(step + 1) / Double(steps)
-                let alpha = progress * progress * 0.96
-                let rect = CGRect(
-                    x: CGFloat(step) * sliceWidth,
-                    y: 0,
-                    width: sliceWidth + 0.5,
-                    height: size.height
-                )
-                context.fill(Path(rect), with: .color(ZDRColor.codeWell.opacity(alpha)))
-            }
-        }
-        .frame(width: 24)
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
     }
 }
 
@@ -1790,7 +2030,7 @@ public struct FullScreenCodeViewerSheet: View {
     }
 
     private func linesView(lines: [AttributedString], gutterWidth: CGFloat, wrap: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        LazyVStack(alignment: .leading, spacing: 4) {
             ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
                 HStack(alignment: .firstTextBaseline, spacing: ZDRSpacing.sm) {
                     Text("\(index + 1)")
@@ -1961,6 +2201,61 @@ public enum CodeSyntaxHighlighter: Sendable {
         "KEY", "FOREIGN", "REFERENCES", "UNION", "ALL", "ASC", "DESC", "WITH"
     ]
 
+    private struct HighlightedTextBuilder {
+        let source: String
+        var cursor: String.Index
+        var result: AttributedString
+        let defaultAttributes: AttributeContainer
+
+        init(source: String) {
+            self.source = source
+            self.cursor = source.startIndex
+            self.result = AttributedString()
+            var attrs = AttributeContainer()
+            attrs.foregroundColor = ZDRColor.inkPrimary
+            self.defaultAttributes = attrs
+        }
+
+        mutating func emit(_ color: Color, start: String.Index, end: String.Index) {
+            guard start >= cursor, start < end else { return }
+            if start > cursor {
+                result.append(AttributedString(source[cursor..<start], attributes: defaultAttributes))
+            }
+            var attrs = AttributeContainer()
+            attrs.foregroundColor = color
+            result.append(AttributedString(source[start..<end], attributes: attrs))
+            cursor = end
+        }
+
+        mutating func finish() -> AttributedString {
+            if cursor < source.endIndex {
+                result.append(AttributedString(source[cursor..<source.endIndex], attributes: defaultAttributes))
+                cursor = source.endIndex
+            }
+            return result
+        }
+    }
+
+    /// Splits raw source into plain `ZDRColor.inkPrimary` attributed lines without running
+    /// the syntax lexer (used while an open code fence is actively streaming).
+    public static func plainLines(code: String) -> [AttributedString] {
+        var attrs = AttributeContainer()
+        attrs.foregroundColor = ZDRColor.inkPrimary
+        var lines: [AttributedString] = []
+        let utf8 = code.utf8
+        var lineStart = utf8.startIndex
+        var cursor = utf8.startIndex
+        while cursor < utf8.endIndex {
+            if utf8[cursor] == 0x0A {
+                lines.append(AttributedString(code[lineStart..<cursor], attributes: attrs))
+                lineStart = utf8.index(after: cursor)
+            }
+            cursor = utf8.index(after: cursor)
+        }
+        lines.append(AttributedString(code[lineStart..<utf8.endIndex], attributes: attrs))
+        return lines
+    }
+
     public static func highlightLines(code: String, language: String?) -> [AttributedString] {
         splitLines(highlight(code: code, language: language))
     }
@@ -1983,19 +2278,18 @@ public enum CodeSyntaxHighlighter: Sendable {
     }
 
     public static func highlight(code: String, language: String?) -> AttributedString {
-        var result = AttributedString(code)
-        result.foregroundColor = ZDRColor.inkPrimary
-
         guard !code.isEmpty, code.utf8.count <= maxHighlightBytes else {
-            return result
+            var plain = AttributedString(code)
+            plain.foregroundColor = ZDRColor.inkPrimary
+            return plain
         }
 
         let normalizedLang = language?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         if markupLanguages.contains(normalizedLang) {
-            return highlightMarkup(code: code, base: result)
+            return highlightMarkup(code: code)
         }
         if cssLanguages.contains(normalizedLang) {
-            return highlightCSS(code: code, base: result)
+            return highlightCSS(code: code)
         }
 
         let allowHashComment = hashCommentLanguages.contains(normalizedLang)
@@ -2007,18 +2301,9 @@ public enum CodeSyntaxHighlighter: Sendable {
         let isCFamily = cFamilyLanguages.contains(normalizedLang)
         let allowSlashComment = !allowHashComment && !allowSQL
 
+        var builder = HighlightedTextBuilder(source: code)
         let end = code.endIndex
         var index = code.startIndex
-
-        func applyColor(_ color: Color, start: String.Index, end rangeEnd: String.Index) {
-            guard start < rangeEnd,
-                  let attrStart = AttributedString.Index(start, within: result),
-                  let attrEnd = AttributedString.Index(rangeEnd, within: result),
-                  attrStart < attrEnd else {
-                return
-            }
-            result[attrStart..<attrEnd].foregroundColor = color
-        }
 
         while index < end {
             let ch = code[index]
@@ -2031,7 +2316,7 @@ public enum CodeSyntaxHighlighter: Sendable {
                 while index < end && code[index] != "\n" {
                     index = code.index(after: index)
                 }
-                applyColor(ZDRColor.codeComment, start: start, end: index)
+                builder.emit(ZDRColor.codeComment, start: start, end: index)
                 continue
             }
 
@@ -2047,7 +2332,7 @@ public enum CodeSyntaxHighlighter: Sendable {
                     }
                     index = after
                 }
-                applyColor(ZDRColor.codeComment, start: start, end: index)
+                builder.emit(ZDRColor.codeComment, start: start, end: index)
                 continue
             }
 
@@ -2058,7 +2343,7 @@ public enum CodeSyntaxHighlighter: Sendable {
                 while index < end && code[index] != "\n" {
                     index = code.index(after: index)
                 }
-                applyColor(ZDRColor.codeComment, start: start, end: index)
+                builder.emit(ZDRColor.codeComment, start: start, end: index)
                 continue
             }
 
@@ -2072,7 +2357,7 @@ public enum CodeSyntaxHighlighter: Sendable {
                 while index < end && isIdentifierPart(code[index]) {
                     index = code.index(after: index)
                 }
-                applyColor(ZDRColor.codeAttribute, start: start, end: index)
+                builder.emit(ZDRColor.codeAttribute, start: start, end: index)
                 continue
             }
 
@@ -2091,7 +2376,7 @@ public enum CodeSyntaxHighlighter: Sendable {
                         else if code[index] == "\n" { break }
                         index = code.index(after: index)
                     }
-                    applyColor(ZDRColor.codeAttribute, start: start, end: index)
+                    builder.emit(ZDRColor.codeAttribute, start: start, end: index)
                     continue
                 }
             }
@@ -2103,7 +2388,7 @@ public enum CodeSyntaxHighlighter: Sendable {
                 while index < end && code[index] != "\n" {
                     index = code.index(after: index)
                 }
-                applyColor(ZDRColor.codeComment, start: start, end: index)
+                builder.emit(ZDRColor.codeComment, start: start, end: index)
                 continue
             }
 
@@ -2118,14 +2403,14 @@ public enum CodeSyntaxHighlighter: Sendable {
                     if index < end && code[index] == "}" {
                         index = code.index(after: index)
                     }
-                    applyColor(ZDRColor.codeAttribute, start: start, end: index)
+                    builder.emit(ZDRColor.codeAttribute, start: start, end: index)
                     continue
                 } else if isIdentifierStart(code[nextIdx]) {
                     index = nextIdx
                     while index < end && isIdentifierPart(code[index]) {
                         index = code.index(after: index)
                     }
-                    applyColor(ZDRColor.codeAttribute, start: start, end: index)
+                    builder.emit(ZDRColor.codeAttribute, start: start, end: index)
                     continue
                 }
             }
@@ -2137,7 +2422,7 @@ public enum CodeSyntaxHighlighter: Sendable {
                 while index < end && isIdentifierPart(code[index]) {
                     index = code.index(after: index)
                 }
-                applyColor(ZDRColor.codeAttribute, start: start, end: index)
+                builder.emit(ZDRColor.codeAttribute, start: start, end: index)
                 continue
             }
 
@@ -2148,7 +2433,7 @@ public enum CodeSyntaxHighlighter: Sendable {
                     probe = code.index(after: probe)
                 }
                 if probe == end || code[probe] != "'" {
-                    applyColor(ZDRColor.codeAttribute, start: index, end: probe)
+                    builder.emit(ZDRColor.codeAttribute, start: index, end: probe)
                     index = probe
                     continue
                 }
@@ -2174,7 +2459,7 @@ public enum CodeSyntaxHighlighter: Sendable {
                         }
                         index = code.index(after: index)
                     }
-                    applyColor(ZDRColor.codeString, start: start, end: index)
+                    builder.emit(ZDRColor.codeString, start: start, end: index)
                     continue
                 }
             }
@@ -2201,9 +2486,9 @@ public enum CodeSyntaxHighlighter: Sendable {
                     index = after
                 }
                 if isJSON && quote == "\"" && isFollowedByColon(in: code, from: index) {
-                    applyColor(ZDRColor.codeAttribute, start: start, end: index)
+                    builder.emit(ZDRColor.codeAttribute, start: start, end: index)
                 } else {
-                    applyColor(ZDRColor.codeString, start: start, end: index)
+                    builder.emit(ZDRColor.codeString, start: start, end: index)
                 }
                 continue
             }
@@ -2227,7 +2512,7 @@ public enum CodeSyntaxHighlighter: Sendable {
                         index = code.index(after: index)
                     }
                 }
-                applyColor(ZDRColor.codeNumber, start: start, end: index)
+                builder.emit(ZDRColor.codeNumber, start: start, end: index)
                 continue
             }
 
@@ -2240,19 +2525,19 @@ public enum CodeSyntaxHighlighter: Sendable {
                 }
                 let word = String(code[start..<index])
                 if isYAML && index < end && code[index] == ":" {
-                    applyColor(ZDRColor.codeAttribute, start: start, end: index)
+                    builder.emit(ZDRColor.codeAttribute, start: start, end: index)
                 } else if allowSQL && sqlKeywordsUpper.contains(word.uppercased()) {
-                    applyColor(ZDRColor.codeKeyword, start: start, end: index)
+                    builder.emit(ZDRColor.codeKeyword, start: start, end: index)
                 } else if keywords.contains(word) {
-                    applyColor(ZDRColor.codeKeyword, start: start, end: index)
+                    builder.emit(ZDRColor.codeKeyword, start: start, end: index)
                 } else if isRust && index < end && code[index] == "!" {
                     let afterBang = code.index(after: index)
-                    applyColor(ZDRColor.codeFunction, start: start, end: afterBang)
+                    builder.emit(ZDRColor.codeFunction, start: start, end: afterBang)
                     index = afterBang
                 } else if isTypeIdentifier(word) {
-                    applyColor(ZDRColor.codeType, start: start, end: index)
+                    builder.emit(ZDRColor.codeType, start: start, end: index)
                 } else if index < end && code[index] == "(" {
-                    applyColor(ZDRColor.codeFunction, start: start, end: index)
+                    builder.emit(ZDRColor.codeFunction, start: start, end: index)
                 }
                 continue
             }
@@ -2260,21 +2545,13 @@ public enum CodeSyntaxHighlighter: Sendable {
             index = nextIdx
         }
 
-        return result
+        return builder.finish()
     }
 
-    private static func highlightMarkup(code: String, base: AttributedString) -> AttributedString {
-        var result = base
+    private static func highlightMarkup(code: String) -> AttributedString {
+        var builder = HighlightedTextBuilder(source: code)
         let end = code.endIndex
         var index = code.startIndex
-
-        func applyColor(_ color: Color, start: String.Index, end rangeEnd: String.Index) {
-            guard start < rangeEnd,
-                  let attrStart = AttributedString.Index(start, within: result),
-                  let attrEnd = AttributedString.Index(rangeEnd, within: result),
-                  attrStart < attrEnd else { return }
-            result[attrStart..<attrEnd].foregroundColor = color
-        }
 
         while index < end {
             if code[index] == "<" {
@@ -2287,7 +2564,7 @@ public enum CodeSyntaxHighlighter: Sendable {
                     } else {
                         index = end
                     }
-                    applyColor(ZDRColor.codeComment, start: start, end: index)
+                    builder.emit(ZDRColor.codeComment, start: start, end: index)
                     continue
                 }
 
@@ -2300,7 +2577,7 @@ public enum CodeSyntaxHighlighter: Sendable {
                 while cursor < end && (code[cursor].isLetter || code[cursor].isNumber || code[cursor] == "-" || code[cursor] == ":") {
                     cursor = code.index(after: cursor)
                 }
-                applyColor(ZDRColor.codeKeyword, start: nameStart, end: cursor)
+                builder.emit(ZDRColor.codeKeyword, start: nameStart, end: cursor)
 
                 // Attributes inside tag
                 while cursor < end && code[cursor] != ">" {
@@ -2313,13 +2590,13 @@ public enum CodeSyntaxHighlighter: Sendable {
                             cursor = code.index(after: cursor)
                         }
                         if cursor < end { cursor = code.index(after: cursor) }
-                        applyColor(ZDRColor.codeString, start: strStart, end: cursor)
+                        builder.emit(ZDRColor.codeString, start: strStart, end: cursor)
                     } else if isIdentifierStart(ch) {
                         let attrStart = cursor
                         while cursor < end && (isIdentifierPart(code[cursor]) || code[cursor] == "-" || code[cursor] == ":") {
                             cursor = code.index(after: cursor)
                         }
-                        applyColor(ZDRColor.codeAttribute, start: attrStart, end: cursor)
+                        builder.emit(ZDRColor.codeAttribute, start: attrStart, end: cursor)
                     } else {
                         cursor = code.index(after: cursor)
                     }
@@ -2329,21 +2606,13 @@ public enum CodeSyntaxHighlighter: Sendable {
             }
             index = code.index(after: index)
         }
-        return result
+        return builder.finish()
     }
 
-    private static func highlightCSS(code: String, base: AttributedString) -> AttributedString {
-        var result = base
+    private static func highlightCSS(code: String) -> AttributedString {
+        var builder = HighlightedTextBuilder(source: code)
         let end = code.endIndex
         var index = code.startIndex
-
-        func applyColor(_ color: Color, start: String.Index, end rangeEnd: String.Index) {
-            guard start < rangeEnd,
-                  let attrStart = AttributedString.Index(start, within: result),
-                  let attrEnd = AttributedString.Index(rangeEnd, within: result),
-                  attrStart < attrEnd else { return }
-            result[attrStart..<attrEnd].foregroundColor = color
-        }
 
         while index < end {
             let ch = code[index]
@@ -2360,7 +2629,7 @@ public enum CodeSyntaxHighlighter: Sendable {
                     }
                     index = after
                 }
-                applyColor(ZDRColor.codeComment, start: start, end: index)
+                builder.emit(ZDRColor.codeComment, start: start, end: index)
                 continue
             }
 
@@ -2370,7 +2639,7 @@ public enum CodeSyntaxHighlighter: Sendable {
                 while index < end && (isIdentifierPart(code[index]) || code[index] == "-") {
                     index = code.index(after: index)
                 }
-                applyColor(ZDRColor.codeAttribute, start: start, end: index)
+                builder.emit(ZDRColor.codeAttribute, start: start, end: index)
                 continue
             }
 
@@ -2382,7 +2651,7 @@ public enum CodeSyntaxHighlighter: Sendable {
                     index = code.index(after: index)
                 }
                 if index < end && code[index] == quote { index = code.index(after: index) }
-                applyColor(ZDRColor.codeString, start: start, end: index)
+                builder.emit(ZDRColor.codeString, start: start, end: index)
                 continue
             }
 
@@ -2392,7 +2661,7 @@ public enum CodeSyntaxHighlighter: Sendable {
                 while index < end && code[index].isHexDigit {
                     index = code.index(after: index)
                 }
-                applyColor(ZDRColor.codeNumber, start: start, end: index)
+                builder.emit(ZDRColor.codeNumber, start: start, end: index)
                 continue
             }
 
@@ -2402,7 +2671,7 @@ public enum CodeSyntaxHighlighter: Sendable {
                 while index < end && (code[index].isNumber || code[index] == "." || code[index].isLetter || code[index] == "%") {
                     index = code.index(after: index)
                 }
-                applyColor(ZDRColor.codeNumber, start: start, end: index)
+                builder.emit(ZDRColor.codeNumber, start: start, end: index)
                 continue
             }
 
@@ -2413,16 +2682,16 @@ public enum CodeSyntaxHighlighter: Sendable {
                     index = code.index(after: index)
                 }
                 if isFollowedByColon(in: code, from: index) {
-                    applyColor(ZDRColor.codeType, start: start, end: index)
+                    builder.emit(ZDRColor.codeType, start: start, end: index)
                 } else if index < end && code[index] == "(" {
-                    applyColor(ZDRColor.codeFunction, start: start, end: index)
+                    builder.emit(ZDRColor.codeFunction, start: start, end: index)
                 }
                 continue
             }
 
             index = nextIdx
         }
-        return result
+        return builder.finish()
     }
 
     private static func isFollowedByColon(in code: String, from start: String.Index) -> Bool {
@@ -2547,6 +2816,18 @@ public struct MarkdownBlock: Identifiable, Equatable, Sendable {
     }
 }
 
+public struct StreamingMarkdownSplit: Equatable, Sendable {
+    public let settledPrefix: String
+    public let activeTail: String
+    public let hasOpenCodeFence: Bool
+
+    public init(settledPrefix: String, activeTail: String, hasOpenCodeFence: Bool) {
+        self.settledPrefix = settledPrefix
+        self.activeTail = activeTail
+        self.hasOpenCodeFence = hasOpenCodeFence
+    }
+}
+
 public enum EditorialMarkdownParser: Sendable {
     /// Maximum UTF-8 byte length eligible for full Markdown structural parsing before
     /// switching to the linear O(n) bounded paragraph fallback so huge inputs never stall UI.
@@ -2554,6 +2835,91 @@ public enum EditorialMarkdownParser: Sendable {
     public static let maxFallbackChunkBytes: Int = 4_096
     public static let maxFallbackBlocks: Int = 256
     public static let maxTableColumns: Int = 32
+
+    /// Splits a streaming Markdown document at the last settled blank-line block boundary
+    /// outside any open fenced code block or multi-line display math block.
+    ///
+    /// Also reports whether the trailing block currently has an unclosed code fence so
+    /// the renderer can defer expensive syntax highlighting until the fence closes.
+    public static func splitForStreaming(_ source: String) -> StreamingMarkdownSplit {
+        guard !source.isEmpty else {
+            return StreamingMarkdownSplit(settledPrefix: "", activeTail: "", hasOpenCodeFence: false)
+        }
+
+        let utf8 = source.utf8
+        var cursor = utf8.startIndex
+        let end = utf8.endIndex
+        var openFence: (char: Character, length: Int)?
+        var openMathDelimiter: String?
+        var lastSettledEnd = utf8.startIndex
+
+        while cursor < end {
+            let lineStart = cursor
+            while cursor < end && utf8[cursor] != 0x0A && utf8[cursor] != 0x0D {
+                cursor = utf8.index(after: cursor)
+            }
+            let lineEnd = cursor
+            var nextLineStart = cursor
+            if nextLineStart < end {
+                let firstBreak = utf8[nextLineStart]
+                nextLineStart = utf8.index(after: nextLineStart)
+                if firstBreak == 0x0D, nextLineStart < end, utf8[nextLineStart] == 0x0A {
+                    nextLineStart = utf8.index(after: nextLineStart)
+                }
+            }
+            cursor = nextLineStart
+
+            let trimmed = source[lineStart..<lineEnd].trimmingCharacters(in: .whitespaces)
+
+            if let fence = openFence {
+                if isFenceClosing(trimmed, char: fence.char, minLength: fence.length) {
+                    openFence = nil
+                }
+                continue
+            }
+
+            if let mathClose = openMathDelimiter {
+                if trimmed == mathClose || trimmed.contains(mathClose) {
+                    openMathDelimiter = nil
+                }
+                continue
+            }
+
+            if trimmed.isEmpty {
+                lastSettledEnd = nextLineStart
+                continue
+            }
+
+            if let fence = parseFenceOpening(trimmed) {
+                openFence = (fence.char, fence.length)
+                continue
+            }
+
+            if trimmed.hasPrefix("$$") {
+                let afterOpen = trimmed.dropFirst(2)
+                if afterOpen.isEmpty || !afterOpen.contains("$$") {
+                    openMathDelimiter = "$$"
+                }
+                continue
+            }
+
+            if trimmed.hasPrefix("\\[") {
+                let afterOpen = trimmed.dropFirst(2)
+                if afterOpen.isEmpty || !afterOpen.contains("\\]") {
+                    openMathDelimiter = "\\]"
+                }
+                continue
+            }
+        }
+
+        let settledPrefix = lastSettledEnd > utf8.startIndex ? String(source[utf8.startIndex..<lastSettledEnd]) : ""
+        let activeTail = lastSettledEnd < end ? String(source[lastSettledEnd..<end]) : ""
+        return StreamingMarkdownSplit(
+            settledPrefix: settledPrefix,
+            activeTail: activeTail,
+            hasOpenCodeFence: openFence != nil
+        )
+    }
 
     public static func parse(_ source: String) -> [MarkdownBlock] {
         guard !source.isEmpty else { return [] }

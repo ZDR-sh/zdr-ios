@@ -20,10 +20,17 @@ struct TargetsSheetView: View {
     @State private var selectionTick = 0
     @State private var showAllModels: Bool
     @State private var isRefreshingSandboxes = false
+    @State private var pendingDeleteSandbox: CloudSandboxSummary?
+    @State private var sandboxActionFeedback: String?
 
-    init(coordinator: HarnessCoordinator, initialShowAllModels: Bool = false) {
+    init(
+        coordinator: HarnessCoordinator,
+        initialShowAllModels: Bool = false,
+        initialSandboxFeedback: String? = nil
+    ) {
         self.coordinator = coordinator
         _showAllModels = State(initialValue: initialShowAllModels)
+        _sandboxActionFeedback = State(initialValue: initialSandboxFeedback)
     }
 
     private var groupedListBackground: Color {
@@ -118,6 +125,26 @@ struct TargetsSheetView: View {
         }
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
+        .confirmationDialog(
+            "Delete sandbox?",
+            isPresented: Binding(
+                get: { pendingDeleteSandbox != nil },
+                set: { if !$0 { pendingDeleteSandbox = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: pendingDeleteSandbox
+        ) { sandbox in
+            Button("Delete \(sandbox.name)", role: .destructive) {
+                pendingDeleteSandbox = nil
+                selectionTick += 1
+                Task { await performDeleteSandbox(sandbox) }
+            }
+            Button("Cancel", role: .cancel) {
+                pendingDeleteSandbox = nil
+            }
+        } message: { sandbox in
+            Text("This permanently deletes \(sandbox.name) and its local disk contents.")
+        }
         .sensoryFeedback(trigger: selectionTick) {
             hapticsEnabled ? .selection : nil
         }
@@ -181,6 +208,17 @@ struct TargetsSheetView: View {
 
     private var cloudSandboxesSection: some View {
         Section {
+            if let feedback = sandboxActionFeedback, !feedback.isEmpty {
+                ZDRSectionNotice(
+                    systemImage: "info.circle",
+                    message: feedback,
+                    tone: .neutral,
+                    actionTitle: "Dismiss",
+                    onAction: { sandboxActionFeedback = nil }
+                )
+                .listRowInsets(EdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14))
+            }
+
             if coordinator.cloudSandboxes.isEmpty {
                 HStack(alignment: .top, spacing: ZDRSpacing.sm) {
                     rowIcon("cube")
@@ -198,7 +236,7 @@ struct TargetsSheetView: View {
                 }
             }
         } header: {
-            HStack(spacing: ZDRSpacing.xs) {
+            HStack(spacing: ZDRSpacing.sm) {
                 sectionHeader("Cloud sandboxes")
                 Spacer(minLength: ZDRSpacing.xs)
                 Button {
@@ -227,6 +265,25 @@ struct TargetsSheetView: View {
                 .buttonStyle(.plain)
                 .disabled(isRefreshingSandboxes)
                 .accessibilityIdentifier("targets.refreshSandboxesButton")
+
+                if coordinator.cloudBetaEnabled {
+                    Button {
+                        selectionTick += 1
+                        coordinator.openCreateCloudSandbox()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "plus")
+                                .font(.caption2.weight(.semibold))
+                            Text("New")
+                                .font(.footnote.weight(.semibold))
+                        }
+                        .foregroundStyle(ZDRColor.positive)
+                        .textCase(nil)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("targets.newSandboxButton")
+                    .accessibilityLabel(Text("New cloud sandbox"))
+                }
             }
         }
         .listRowBackground(groupedRowBackground)
@@ -240,96 +297,161 @@ struct TargetsSheetView: View {
             }
             return false
         }()
-        let iconName = box.isRunning ? "cube.fill" : "cube"
-        let iconColor = box.isRunning ? ZDRColor.positive : ZDRColor.inkSecondary
-        let statusColor = box.isRunning ? ZDRColor.positive : ZDRColor.inkTertiary
+        let typedState = ZDRCloudSandboxState(rawState: box.state, errorMessage: box.stopReason)
+        let statusColor = Self.statusColor(for: typedState)
         let detailSubtitle = Self.sandboxDetailLine(for: box)
+        let canSnapshotOrFork = box.isRunning || box.isSuspended
 
-        return Button {
-            selectionTick += 1
-            Task { await coordinator.selectTarget(.cloudSandbox(id: box.id, name: box.name)) }
-            dismiss()
-        } label: {
-            HStack(alignment: .top, spacing: ZDRSpacing.sm) {
-                rowIcon(iconName, color: iconColor)
+        return HStack(alignment: .center, spacing: ZDRSpacing.xs) {
+            Button {
+                selectionTick += 1
+                Task { await coordinator.selectTarget(.cloudSandbox(id: box.id, name: box.name)) }
+                dismiss()
+            } label: {
+                HStack(alignment: .top, spacing: ZDRSpacing.sm) {
+                    Group {
+                        if typedState.isTransitioning {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(statusColor)
+                        } else {
+                            Circle()
+                                .fill(statusColor)
+                                .frame(width: 9, height: 9)
+                        }
+                    }
+                    .frame(width: iconColumnWidth, height: 20, alignment: .center)
                     .padding(.top, 2)
+                    .accessibilityHidden(true)
 
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(alignment: .firstTextBaseline, spacing: ZDRSpacing.xs) {
-                        Text(box.name)
-                            .font(.body.weight(isSelected ? .medium : .regular))
-                            .foregroundStyle(ZDRColor.inkPrimary)
-                            .fixedSize(horizontal: false, vertical: true)
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(alignment: .firstTextBaseline, spacing: ZDRSpacing.xs) {
+                            Text(box.name)
+                                .font(.body.weight(isSelected ? .medium : .regular))
+                                .foregroundStyle(ZDRColor.inkPrimary)
+                                .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                                .truncationMode(.middle)
 
-                        Spacer(minLength: ZDRSpacing.xs)
-
-                        if isSelected {
-                            Image(systemName: "checkmark")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(ZDRColor.positive)
-                                .accessibilityLabel(Text("Selected"))
-                        }
-                    }
-
-                    if dynamicTypeSize.isAccessibilitySize {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(box.displayStatus)
-                                .font(.footnote)
-                                .foregroundStyle(statusColor)
-                            if let detailSubtitle {
-                                Text(detailSubtitle)
-                                    .font(.caption.monospaced())
-                                    .foregroundStyle(ZDRColor.inkSecondary)
+                            if isSelected {
+                                Image(systemName: "checkmark")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(ZDRColor.positive)
+                                    .accessibilityLabel(Text("Selected"))
                             }
                         }
-                    } else {
-                        HStack(spacing: 5) {
-                            Text(box.displayStatus)
-                                .foregroundStyle(statusColor)
-                                .lineLimit(1)
-                            if let detailSubtitle {
-                                Text("·")
-                                    .foregroundStyle(ZDRColor.inkTertiary)
-                                    .accessibilityHidden(true)
-                                Text(detailSubtitle)
-                                    .foregroundStyle(ZDRColor.inkSecondary)
+
+                        if dynamicTypeSize.isAccessibilitySize {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(box.displayStatus)
+                                    .font(.footnote)
+                                    .foregroundStyle(statusColor)
+                                if let detailSubtitle {
+                                    Text(detailSubtitle)
+                                        .font(.caption)
+                                        .foregroundStyle(ZDRColor.inkSecondary)
+                                }
+                            }
+                        } else {
+                            HStack(spacing: 5) {
+                                Text(box.displayStatus)
+                                    .foregroundStyle(statusColor)
                                     .lineLimit(1)
-                                    .truncationMode(.middle)
+                                if let detailSubtitle {
+                                    Text("·")
+                                        .foregroundStyle(ZDRColor.inkTertiary)
+                                        .accessibilityHidden(true)
+                                    Text(detailSubtitle)
+                                        .foregroundStyle(ZDRColor.inkSecondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                }
                             }
+                            .font(.footnote)
                         }
-                        .font(.footnote)
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
             }
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("targets.sandbox.\(box.name)")
+
+            Button {
+                selectionTick += 1
+                coordinator.openCloudSandboxDetail(boxID: box.id)
+            } label: {
+                Image(systemName: "info.circle")
+                    .font(.body)
+                    .foregroundStyle(ZDRColor.inkSecondary)
+                    .frame(width: 34, height: 34)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("targets.sandboxInfo.\(box.id)")
+            .accessibilityLabel(Text("Manage \(box.name)"))
         }
-        .listRowInsets(EdgeInsets(top: 8, leading: 14, bottom: 8, trailing: 14))
+        .listRowInsets(EdgeInsets(top: 8, leading: 14, bottom: 8, trailing: 10))
         .contextMenu {
-            if box.isRunning {
+            Button {
+                selectionTick += 1
+                coordinator.openCloudSandboxDetail(boxID: box.id)
+            } label: {
+                Label("Manage sandbox", systemImage: "slider.horizontal.3")
+            }
+
+            if box.isSuspended {
                 Button {
                     selectionTick += 1
-                    Task { await coordinator.performCloudSandboxLifecycle(name: box.name, action: .suspend) }
+                    Task { await coordinator.performCloudSandboxLifecycle(identifier: box.id, action: .resume) }
+                } label: {
+                    Label("Resume", systemImage: "play.circle")
+                }
+            } else if box.isStopped || box.isFailed {
+                Button {
+                    selectionTick += 1
+                    Task { await coordinator.performCloudSandboxLifecycle(identifier: box.id, action: .start) }
+                } label: {
+                    Label("Start", systemImage: "play.circle")
+                }
+            } else if box.isRunning {
+                Button {
+                    selectionTick += 1
+                    Task { await coordinator.performCloudSandboxLifecycle(identifier: box.id, action: .suspend) }
                 } label: {
                     Label("Suspend", systemImage: "pause.circle")
                 }
 
                 Button(role: .destructive) {
                     selectionTick += 1
-                    Task { await coordinator.performCloudSandboxLifecycle(name: box.name, action: .stop) }
+                    Task { await coordinator.performCloudSandboxLifecycle(identifier: box.id, action: .stop) }
                 } label: {
                     Label("Stop", systemImage: "stop.circle")
                 }
-            } else {
+            }
+
+            if canSnapshotOrFork {
                 Button {
                     selectionTick += 1
-                    Task { await coordinator.performCloudSandboxLifecycle(name: box.name, action: .start) }
+                    Task { await performSnapshotSandbox(box) }
                 } label: {
-                    Label("Start", systemImage: "play.circle")
+                    Label("Take snapshot", systemImage: "square.stack")
+                }
+
+                Button {
+                    selectionTick += 1
+                    Task { await performForkSandbox(box) }
+                } label: {
+                    Label("Fork sandbox", systemImage: "doc.on.doc")
                 }
             }
+
+            Button(role: .destructive) {
+                selectionTick += 1
+                pendingDeleteSandbox = box
+            } label: {
+                Label("Delete", systemImage: "trash")
+            }
         }
-        .accessibilityIdentifier("targets.sandbox.\(box.name)")
     }
 
     // MARK: - Section 1c: Paired Computers
@@ -549,6 +671,57 @@ struct TargetsSheetView: View {
         dismiss()
     }
 
+    @MainActor
+    static func executeSandboxSnapshot(
+        _ box: CloudSandboxSummary,
+        coordinator: HarnessCoordinator
+    ) async -> String {
+        do {
+            let snap = try await coordinator.createCloudSandboxSnapshot(identifier: box.id)
+            return "Saved snapshot \(snap.displayName)."
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    @MainActor
+    static func executeSandboxFork(
+        _ box: CloudSandboxSummary,
+        coordinator: HarnessCoordinator
+    ) async -> String? {
+        do {
+            let forked = try await coordinator.forkCloudSandbox(identifier: box.id)
+            return forked.first.map { "Forked \($0.name)." }
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    @MainActor
+    static func executeSandboxDelete(
+        _ box: CloudSandboxSummary,
+        coordinator: HarnessCoordinator
+    ) async -> String? {
+        do {
+            try await coordinator.deleteCloudSandbox(identifier: box.id)
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    private func performSnapshotSandbox(_ box: CloudSandboxSummary) async {
+        sandboxActionFeedback = await Self.executeSandboxSnapshot(box, coordinator: coordinator)
+    }
+
+    private func performForkSandbox(_ box: CloudSandboxSummary) async {
+        sandboxActionFeedback = await Self.executeSandboxFork(box, coordinator: coordinator)
+    }
+
+    private func performDeleteSandbox(_ box: CloudSandboxSummary) async {
+        sandboxActionFeedback = await Self.executeSandboxDelete(box, coordinator: coordinator)
+    }
+
     private func reasoningPickerRow(supportedEfforts: [ReasoningEffort]) -> some View {
         let currentEffort = coordinator.effectiveCloudReasoningEffort(for: coordinator.selectedModelID)
         return Menu {
@@ -610,25 +783,14 @@ struct TargetsSheetView: View {
                             }
                         }
                     } else {
-                        ViewThatFits(in: .horizontal) {
-                            HStack(alignment: .firstTextBaseline, spacing: ZDRSpacing.xs) {
-                                Text(model.displayName)
-                                    .font(.body.weight(isSelected ? .medium : .regular))
-                                    .foregroundStyle(ZDRColor.inkPrimary)
-                                    .lineLimit(1)
-                                if contextLabel != nil || supportsReasoning {
-                                    modelMetadataLine(contextLabel: contextLabel, supportsReasoning: supportsReasoning)
-                                }
-                            }
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(model.displayName)
-                                    .font(.body.weight(isSelected ? .medium : .regular))
-                                    .foregroundStyle(ZDRColor.inkPrimary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                if contextLabel != nil || supportsReasoning {
-                                    modelMetadataLine(contextLabel: contextLabel, supportsReasoning: supportsReasoning)
-                                }
+                        HStack(alignment: .firstTextBaseline, spacing: ZDRSpacing.xs) {
+                            Text(model.displayName)
+                                .font(.body.weight(isSelected ? .medium : .regular))
+                                .foregroundStyle(ZDRColor.inkPrimary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.88)
+                            if contextLabel != nil || supportsReasoning {
+                                modelMetadataLine(contextLabel: contextLabel, supportsReasoning: supportsReasoning)
                             }
                         }
                     }
@@ -682,11 +844,31 @@ struct TargetsSheetView: View {
     }
 
     nonisolated static func sandboxDetailLine(for box: CloudSandboxSummary) -> String? {
-        let parts = [box.region, box.image]
-            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+        var parts: [String] = []
+        let imageLabel = box.imageDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !imageLabel.isEmpty {
+            parts.append(imageLabel)
+        }
+        let specLabel = box.sizeSpecLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !specLabel.isEmpty {
+            parts.append(specLabel)
+        }
         guard !parts.isEmpty else { return nil }
         return parts.joined(separator: " · ")
+    }
+
+    static func statusColor(for state: ZDRCloudSandboxState) -> Color {
+        switch state {
+        case .running:
+            return ZDRColor.positive
+        case .suspended:
+            return ZDRColor.warning
+        case .failed:
+            return ZDRColor.dangerText
+        case .stopped, .creating, .starting, .suspending, .resuming, .stopping,
+             .snapshotting, .forking, .resizing, .deleting:
+            return ZDRColor.inkTertiary
+        }
     }
 
     nonisolated static func modelSectionFooter(for target: TargetSelection, targetName: String) -> String {

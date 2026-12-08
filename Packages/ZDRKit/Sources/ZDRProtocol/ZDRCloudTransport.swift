@@ -1,5 +1,7 @@
 import Darwin
 import Foundation
+import os
+import ZDRCrypto
 
 // MARK: - SSE Frame Parser, Tool Call Accumulator & Line Accumulator
 
@@ -148,24 +150,103 @@ public struct ZDRSSEParser: Sendable {
         return (emitted, done)
     }
 
+    private static let sseDecoderLock = OSAllocatedUnfairLock<JSONDecoder>(initialState: JSONDecoder())
+
+    private struct SSEChatPayload: Decodable {
+        struct Choice: Decodable {
+            struct Delta: Decodable {
+                struct ToolCallDelta: Decodable {
+                    struct FunctionDelta: Decodable {
+                        let name: String?
+                        let arguments: String?
+                    }
+                    let index: Int?
+                    let id: String?
+                    let function: FunctionDelta?
+                }
+
+                let reasoningContent: String?
+                let reasoning: String?
+                let content: String?
+                let toolCalls: [ToolCallDelta]?
+
+                private enum CodingKeys: String, CodingKey {
+                    case reasoningContent = "reasoning_content"
+                    case reasoning
+                    case content
+                    case toolCalls = "tool_calls"
+                }
+            }
+
+            let index: Int?
+            let delta: Delta?
+            let finishReason: String?
+
+            private enum CodingKeys: String, CodingKey {
+                case index
+                case delta
+                case finishReason = "finish_reason"
+            }
+        }
+
+        struct Usage: Decodable {
+            struct PromptDetails: Decodable {
+                let cachedTokens: Int64?
+                private enum CodingKeys: String, CodingKey { case cachedTokens = "cached_tokens" }
+            }
+            struct CompletionDetails: Decodable {
+                let reasoningTokens: Int64?
+                private enum CodingKeys: String, CodingKey { case reasoningTokens = "reasoning_tokens" }
+            }
+
+            let promptTokens: Int64?
+            let completionTokens: Int64?
+            let promptTokensDetails: PromptDetails?
+            let completionTokensDetails: CompletionDetails?
+
+            private enum CodingKeys: String, CodingKey {
+                case promptTokens = "prompt_tokens"
+                case completionTokens = "completion_tokens"
+                case promptTokensDetails = "prompt_tokens_details"
+                case completionTokensDetails = "completion_tokens_details"
+            }
+        }
+
+        let choices: [Choice]?
+        let usage: Usage?
+    }
+
     private mutating func processLine(_ rawLine: Data, into emitted: inout [StreamChunk]) -> Bool {
-        // Foundation's `String(data:encoding:.utf8)` automatically strips a leading UTF-8 BOM (EF BB BF).
-        guard var line = String(data: rawLine, encoding: .utf8) else {
+        var slice = rawLine[...]
+        // Strip leading UTF-8 BOM (EF BB BF) if present.
+        if slice.count >= 3 {
+            let b0 = slice[slice.startIndex]
+            let b1 = slice[slice.index(after: slice.startIndex)]
+            let b2 = slice[slice.index(slice.startIndex, offsetBy: 2)]
+            if b0 == 0xEF && b1 == 0xBB && b2 == 0xBF {
+                slice = slice.dropFirst(3)
+            }
+        }
+        slice = Self.trimASCIIWhitespace(slice)
+        // Check prefix "data:" (`64 61 74 61 3A`) directly on UTF-8 bytes.
+        guard slice.count >= 5 else { return false }
+        let i0 = slice.startIndex
+        let i1 = slice.index(after: i0)
+        let i2 = slice.index(after: i1)
+        let i3 = slice.index(after: i2)
+        let i4 = slice.index(after: i3)
+        guard slice[i0] == 0x64 && slice[i1] == 0x61 && slice[i2] == 0x74 && slice[i3] == 0x61 && slice[i4] == 0x3A else {
             return false
         }
-        if line.hasSuffix("\r") {
-            line.removeLast()
-        }
-        line = line.trimmingCharacters(in: .whitespaces)
-        guard line.hasPrefix("data:") else {
-            return false
-        }
-        let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-        if payload.isEmpty { return false }
-        if payload == "[DONE]" {
+        let payloadSlice = Self.trimASCIIWhitespace(slice[slice.index(after: i4)...])
+        guard !payloadSlice.isEmpty else { return false }
+
+        // Check "[DONE]" (`5B 44 4F 4E 45 5D`) without String allocation.
+        if payloadSlice.count == 6 && payloadSlice.elementsEqual([0x5B, 0x44, 0x4F, 0x4E, 0x45, 0x5D]) {
             return true
         }
-        let parsed = Self.parsePayload(payload)
+
+        let parsed = Self.parsePayloadData(payloadSlice)
         for chunk in parsed {
             toolCallAccumulator.ingest(chunk)
         }
@@ -173,57 +254,78 @@ public struct ZDRSSEParser: Sendable {
         return false
     }
 
-    /// Parses a single JSON `data:` payload into zero or more `StreamChunk` values.
+    private static func trimASCIIWhitespace(_ slice: Data.SubSequence) -> Data.SubSequence {
+        var start = slice.startIndex
+        var end = slice.endIndex
+        while start < end {
+            let b = slice[start]
+            if b == 0x20 || b == 0x09 || b == 0x0D {
+                start = slice.index(after: start)
+            } else {
+                break
+            }
+        }
+        while end > start {
+            let prev = slice.index(before: end)
+            let b = slice[prev]
+            if b == 0x20 || b == 0x09 || b == 0x0D {
+                end = prev
+            } else {
+                break
+            }
+        }
+        return slice[start..<end]
+    }
+
+    /// Parses a single JSON `data:` payload string into zero or more `StreamChunk` values.
     public static func parsePayload(_ jsonString: String) -> [StreamChunk] {
-        guard let data = jsonString.data(using: .utf8),
-              let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        guard let data = jsonString.data(using: .utf8) else { return [] }
+        return parsePayloadData(data[...])
+    }
+
+    /// Directly parses a UTF-8 JSON `data:` payload slice without `Data -> String -> Data` round-trips.
+    public static func parsePayloadData(_ dataSlice: Data.SubSequence) -> [StreamChunk] {
+        let data = Data(dataSlice)
+        guard let decoded = sseDecoderLock.withLock({ try? $0.decode(SSEChatPayload.self, from: data) }) else {
             return []
         }
 
         var chunks: [StreamChunk] = []
 
-        if let choices = raw["choices"] as? [[String: Any]] {
+        if let choices = decoded.choices {
             for choice in choices {
-                let choiceIndex = choice["index"] as? Int ?? 0
+                let choiceIndex = choice.index ?? 0
 
-                if let delta = choice["delta"] as? [String: Any] {
+                if let delta = choice.delta {
                     let reasoningText: String? = {
-                        if let rc = delta["reasoning_content"] as? String, !rc.isEmpty {
-                            return rc
-                        }
-                        if let r = delta["reasoning"] as? String, !r.isEmpty {
-                            return r
-                        }
+                        if let rc = delta.reasoningContent, !rc.isEmpty { return rc }
+                        if let r = delta.reasoning, !r.isEmpty { return r }
                         return nil
                     }()
                     if let reasoning = reasoningText {
                         chunks.append(.reasoningDelta(index: choiceIndex, delta: reasoning))
                     }
 
-                    if let content = delta["content"] as? String, !content.isEmpty {
+                    if let content = delta.content, !content.isEmpty {
                         chunks.append(.textDelta(index: choiceIndex, delta: content))
                     }
 
-                    if let toolCalls = delta["tool_calls"] as? [[String: Any]] {
+                    if let toolCalls = delta.toolCalls {
                         for tc in toolCalls {
-                            let tcIndex = tc["index"] as? Int ?? choiceIndex
-                            let id = tc["id"] as? String
-                            let fn = tc["function"] as? [String: Any]
-                            let name = fn?["name"] as? String
-                            let argsDelta = fn?["arguments"] as? String ?? ""
+                            let tcIndex = tc.index ?? choiceIndex
                             chunks.append(
                                 .toolCallDelta(
                                     index: tcIndex,
-                                    id: id,
-                                    name: name,
-                                    argumentsDelta: argsDelta
+                                    id: tc.id,
+                                    name: tc.function?.name,
+                                    argumentsDelta: tc.function?.arguments ?? ""
                                 )
                             )
                         }
                     }
                 }
 
-                if let finishStr = choice["finish_reason"] as? String {
+                if let finishStr = choice.finishReason {
                     let mapped: FinishReason?
                     switch finishStr.lowercased() {
                     case "stop": mapped = .stop
@@ -240,13 +342,11 @@ public struct ZDRSSEParser: Sendable {
             }
         }
 
-        if let usageObj = raw["usage"] as? [String: Any] {
-            let promptTokens = UInt64(max(0, (usageObj["prompt_tokens"] as? NSNumber)?.int64Value ?? 0))
-            let completionTokens = UInt64(max(0, (usageObj["completion_tokens"] as? NSNumber)?.int64Value ?? 0))
-            let promptDetails = usageObj["prompt_tokens_details"] as? [String: Any]
-            let cachedTokens = UInt64(max(0, (promptDetails?["cached_tokens"] as? NSNumber)?.int64Value ?? 0))
-            let completionDetails = usageObj["completion_tokens_details"] as? [String: Any]
-            let reasoningTokens = UInt64(max(0, (completionDetails?["reasoning_tokens"] as? NSNumber)?.int64Value ?? 0))
+        if let usageObj = decoded.usage {
+            let promptTokens = UInt64(max(0, usageObj.promptTokens ?? 0))
+            let completionTokens = UInt64(max(0, usageObj.completionTokens ?? 0))
+            let cachedTokens = UInt64(max(0, usageObj.promptTokensDetails?.cachedTokens ?? 0))
+            let reasoningTokens = UInt64(max(0, usageObj.completionTokensDetails?.reasoningTokens ?? 0))
             let uncached = promptTokens >= cachedTokens ? (promptTokens - cachedTokens) : promptTokens
 
             chunks.append(
@@ -266,6 +366,270 @@ public struct ZDRSSEParser: Sendable {
     }
 }
 
+/// Chunk-boundary-safe SSE (and NDJSON fallback) parser for `POST /v1/boxes/{box}/exec/stream`.
+public struct ZDRSandboxExecSSEParser: Sendable {
+    private static let decoderLock = OSAllocatedUnfairLock<JSONDecoder>(initialState: JSONDecoder())
+    public static let maxLineBytes = 2 * 1024 * 1024
+
+    private struct ExecPayload: Decodable {
+        let stream: String?
+        let data: String?
+        let exitCode: Int?
+        let timedOut: Bool?
+        let durationMs: Int64?
+        let stdoutTruncated: Bool?
+        let stderrTruncated: Bool?
+        let error: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case stream
+            case data
+            case exitCode = "exit_code"
+            case timedOut = "timed_out"
+            case durationMs = "duration_ms"
+            case stdoutTruncated = "stdout_truncated"
+            case stderrTruncated = "stderr_truncated"
+            case error
+        }
+    }
+
+    private let maxLineBytes: Int
+    private var buffer = Data()
+    private var discardingOversizedLine = false
+    private var currentEventType: String?
+
+    public init(maxLineBytes: Int = ZDRSandboxExecSSEParser.maxLineBytes) {
+        self.maxLineBytes = max(64, maxLineBytes)
+    }
+
+    public mutating func ingest(_ data: Data) -> [CloudSandboxExecStreamEvent] {
+        var events: [CloudSandboxExecStreamEvent] = []
+        var cursor = data.startIndex
+
+        while cursor < data.endIndex {
+            if discardingOversizedLine {
+                if let nl = data[cursor...].firstIndex(of: 0x0A) {
+                    discardingOversizedLine = false
+                    cursor = data.index(after: nl)
+                    continue
+                }
+                return events
+            }
+
+            if let nl = data[cursor...].firstIndex(of: 0x0A) {
+                let segLen = data.distance(from: cursor, to: nl)
+                if buffer.count + segLen > maxLineBytes {
+                    buffer.removeAll(keepingCapacity: false)
+                    cursor = data.index(after: nl)
+                    continue
+                }
+                let lineData: Data
+                if buffer.isEmpty {
+                    lineData = Data(data[cursor..<nl])
+                } else {
+                    buffer.append(contentsOf: data[cursor..<nl])
+                    lineData = buffer
+                    buffer = Data()
+                }
+                cursor = data.index(after: nl)
+                processLine(lineData, into: &events)
+            } else {
+                let remaining = data.distance(from: cursor, to: data.endIndex)
+                if buffer.count + remaining > maxLineBytes {
+                    buffer.removeAll(keepingCapacity: false)
+                    discardingOversizedLine = true
+                    return events
+                }
+                buffer.append(contentsOf: data[cursor..<data.endIndex])
+                break
+            }
+        }
+        return events
+    }
+
+    public mutating func flush() -> [CloudSandboxExecStreamEvent] {
+        if discardingOversizedLine {
+            discardingOversizedLine = false
+            buffer.removeAll(keepingCapacity: false)
+            return []
+        }
+        guard !buffer.isEmpty else { return [] }
+        let lineData = buffer
+        buffer = Data()
+        var events: [CloudSandboxExecStreamEvent] = []
+        processLine(lineData, into: &events)
+        return events
+    }
+
+    private mutating func processLine(_ rawLine: Data, into events: inout [CloudSandboxExecStreamEvent]) {
+        guard var line = String(data: rawLine, encoding: .utf8) else { return }
+        if line.hasSuffix("\r") { line.removeLast() }
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty {
+            currentEventType = nil
+            return
+        }
+        if trimmed.hasPrefix(":") {
+            // Keepalive comment (`: keepalive`).
+            return
+        }
+        if trimmed.hasPrefix("event:") {
+            currentEventType = String(trimmed.dropFirst(6)).trimmingCharacters(in: .whitespaces).lowercased()
+            return
+        }
+        let jsonStr: String
+        if trimmed.hasPrefix("data:") {
+            jsonStr = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+        } else if trimmed.hasPrefix("{") {
+            // NDJSON fallback support.
+            jsonStr = trimmed
+        } else {
+            return
+        }
+        guard !jsonStr.isEmpty,
+              let jsonData = jsonStr.data(using: .utf8),
+              let payload = Self.decoderLock.withLock({ try? $0.decode(ExecPayload.self, from: jsonData) }) else {
+            return
+        }
+
+        let eventHint = currentEventType ?? payload.stream?.lowercased()
+        if let errMsg = payload.error, !errMsg.isEmpty {
+            events.append(.error(errMsg))
+            return
+        }
+        if eventHint == "exit" || payload.exitCode != nil {
+            events.append(
+                .exit(
+                    exitCode: payload.exitCode ?? 0,
+                    timedOut: payload.timedOut ?? false,
+                    durationMs: payload.durationMs,
+                    stdoutTruncated: payload.stdoutTruncated ?? false,
+                    stderrTruncated: payload.stderrTruncated ?? false
+                )
+            )
+            return
+        }
+        if let chunk = payload.data {
+            if eventHint == "stderr" {
+                events.append(.stderr(chunk))
+            } else {
+                events.append(.stdout(chunk))
+            }
+        }
+    }
+}
+
+/// Chunk-boundary-safe SSE parser for `GET /v1/boxes/{box}/events`.
+public struct ZDRSandboxEventsSSEParser: Sendable {
+    private static let decoderLock = OSAllocatedUnfairLock<JSONDecoder>(initialState: JSONDecoder())
+    public static let maxLineBytes = 512 * 1024
+
+    private struct LifecyclePayload: Decodable {
+        let id: String
+        let at: String
+        let type: String
+        let action: String?
+    }
+
+    private let maxLineBytes: Int
+    private var buffer = Data()
+    private var discardingOversizedLine = false
+    private var currentEventID: String?
+
+    public init(maxLineBytes: Int = ZDRSandboxEventsSSEParser.maxLineBytes) {
+        self.maxLineBytes = max(64, maxLineBytes)
+    }
+
+    public mutating func ingest(_ data: Data) -> [CloudSandboxLifecycleEvent] {
+        var events: [CloudSandboxLifecycleEvent] = []
+        var cursor = data.startIndex
+
+        while cursor < data.endIndex {
+            if discardingOversizedLine {
+                if let nl = data[cursor...].firstIndex(of: 0x0A) {
+                    discardingOversizedLine = false
+                    cursor = data.index(after: nl)
+                    continue
+                }
+                return events
+            }
+            if let nl = data[cursor...].firstIndex(of: 0x0A) {
+                let segLen = data.distance(from: cursor, to: nl)
+                if buffer.count + segLen > maxLineBytes {
+                    buffer.removeAll(keepingCapacity: false)
+                    cursor = data.index(after: nl)
+                    continue
+                }
+                let lineData: Data
+                if buffer.isEmpty {
+                    lineData = Data(data[cursor..<nl])
+                } else {
+                    buffer.append(contentsOf: data[cursor..<nl])
+                    lineData = buffer
+                    buffer = Data()
+                }
+                cursor = data.index(after: nl)
+                processLine(lineData, into: &events)
+            } else {
+                let remaining = data.distance(from: cursor, to: data.endIndex)
+                if buffer.count + remaining > maxLineBytes {
+                    buffer.removeAll(keepingCapacity: false)
+                    discardingOversizedLine = true
+                    return events
+                }
+                buffer.append(contentsOf: data[cursor..<data.endIndex])
+                break
+            }
+        }
+        return events
+    }
+
+    public mutating func flush() -> [CloudSandboxLifecycleEvent] {
+        if discardingOversizedLine {
+            discardingOversizedLine = false
+            buffer.removeAll(keepingCapacity: false)
+            return []
+        }
+        guard !buffer.isEmpty else { return [] }
+        let lineData = buffer
+        buffer = Data()
+        var events: [CloudSandboxLifecycleEvent] = []
+        processLine(lineData, into: &events)
+        return events
+    }
+
+    private mutating func processLine(_ rawLine: Data, into events: inout [CloudSandboxLifecycleEvent]) {
+        guard var line = String(data: rawLine, encoding: .utf8) else { return }
+        if line.hasSuffix("\r") { line.removeLast() }
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty {
+            currentEventID = nil
+            return
+        }
+        if trimmed.hasPrefix(":") { return }
+        if trimmed.hasPrefix("id:") {
+            currentEventID = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+            return
+        }
+        guard trimmed.hasPrefix("data:") else { return }
+        let jsonStr = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+        guard !jsonStr.isEmpty,
+              let jsonData = jsonStr.data(using: .utf8),
+              let payload = Self.decoderLock.withLock({ try? $0.decode(LifecyclePayload.self, from: jsonData) }) else {
+            return
+        }
+        events.append(
+            CloudSandboxLifecycleEvent(
+                id: payload.id,
+                at: payload.at,
+                type: payload.type,
+                action: payload.action,
+                eventID: currentEventID
+            )
+        )
+    }
+}
+
 // MARK: - Mode C: ZDRCloudTransport (Strict TLS 1.3 + Mandatory Fail-Closed ZDR Gate)
 
 public typealias ZDRCloudModel = ZdrModelInfo
@@ -275,23 +639,85 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
     public static let defaultAPIOrigin = URL(string: "https://api.zdr.sh")!
     public static let maxRetryAttempts = 3
     public static let maxCloudImageDownloadBytes = 16 * 1024 * 1024 // 16 MiB
+    public static let modelsCacheTTLSeconds: TimeInterval = 30
+    public static let sandboxImagesCacheTTLSeconds: TimeInterval = 60
+
+    private static let sharedJSONEncoderLock = OSAllocatedUnfairLock<JSONEncoder>(initialState: JSONEncoder())
+
+    private struct StreamSnapshot: Sendable {
+        let apiKey: String
+        let apiOrigin: URL
+        let allowLoopbackForTesting: Bool
+        let projectSlug: String?
+        let streamingSession: URLSession
+    }
 
     private let appOrigin: URL
     private let apiOrigin: URL
     private let allowLoopbackForTesting: Bool
     private var apiKey: String?
     private let projectSlug: String?
-    private let session: URLSession
+    private var _session: URLSession?
+    private var _streamingSession: URLSession?
     private let ownsSession: Bool
     private let redirectBlocker = ZDRRedirectBlockingDelegate()
+    private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
+    private var cachedModels: (models: [ZdrModelInfo], expiresAt: ContinuousClock.Instant)?
+    private var inFlightModelsTask: Task<[ZdrModelInfo], Error>?
+    private var cachedSandboxImages: (images: [CloudSandboxImage], expiresAt: ContinuousClock.Instant)?
+    private var inFlightSandboxImagesTask: Task<[CloudSandboxImage], Error>?
+
     internal var sessionConfigurationForTesting: URLSessionConfiguration {
-        session.configuration
+        resolvedSession().configuration
+    }
+
+    internal var streamingSessionConfigurationForTesting: URLSessionConfiguration {
+        resolvedStreamingSession().configuration
     }
 
     internal var hasRedirectBlockingDelegateForTesting: Bool {
-        session.delegate is ZDRRedirectBlockingDelegate
+        resolvedSession().delegate is ZDRRedirectBlockingDelegate
+            && resolvedStreamingSession().delegate is ZDRRedirectBlockingDelegate
+    }
+
+    private func resolvedSession() -> URLSession {
+        if let existing = _session {
+            return existing
+        }
+        let created: URLSession
+        if allowLoopbackForTesting && Self.isLoopbackHost(apiOrigin.host) {
+            created = ZDRURLSessionFactory.makeLocalEphemeralSession(delegate: redirectBlocker)
+        } else {
+            created = ZDRURLSessionFactory.makeEphemeralTLS13Session(delegate: redirectBlocker)
+        }
+        _session = created
+        return created
+    }
+
+    private func resolvedStreamingSession() -> URLSession {
+        if let existing = _streamingSession {
+            return existing
+        }
+        let created: URLSession
+        if !ownsSession {
+            created = resolvedSession()
+        } else if allowLoopbackForTesting && Self.isLoopbackHost(apiOrigin.host) {
+            created = ZDRURLSessionFactory.makeLocalEphemeralSession(
+                delegate: redirectBlocker,
+                timeoutIntervalForRequest: 90,
+                timeoutIntervalForResource: 3600
+            )
+        } else {
+            created = ZDRURLSessionFactory.makeEphemeralTLS13Session(
+                delegate: redirectBlocker,
+                timeoutIntervalForRequest: 90,
+                timeoutIntervalForResource: 3600
+            )
+        }
+        _streamingSession = created
+        return created
     }
 
     public init(
@@ -311,26 +737,50 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         self.apiKey = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.projectSlug = projectSlug?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let session {
-            self.session = session
+            self._session = session
+            self._streamingSession = session
             self.ownsSession = false
-        } else if allowLoopbackForTesting && Self.isLoopbackHost(apiOrigin.host) {
-            self.session = ZDRURLSessionFactory.makeLocalEphemeralSession(delegate: redirectBlocker)
-            self.ownsSession = true
         } else {
-            self.session = ZDRURLSessionFactory.makeEphemeralTLS13Session(delegate: redirectBlocker)
+            self._session = nil
+            self._streamingSession = nil
             self.ownsSession = true
         }
     }
 
     deinit {
         if ownsSession {
-            session.invalidateAndCancel()
+            _session?.invalidateAndCancel()
+            _streamingSession?.invalidateAndCancel()
         }
     }
 
     public func updateAPIKey(_ newKey: String?) {
         let trimmed = newKey?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.apiKey = (trimmed?.isEmpty == false) ? trimmed : nil
+        clearCaches()
+    }
+
+    /// Clears short-lived metadata caches (models, sandbox image catalog) immediately on sign-out or Burn.
+    public func clearCaches() {
+        cachedModels = nil
+        inFlightModelsTask?.cancel()
+        inFlightModelsTask = nil
+        cachedSandboxImages = nil
+        inFlightSandboxImagesTask?.cancel()
+        inFlightSandboxImagesTask = nil
+    }
+
+    private func makeStreamSnapshot() throws -> StreamSnapshot {
+        guard let key = apiKey, !key.isEmpty else {
+            throw ZDRTransportError.unauthorized
+        }
+        return StreamSnapshot(
+            apiKey: key,
+            apiOrigin: apiOrigin,
+            allowLoopbackForTesting: allowLoopbackForTesting,
+            projectSlug: projectSlug,
+            streamingSession: resolvedStreamingSession()
+        )
     }
 
     // MARK: - Transport Security & Verification URL Guards
@@ -680,6 +1130,27 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         guard let key = apiKey, !key.isEmpty else {
             return ZDRModelCatalog.builtinModels
         }
+        let now = ContinuousClock.now
+        if let cached = cachedModels, now < cached.expiresAt {
+            return cached.models
+        }
+        if let existingTask = inFlightModelsTask {
+            return try await existingTask.value
+        }
+
+        let task = Task<[ZdrModelInfo], Error> {
+            try await self.performFetchModels(apiKey: key)
+        }
+        inFlightModelsTask = task
+        defer {
+            if inFlightModelsTask == task {
+                inFlightModelsTask = nil
+            }
+        }
+        return try await task.value
+    }
+
+    private func performFetchModels(apiKey key: String) async throws -> [ZdrModelInfo] {
         let url = apiOrigin.appendingPathComponent("v1/models")
         try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
         let req = makeAuthorizedRequest(url: url, method: "GET", apiKey: key, isWrite: false)
@@ -746,15 +1217,16 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
             return ZDRModelCatalog.builtinModels
         }
 
-        let builtins = ZDRModelCatalog.builtinModels
+        let builtinsByID = ZDRModelCatalog.builtinModelsByID
         var merged: [ZdrModelInfo] = []
+        merged.reserveCapacity(rawList.count)
         for item in rawList {
             let isEmbedding = item.outputModalities?.contains(where: { $0.lowercased() == "embedding" }) == true
                 || item.id.lowercased().contains("embedding")
             if isEmbedding {
                 continue
             }
-            let existing = builtins.first(where: { $0.id == item.id })
+            let existing = builtinsByID[item.id]
             let liveContext = item.contextWindow ?? item.contextLength
             let resolvedContext = (liveContext ?? 0) > 0
                 ? liveContext!
@@ -802,7 +1274,17 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
                 )
             )
         }
-        return merged.isEmpty ? builtins : merged
+        guard !merged.isEmpty else {
+            return ZDRModelCatalog.builtinModels
+        }
+        // Only cache live non-empty responses if the active API key did not change while in flight.
+        if self.apiKey == key {
+            cachedModels = (
+                models: merged,
+                expiresAt: ContinuousClock.now.advanced(by: .seconds(Self.modelsCacheTTLSeconds))
+            )
+        }
+        return merged
     }
 
     public func fetchAccount() async throws -> ZdrAccountProfile {
@@ -818,7 +1300,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
             throw ZDRTransportError.protocolViolation
         }
         guard (200..<300).contains(http.statusCode) else {
-            throw mapSimpleHTTPStatus(http.statusCode, headers: http)
+            throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
         }
         return try decoder.decode(ZdrAccountProfile.self, from: data)
     }
@@ -836,15 +1318,15 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
             throw ZDRTransportError.protocolViolation
         }
         guard (200..<300).contains(http.statusCode) else {
-            throw mapSimpleHTTPStatus(http.statusCode, headers: http)
+            throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
         }
         return try decoder.decode(ZdrUsageSummary.self, from: data)
     }
 
     // MARK: - Cloud Sandboxes & Platform Tools (`api.zdr.sh/v1`)
 
-    public static func validateSandboxName(_ rawName: String) throws -> String {
-        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+    public static func validateSandboxIdentifier(_ rawIdentifier: String) throws -> String {
+        let trimmed = rawIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
         guard ZDRBrandedID.isValid(trimmed),
               !trimmed.contains("/"),
               !trimmed.contains("\\"),
@@ -852,6 +1334,10 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
             throw ZDRTransportError.validationFailed(.invalidIdentifier("sandbox"))
         }
         return trimmed
+    }
+
+    public static func validateSandboxName(_ rawName: String) throws -> String {
+        try validateSandboxIdentifier(rawName)
     }
 
     public func fetchBetaStatus() async throws -> CloudBetaStatus {
@@ -870,16 +1356,83 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
             return CloudBetaStatus(enabled: false)
         }
         guard (200..<300).contains(http.statusCode) else {
-            throw mapSimpleHTTPStatus(http.statusCode, headers: http)
+            throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
         }
         return (try? decoder.decode(CloudBetaStatus.self, from: data)) ?? CloudBetaStatus(enabled: false)
     }
 
-    public func listCloudSandboxes() async throws -> [CloudSandboxSummary] {
+    public func listCloudSandboxImages() async throws -> [CloudSandboxImage] {
         guard let key = apiKey, !key.isEmpty else {
             throw ZDRTransportError.unauthorized
         }
-        let url = apiOrigin.appendingPathComponent("v1/boxes")
+        let now = ContinuousClock.now
+        if let cached = cachedSandboxImages, now < cached.expiresAt {
+            return cached.images
+        }
+        if let existingTask = inFlightSandboxImagesTask {
+            return try await existingTask.value
+        }
+
+        let task = Task<[CloudSandboxImage], Error> {
+            try await self.performListCloudSandboxImages(apiKey: key)
+        }
+        inFlightSandboxImagesTask = task
+        defer {
+            if inFlightSandboxImagesTask == task {
+                inFlightSandboxImagesTask = nil
+            }
+        }
+        return try await task.value
+    }
+
+    private func performListCloudSandboxImages(apiKey key: String) async throws -> [CloudSandboxImage] {
+        let url = apiOrigin.appendingPathComponent("v1/images")
+        try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
+        let req = makeAuthorizedRequest(url: url, method: "GET", apiKey: key, isWrite: false)
+
+        let (data, response) = try await performDataRequest(req)
+        guard let http = response as? HTTPURLResponse else {
+            throw ZDRTransportError.protocolViolation
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
+        }
+
+        struct ImagesEnvelope: Decodable {
+            let images: [CloudSandboxImage]?
+            let data: [CloudSandboxImage]?
+        }
+        let images: [CloudSandboxImage]
+        if let wrapped = try? decoder.decode(ImagesEnvelope.self, from: data),
+           let list = wrapped.images ?? wrapped.data {
+            images = list
+        } else if let direct = try? decoder.decode([CloudSandboxImage].self, from: data) {
+            images = direct
+        } else {
+            throw ZDRTransportError.protocolViolation
+        }
+
+        if self.apiKey == key, !images.isEmpty {
+            cachedSandboxImages = (
+                images: images,
+                expiresAt: ContinuousClock.now.advanced(by: .seconds(Self.sandboxImagesCacheTTLSeconds))
+            )
+        }
+        return images
+    }
+
+    public func listCloudSandboxes(project: String? = nil) async throws -> [CloudSandboxSummary] {
+        guard let key = apiKey, !key.isEmpty else {
+            throw ZDRTransportError.unauthorized
+        }
+        let baseURL = apiOrigin.appendingPathComponent("v1/boxes")
+        var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
+        if let trimmedProject = project?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmedProject.isEmpty {
+            comps?.queryItems = [URLQueryItem(name: "project", value: trimmedProject)]
+        }
+        guard let url = comps?.url else {
+            throw ZDRTransportError.invalidEndpointURL
+        }
         try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
         let req = makeAuthorizedRequest(url: url, method: "GET", apiKey: key, isWrite: false)
 
@@ -888,13 +1441,17 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
             throw ZDRTransportError.protocolViolation
         }
         if http.statusCode == 403 {
+            let parsed = Self.parseServerError(statusCode: 403, data: data, headers: http)
+            if case .commandRejected = parsed {
+                throw parsed
+            }
             throw ZDRTransportError.commandRejected(
                 code: "beta_required",
                 message: "Cloud sandboxes are not enabled on this account yet."
             )
         }
         guard (200..<300).contains(http.statusCode) else {
-            throw mapSimpleHTTPStatus(http.statusCode, headers: http)
+            throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
         }
 
         if let direct = try? decoder.decode([CloudSandboxSummary].self, from: data) {
@@ -910,17 +1467,222 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         throw ZDRTransportError.protocolViolation
     }
 
-    public func performCloudSandboxAction(
-        name: String,
-        action: CloudSandboxLifecycleAction
-    ) async throws {
+    public func getCloudSandbox(identifier: String) async throws -> CloudSandboxSummary {
         guard let key = apiKey, !key.isEmpty else {
             throw ZDRTransportError.unauthorized
         }
-        let boxName = try Self.validateSandboxName(name)
+        let boxID = try Self.validateSandboxIdentifier(identifier)
         let url = apiOrigin
             .appendingPathComponent("v1/boxes")
-            .appendingPathComponent(boxName)
+            .appendingPathComponent(boxID)
+        try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
+        let req = makeAuthorizedRequest(url: url, method: "GET", apiKey: key, isWrite: false)
+
+        let (data, response) = try await performDataRequest(req)
+        guard let http = response as? HTTPURLResponse else {
+            throw ZDRTransportError.protocolViolation
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
+        }
+        return try decoder.decode(CloudSandboxSummary.self, from: data)
+    }
+
+    public func createCloudSandbox(_ request: CloudSandboxCreateRequest) async throws -> CloudSandboxSummary {
+        guard let key = apiKey, !key.isEmpty else {
+            throw ZDRTransportError.unauthorized
+        }
+        if let rawName = request.name?.trimmingCharacters(in: .whitespacesAndNewlines), !rawName.isEmpty {
+            guard CloudSandboxValidator.isValidCreateOrRenameName(rawName) else {
+                throw ZDRTransportError.validationFailed(.invalidIdentifier("sandbox name"))
+            }
+        }
+        if let fromSnap = request.fromSnapshot?.trimmingCharacters(in: .whitespacesAndNewlines), !fromSnap.isEmpty {
+            guard CloudSandboxValidator.isValidSnapshotName(fromSnap) else {
+                throw ZDRTransportError.validationFailed(.invalidIdentifier("snapshot"))
+            }
+        }
+
+        let url = apiOrigin.appendingPathComponent("v1/boxes")
+        try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
+
+        var req = makeAuthorizedRequest(url: url, method: "POST", apiKey: key, isWrite: true)
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try encoder.encode(request)
+
+        let (data, response) = try await performDataRequest(req)
+        guard let http = response as? HTTPURLResponse else {
+            throw ZDRTransportError.protocolViolation
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
+        }
+        return try decoder.decode(CloudSandboxSummary.self, from: data)
+    }
+
+    public func patchCloudSandbox(
+        identifier: String,
+        patch: CloudSandboxPatchRequest
+    ) async throws -> CloudSandboxSummary {
+        guard let key = apiKey, !key.isEmpty else {
+            throw ZDRTransportError.unauthorized
+        }
+        let boxID = try Self.validateSandboxIdentifier(identifier)
+        let url = apiOrigin
+            .appendingPathComponent("v1/boxes")
+            .appendingPathComponent(boxID)
+        try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
+
+        var req = makeAuthorizedRequest(url: url, method: "PATCH", apiKey: key, isWrite: true)
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try encoder.encode(patch)
+
+        let (data, response) = try await performDataRequest(req)
+        guard let http = response as? HTTPURLResponse else {
+            throw ZDRTransportError.protocolViolation
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
+        }
+        return try decoder.decode(CloudSandboxSummary.self, from: data)
+    }
+
+    public func renameCloudSandbox(identifier: String, newName: String) async throws -> CloudSandboxSummary {
+        guard let key = apiKey, !key.isEmpty else {
+            throw ZDRTransportError.unauthorized
+        }
+        let boxID = try Self.validateSandboxIdentifier(identifier)
+        let trimmedNew = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard CloudSandboxValidator.isValidCreateOrRenameName(trimmedNew) else {
+            throw ZDRTransportError.validationFailed(.invalidIdentifier("sandbox name"))
+        }
+
+        let url = apiOrigin
+            .appendingPathComponent("v1/boxes")
+            .appendingPathComponent(boxID)
+            .appendingPathComponent("rename")
+        try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
+
+        struct RenameBody: Encodable { let name: String }
+        var req = makeAuthorizedRequest(url: url, method: "POST", apiKey: key, isWrite: true)
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try encoder.encode(RenameBody(name: trimmedNew))
+
+        let (data, response) = try await performDataRequest(req)
+        guard let http = response as? HTTPURLResponse else {
+            throw ZDRTransportError.protocolViolation
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
+        }
+        return try decoder.decode(CloudSandboxSummary.self, from: data)
+    }
+
+    public func resizeCloudSandbox(identifier: String, size: CloudSandboxSize) async throws -> CloudSandboxSummary {
+        guard let key = apiKey, !key.isEmpty else {
+            throw ZDRTransportError.unauthorized
+        }
+        let boxID = try Self.validateSandboxIdentifier(identifier)
+        let url = apiOrigin
+            .appendingPathComponent("v1/boxes")
+            .appendingPathComponent(boxID)
+            .appendingPathComponent("resize")
+        try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
+
+        struct ResizeBody: Encodable { let size: String }
+        var req = makeAuthorizedRequest(url: url, method: "POST", apiKey: key, isWrite: true)
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try encoder.encode(ResizeBody(size: size.rawValue))
+
+        let (data, response) = try await performDataRequest(req)
+        guard let http = response as? HTTPURLResponse else {
+            throw ZDRTransportError.protocolViolation
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
+        }
+        return try decoder.decode(CloudSandboxSummary.self, from: data)
+    }
+
+    public func forkCloudSandbox(
+        identifier: String,
+        count: Int? = nil,
+        project: String? = nil
+    ) async throws -> [CloudSandboxSummary] {
+        guard let key = apiKey, !key.isEmpty else {
+            throw ZDRTransportError.unauthorized
+        }
+        let boxID = try Self.validateSandboxIdentifier(identifier)
+        let url = apiOrigin
+            .appendingPathComponent("v1/boxes")
+            .appendingPathComponent(boxID)
+            .appendingPathComponent("fork")
+        try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
+
+        struct ForkBody: Encodable {
+            let count: Int?
+            let project: String?
+        }
+        let clampedCount = count.map { min(max($0, 1), 10) }
+        let trimmedProject = project?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = ForkBody(count: clampedCount, project: (trimmedProject?.isEmpty == false) ? trimmedProject : nil)
+
+        var req = makeAuthorizedRequest(url: url, method: "POST", apiKey: key, isWrite: true)
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try encoder.encode(body)
+
+        let (data, response) = try await performDataRequest(req)
+        guard let http = response as? HTTPURLResponse else {
+            throw ZDRTransportError.protocolViolation
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
+        }
+
+        struct ForkEnvelope: Decodable {
+            let boxes: [CloudSandboxSummary]?
+        }
+        if let wrapped = try? decoder.decode(ForkEnvelope.self, from: data), let boxes = wrapped.boxes {
+            return boxes
+        }
+        if let single = try? decoder.decode(CloudSandboxSummary.self, from: data), !single.id.isEmpty {
+            return [single]
+        }
+        throw ZDRTransportError.protocolViolation
+    }
+
+    public func deleteCloudSandbox(identifier: String) async throws {
+        guard let key = apiKey, !key.isEmpty else {
+            throw ZDRTransportError.unauthorized
+        }
+        let boxID = try Self.validateSandboxIdentifier(identifier)
+        let url = apiOrigin
+            .appendingPathComponent("v1/boxes")
+            .appendingPathComponent(boxID)
+        try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
+
+        let req = makeAuthorizedRequest(url: url, method: "DELETE", apiKey: key, isWrite: true)
+        let (data, response) = try await performDataRequest(req)
+        guard let http = response as? HTTPURLResponse else {
+            throw ZDRTransportError.protocolViolation
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
+        }
+    }
+
+    @discardableResult
+    public func performCloudSandboxAction(
+        identifier: String,
+        action: CloudSandboxLifecycleAction
+    ) async throws -> CloudSandboxSummary {
+        guard let key = apiKey, !key.isEmpty else {
+            throw ZDRTransportError.unauthorized
+        }
+        let boxID = try Self.validateSandboxIdentifier(identifier)
+        let url = apiOrigin
+            .appendingPathComponent("v1/boxes")
+            .appendingPathComponent(boxID)
             .appendingPathComponent(action.rawValue)
         try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
 
@@ -928,24 +1690,51 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = Data("{}".utf8)
 
-        let (_, response) = try await performDataRequest(req)
+        let (data, response) = try await performDataRequest(req)
         guard let http = response as? HTTPURLResponse else {
             throw ZDRTransportError.protocolViolation
         }
         guard (200..<300).contains(http.statusCode) else {
-            throw mapSimpleHTTPStatus(http.statusCode, headers: http)
+            throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
         }
+
+        if !data.isEmpty,
+           let decoded = try? decoder.decode(CloudSandboxSummary.self, from: data),
+           !decoded.id.isEmpty,
+           decoded.state != "unknown" {
+            return decoded
+        }
+
+        // Backwards-compatible fallback when a test stub returns `{}`.
+        let expectedState: String
+        switch action {
+        case .start, .resume: expectedState = "running"
+        case .stop: expectedState = "stopped"
+        case .suspend: expectedState = "suspended"
+        }
+        return CloudSandboxSummary(id: boxID, name: boxID, state: expectedState)
+    }
+
+    /// Backwards-compatible wrapper accepting `name:`.
+    @discardableResult
+    public func performCloudSandboxAction(
+        name: String,
+        action: CloudSandboxLifecycleAction
+    ) async throws -> CloudSandboxSummary {
+        try await performCloudSandboxAction(identifier: name, action: action)
     }
 
     public func execCloudSandboxCommand(
-        name: String,
+        identifier: String,
         command: String,
-        timeoutSeconds: Int? = nil
+        cwd: String? = "/workspace",
+        timeoutSeconds: Int? = nil,
+        user: String? = nil
     ) async throws -> CloudSandboxExecResult {
         guard let key = apiKey, !key.isEmpty else {
             throw ZDRTransportError.unauthorized
         }
-        let boxName = try Self.validateSandboxName(name)
+        let boxID = try Self.validateSandboxIdentifier(identifier)
         let trimmedCmd = command.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedCmd.isEmpty else {
             throw ZDRTransportError.validationFailed(.emptyPrompt)
@@ -956,91 +1745,372 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
 
         let url = apiOrigin
             .appendingPathComponent("v1/boxes")
-            .appendingPathComponent(boxName)
+            .appendingPathComponent(boxID)
             .appendingPathComponent("exec")
         try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
 
-        var payload: [String: Any] = ["command": trimmedCmd]
-        if let timeoutSeconds, timeoutSeconds > 0 {
-            payload["timeout_s"] = min(timeoutSeconds, 300)
+        struct ExecRequestBody: Encodable {
+            let command: String
+            let cwd: String?
+            let timeoutS: Int?
+            let user: String?
+
+            private enum CodingKeys: String, CodingKey {
+                case command
+                case cwd
+                case timeoutS = "timeout_s"
+                case user
+            }
         }
+        struct ExecJobPollBody: Encodable {
+            let job: String
+        }
+
+        let effectiveTimeout = timeoutSeconds.flatMap { $0 > 0 ? min(max($0, 1), 600) : nil }
+        let trimmedCwd = cwd?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedUser = user?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let initialBody = ExecRequestBody(
+            command: trimmedCmd,
+            cwd: (trimmedCwd?.isEmpty == false) ? trimmedCwd : nil,
+            timeoutS: effectiveTimeout,
+            user: (trimmedUser?.isEmpty == false) ? trimmedUser : nil
+        )
 
         var req = makeAuthorizedRequest(url: url, method: "POST", apiKey: key, isWrite: true)
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        req.httpBody = try encoder.encode(initialBody)
 
         let (data, response) = try await performDataRequest(req)
         guard let http = response as? HTTPURLResponse else {
             throw ZDRTransportError.protocolViolation
         }
         guard (200..<300).contains(http.statusCode) else {
-            throw mapSimpleHTTPStatus(http.statusCode, headers: http)
+            throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
         }
-        return try decoder.decode(CloudSandboxExecResult.self, from: data)
+        var result = try decoder.decode(CloudSandboxExecResult.self, from: data)
+
+        // Bug #2 fix: poll `{"job": "<id>"}` until command finishes instead of dropping >50s commands.
+        var polls = 0
+        let maxJobPolls = 20
+        while result.running, let jobID = result.jobID, !jobID.isEmpty, polls < maxJobPolls {
+            try Task.checkCancellation()
+            polls += 1
+            var pollReq = makeAuthorizedRequest(url: url, method: "POST", apiKey: key, isWrite: false)
+            pollReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            pollReq.httpBody = try encoder.encode(ExecJobPollBody(job: jobID))
+
+            let (pollData, pollResp) = try await performDataRequest(pollReq)
+            guard let pollHTTP = pollResp as? HTTPURLResponse else {
+                throw ZDRTransportError.protocolViolation
+            }
+            guard (200..<300).contains(pollHTTP.statusCode) else {
+                throw mapSimpleHTTPStatus(pollHTTP.statusCode, headers: pollHTTP, data: pollData)
+            }
+            result = try decoder.decode(CloudSandboxExecResult.self, from: pollData)
+        }
+        return result
     }
 
-    public func readCloudSandboxFile(name: String, path: String) async throws -> String {
+    /// Backwards-compatible wrapper accepting `name:`.
+    public func execCloudSandboxCommand(
+        name: String,
+        command: String,
+        timeoutSeconds: Int? = nil
+    ) async throws -> CloudSandboxExecResult {
+        try await execCloudSandboxCommand(
+            identifier: name,
+            command: command,
+            cwd: "/workspace",
+            timeoutSeconds: timeoutSeconds,
+            user: nil
+        )
+    }
+
+    /// Streams live stdout/stderr/exit SSE events from `POST /v1/boxes/{box}/exec/stream`.
+    /// Canceling the consuming task immediately closes the HTTP connection and stops the remote process.
+    public nonisolated func streamCloudSandboxCommand(
+        identifier: String,
+        command: String,
+        cwd: String? = "/workspace",
+        timeoutSeconds: Int? = nil,
+        user: String? = nil
+    ) -> AsyncThrowingStream<CloudSandboxExecStreamEvent, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    let snapshot = try await self.makeStreamSnapshot()
+                    let boxID = try Self.validateSandboxIdentifier(identifier)
+                    let trimmedCmd = command.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmedCmd.isEmpty else {
+                        throw ZDRTransportError.validationFailed(.emptyPrompt)
+                    }
+                    guard trimmedCmd.utf8.count <= 64 * 1024 else {
+                        throw ZDRTransportError.validationFailed(.promptTooLarge)
+                    }
+
+                    let url = snapshot.apiOrigin
+                        .appendingPathComponent("v1/boxes")
+                        .appendingPathComponent(boxID)
+                        .appendingPathComponent("exec/stream")
+                    try Self.validateOriginURL(url, allowLoopback: snapshot.allowLoopbackForTesting)
+
+                    struct StreamExecBody: Encodable {
+                        let command: String
+                        let cwd: String?
+                        let timeoutS: Int?
+                        let user: String?
+                        private enum CodingKeys: String, CodingKey {
+                            case command
+                            case cwd
+                            case timeoutS = "timeout_s"
+                            case user
+                        }
+                    }
+
+                    let effectiveTimeout = timeoutSeconds.flatMap { $0 > 0 ? min(max($0, 1), 600) : nil }
+                    let trimmedCwd = cwd?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let trimmedUser = user?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let bodyObj = StreamExecBody(
+                        command: trimmedCmd,
+                        cwd: (trimmedCwd?.isEmpty == false) ? trimmedCwd : nil,
+                        timeoutS: effectiveTimeout,
+                        user: (trimmedUser?.isEmpty == false) ? trimmedUser : nil
+                    )
+                    let bodyData = try Self.sharedJSONEncoderLock.withLock { try $0.encode(bodyObj) }
+
+                    var req = URLRequest(url: url)
+                    req.httpMethod = "POST"
+                    req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+                    req.setValue("Bearer \(snapshot.apiKey)", forHTTPHeaderField: "Authorization")
+                    req.setValue("true", forHTTPHeaderField: "X-ZDR-Zero-Retention")
+                    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                    req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+                    req.setValue(UUID().uuidString.lowercased(), forHTTPHeaderField: "X-Idempotency-Key")
+                    if let projectSlug = snapshot.projectSlug, !projectSlug.isEmpty {
+                        req.setValue(projectSlug, forHTTPHeaderField: "Zdr-Project")
+                    }
+                    req.httpBody = bodyData
+
+                    let (http, chunks) = try await ZDRChunkedHTTPStreamDelegate.open(
+                        request: req,
+                        on: snapshot.streamingSession
+                    )
+                    if !(200..<300).contains(http.statusCode) {
+                        let errData = await Self.readBoundedChunkData(chunks, limit: 8192)
+                        throw Self.parseServerError(statusCode: http.statusCode, data: errData, headers: http)
+                    }
+
+                    var parser = ZDRSandboxExecSSEParser()
+                    for try await chunk in chunks {
+                        try Task.checkCancellation()
+                        for event in parser.ingest(chunk) {
+                            continuation.yield(event)
+                        }
+                    }
+                    for event in parser.flush() {
+                        continuation.yield(event)
+                    }
+                    continuation.finish()
+                } catch is CancellationError {
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
+        }
+    }
+
+    public func readCloudSandboxFileResult(
+        identifier: String,
+        path: String,
+        maxBytes: Int = 2 * 1024 * 1024,
+        user: String? = nil
+    ) async throws -> CloudSandboxFileReadResult {
         guard let key = apiKey, !key.isEmpty else {
             throw ZDRTransportError.unauthorized
         }
-        let boxName = try Self.validateSandboxName(name)
-        let trimmedPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedPath.isEmpty, trimmedPath.utf8.count <= 2048, !trimmedPath.contains("\0") else {
+        let boxID = try Self.validateSandboxIdentifier(identifier)
+        guard let resolvedPath = CloudSandboxValidator.resolveSandboxPath(path) else {
             throw ZDRTransportError.validationFailed(.invalidIdentifier("path"))
+        }
+        let cappedMax = max(1024, min(maxBytes, 8 * 1024 * 1024))
+
+        struct FileChunkResponse: Decodable {
+            let size: Int64?
+            let offset: Int64?
+            let bytes: Int?
+            let encoding: String?
+            let content: String?
+            let data: String?
         }
 
         let baseURL = apiOrigin
             .appendingPathComponent("v1/boxes")
-            .appendingPathComponent(boxName)
+            .appendingPathComponent(boxID)
             .appendingPathComponent("files")
-        var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
-        comps?.queryItems = [URLQueryItem(name: "path", value: trimmedPath)]
-        guard let url = comps?.url else {
-            throw ZDRTransportError.invalidEndpointURL
-        }
-        try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
 
-        let req = makeAuthorizedRequest(url: url, method: "GET", apiKey: key, isWrite: false)
-        let (data, response) = try await performDataRequest(req)
-        guard let http = response as? HTTPURLResponse else {
-            throw ZDRTransportError.protocolViolation
-        }
-        guard (200..<300).contains(http.statusCode) else {
-            throw mapSimpleHTTPStatus(http.statusCode, headers: http)
-        }
-        guard data.count <= 2 * 1024 * 1024 else {
-            throw ZDRTransportError.frameTooLarge
-        }
+        var accumulatedBytes = Data()
+        var currentOffset: Int64 = 0
+        var totalSize: Int64 = 0
+        var isTruncated = false
+        var chunkIterations = 0
+        let maxChunkIterations = 16
 
-        struct FileJSONResponse: Decodable {
-            let content: String?
-            let data: String?
-            let encoding: String?
-        }
-        let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
-        if contentType.contains("application/json"),
-           let parsed = try? decoder.decode(FileJSONResponse.self, from: data),
-           let rawBody = parsed.content ?? parsed.data {
-            if parsed.encoding?.lowercased() == "base64",
-               let decoded = Data(base64Encoded: rawBody),
-               let text = String(data: decoded, encoding: .utf8) {
-                return text
+        while chunkIterations < maxChunkIterations {
+            try Task.checkCancellation()
+            chunkIterations += 1
+
+            var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
+            var queryItems = [URLQueryItem(name: "path", value: resolvedPath)]
+            if currentOffset > 0 {
+                queryItems.append(URLQueryItem(name: "offset", value: String(currentOffset)))
             }
-            return rawBody
+            if let trimmedUser = user?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmedUser.isEmpty {
+                queryItems.append(URLQueryItem(name: "user", value: trimmedUser))
+            }
+            comps?.queryItems = queryItems
+            guard let url = comps?.url else {
+                throw ZDRTransportError.invalidEndpointURL
+            }
+            try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
+
+            let req = makeAuthorizedRequest(url: url, method: "GET", apiKey: key, isWrite: false)
+            let (data, response) = try await performDataRequest(req)
+            guard let http = response as? HTTPURLResponse else {
+                throw ZDRTransportError.protocolViolation
+            }
+            guard (200..<300).contains(http.statusCode) else {
+                throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
+            }
+            guard data.count <= 4 * 1024 * 1024 else {
+                throw ZDRTransportError.frameTooLarge
+            }
+
+            let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
+            if contentType.contains("application/json"),
+               let parsed = try? decoder.decode(FileChunkResponse.self, from: data),
+               let rawBody = parsed.content ?? parsed.data {
+                let chunkData: Data
+                if parsed.encoding?.lowercased() == "base64" {
+                    guard let decoded = Data(base64Encoded: rawBody, options: .ignoreUnknownCharacters) else {
+                        return CloudSandboxFileReadResult(
+                            content: "",
+                            totalBytes: parsed.size ?? Int64(rawBody.utf8.count),
+                            isTruncated: false,
+                            isBinary: true
+                        )
+                    }
+                    chunkData = decoded
+                } else {
+                    chunkData = Data(rawBody.utf8)
+                }
+
+                let reportedTotal = parsed.size ?? Int64(accumulatedBytes.count + chunkData.count)
+                totalSize = max(totalSize, reportedTotal)
+
+                let remainingBudget = cappedMax - accumulatedBytes.count
+                if chunkData.count > remainingBudget {
+                    accumulatedBytes.append(chunkData.prefix(max(0, remainingBudget)))
+                    isTruncated = true
+                    break
+                } else {
+                    accumulatedBytes.append(chunkData)
+                }
+
+                let chunkByteAdvance = parsed.bytes ?? chunkData.count
+                let reportedOffset = parsed.offset ?? currentOffset
+                let nextOffset = reportedOffset + Int64(chunkByteAdvance)
+
+                if parsed.size != nil && chunkByteAdvance > 0 && nextOffset < totalSize {
+                    if accumulatedBytes.count >= cappedMax {
+                        isTruncated = true
+                        break
+                    }
+                    currentOffset = nextOffset
+                    continue
+                }
+                break
+            } else {
+                // Plain raw bytes response (legacy/test fixture compatibility).
+                totalSize = Int64(data.count)
+                if data.count > cappedMax {
+                    accumulatedBytes = Data(data.prefix(cappedMax))
+                    isTruncated = true
+                } else {
+                    accumulatedBytes = data
+                }
+                break
+            }
         }
-        guard let text = String(data: data, encoding: .utf8) else {
-            throw ZDRTransportError.protocolViolation
+
+        if currentOffset < totalSize && Int64(accumulatedBytes.count) < totalSize {
+            isTruncated = true
         }
-        return text
+
+        // Detect binary files (NUL byte or invalid UTF-8) instead of returning raw base64 garbage.
+        let containsNul = accumulatedBytes.contains(0x00)
+        if containsNul {
+            return CloudSandboxFileReadResult(
+                content: "",
+                totalBytes: max(totalSize, Int64(accumulatedBytes.count)),
+                isTruncated: isTruncated,
+                isBinary: true
+            )
+        }
+        guard let utf8Text = String(data: accumulatedBytes, encoding: .utf8) else {
+            // If truncated mid-UTF-8 scalar, trim up to 3 trailing continuation bytes before calling binary.
+            if isTruncated && accumulatedBytes.count > 3 {
+                for trim in 1...3 {
+                    if let recovered = String(data: accumulatedBytes.dropLast(trim), encoding: .utf8) {
+                        return CloudSandboxFileReadResult(
+                            content: recovered,
+                            totalBytes: max(totalSize, Int64(accumulatedBytes.count)),
+                            isTruncated: true,
+                            isBinary: false
+                        )
+                    }
+                }
+            }
+            return CloudSandboxFileReadResult(
+                content: "",
+                totalBytes: max(totalSize, Int64(accumulatedBytes.count)),
+                isTruncated: isTruncated,
+                isBinary: true
+            )
+        }
+        return CloudSandboxFileReadResult(
+            content: utf8Text,
+            totalBytes: max(totalSize, Int64(accumulatedBytes.count)),
+            isTruncated: isTruncated,
+            isBinary: false
+        )
     }
 
-    public func writeCloudSandboxFile(name: String, path: String, content: String) async throws {
+    public func readCloudSandboxFile(name: String, path: String) async throws -> String {
+        let result = try await readCloudSandboxFileResult(identifier: name, path: path)
+        if result.isBinary {
+            throw ZDRTransportError.commandRejected(
+                code: "binary_file",
+                message: "This file contains binary data and cannot be displayed as text."
+            )
+        }
+        return result.content
+    }
+
+    public func writeCloudSandboxFile(
+        identifier: String,
+        path: String,
+        content: String,
+        user: String? = nil
+    ) async throws {
         guard let key = apiKey, !key.isEmpty else {
             throw ZDRTransportError.unauthorized
         }
-        let boxName = try Self.validateSandboxName(name)
-        let trimmedPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedPath.isEmpty, trimmedPath.utf8.count <= 2048, !trimmedPath.contains("\0") else {
+        let boxID = try Self.validateSandboxIdentifier(identifier)
+        guard let resolvedPath = CloudSandboxValidator.resolveSandboxPath(path) else {
             throw ZDRTransportError.validationFailed(.invalidIdentifier("path"))
         }
         let bodyData = Data(content.utf8)
@@ -1050,10 +2120,14 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
 
         let baseURL = apiOrigin
             .appendingPathComponent("v1/boxes")
-            .appendingPathComponent(boxName)
+            .appendingPathComponent(boxID)
             .appendingPathComponent("files")
         var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
-        comps?.queryItems = [URLQueryItem(name: "path", value: trimmedPath)]
+        var queryItems = [URLQueryItem(name: "path", value: resolvedPath)]
+        if let trimmedUser = user?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmedUser.isEmpty {
+            queryItems.append(URLQueryItem(name: "user", value: trimmedUser))
+        }
+        comps?.queryItems = queryItems
         guard let url = comps?.url else {
             throw ZDRTransportError.invalidEndpointURL
         }
@@ -1061,14 +2135,458 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
 
         var req = makeAuthorizedRequest(url: url, method: "PUT", apiKey: key, isWrite: true)
         req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        req.setValue("\(bodyData.count)", forHTTPHeaderField: "Content-Length")
         req.httpBody = bodyData
 
-        let (_, response) = try await performDataRequest(req)
+        let (data, response) = try await performDataRequest(req)
         guard let http = response as? HTTPURLResponse else {
             throw ZDRTransportError.protocolViolation
         }
         guard (200..<300).contains(http.statusCode) else {
-            throw mapSimpleHTTPStatus(http.statusCode, headers: http)
+            throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
+        }
+    }
+
+    /// Backwards-compatible wrapper accepting `name:`.
+    public func writeCloudSandboxFile(name: String, path: String, content: String) async throws {
+        try await writeCloudSandboxFile(identifier: name, path: path, content: content, user: nil)
+    }
+
+    public func fetchCloudSandboxStats(identifier: String) async throws -> CloudSandboxStats {
+        guard let key = apiKey, !key.isEmpty else {
+            throw ZDRTransportError.unauthorized
+        }
+        let boxID = try Self.validateSandboxIdentifier(identifier)
+        let url = apiOrigin
+            .appendingPathComponent("v1/boxes")
+            .appendingPathComponent(boxID)
+            .appendingPathComponent("stats")
+        try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
+        let req = makeAuthorizedRequest(url: url, method: "GET", apiKey: key, isWrite: false)
+
+        let (data, response) = try await performDataRequest(req)
+        guard let http = response as? HTTPURLResponse else {
+            throw ZDRTransportError.protocolViolation
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
+        }
+        return try decoder.decode(CloudSandboxStats.self, from: data)
+    }
+
+    public func fetchCloudSandboxLogs(identifier: String, tail: Int = 200) async throws -> CloudSandboxLogs {
+        guard let key = apiKey, !key.isEmpty else {
+            throw ZDRTransportError.unauthorized
+        }
+        let boxID = try Self.validateSandboxIdentifier(identifier)
+        let clampedTail = min(max(tail, 1), 2000)
+        let baseURL = apiOrigin
+            .appendingPathComponent("v1/boxes")
+            .appendingPathComponent(boxID)
+            .appendingPathComponent("logs")
+        var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
+        comps?.queryItems = [URLQueryItem(name: "tail", value: String(clampedTail))]
+        guard let url = comps?.url else {
+            throw ZDRTransportError.invalidEndpointURL
+        }
+        try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
+        let req = makeAuthorizedRequest(url: url, method: "GET", apiKey: key, isWrite: false)
+
+        let (data, response) = try await performDataRequest(req)
+        guard let http = response as? HTTPURLResponse else {
+            throw ZDRTransportError.protocolViolation
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
+        }
+        return try decoder.decode(CloudSandboxLogs.self, from: data)
+    }
+
+    public func fetchCloudSandboxScreenshot(identifier: String) async throws -> Data {
+        guard let key = apiKey, !key.isEmpty else {
+            throw ZDRTransportError.unauthorized
+        }
+        let boxID = try Self.validateSandboxIdentifier(identifier)
+        let url = apiOrigin
+            .appendingPathComponent("v1/boxes")
+            .appendingPathComponent(boxID)
+            .appendingPathComponent("screenshot")
+        try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
+
+        var req = makeAuthorizedRequest(url: url, method: "GET", apiKey: key, isWrite: false)
+        req.setValue("image/png", forHTTPHeaderField: "Accept")
+
+        let maxBytes = Self.maxCloudImageDownloadBytes
+        let (http, chunks) = try await ZDRChunkedHTTPStreamDelegate.open(
+            request: req,
+            on: resolvedSession(),
+            maxTotalBytes: maxBytes,
+            validateResponse: { http in
+                if (300..<400).contains(http.statusCode) {
+                    throw ZDRTransportError.insecureTransportBlocked
+                }
+                if (200..<300).contains(http.statusCode), http.expectedContentLength > Int64(maxBytes) {
+                    throw ZDRTransportError.frameTooLarge
+                }
+            }
+        )
+
+        if !(200..<300).contains(http.statusCode) {
+            let errData = await Self.readBoundedChunkData(chunks, limit: 8192)
+            throw Self.parseServerError(statusCode: http.statusCode, data: errData, headers: http)
+        }
+
+        var buffer = Data()
+        if http.expectedContentLength > 0 {
+            buffer.reserveCapacity(min(Int(http.expectedContentLength), maxBytes))
+        }
+        for try await chunk in chunks {
+            try Task.checkCancellation()
+            if buffer.count + chunk.count > maxBytes {
+                throw ZDRTransportError.frameTooLarge
+            }
+            buffer.append(chunk)
+        }
+
+        let pngMagic: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+        guard buffer.count >= 8, buffer.prefix(8).elementsEqual(pngMagic) else {
+            throw ZDRTransportError.protocolViolation
+        }
+        return buffer
+    }
+
+    public func listCloudSandboxPorts(identifier: String) async throws -> [CloudSandboxPort] {
+        guard let key = apiKey, !key.isEmpty else {
+            throw ZDRTransportError.unauthorized
+        }
+        let boxID = try Self.validateSandboxIdentifier(identifier)
+        let url = apiOrigin
+            .appendingPathComponent("v1/boxes")
+            .appendingPathComponent(boxID)
+            .appendingPathComponent("ports")
+        try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
+        let req = makeAuthorizedRequest(url: url, method: "GET", apiKey: key, isWrite: false)
+
+        let (data, response) = try await performDataRequest(req)
+        guard let http = response as? HTTPURLResponse else {
+            throw ZDRTransportError.protocolViolation
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
+        }
+        if let direct = try? decoder.decode([CloudSandboxPort].self, from: data) {
+            return direct
+        }
+        struct PortsEnvelope: Decodable { let ports: [CloudSandboxPort]? }
+        if let wrapped = try? decoder.decode(PortsEnvelope.self, from: data) {
+            return wrapped.ports ?? []
+        }
+        throw ZDRTransportError.protocolViolation
+    }
+
+    public func setCloudSandboxPort(
+        identifier: String,
+        port: Int,
+        access: CloudSandboxPort.Access
+    ) async throws -> CloudSandboxPort {
+        guard let key = apiKey, !key.isEmpty else {
+            throw ZDRTransportError.unauthorized
+        }
+        let boxID = try Self.validateSandboxIdentifier(identifier)
+        guard CloudSandboxValidator.isValidExposePort(port) else {
+            throw ZDRTransportError.validationFailed(.invalidIdentifier("port"))
+        }
+        let url = apiOrigin
+            .appendingPathComponent("v1/boxes")
+            .appendingPathComponent(boxID)
+            .appendingPathComponent("ports")
+            .appendingPathComponent(String(port))
+        try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
+
+        struct PortBody: Encodable { let access: String }
+        var req = makeAuthorizedRequest(url: url, method: "PUT", apiKey: key, isWrite: true)
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try encoder.encode(PortBody(access: access.rawValue))
+
+        let (data, response) = try await performDataRequest(req)
+        guard let http = response as? HTTPURLResponse else {
+            throw ZDRTransportError.protocolViolation
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
+        }
+        return try decoder.decode(CloudSandboxPort.self, from: data)
+    }
+
+    public func deleteCloudSandboxPort(identifier: String, port: Int) async throws {
+        guard let key = apiKey, !key.isEmpty else {
+            throw ZDRTransportError.unauthorized
+        }
+        let boxID = try Self.validateSandboxIdentifier(identifier)
+        guard CloudSandboxValidator.isValidExposePort(port) else {
+            throw ZDRTransportError.validationFailed(.invalidIdentifier("port"))
+        }
+        let url = apiOrigin
+            .appendingPathComponent("v1/boxes")
+            .appendingPathComponent(boxID)
+            .appendingPathComponent("ports")
+            .appendingPathComponent(String(port))
+        try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
+
+        let req = makeAuthorizedRequest(url: url, method: "DELETE", apiKey: key, isWrite: true)
+        let (data, response) = try await performDataRequest(req)
+        guard let http = response as? HTTPURLResponse else {
+            throw ZDRTransportError.protocolViolation
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
+        }
+    }
+
+    public func fetchCloudSandboxEgress(identifier: String) async throws -> CloudSandboxEgressPolicy {
+        guard let key = apiKey, !key.isEmpty else {
+            throw ZDRTransportError.unauthorized
+        }
+        let boxID = try Self.validateSandboxIdentifier(identifier)
+        let url = apiOrigin
+            .appendingPathComponent("v1/boxes")
+            .appendingPathComponent(boxID)
+            .appendingPathComponent("egress")
+        try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
+        let req = makeAuthorizedRequest(url: url, method: "GET", apiKey: key, isWrite: false)
+
+        let (data, response) = try await performDataRequest(req)
+        guard let http = response as? HTTPURLResponse else {
+            throw ZDRTransportError.protocolViolation
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
+        }
+        return try decoder.decode(CloudSandboxEgressPolicy.self, from: data)
+    }
+
+    public func updateCloudSandboxEgress(
+        identifier: String,
+        policy: CloudSandboxEgressPolicy
+    ) async throws -> CloudSandboxEgressPolicy {
+        guard let key = apiKey, !key.isEmpty else {
+            throw ZDRTransportError.unauthorized
+        }
+        let boxID = try Self.validateSandboxIdentifier(identifier)
+        let url = apiOrigin
+            .appendingPathComponent("v1/boxes")
+            .appendingPathComponent(boxID)
+            .appendingPathComponent("egress")
+        try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
+
+        var req = makeAuthorizedRequest(url: url, method: "PUT", apiKey: key, isWrite: true)
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try encoder.encode(policy)
+
+        let (data, response) = try await performDataRequest(req)
+        guard let http = response as? HTTPURLResponse else {
+            throw ZDRTransportError.protocolViolation
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
+        }
+        return try decoder.decode(CloudSandboxEgressPolicy.self, from: data)
+    }
+
+    /// Streams live lifecycle events from `GET /v1/boxes/{box}/events` (SSE; never wakes a stopped/suspended box).
+    public nonisolated func streamCloudSandboxEvents(
+        identifier: String,
+        after: String? = nil,
+        lastEventID: String? = nil
+    ) -> AsyncThrowingStream<CloudSandboxLifecycleEvent, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    let snapshot = try await self.makeStreamSnapshot()
+                    let boxID = try Self.validateSandboxIdentifier(identifier)
+                    let baseURL = snapshot.apiOrigin
+                        .appendingPathComponent("v1/boxes")
+                        .appendingPathComponent(boxID)
+                        .appendingPathComponent("events")
+                    var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
+                    if let trimmedAfter = after?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmedAfter.isEmpty {
+                        comps?.queryItems = [URLQueryItem(name: "after", value: trimmedAfter)]
+                    }
+                    guard let url = comps?.url else {
+                        throw ZDRTransportError.invalidEndpointURL
+                    }
+                    try Self.validateOriginURL(url, allowLoopback: snapshot.allowLoopbackForTesting)
+
+                    var req = URLRequest(url: url)
+                    req.httpMethod = "GET"
+                    req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+                    req.setValue("Bearer \(snapshot.apiKey)", forHTTPHeaderField: "Authorization")
+                    req.setValue("true", forHTTPHeaderField: "X-ZDR-Zero-Retention")
+                    req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+                    if let lastID = lastEventID?.trimmingCharacters(in: .whitespacesAndNewlines), !lastID.isEmpty {
+                        req.setValue(lastID, forHTTPHeaderField: "Last-Event-ID")
+                    }
+                    if let projectSlug = snapshot.projectSlug, !projectSlug.isEmpty {
+                        req.setValue(projectSlug, forHTTPHeaderField: "Zdr-Project")
+                    }
+
+                    let (http, chunks) = try await ZDRChunkedHTTPStreamDelegate.open(
+                        request: req,
+                        on: snapshot.streamingSession
+                    )
+                    if !(200..<300).contains(http.statusCode) {
+                        let errData = await Self.readBoundedChunkData(chunks, limit: 8192)
+                        throw Self.parseServerError(statusCode: http.statusCode, data: errData, headers: http)
+                    }
+
+                    var parser = ZDRSandboxEventsSSEParser()
+                    for try await chunk in chunks {
+                        try Task.checkCancellation()
+                        for event in parser.ingest(chunk) {
+                            continuation.yield(event)
+                        }
+                    }
+                    for event in parser.flush() {
+                        continuation.yield(event)
+                    }
+                    continuation.finish()
+                } catch is CancellationError {
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
+        }
+    }
+
+    public func listCloudSandboxSnapshots(project: String? = nil) async throws -> CloudSandboxSnapshotList {
+        guard let key = apiKey, !key.isEmpty else {
+            throw ZDRTransportError.unauthorized
+        }
+        let baseURL = apiOrigin.appendingPathComponent("v1/snapshots")
+        var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
+        if let trimmedProject = project?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmedProject.isEmpty {
+            comps?.queryItems = [URLQueryItem(name: "project", value: trimmedProject)]
+        }
+        guard let url = comps?.url else {
+            throw ZDRTransportError.invalidEndpointURL
+        }
+        try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
+        let req = makeAuthorizedRequest(url: url, method: "GET", apiKey: key, isWrite: false)
+
+        let (data, response) = try await performDataRequest(req)
+        guard let http = response as? HTTPURLResponse else {
+            throw ZDRTransportError.protocolViolation
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
+        }
+        if let list = try? decoder.decode(CloudSandboxSnapshotList.self, from: data) {
+            return list
+        }
+        if let direct = try? decoder.decode([CloudSandboxSnapshot].self, from: data) {
+            return CloudSandboxSnapshotList(snapshots: direct, gallery: [])
+        }
+        throw ZDRTransportError.protocolViolation
+    }
+
+    public func createCloudSandboxSnapshot(
+        identifier: String,
+        name: String? = nil
+    ) async throws -> CloudSandboxSnapshot {
+        guard let key = apiKey, !key.isEmpty else {
+            throw ZDRTransportError.unauthorized
+        }
+        let boxID = try Self.validateSandboxIdentifier(identifier)
+        let trimmedName = name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let trimmedName, !trimmedName.isEmpty {
+            guard CloudSandboxValidator.isValidSnapshotName(trimmedName) else {
+                throw ZDRTransportError.validationFailed(.invalidIdentifier("snapshot name"))
+            }
+        }
+
+        let url = apiOrigin
+            .appendingPathComponent("v1/boxes")
+            .appendingPathComponent(boxID)
+            .appendingPathComponent("snapshot")
+        try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
+
+        struct SnapshotCreateBody: Encodable { let name: String? }
+        var req = makeAuthorizedRequest(url: url, method: "POST", apiKey: key, isWrite: true)
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try encoder.encode(SnapshotCreateBody(name: (trimmedName?.isEmpty == false) ? trimmedName : nil))
+
+        let (data, response) = try await performDataRequest(req)
+        guard let http = response as? HTTPURLResponse else {
+            throw ZDRTransportError.protocolViolation
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
+        }
+        return try decoder.decode(CloudSandboxSnapshot.self, from: data)
+    }
+
+    public func renameCloudSandboxSnapshot(
+        identifier: String,
+        newName: String
+    ) async throws -> CloudSandboxSnapshot {
+        guard let key = apiKey, !key.isEmpty else {
+            throw ZDRTransportError.unauthorized
+        }
+        let trimmedID = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard CloudSandboxValidator.isValidSnapshotName(trimmedID) else {
+            throw ZDRTransportError.validationFailed(.invalidIdentifier("snapshot"))
+        }
+        let trimmedNew = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard CloudSandboxValidator.isValidSnapshotName(trimmedNew) else {
+            throw ZDRTransportError.validationFailed(.invalidIdentifier("snapshot name"))
+        }
+
+        let url = apiOrigin
+            .appendingPathComponent("v1/snapshots")
+            .appendingPathComponent(trimmedID)
+            .appendingPathComponent("rename")
+        try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
+
+        struct RenameBody: Encodable { let name: String }
+        var req = makeAuthorizedRequest(url: url, method: "POST", apiKey: key, isWrite: true)
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try encoder.encode(RenameBody(name: trimmedNew))
+
+        let (data, response) = try await performDataRequest(req)
+        guard let http = response as? HTTPURLResponse else {
+            throw ZDRTransportError.protocolViolation
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
+        }
+        return try decoder.decode(CloudSandboxSnapshot.self, from: data)
+    }
+
+    public func deleteCloudSandboxSnapshot(identifier: String) async throws {
+        guard let key = apiKey, !key.isEmpty else {
+            throw ZDRTransportError.unauthorized
+        }
+        let trimmedID = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard CloudSandboxValidator.isValidSnapshotName(trimmedID) else {
+            throw ZDRTransportError.validationFailed(.invalidIdentifier("snapshot"))
+        }
+
+        let url = apiOrigin
+            .appendingPathComponent("v1/snapshots")
+            .appendingPathComponent(trimmedID)
+        try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
+
+        let req = makeAuthorizedRequest(url: url, method: "DELETE", apiKey: key, isWrite: true)
+        let (data, response) = try await performDataRequest(req)
+        guard let http = response as? HTTPURLResponse else {
+            throw ZDRTransportError.protocolViolation
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
         }
     }
 
@@ -1313,7 +2831,12 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
-                    try await self.runStreamingChat(request, continuation: continuation)
+                    let snapshot = try await self.makeStreamSnapshot()
+                    try await Self.runStreamingChatOffActor(
+                        request,
+                        snapshot: snapshot,
+                        continuation: continuation
+                    )
                     continuation.finish()
                 } catch is CancellationError {
                     continuation.finish()
@@ -1327,19 +2850,16 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         }
     }
 
-    private func runStreamingChat(
+    private nonisolated static func runStreamingChatOffActor(
         _ chatRequest: CloudChatRequest,
+        snapshot: StreamSnapshot,
         continuation: AsyncThrowingStream<CloudStreamEvent, Error>.Continuation
     ) async throws {
-        guard let key = apiKey, !key.isEmpty else {
-            throw ZDRTransportError.unauthorized
-        }
-
-        let url = apiOrigin.appendingPathComponent("v1/chat/completions")
-        try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
+        let url = snapshot.apiOrigin.appendingPathComponent("v1/chat/completions")
+        try Self.validateOriginURL(url, allowLoopback: snapshot.allowLoopbackForTesting)
 
         let idempotencyKey = "zdr-req-\(UUID().uuidString.lowercased())"
-        let bodyData = try buildChatBody(chatRequest)
+        let bodyData = try Self.buildChatBody(chatRequest)
 
         var attempt = 0
         while true {
@@ -1348,7 +2868,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
             var urlRequest = URLRequest(url: url)
             urlRequest.httpMethod = "POST"
             urlRequest.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-            urlRequest.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+            urlRequest.setValue("Bearer \(snapshot.apiKey)", forHTTPHeaderField: "Authorization")
             urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
             urlRequest.setValue("text/event-stream", forHTTPHeaderField: "Accept")
             urlRequest.setValue("true", forHTTPHeaderField: "X-ZDR-Zero-Retention")
@@ -1359,27 +2879,51 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
                     forHTTPHeaderField: "X-Token-Fallback"
                 )
             }
-            if let projectSlug, !projectSlug.isEmpty {
+            if let projectSlug = snapshot.projectSlug, !projectSlug.isEmpty {
                 urlRequest.setValue(projectSlug, forHTTPHeaderField: "Zdr-Project")
             }
             urlRequest.httpBody = bodyData
 
             let startedAt = ContinuousClock.now
-            let asyncBytes: URLSession.AsyncBytes
-            let response: URLResponse
+            let verifiedMetaBox = OSAllocatedUnfairLock<ZdrResponseMeta?>(initialState: nil)
+            let apiOrigin = snapshot.apiOrigin
+
+            let http: HTTPURLResponse
+            let chunks: AsyncThrowingStream<Data, Error>
             do {
-                (asyncBytes, response) = try await session.bytes(for: urlRequest, delegate: redirectBlocker)
+                (http, chunks) = try await ZDRChunkedHTTPStreamDelegate.open(
+                    request: urlRequest,
+                    on: snapshot.streamingSession,
+                    validateResponse: { response in
+                        // MANDATORY FAIL-CLOSED ZDR RETENTION CHECK BEFORE ACCEPTING A SINGLE BYTE!
+                        guard response.statusCode == 200 else { return }
+                        let parsedMeta = Self.parseZDRHeaders(response)
+                        guard let initialMeta = Self.verifyStreamingZDRHeaders(
+                            response,
+                            parsedMeta: parsedMeta,
+                            apiOrigin: apiOrigin
+                        ) else {
+                            throw ZDRTransportError.zdrRetentionUnverified
+                        }
+                        verifiedMetaBox.withLock { $0 = initialMeta }
+                    }
+                )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let transportErr as ZDRTransportError {
+                if case .networkFailure = transportErr, attempt < Self.maxRetryAttempts {
+                    attempt += 1
+                    try await Self.sleepBackoff(attempt: attempt, retryAfterSeconds: nil)
+                    continue
+                }
+                throw transportErr
             } catch {
                 if attempt < Self.maxRetryAttempts {
                     attempt += 1
-                    try await sleepBackoff(attempt: attempt, retryAfterSeconds: nil)
+                    try await Self.sleepBackoff(attempt: attempt, retryAfterSeconds: nil)
                     continue
                 }
                 throw ZDRTransportError.networkFailure(error.localizedDescription)
-            }
-
-            guard let http = response as? HTTPURLResponse else {
-                throw ZDRTransportError.protocolViolation
             }
 
             let shouldRetryHeader = http.value(forHTTPHeaderField: "x-should-retry")?
@@ -1388,7 +2932,8 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
             let explicitlyNoRetry = (shouldRetryHeader == "false")
 
             if http.statusCode != 200 {
-                let errorBody = await readBoundedErrorBody(asyncBytes, limit: 8192)
+                let errorData = await Self.readBoundedChunkData(chunks, limit: 8192)
+                let errorBody = String(data: errorData, encoding: .utf8) ?? ""
                 let (mappedError, isRetryableStatus, retryAfterSec) = Self.classifyChatError(
                     statusCode: http.statusCode,
                     body: errorBody,
@@ -1397,25 +2942,13 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
                 )
                 if isRetryableStatus && attempt < Self.maxRetryAttempts {
                     attempt += 1
-                    try await sleepBackoff(attempt: attempt, retryAfterSeconds: retryAfterSec)
+                    try await Self.sleepBackoff(attempt: attempt, retryAfterSeconds: retryAfterSec)
                     continue
                 }
                 throw mappedError
             }
 
-            // MANDATORY FAIL-CLOSED ZDR RETENTION CHECK BEFORE READING OR YIELDING A SINGLE BYTE!
-            // Note: api.zdr.sh emits `X-Token-Retention: zdr` as a post-stream HTTP trailer on SSE
-            // responses (`Trailer: ..., X-Token-Retention, ...`), which Foundation `URLSession` does
-            // not surface on `HTTPURLResponse` (and HTTP/2 proxies such as Caddy may omit the
-            // hop-by-hop `Trailer` header). Always fail closed if a non-ZDR `X-Token-Retention`
-            // value is present, or if a non-SSE / non-canonical response lacks explicit ZDR proof.
-            let parsedMeta = Self.parseZDRHeaders(http)
-            guard let initialMeta = Self.verifyStreamingZDRHeaders(
-                http,
-                parsedMeta: parsedMeta,
-                apiOrigin: apiOrigin
-            ) else {
-                // Abort immediately without reading or yielding any SSE bytes.
+            guard let initialMeta = verifiedMetaBox.withLock({ $0 }) else {
                 throw ZDRTransportError.zdrRetentionUnverified
             }
 
@@ -1424,8 +2957,6 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
             var parser = ZDRSSEParser()
             var ttftMs: UInt64?
             var totalOutputTokens: UInt64 = 0
-            var chunkBuffer = Data()
-            chunkBuffer.reserveCapacity(4096)
 
             func emit(_ chunk: StreamChunk) {
                 if ttftMs == nil {
@@ -1438,30 +2969,17 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
                 continuation.yield(.chunk(chunk))
             }
 
-            for try await byte in asyncBytes {
+            for try await dataChunk in chunks {
                 try Task.checkCancellation()
-                chunkBuffer.append(byte)
-
-                // Process immediately at each newline or when buffer reaches 4 KiB.
-                if byte == 0x0A || chunkBuffer.count >= 4096 {
-                    let (chunks, reachedDone) = parser.ingest(chunkBuffer)
-                    chunkBuffer.removeAll(keepingCapacity: true)
-
-                    for chunk in chunks {
-                        emit(chunk)
-                    }
-                    if reachedDone {
-                        break
-                    }
-                }
-            }
-
-            if !chunkBuffer.isEmpty {
-                let (tailChunks, _) = parser.ingest(chunkBuffer)
-                for chunk in tailChunks {
+                let (parsedChunks, reachedDone) = parser.ingest(dataChunk)
+                for chunk in parsedChunks {
                     emit(chunk)
                 }
+                if reachedDone {
+                    break
+                }
             }
+
             let (flushedChunks, _) = parser.flush()
             for chunk in flushedChunks {
                 emit(chunk)
@@ -1940,84 +3458,143 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
 
     // MARK: - Private Request Helpers
 
-    /// Encodes a `CloudChatRequest` into OpenAI-compatible JSON bytes, automatically switching
-    /// any message carrying `imageDataURLs` to a multimodal `content` array.
-    public static func buildChatBody(_ chatRequest: CloudChatRequest) throws -> Data {
-        let encodedMessages: [[String: Any]] = chatRequest.messages.map { msg in
-            var dict: [String: Any] = [
-                "role": msg.role.rawValue
-            ]
-            if msg.imageDataURLs.isEmpty {
-                dict["content"] = msg.content
-            } else {
-                var parts: [[String: Any]] = [
-                    [
-                        "type": "text",
-                        "text": msg.content
-                    ]
-                ]
-                for dataURL in msg.imageDataURLs {
-                    parts.append([
-                        "type": "image_url",
-                        "image_url": [
-                            "url": dataURL
-                        ]
-                    ])
-                }
-                dict["content"] = parts
-            }
-            if let toolCallID = msg.toolCallID {
-                dict["tool_call_id"] = toolCallID
-            }
-            if let toolCalls = msg.toolCalls, !toolCalls.isEmpty {
-                dict["tool_calls"] = toolCalls.map { tc in
-                    [
-                        "id": tc.id,
-                        "type": "function",
-                        "function": [
-                            "name": tc.name,
-                            "arguments": tc.argumentsJSON
-                        ]
-                    ] as [String: Any]
+    private struct EncodableChatBody: Encodable {
+        enum MessageContent: Encodable {
+            case text(String)
+            case parts([ContentPart])
+
+            func encode(to encoder: Encoder) throws {
+                var container = encoder.singleValueContainer()
+                switch self {
+                case .text(let s): try container.encode(s)
+                case .parts(let p): try container.encode(p)
                 }
             }
-            return dict
         }
 
-        var body: [String: Any] = [
-            "model": chatRequest.model,
-            "messages": encodedMessages,
-            "stream": true,
-            "max_tokens": chatRequest.maxTokens
-        ]
+        struct ContentPart: Encodable {
+            struct ImageURL: Encodable { let url: String }
+            let type: String
+            let text: String?
+            let imageURL: ImageURL?
 
-        // Omit reasoning_effort when effort == .off.
-        if chatRequest.effort != .off {
-            body["reasoning_effort"] = chatRequest.effort.rawValue
-        }
-
-        if !chatRequest.tools.isEmpty {
-            let encoder = JSONEncoder()
-            let toolsArray: [[String: Any]] = try chatRequest.tools.map { tool in
-                let paramsData = try encoder.encode(tool.parameters)
-                let paramsObj = try JSONSerialization.jsonObject(with: paramsData)
-                return [
-                    "type": "function",
-                    "function": [
-                        "name": tool.name,
-                        "description": tool.description,
-                        "parameters": paramsObj
-                    ]
-                ]
+            private enum CodingKeys: String, CodingKey {
+                case type
+                case text
+                case imageURL = "image_url"
             }
-            body["tools"] = toolsArray
         }
 
-        return try JSONSerialization.data(withJSONObject: body)
+        struct ToolCallDTO: Encodable {
+            struct FunctionDTO: Encodable {
+                let name: String
+                let arguments: String
+            }
+            let id: String
+            let type: String
+            let function: FunctionDTO
+        }
+
+        struct MessageDTO: Encodable {
+            let role: String
+            let content: MessageContent
+            let toolCallID: String?
+            let toolCalls: [ToolCallDTO]?
+
+            private enum CodingKeys: String, CodingKey {
+                case role
+                case content
+                case toolCallID = "tool_call_id"
+                case toolCalls = "tool_calls"
+            }
+        }
+
+        struct ToolDefinitionDTO: Encodable {
+            struct FunctionSpec: Encodable {
+                let name: String
+                let description: String
+                let parameters: JSONValue
+            }
+            let type: String
+            let function: FunctionSpec
+        }
+
+        let model: String
+        let messages: [MessageDTO]
+        let stream: Bool
+        let maxTokens: Int
+        let reasoningEffort: String?
+        let tools: [ToolDefinitionDTO]?
+
+        private enum CodingKeys: String, CodingKey {
+            case model
+            case messages
+            case stream
+            case maxTokens = "max_tokens"
+            case reasoningEffort = "reasoning_effort"
+            case tools
+        }
     }
 
-    private func buildChatBody(_ chatRequest: CloudChatRequest) throws -> Data {
-        try Self.buildChatBody(chatRequest)
+    /// Encodes a `CloudChatRequest` directly into OpenAI-compatible JSON bytes via typed `Encodable`
+    /// DTOs (zero `JSONSerialization` round-trips), automatically switching any message carrying
+    /// `imageDataURLs` to a multimodal `content` array.
+    public static func buildChatBody(_ chatRequest: CloudChatRequest) throws -> Data {
+        let encodedMessages: [EncodableChatBody.MessageDTO] = chatRequest.messages.map { msg in
+            let content: EncodableChatBody.MessageContent
+            if msg.imageDataURLs.isEmpty {
+                content = .text(msg.content)
+            } else {
+                var parts: [EncodableChatBody.ContentPart] = [
+                    .init(type: "text", text: msg.content, imageURL: nil)
+                ]
+                parts.reserveCapacity(1 + msg.imageDataURLs.count)
+                for dataURL in msg.imageDataURLs {
+                    parts.append(.init(type: "image_url", text: nil, imageURL: .init(url: dataURL)))
+                }
+                content = .parts(parts)
+            }
+            let encodedCalls: [EncodableChatBody.ToolCallDTO]? = (msg.toolCalls?.isEmpty == false)
+                ? msg.toolCalls?.map { tc in
+                    EncodableChatBody.ToolCallDTO(
+                        id: tc.id,
+                        type: "function",
+                        function: .init(name: tc.name, arguments: tc.argumentsJSON)
+                    )
+                }
+                : nil
+            return EncodableChatBody.MessageDTO(
+                role: msg.role.rawValue,
+                content: content,
+                toolCallID: msg.toolCallID,
+                toolCalls: encodedCalls
+            )
+        }
+
+        let encodedTools: [EncodableChatBody.ToolDefinitionDTO]? = chatRequest.tools.isEmpty
+            ? nil
+            : chatRequest.tools.map { tool in
+                EncodableChatBody.ToolDefinitionDTO(
+                    type: "function",
+                    function: .init(
+                        name: tool.name,
+                        description: tool.description,
+                        parameters: tool.parameters
+                    )
+                )
+            }
+
+        let payload = EncodableChatBody(
+            model: chatRequest.model,
+            messages: encodedMessages,
+            stream: true,
+            maxTokens: chatRequest.maxTokens,
+            reasoningEffort: chatRequest.effort == .off ? nil : chatRequest.effort.rawValue,
+            tools: encodedTools
+        )
+        return try sharedJSONEncoderLock.withLock { encoder in
+            try encoder.encode(payload)
+        }
     }
 
     private func makeAuthorizedRequest(
@@ -2043,7 +3620,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
 
     private func performDataRequest(_ request: URLRequest) async throws -> (Data, URLResponse) {
         do {
-            return try await session.data(for: request, delegate: redirectBlocker)
+            return try await resolvedSession().data(for: request, delegate: redirectBlocker)
         } catch is CancellationError {
             throw CancellationError()
         } catch let urlErr as URLError where urlErr.code == .cancelled {
@@ -2059,45 +3636,38 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         req.httpMethod = "GET"
         req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
 
-        let asyncBytes: URLSession.AsyncBytes
-        let response: URLResponse
-        do {
-            (asyncBytes, response) = try await session.bytes(for: req, delegate: redirectBlocker)
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch let urlErr as URLError where urlErr.code == .cancelled {
-            throw CancellationError()
-        } catch {
-            throw ZDRTransportError.networkFailure(error.localizedDescription)
-        }
-
-        guard let http = response as? HTTPURLResponse else {
-            throw ZDRTransportError.protocolViolation
-        }
-        // Strictly block all HTTP redirects (preventing redirect-to-HTTP or redirect-to-private-IP SSRF).
-        if (300..<400).contains(http.statusCode) {
-            throw ZDRTransportError.insecureTransportBlocked
-        }
-        if let finalURL = http.url {
-            try Self.validateImageDownloadURL(finalURL, allowLoopback: allowLoopbackForTesting)
-        }
-        guard (200..<300).contains(http.statusCode) else {
-            throw mapImageHTTPStatus(http.statusCode, headers: http, allowUnserved404: false)
-        }
-        if http.expectedContentLength > Int64(maxBytes) {
-            throw ZDRTransportError.frameTooLarge
-        }
+        let allowLoopback = allowLoopbackForTesting
+        let (http, chunks) = try await ZDRChunkedHTTPStreamDelegate.open(
+            request: req,
+            on: resolvedSession(),
+            maxTotalBytes: maxBytes,
+            validateResponse: { http in
+                // Strictly block all HTTP redirects (preventing redirect-to-HTTP or redirect-to-private-IP SSRF).
+                if (300..<400).contains(http.statusCode) {
+                    throw ZDRTransportError.insecureTransportBlocked
+                }
+                if let finalURL = http.url {
+                    try Self.validateImageDownloadURL(finalURL, allowLoopback: allowLoopback)
+                }
+                guard (200..<300).contains(http.statusCode) else {
+                    throw Self.mapImageHTTPStatusStatic(http.statusCode, headers: http, allowUnserved404: false)
+                }
+                if http.expectedContentLength > Int64(maxBytes) {
+                    throw ZDRTransportError.frameTooLarge
+                }
+            }
+        )
 
         var buffer = Data()
         if http.expectedContentLength > 0 {
             buffer.reserveCapacity(min(Int(http.expectedContentLength), maxBytes))
         }
-        for try await byte in asyncBytes {
+        for try await chunk in chunks {
             try Task.checkCancellation()
-            if buffer.count >= maxBytes {
+            if buffer.count + chunk.count > maxBytes {
                 throw ZDRTransportError.frameTooLarge
             }
-            buffer.append(byte)
+            buffer.append(chunk)
         }
         guard !buffer.isEmpty else {
             throw ZDRImageGenerationError.creationFailed
@@ -2109,6 +3679,14 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
     }
 
     private func mapImageHTTPStatus(
+        _ statusCode: Int,
+        headers: HTTPURLResponse,
+        allowUnserved404: Bool
+    ) -> ZDRTransportError {
+        Self.mapImageHTTPStatusStatic(statusCode, headers: headers, allowUnserved404: allowUnserved404)
+    }
+
+    private nonisolated static func mapImageHTTPStatusStatic(
         _ statusCode: Int,
         headers: HTTPURLResponse,
         allowUnserved404: Bool
@@ -2132,7 +3710,12 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         }
     }
 
-    private func mapSimpleHTTPStatus(_ statusCode: Int, headers: HTTPURLResponse) -> ZDRTransportError {
+    /// Parses gateway JSON error envelopes `{"error":"...","code":"..."}` into typed `ZDRTransportError` values.
+    public nonisolated static func parseServerError(
+        statusCode: Int,
+        data: Data,
+        headers: HTTPURLResponse
+    ) -> ZDRTransportError {
         switch statusCode {
         case 300..<400:
             return .insecureTransportBlocked
@@ -2144,25 +3727,98 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
             let wait = headers.value(forHTTPHeaderField: "Retry-After").flatMap(Int.init) ?? 5
             return .rateLimited(retryAfterSeconds: min(max(wait, 1), 60))
         default:
-            return .serverError(statusCode: statusCode)
+            break
+        }
+
+        struct ServerErrorEnvelope: Decodable {
+            let error: String?
+            let code: String?
+        }
+
+        if !data.isEmpty,
+           let envelope = try? JSONDecoder().decode(ServerErrorEnvelope.self, from: data) {
+            let rawCode = envelope.code?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            let rawMessage = envelope.error?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if rawCode == "insufficient_balance" {
+                return .insufficientBalance
+            }
+            if !rawCode.isEmpty || !rawMessage.isEmpty {
+                let effectiveCode = rawCode.isEmpty ? "http_\(statusCode)" : rawCode
+                let fallbackMessage = plainEnglishMessage(forServerCode: effectiveCode, statusCode: statusCode)
+                let scrubbedServer = SecretScanner.redact(rawMessage).redacted.trimmingCharacters(in: .whitespacesAndNewlines)
+                let message: String
+                if !scrubbedServer.isEmpty && scrubbedServer.lowercased() != effectiveCode {
+                    message = scrubbedServer
+                } else {
+                    message = fallbackMessage
+                }
+                return .commandRejected(code: effectiveCode, message: message)
+            }
+        }
+
+        return .serverError(statusCode: statusCode)
+    }
+
+    private nonisolated static func plainEnglishMessage(forServerCode code: String, statusCode: Int) -> String {
+        switch code {
+        case "beta_required":
+            return "Cloud sandboxes are not enabled on this account yet."
+        case "insufficient_scope":
+            return "This API key does not have permission for cloud sandboxes."
+        case "insufficient_balance":
+            return "No usage credit remaining on this account."
+        case "limit_reached":
+            return "You reached the maximum number of sandboxes for your account."
+        case "capacity_exhausted":
+            return "Cloud sandbox capacity is temporarily full. Try again shortly."
+        case "conflict":
+            return "That action is not available while the sandbox is in its current state."
+        case "invalid_name":
+            return "Use 1 to 24 lowercase letters, numbers, or hyphens starting with a letter or number."
+        case "unsupported":
+            return "This feature is not supported on the selected sandbox."
+        case "not_found":
+            return "That sandbox or resource could not be found."
+        case "length_required":
+            return "Could not upload the file because its size was missing."
+        default:
+            return statusCode >= 500
+                ? "The service returned an unexpected error. Please try again."
+                : "The request could not be completed."
         }
     }
 
-    private func readBoundedErrorBody(_ bytes: URLSession.AsyncBytes, limit: Int) async -> String {
+    private func mapSimpleHTTPStatus(
+        _ statusCode: Int,
+        headers: HTTPURLResponse,
+        data: Data = Data()
+    ) -> ZDRTransportError {
+        Self.parseServerError(statusCode: statusCode, data: data, headers: headers)
+    }
+
+    private nonisolated static func readBoundedChunkData(
+        _ chunks: AsyncThrowingStream<Data, Error>,
+        limit: Int
+    ) async -> Data {
         var data = Data()
         data.reserveCapacity(min(limit, 1024))
         do {
-            for try await byte in bytes {
-                data.append(byte)
-                if data.count >= limit { break }
+            for try await chunk in chunks {
+                let remaining = limit - data.count
+                guard remaining > 0 else { break }
+                if chunk.count > remaining {
+                    data.append(chunk.prefix(remaining))
+                    break
+                }
+                data.append(chunk)
             }
         } catch {
             // Best-effort error body read.
         }
-        return String(data: data, encoding: .utf8) ?? ""
+        return data
     }
 
-    private func sleepBackoff(attempt: Int, retryAfterSeconds: Int?) async throws {
+    private nonisolated static func sleepBackoff(attempt: Int, retryAfterSeconds: Int?) async throws {
         let delayMs: UInt64
         if let retryAfterSeconds {
             delayMs = UInt64(min(max(retryAfterSeconds, 1), 5)) * 1000

@@ -707,12 +707,19 @@ struct ZDRCryptoExhaustiveCoverageTests {
             _ = try await missingSWVault.load(id: "sw-2")
         }
 
-        // External burn while cachedKEMKey is populated clears cache and returns nil
+        // Erased tier lock returns nil for a fresh vault, while cached vault avoids redundant Keychain reads until burn
         try keychain.delete(
             service: ZDRKeychainService.localVault,
             account: ZDRVaultKeychainAccount.mlkem768Tier
         )
-        #expect(try await vault.load(id: "sw-2") == nil)
+        let erasedTierVault = EphemeralLocalVault(
+            mode: .encryptedOnDevice,
+            keychain: keychain,
+            vaultDirectoryURL: tempDir,
+            allowSecureEnclave: false
+        )
+        #expect(try await erasedTierVault.load(id: "sw-2") == nil)
+        #expect(try await vault.load(id: "sw-2") == secret)
 
         // Invalid tier encoding -> .invalidEncoding & activeProtectionTier == nil
         try keychain.save(

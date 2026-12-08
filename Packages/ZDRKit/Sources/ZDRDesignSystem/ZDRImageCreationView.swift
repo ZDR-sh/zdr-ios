@@ -43,8 +43,37 @@ public struct ZDRImageLatticeDot: Equatable, Sendable {
     }
 }
 
+/// 3 opacity-bucketed dot groups for batched `Canvas` rendering (3 fills vs 225).
+public struct ZDRImageLatticeBuckets: Equatable, Sendable {
+    public let lowOpacity: Double
+    public let midOpacity: Double
+    public let highOpacity: Double
+    public let lowRects: [CGRect]
+    public let midRects: [CGRect]
+    public let highRects: [CGRect]
+
+    public init(
+        lowOpacity: Double,
+        midOpacity: Double,
+        highOpacity: Double,
+        lowRects: [CGRect],
+        midRects: [CGRect],
+        highRects: [CGRect]
+    ) {
+        self.lowOpacity = lowOpacity
+        self.midOpacity = midOpacity
+        self.highOpacity = highOpacity
+        self.lowRects = lowRects
+        self.midRects = midRects
+        self.highRects = highRects
+    }
+}
+
 /// Pure harmonic lattice evaluator for `ZDRImageGeneratingCanvas`.
 public enum ZDRImageLatticeMath: Sendable {
+    /// Target refresh interval for the calm lattice animation (60 Hz).
+    public static let latticeFrameInterval: TimeInterval = 1.0 / 60.0
+
     public static func computeDots(
         size: CGSize,
         time: TimeInterval,
@@ -91,6 +120,75 @@ public enum ZDRImageLatticeMath: Sendable {
         }
         return dots
     }
+
+    /// Groups lattice dots into 3 opacity buckets so `Canvas` executes at most 3 path fills per frame.
+    public static func bucketDots(_ dots: [ZDRImageLatticeDot]) -> ZDRImageLatticeBuckets {
+        guard let first = dots.first else {
+            return ZDRImageLatticeBuckets(
+                lowOpacity: 0,
+                midOpacity: 0,
+                highOpacity: 0,
+                lowRects: [],
+                midRects: [],
+                highRects: []
+            )
+        }
+
+        var minAlpha = first.opacity
+        var maxAlpha = first.opacity
+        for dot in dots {
+            if dot.opacity < minAlpha { minAlpha = dot.opacity }
+            if dot.opacity > maxAlpha { maxAlpha = dot.opacity }
+        }
+
+        let span = maxAlpha - minAlpha
+        if span < 1e-6 {
+            return ZDRImageLatticeBuckets(
+                lowOpacity: 0,
+                midOpacity: minAlpha,
+                highOpacity: 0,
+                lowRects: [],
+                midRects: dots.map(\.boundingRect),
+                highRects: []
+            )
+        }
+
+        let t1 = minAlpha + span / 3.0
+        let t2 = minAlpha + span * (2.0 / 3.0)
+
+        var lowRects: [CGRect] = []
+        var midRects: [CGRect] = []
+        var highRects: [CGRect] = []
+        lowRects.reserveCapacity(dots.count / 3)
+        midRects.reserveCapacity(dots.count / 3)
+        highRects.reserveCapacity(dots.count / 3)
+
+        var lowSum = 0.0
+        var midSum = 0.0
+        var highSum = 0.0
+
+        for dot in dots {
+            if dot.opacity < t1 {
+                lowRects.append(dot.boundingRect)
+                lowSum += dot.opacity
+            } else if dot.opacity < t2 {
+                midRects.append(dot.boundingRect)
+                midSum += dot.opacity
+            } else {
+                highRects.append(dot.boundingRect)
+                highSum += dot.opacity
+            }
+        }
+
+        return ZDRImageLatticeBuckets(
+            lowOpacity: lowRects.isEmpty ? 0 : lowSum / Double(lowRects.count),
+            midOpacity: midRects.isEmpty ? 0 : midSum / Double(midRects.count),
+            highOpacity: highRects.isEmpty ? 0 : highSum / Double(highRects.count),
+            lowRects: lowRects,
+            midRects: midRects,
+            highRects: highRects
+        )
+    }
 }
 
 // MARK: - Hypnotic Monochrome Liquid-Lattice Generating Canvas
@@ -106,6 +204,7 @@ public struct ZDRImageGeneratingCanvas: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var isDotBright = false
 
@@ -123,13 +222,19 @@ public struct ZDRImageGeneratingCanvas: View {
 
     public var body: some View {
         let shape = RoundedRectangle(cornerRadius: ZDRRadius.sheetCard, style: .continuous)
-        let shouldAnimate = isGenerating && !reduceMotion
+        let isSceneActive = scenePhase == .active
+        let shouldAnimate = isGenerating && !reduceMotion && isSceneActive
 
         VStack(alignment: .leading, spacing: ZDRSpacing.xs) {
             ZStack {
                 ZDRColor.codeWell
 
-                TimelineView(.animation(minimumInterval: nil, paused: !shouldAnimate)) { timeline in
+                TimelineView(
+                    .animation(
+                        minimumInterval: ZDRImageLatticeMath.latticeFrameInterval,
+                        paused: !shouldAnimate
+                    )
+                ) { timeline in
                     let time = shouldAnimate ? timeline.date.timeIntervalSince(createdAt) : 0.0
                     Canvas { context, size in
                         drawLiquidLattice(in: &context, size: size, time: time)
@@ -138,13 +243,13 @@ public struct ZDRImageGeneratingCanvas: View {
                 }
 
                 // Centered frosted Liquid Glass status pill (Layer 2 overlay control)
-                if isGenerating {
+                if isGenerating && isSceneActive {
                     TimelineView(.periodic(from: createdAt, by: 1.0)) { tick in
                         let elapsed = max(0, Int(tick.date.timeIntervalSince(createdAt)))
                         statusPill(elapsed: elapsed)
                     }
                 } else {
-                    statusPill(elapsed: 0)
+                    statusPill(elapsed: isGenerating ? max(0, Int(Date().timeIntervalSince(createdAt))) : 0)
                 }
             }
             .aspectRatio(1, contentMode: .fit)
@@ -225,8 +330,22 @@ public struct ZDRImageGeneratingCanvas: View {
             isDark: colorScheme == .dark,
             reduceMotion: reduceMotion
         )
-        for dot in dots {
-            context.fill(Path(ellipseIn: dot.boundingRect), with: .color(ink.opacity(dot.opacity)))
+        let buckets = ZDRImageLatticeMath.bucketDots(dots)
+
+        if !buckets.lowRects.isEmpty {
+            var path = Path()
+            for rect in buckets.lowRects { path.addEllipse(in: rect) }
+            context.fill(path, with: .color(ink.opacity(buckets.lowOpacity)))
+        }
+        if !buckets.midRects.isEmpty {
+            var path = Path()
+            for rect in buckets.midRects { path.addEllipse(in: rect) }
+            context.fill(path, with: .color(ink.opacity(buckets.midOpacity)))
+        }
+        if !buckets.highRects.isEmpty {
+            var path = Path()
+            for rect in buckets.highRects { path.addEllipse(in: rect) }
+            context.fill(path, with: .color(ink.opacity(buckets.highOpacity)))
         }
     }
 }
@@ -236,6 +355,7 @@ public struct ZDRImageGeneratingCanvas: View {
 /// Displays an in-chat generated image with an iris blur-to-sharp reveal when
 /// creation completes, quiet 1-line caption, and understated Save/Share/Regenerate controls.
 public struct ZDRGeneratedImageCard: View {
+    public let imageID: String?
     public let prompt: String
     public let styleLabel: String
     public let pngData: Data?
@@ -254,6 +374,7 @@ public struct ZDRGeneratedImageCard: View {
     @State private var revealSuccessTick = 0
 
     public init(
+        imageID: String? = nil,
         prompt: String,
         styleLabel: String,
         pngData: Data?,
@@ -265,6 +386,7 @@ public struct ZDRGeneratedImageCard: View {
         onRegenerate: (() -> Void)? = nil
     ) {
         self.init(
+            imageID: imageID,
             prompt: prompt,
             styleLabel: styleLabel,
             pngData: pngData,
@@ -279,6 +401,7 @@ public struct ZDRGeneratedImageCard: View {
     }
 
     internal init(
+        imageID: String? = nil,
         prompt: String,
         styleLabel: String,
         pngData: Data?,
@@ -290,6 +413,7 @@ public struct ZDRGeneratedImageCard: View {
         onSave: (() -> Void)? = nil,
         onRegenerate: (() -> Void)? = nil
     ) {
+        self.imageID = imageID
         self.prompt = prompt
         self.styleLabel = styleLabel
         self.pngData = pngData
@@ -372,7 +496,7 @@ public struct ZDRGeneratedImageCard: View {
                     image
                         .resizable()
                         .scaledToFill()
-                        .blur(radius: revealBlur)
+                        .modifier(ZDRConditionalBlurModifier(radius: revealBlur))
                         .scaleEffect(revealScale)
                         .opacity(revealOpacity)
                 }
@@ -470,7 +594,11 @@ public struct ZDRGeneratedImageCard: View {
 
     private func makePlatformImage(from data: Data) -> Image? {
         #if canImport(UIKit)
-        guard let uiImage = ZDRDecodedImageCache.shared.image(for: data) else { return nil }
+        guard let uiImage = ZDRDecodedImageCache.shared.image(
+            forKey: imageID ?? "",
+            data: data,
+            bucket: .card768
+        ) else { return nil }
         return Image(uiImage: uiImage)
         #else
         return nil

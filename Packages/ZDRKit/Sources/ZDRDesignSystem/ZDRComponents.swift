@@ -98,7 +98,7 @@ public struct ZDRThinkingPulseMark: View {
     public let isActive: Bool
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var displayDriver = ZDRProMotionDisplayDriver()
+    @Environment(\.scenePhase) private var scenePhase
 
     public init(
         size: CGFloat = 14,
@@ -111,7 +111,7 @@ public struct ZDRThinkingPulseMark: View {
     }
 
     public var body: some View {
-        let shouldAnimate = isActive && !reduceMotion
+        let shouldAnimate = isActive && !reduceMotion && scenePhase == .active
 
         TimelineView(
             .animation(
@@ -125,7 +125,7 @@ public struct ZDRThinkingPulseMark: View {
                     size: canvasSize,
                     time: time,
                     isActive: isActive,
-                    reduceMotion: reduceMotion
+                    reduceMotion: !shouldAnimate
                 )
                 for dot in dots {
                     graphics.fill(
@@ -137,15 +137,6 @@ public struct ZDRThinkingPulseMark: View {
         }
         .frame(width: size, height: size)
         .accessibilityHidden(true)
-        .onAppear {
-            displayDriver.setActive(shouldAnimate)
-        }
-        .onChange(of: shouldAnimate) { _, active in
-            displayDriver.setActive(active)
-        }
-        .onDisappear {
-            displayDriver.stop()
-        }
     }
 }
 
@@ -234,6 +225,7 @@ public struct ZDRThinkingShimmerText: View {
     public let isActive: Bool
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
 
     public init(_ text: String, isActive: Bool = true) {
         self.text = text
@@ -241,7 +233,7 @@ public struct ZDRThinkingShimmerText: View {
     }
 
     public var body: some View {
-        let shouldAnimate = isActive && !reduceMotion
+        let shouldAnimate = isActive && !reduceMotion && scenePhase == .active
 
         TimelineView(
             .animation(
@@ -502,7 +494,7 @@ public struct UnifiedDiffWell: View {
     }
 
     public var body: some View {
-        let parsed = UnifiedDiffParser.parse(unifiedDiff)
+        let parsed = ZDRMarkdownCache.shared.parsedDiff(for: unifiedDiff)
         let adds = addedLines ?? parsed.addedCount
         let dels = removedLines ?? parsed.removedCount
         let shape = RoundedRectangle(cornerRadius: ZDRRadius.tool, style: .continuous)
@@ -601,7 +593,7 @@ public struct UnifiedDiffWell: View {
     @ViewBuilder
     private func diffScrollBody(lines: [DiffLine]) -> some View {
         let content = ScrollView(.horizontal, showsIndicators: true) {
-            VStack(alignment: .leading, spacing: 0) {
+            LazyVStack(alignment: .leading, spacing: 0) {
                 ForEach(lines) { line in
                     HStack(alignment: .top, spacing: ZDRSpacing.xs) {
                         Text(line.lineNumberLabel)
@@ -640,21 +632,29 @@ public struct UnifiedDiffWell: View {
     }
 }
 
-internal struct DiffLine: Identifiable {
-    enum Kind {
+public struct DiffLine: Identifiable, Equatable, Sendable {
+    public enum Kind: Equatable, Sendable {
         case hunk
         case addition
         case deletion
         case context
     }
 
-    let id: Int
-    let kind: Kind
-    let oldNumber: Int?
-    let newNumber: Int?
-    let text: String
+    public let id: Int
+    public let kind: Kind
+    public let oldNumber: Int?
+    public let newNumber: Int?
+    public let text: String
 
-    var lineNumberLabel: String {
+    public init(id: Int, kind: Kind, oldNumber: Int?, newNumber: Int?, text: String) {
+        self.id = id
+        self.kind = kind
+        self.oldNumber = oldNumber
+        self.newNumber = newNumber
+        self.text = text
+    }
+
+    public var lineNumberLabel: String {
         switch kind {
         case .hunk: return ""
         case .addition: return newNumber.map(String.init) ?? ""
@@ -663,7 +663,7 @@ internal struct DiffLine: Identifiable {
         }
     }
 
-    var foreground: Color {
+    public var foreground: Color {
         switch kind {
         case .hunk: return ZDRColor.inkTertiary
         case .addition: return ZDRColor.inkPrimary
@@ -672,7 +672,7 @@ internal struct DiffLine: Identifiable {
         }
     }
 
-    var background: Color {
+    public var background: Color {
         switch kind {
         case .hunk: return Color.clear
         case .addition: return ZDRColor.positiveTint
@@ -682,10 +682,16 @@ internal struct DiffLine: Identifiable {
     }
 }
 
-internal struct ParsedDiff {
-    let lines: [DiffLine]
-    let addedCount: Int
-    let removedCount: Int
+public struct ParsedDiff: Equatable, Sendable {
+    public let lines: [DiffLine]
+    public let addedCount: Int
+    public let removedCount: Int
+
+    public init(lines: [DiffLine], addedCount: Int, removedCount: Int) {
+        self.lines = lines
+        self.addedCount = addedCount
+        self.removedCount = removedCount
+    }
 }
 
 internal enum UnifiedDiffParser {
@@ -1165,47 +1171,14 @@ public enum ZDRReasoningViewportMath: Sendable {
     }
 }
 
-/// Pure `Canvas` soft top/bottom edge-fade mask over `ZDRColor.surface` that
-/// eliminates hard line clipping inside the compact live reasoning viewport.
-private struct ZDRSurfaceEdgeFadeOverlay: View {
-    enum Edge {
-        case top
-        case bottom
-    }
-
-    let edge: Edge
-    let height: CGFloat
-
-    var body: some View {
-        Canvas { graphics, size in
-            guard size.width > 0, size.height > 0 else { return }
-            let steps = max(8, Int(ceil(size.height)))
-            let alphas = ZDRReasoningViewportMath.edgeFadeAlphas(steps: steps)
-            let bandHeight = size.height / CGFloat(alphas.count)
-            for (index, alpha) in alphas.enumerated() where alpha > 0.005 {
-                let y: CGFloat = switch edge {
-                case .top:
-                    CGFloat(index) * bandHeight
-                case .bottom:
-                    size.height - CGFloat(index + 1) * bandHeight
-                }
-                let rect = CGRect(x: 0, y: y, width: size.width, height: bandHeight + 0.5)
-                graphics.fill(Path(rect), with: .color(ZDRColor.surface.opacity(alpha)))
-            }
-        }
-        .frame(height: height)
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
-    }
-}
-
 /// Tactile, living reasoning container that streams live thoughts inside a compact
-/// auto-scrolling 3-line viewport with soft `Canvas` edge fades, a sculptural 120 Hz
-/// micro-lattice mark, and a whisper-quiet luminance sweep, then smoothly folds into
-/// an understated summary row ("Thought for 8s") once prose starts or thinking completes.
+/// auto-scrolling 3-line viewport with native soft vertical scroll edge effects, a
+/// sculptural micro-lattice mark, and a whisper-quiet luminance sweep, then smoothly
+/// folds into an understated summary row ("Thought for 8s") once prose starts or thinking completes.
 public struct ZDRReasoningDisclosure: View {
     public let durationSeconds: Int?
     public let reasoningText: String
+    public let reasoningWordCount: Int?
     public let isStreaming: Bool
     public let onCopy: ((String) -> Void)?
 
@@ -1220,6 +1193,7 @@ public struct ZDRReasoningDisclosure: View {
     public init(
         durationSeconds: Int? = nil,
         reasoningText: String,
+        reasoningWordCount: Int? = nil,
         isStreaming: Bool = false,
         initiallyExpanded: Bool = false,
         onCopy: ((String) -> Void)? = nil
@@ -1227,6 +1201,7 @@ public struct ZDRReasoningDisclosure: View {
         self.init(
             durationSeconds: durationSeconds,
             reasoningText: reasoningText,
+            reasoningWordCount: reasoningWordCount,
             isStreaming: isStreaming,
             initiallyExpanded: initiallyExpanded,
             copyFeedback: ZDRTransientFeedbackState(),
@@ -1237,6 +1212,7 @@ public struct ZDRReasoningDisclosure: View {
     internal init(
         durationSeconds: Int? = nil,
         reasoningText: String,
+        reasoningWordCount: Int? = nil,
         isStreaming: Bool = false,
         initiallyExpanded: Bool = false,
         copyFeedback: ZDRTransientFeedbackState,
@@ -1244,6 +1220,7 @@ public struct ZDRReasoningDisclosure: View {
     ) {
         self.durationSeconds = durationSeconds
         self.reasoningText = reasoningText
+        self.reasoningWordCount = reasoningWordCount
         self.isStreaming = isStreaming
         self._isExpanded = State(initialValue: initiallyExpanded)
         self._copyFeedback = State(initialValue: copyFeedback)
@@ -1257,8 +1234,11 @@ public struct ZDRReasoningDisclosure: View {
         return "Reasoning"
     }
 
-    private var wordCount: Int {
-        reasoningText.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).count
+    internal var wordCount: Int {
+        if let reasoningWordCount {
+            return max(0, reasoningWordCount)
+        }
+        return reasoningText.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).count
     }
 
     private var containerRadius: CGFloat {
@@ -1370,13 +1350,8 @@ public struct ZDRReasoningDisclosure: View {
                 .padding(.vertical, ZDRSpacing.sm)
             }
             .defaultScrollAnchor(.bottom)
+            .scrollEdgeEffectStyle(.soft, for: .vertical)
             .frame(minHeight: minHeight, maxHeight: maxHeight, alignment: .top)
-            .overlay(alignment: .top) {
-                ZDRSurfaceEdgeFadeOverlay(edge: .top, height: 14)
-            }
-            .overlay(alignment: .bottom) {
-                ZDRSurfaceEdgeFadeOverlay(edge: .bottom, height: 12)
-            }
             .transaction { transaction in
                 if isStreaming {
                     transaction.animation = nil
@@ -1486,6 +1461,7 @@ public struct ZDRUserMessageBubble: View {
     public let text: String
     public let attachmentNames: [String]
     public let photoDataList: [Data]
+    public let photoIDs: [String]
     public let isHighlighted: Bool
     public let onTapPhoto: ((Int) -> Void)?
 
@@ -1493,12 +1469,14 @@ public struct ZDRUserMessageBubble: View {
         text: String,
         attachmentNames: [String] = [],
         photoDataList: [Data] = [],
+        photoIDs: [String] = [],
         isHighlighted: Bool = false,
         onTapPhoto: ((Int) -> Void)? = nil
     ) {
         self.text = text
         self.attachmentNames = attachmentNames
         self.photoDataList = photoDataList
+        self.photoIDs = photoIDs
         self.isHighlighted = isHighlighted
         self.onTapPhoto = onTapPhoto
     }
@@ -1571,7 +1549,12 @@ public struct ZDRUserMessageBubble: View {
         let thumbShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         HStack(spacing: ZDRSpacing.xs) {
             ForEach(Array(photoDataList.prefix(4).enumerated()), id: \.offset) { index, data in
-                if let uiImage = ZDRDecodedImageCache.shared.image(for: data) {
+                let photoKey = index < photoIDs.count ? photoIDs[index] : ""
+                if let uiImage = ZDRDecodedImageCache.shared.image(
+                    forKey: photoKey,
+                    data: data,
+                    bucket: .thumb144
+                ) {
                     Button {
                         onTapPhoto?(index)
                     } label: {
@@ -1851,9 +1834,9 @@ public struct ZDRVoiceWaveformView: View {
     public let onStop: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
 
-    @State private var displayDriver = ZDRProMotionDisplayDriver()
     @State private var isDotBright = false
     @State private var stopTick = 0
 
@@ -1870,7 +1853,7 @@ public struct ZDRVoiceWaveformView: View {
     }
 
     public var body: some View {
-        let shouldAnimate = isListening && !reduceMotion
+        let shouldAnimate = isListening && !reduceMotion && scenePhase == .active
 
         HStack(spacing: ZDRSpacing.sm) {
             HStack(spacing: ZDRSpacing.xs) {
@@ -1924,7 +1907,6 @@ public struct ZDRVoiceWaveformView: View {
         .background(ZDRColor.surfaceElevated, in: Capsule())
         .zdrHairlineBorder(in: Capsule())
         .onAppear {
-            displayDriver.setActive(shouldAnimate)
             if shouldAnimate {
                 withAnimation(ZDRMotion.breathe) {
                     isDotBright = true
@@ -1932,7 +1914,6 @@ public struct ZDRVoiceWaveformView: View {
             }
         }
         .onChange(of: shouldAnimate) { _, active in
-            displayDriver.setActive(active)
             if active {
                 withAnimation(ZDRMotion.breathe) {
                     isDotBright = true
@@ -1946,7 +1927,6 @@ public struct ZDRVoiceWaveformView: View {
             }
         }
         .onDisappear {
-            displayDriver.stop()
             var transaction = Transaction()
             transaction.disablesAnimations = true
             withTransaction(transaction) {

@@ -350,15 +350,18 @@ struct SessionSidebarView: View {
 
     @ViewBuilder
     private var conversationListArea: some View {
+        let groups = groupedSessions
+        let remotes = filteredRemoteSessions
+
         if coordinator.sessions.isEmpty && !showsRemoteSessions {
             emptySessionsView
-        } else if groupedSessions.isEmpty && filteredRemoteSessions.isEmpty {
+        } else if groups.isEmpty && remotes.isEmpty {
             emptySearchView
         } else {
             List {
-                if !filteredRemoteSessions.isEmpty {
+                if !remotes.isEmpty {
                     Section {
-                        ForEach(filteredRemoteSessions) { summary in
+                        ForEach(remotes) { summary in
                             remoteSessionRow(summary)
                                 .listRowInsets(
                                     EdgeInsets(
@@ -381,7 +384,7 @@ struct SessionSidebarView: View {
                     }
                 }
 
-                ForEach(groupedSessions) { group in
+                ForEach(groups) { group in
                     Section {
                         ForEach(group.sessions) { session in
                             sessionRow(session)
@@ -630,7 +633,14 @@ struct SessionSidebarView: View {
                 Label("Rename", systemImage: "pencil")
             }
 
-            ShareLink(item: coordinator.exportSessionMarkdown(id: session.id)) {
+            ShareLink(
+                item: ZDRSessionMarkdownTransferable(
+                    sessionID: session.id,
+                    sessionTitle: session.title,
+                    coordinator: coordinator
+                ),
+                preview: SharePreview(session.title)
+            ) {
                 Label("Share Markdown", systemImage: "square.and.arrow.up")
             }
 

@@ -76,7 +76,6 @@ struct SettingsSheetView: View {
             .zdrSoftScrollEdge()
             .refreshable {
                 await coordinator.refreshAccountAndUsage()
-                await coordinator.refreshCloudSandboxes()
             }
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
@@ -739,31 +738,29 @@ struct SettingsSheetView: View {
         if dynamicTypeSize.isAccessibilitySize {
             stacked
         } else {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: ZDRSpacing.xs) {
-                    HStack(spacing: ZDRSpacing.sm) {
-                        rowIcon(icon)
-                        Text(title)
-                            .font(.body)
-                            .foregroundStyle(ZDRColor.inkPrimary)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-                    Spacer(minLength: ZDRSpacing.md)
-                    HStack(spacing: 4) {
-                        Text(value)
-                            .font(.subheadline)
-                            .foregroundStyle(ZDRColor.inkSecondary)
-                            .fixedSize(horizontal: true, vertical: false)
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(ZDRColor.inkTertiary)
-                            .accessibilityHidden(true)
-                    }
+            HStack(spacing: ZDRSpacing.xs) {
+                HStack(spacing: ZDRSpacing.sm) {
+                    rowIcon(icon)
+                    Text(title)
+                        .font(.body)
+                        .foregroundStyle(ZDRColor.inkPrimary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.88)
                 }
-                .contentShape(Rectangle())
-
-                stacked
+                Spacer(minLength: ZDRSpacing.sm)
+                HStack(spacing: 4) {
+                    Text(value)
+                        .font(.subheadline)
+                        .foregroundStyle(ZDRColor.inkSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(ZDRColor.inkTertiary)
+                        .accessibilityHidden(true)
+                }
             }
+            .contentShape(Rectangle())
         }
     }
 
@@ -1111,22 +1108,13 @@ struct CloudModelPickerView: View {
                             modelMetadataLine(contextLabel: contextLabel, supportsReasoning: supportsReasoning)
                         }
                     } else {
-                        ViewThatFits(in: .horizontal) {
-                            HStack(alignment: .firstTextBaseline, spacing: ZDRSpacing.xs) {
-                                Text(model.displayName)
-                                    .font(.body.weight(isSelected ? .medium : .regular))
-                                    .foregroundStyle(ZDRColor.inkPrimary)
-                                    .lineLimit(1)
-                                modelMetadataLine(contextLabel: contextLabel, supportsReasoning: supportsReasoning)
-                            }
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(model.displayName)
-                                    .font(.body.weight(isSelected ? .medium : .regular))
-                                    .foregroundStyle(ZDRColor.inkPrimary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                modelMetadataLine(contextLabel: contextLabel, supportsReasoning: supportsReasoning)
-                            }
+                        HStack(alignment: .firstTextBaseline, spacing: ZDRSpacing.xs) {
+                            Text(model.displayName)
+                                .font(.body.weight(isSelected ? .medium : .regular))
+                                .foregroundStyle(ZDRColor.inkPrimary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.88)
+                            modelMetadataLine(contextLabel: contextLabel, supportsReasoning: supportsReasoning)
                         }
                     }
 

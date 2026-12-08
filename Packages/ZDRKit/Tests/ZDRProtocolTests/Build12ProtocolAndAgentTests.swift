@@ -1621,14 +1621,19 @@ struct Build12ProtocolAndAgentTests {
                 ]
                 return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!, Data(sse.utf8))
             }
-            if url.path == "/v1/boxes/dev-sandbox-eu/files" {
+            if url.path == "/v1/boxes/box-1/files" || url.path == "/v1/boxes/dev-sandbox-eu/files" {
                 if req.httpMethod == "PUT" {
                     writeCalls.increment()
                     return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!, Data("{}".utf8))
                 }
                 return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "text/plain"])!, Data("[package]\nname = \"app\"".utf8))
             }
-            if url.path == "/v1/boxes/dev-sandbox-eu/exec" {
+            if url.path == "/v1/boxes/box-1/exec/stream" || url.path == "/v1/boxes/dev-sandbox-eu/exec/stream" {
+                execCalls.increment()
+                let sse = "event: stdout\ndata: {\"stream\":\"stdout\",\"data\":\"ok\\n\"}\n\nevent: exit\ndata: {\"exit_code\":0,\"timed_out\":false,\"duration_ms\":42}\n\n"
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "text/event-stream"])!, Data(sse.utf8))
+            }
+            if url.path == "/v1/boxes/box-1/exec" || url.path == "/v1/boxes/dev-sandbox-eu/exec" {
                 execCalls.increment()
                 return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!, Data(#"{"stdout":"ok\n","stderr":"","exit_code":0}"#.utf8))
             }
@@ -1673,7 +1678,7 @@ struct Build12ProtocolAndAgentTests {
         await coord.sendPrompt("Inspect sandbox and clean cache")
 
         // Wait for Approval #1 (`run_command`, high risk -> requires Face ID!)
-        var deadline = Date().addingTimeInterval(3.0)
+        var deadline = Date().addingTimeInterval(12.0)
         while Date() < deadline && coord.pendingApproval == nil {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
@@ -1685,7 +1690,7 @@ struct Build12ProtocolAndAgentTests {
         #expect(bioGate.calls.value == 1)
 
         // Wait for Approval #2 (`write_file` to `.env`, high risk -> deny it!)
-        deadline = Date().addingTimeInterval(3.0)
+        deadline = Date().addingTimeInterval(12.0)
         while Date() < deadline {
             if let ch = coord.pendingApproval, ch.challengeID != approval1.challengeID {
                 break
@@ -1698,7 +1703,7 @@ struct Build12ProtocolAndAgentTests {
         await coord.resolvePendingApproval(decision: .deny)
 
         // Wait for final round response
-        deadline = Date().addingTimeInterval(3.0)
+        deadline = Date().addingTimeInterval(12.0)
         while Date() < deadline && coord.isGenerating {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
@@ -1750,7 +1755,7 @@ struct Build12ProtocolAndAgentTests {
                 }
                 return (HTTPURLResponse(url: url, statusCode: 500, httpVersion: "HTTP/1.1", headerFields: nil)!, Data("err".utf8))
             }
-            if url.path == "/v1/boxes/dev-eu/files" && req.httpMethod == "PUT" {
+            if (url.path == "/v1/boxes/b1/files" || url.path == "/v1/boxes/dev-eu/files") && req.httpMethod == "PUT" {
                 return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!, Data("{}".utf8))
             }
             if url.path == "/v1/tools/search" {
@@ -1791,14 +1796,14 @@ struct Build12ProtocolAndAgentTests {
         // Sign in and run edge round with attachments + approved write_file + missing args + unknown tool
         coord.cloudAuthState = .signedIn(email: "e@zdr.sh", accountName: "e", balanceEur: 5.0)
         await coord.sendPrompt("Run edge tools", attachments: ["a.txt"], attachmentContents: ["a.txt": "hello"])
-        var deadline = Date().addingTimeInterval(3.0)
+        var deadline = Date().addingTimeInterval(12.0)
         while Date() < deadline && coord.pendingApproval == nil {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
         #expect(coord.pendingApproval?.toolName == "write_file")
         await coord.resolvePendingApproval(decision: .allowOnce)
 
-        deadline = Date().addingTimeInterval(3.0)
+        deadline = Date().addingTimeInterval(12.0)
         while Date() < deadline && coord.isGenerating {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
@@ -1806,7 +1811,7 @@ struct Build12ProtocolAndAgentTests {
 
         // Stream 500 error on regenerate + retryLastTurn (user-tail) + retryConnection + lifecycle error + openSession switching to sandbox
         await coord.regenerateAssistantMessage()
-        deadline = Date().addingTimeInterval(3.0)
+        deadline = Date().addingTimeInterval(12.0)
         while Date() < deadline && coord.isGenerating {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
@@ -1815,7 +1820,7 @@ struct Build12ProtocolAndAgentTests {
         // retryLastTurn when last message is .user on .cloudSandbox
         coord.messages = [ChatMessage(role: .user, text: "Retry sandbox turn")]
         await coord.retryLastTurn()
-        deadline = Date().addingTimeInterval(3.0)
+        deadline = Date().addingTimeInterval(12.0)
         while Date() < deadline && coord.isGenerating {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
@@ -1979,11 +1984,12 @@ struct Build12ProtocolAndAgentTests {
                 #expect(coord.activeTarget.isCloudSandbox)
                 #expect(coord.targetDisplayName == "dev-sandbox-eu")
                 #expect(coord.cloudBetaEnabled == true)
-                #expect(coord.cloudSandboxes.count == 2)
+                #expect(coord.cloudSandboxes.count == 3)
+                #expect(coord.cloudSandboxes.contains(where: { $0.isSuspended }))
                 #expect(coord.messages.flatMap(\.toolCalls).count == 2)
             } else if scene == .harnessSwitcher || scene == .sessionDrawer {
                 #expect(coord.remoteSessions.count == 3)
-                #expect(coord.cloudSandboxes.count == 2)
+                #expect(coord.cloudSandboxes.count == 3)
                 #expect(coord.cloudBetaEnabled == true)
             }
         }

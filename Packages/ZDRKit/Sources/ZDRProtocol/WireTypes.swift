@@ -1,9 +1,15 @@
 import Foundation
+import os
 
 // MARK: - Arbitrary JSON Value
 
 /// Sendable, Codable representation of arbitrary JSON values (e.g. tool call arguments).
 public enum JSONValue: Sendable, Hashable, Codable {
+    private static let prettyEncoderLock = OSAllocatedUnfairLock<JSONEncoder>(initialState: {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return encoder
+    }())
     case null
     case bool(Bool)
     case int(Int64)
@@ -58,9 +64,10 @@ public enum JSONValue: Sendable, Hashable, Codable {
 
     /// Pretty-printed JSON string for inspection in code wells.
     public var prettyPrinted: String {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        guard let data = try? encoder.encode(self),
+        let encoded = Self.prettyEncoderLock.withLock { encoder in
+            try? encoder.encode(self)
+        }
+        guard let data = encoded,
               let string = String(data: data, encoding: .utf8) else {
             return "{}"
         }
@@ -3291,8 +3298,24 @@ public enum ZDRModelCatalog: Sendable {
         )
     ]
 
-    public static func displayName(for modelID: String, catalog: [ZdrModelInfo] = builtinModels) -> String {
-        catalog.first(where: { $0.id == modelID })?.displayName ?? modelID
+    /// Precomputed O(1) lookup table for built-in ZDR Cloud models.
+    public static let builtinModelsByID: [String: ZdrModelInfo] = Dictionary(
+        uniqueKeysWithValues: builtinModels.map { ($0.id, $0) }
+    )
+
+    public static func builtinModel(for modelID: String) -> ZdrModelInfo? {
+        builtinModelsByID[modelID]
+    }
+
+    public static func displayName(for modelID: String, catalogByID: [String: ZdrModelInfo]) -> String {
+        catalogByID[modelID]?.displayName ?? builtinModelsByID[modelID]?.displayName ?? modelID
+    }
+
+    public static func displayName(for modelID: String, catalog: [ZdrModelInfo]? = nil) -> String {
+        guard let catalog else {
+            return builtinModelsByID[modelID]?.displayName ?? modelID
+        }
+        return catalog.first(where: { $0.id == modelID })?.displayName ?? modelID
     }
 }
 
@@ -3781,23 +3804,47 @@ public struct ZdrUsageSummary: Codable, Sendable, Equatable {
     }
 }
 
-// MARK: - Cloud Sandboxes (MicroVMs) & Platform Tools Types (`api.zdr.sh/v1`)
+// MARK: - Cloud Sandboxes & Platform Tools Types (`api.zdr.sh/v1`)
 
 public struct CloudBetaStatus: Codable, Sendable, Equatable {
+    public let member: Bool
+    public let product: Bool
+    public let tier: String?
     public let enabled: Bool
+    public let betaOnly: Bool
     public let microvm: Bool
     public let features: [String]
 
+    public var isSandboxesAvailable: Bool {
+        product && enabled && (member || !betaOnly)
+    }
+
     private enum CodingKeys: String, CodingKey {
+        case member
+        case product
+        case tier
         case enabled
+        case betaOnly = "beta_only"
         case beta
         case microvm
         case boxes
         case features
     }
 
-    public init(enabled: Bool, microvm: Bool = false, features: [String] = []) {
+    public init(
+        enabled: Bool,
+        member: Bool? = nil,
+        product: Bool? = nil,
+        tier: String? = nil,
+        betaOnly: Bool = false,
+        microvm: Bool = false,
+        features: [String] = []
+    ) {
         self.enabled = enabled
+        self.member = member ?? enabled
+        self.product = product ?? enabled
+        self.tier = tier
+        self.betaOnly = betaOnly
         self.microvm = microvm
         self.features = features
     }
@@ -3809,42 +3856,330 @@ public struct CloudBetaStatus: Codable, Sendable, Equatable {
         let rawMicrovm = try c.decodeIfPresent(Bool.self, forKey: .microvm)
         let rawBoxes = try c.decodeIfPresent(Bool.self, forKey: .boxes)
         let rawFeatures = try c.decodeIfPresent([String].self, forKey: .features) ?? []
+        let rawMember = try c.decodeIfPresent(Bool.self, forKey: .member)
+        let rawProduct = try c.decodeIfPresent(Bool.self, forKey: .product)
+        let rawTier = try c.decodeIfPresent(String.self, forKey: .tier)
+        let rawBetaOnly = try c.decodeIfPresent(Bool.self, forKey: .betaOnly)
+
         let featuresHasBox = rawFeatures.contains { f in
             let low = f.lowercased()
             return low.contains("microvm") || low.contains("box") || low.contains("sandbox")
         }
         self.features = rawFeatures
         self.microvm = (rawMicrovm ?? false) || (rawBoxes ?? false) || featuresHasBox
-        self.enabled = (rawEnabled ?? false) || (rawBeta ?? false) || self.microvm
+        let resolvedEnabled = rawEnabled ?? ((rawBeta ?? false) || self.microvm)
+        self.enabled = resolvedEnabled
+        self.member = rawMember ?? resolvedEnabled
+        self.product = rawProduct ?? resolvedEnabled
+        self.tier = rawTier
+        self.betaOnly = rawBetaOnly ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(member, forKey: .member)
+        try c.encode(product, forKey: .product)
+        try c.encodeIfPresent(tier, forKey: .tier)
         try c.encode(enabled, forKey: .enabled)
+        try c.encode(betaOnly, forKey: .betaOnly)
         try c.encode(microvm, forKey: .microvm)
         try c.encode(features, forKey: .features)
+    }
+}
+
+public enum CloudSandboxSize: String, Codable, Sendable, Equatable, Hashable, CaseIterable, Identifiable {
+    case micro
+    case s
+    case m
+    case l
+
+    public static let defaultSize: CloudSandboxSize = .s
+
+    public var id: String { rawValue }
+
+    public var vcpus: Int {
+        switch self {
+        case .micro: 1
+        case .s: 2
+        case .m: 4
+        case .l: 8
+        }
+    }
+
+    public var memMiB: Int {
+        switch self {
+        case .micro: 2048
+        case .s: 4096
+        case .m: 8192
+        case .l: 16384
+        }
+    }
+
+    public var memGiB: Int {
+        memMiB / 1024
+    }
+
+    public var diskGiB: Int {
+        64
+    }
+
+    public var hourlyRateEur: Double {
+        switch self {
+        case .micro: 0.0075
+        case .s: 0.015
+        case .m: 0.03
+        case .l: 0.06
+        }
+    }
+
+    public var hourlyRateLabel: String {
+        switch self {
+        case .micro: "€0.0075/hr"
+        case .s: "€0.015/hr"
+        case .m: "€0.03/hr"
+        case .l: "€0.06/hr"
+        }
+    }
+
+    public var displayName: String {
+        switch self {
+        case .micro: "Micro"
+        case .s: "Small"
+        case .m: "Medium"
+        case .l: "Large"
+        }
+    }
+
+    public var specLabel: String {
+        "\(vcpus) vCPU · \(memGiB) GB"
+    }
+
+    public var supportsDesktop: Bool {
+        self != .micro
+    }
+
+    /// Grow-only upgrade targets strictly larger than this size.
+    public var largerSizes: [CloudSandboxSize] {
+        switch self {
+        case .micro: [.s, .m, .l]
+        case .s: [.m, .l]
+        case .m: [.l]
+        case .l: []
+        }
+    }
+}
+
+public struct CloudSandboxPort: Codable, Sendable, Equatable, Hashable, Identifiable {
+    public enum Access: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
+        case `private` = "private"
+        case `public` = "public"
+
+        public var displayName: String {
+            switch self {
+            case .private: "Private"
+            case .public: "Public"
+            }
+        }
+    }
+
+    public let port: Int
+    public let url: String
+    public let access: Access
+
+    public var id: Int { port }
+
+    private enum CodingKeys: String, CodingKey {
+        case port
+        case url
+        case access
+    }
+
+    public init(port: Int, url: String, access: Access = .private) {
+        self.port = port
+        self.url = url
+        self.access = access
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.port = try c.decode(Int.self, forKey: .port)
+        self.url = try c.decodeIfPresent(String.self, forKey: .url) ?? ""
+        let rawAccess = try c.decodeIfPresent(String.self, forKey: .access)?.lowercased() ?? "private"
+        self.access = Access(rawValue: rawAccess) ?? .private
+    }
+}
+
+public struct CloudSandboxUsage: Codable, Sendable, Equatable, Hashable {
+    public let computeSeconds: Int64?
+    public let storageGiB: Double?
+    public let costEur: Double?
+
+    private enum CodingKeys: String, CodingKey {
+        case computeSeconds = "compute_seconds"
+        case storageGiB = "storage_gib"
+        case costEur = "cost_eur"
+    }
+
+    public init(computeSeconds: Int64? = nil, storageGiB: Double? = nil, costEur: Double? = nil) {
+        self.computeSeconds = computeSeconds
+        self.storageGiB = storageGiB
+        self.costEur = costEur
+    }
+}
+
+public struct CloudSandboxZDRMeta: Codable, Sendable, Equatable, Hashable {
+    public let dataResidency: String?
+    public let retentionDays: Int?
+
+    private enum CodingKeys: String, CodingKey {
+        case dataResidency = "data_residency"
+        case retentionDays = "retention_days"
+    }
+
+    public init(dataResidency: String? = nil, retentionDays: Int? = nil) {
+        self.dataResidency = dataResidency
+        self.retentionDays = retentionDays
     }
 }
 
 public struct CloudSandboxSummary: Codable, Sendable, Equatable, Hashable, Identifiable {
     public let id: String
     public let name: String
-    public let status: String
+    public let hostname: String?
+    public let state: String
+    public let size: String?
+    public let vcpus: Int?
+    public let memMiB: Int?
+    public let diskGiB: Int?
+    public let diskBytes: Int64?
+    public let ip: String?
+    public let ipv6: String?
     public let image: String?
-    public let region: String?
+    public let forkedFrom: String?
+    public let createdAt: String?
     public let updatedAt: String?
+    public let lastActiveAt: String?
+    public let keepAwake: Bool
+    public let idleTimeoutSeconds: Int?
+    public let wakeOnStopped: Bool
+    public let bootedFromDisk: Bool
+    public let connected: Bool
+    public let desktop: Bool
+    public let ports: [CloudSandboxPort]
+    public let sshKeys: [String]
+    public let project: String?
+    public let exitNode: String?
+    public let stopReason: String?
+    public let hostStatus: String?
+    public let usage: CloudSandboxUsage?
+    public let zdr: CloudSandboxZDRMeta?
+    public let region: String?
+
+    /// Backwards-compatible alias for `state`.
+    public var status: String { state }
 
     private enum CodingKeys: String, CodingKey {
         case id
         case name
-        case status
+        case hostname
         case state
+        case status
+        case size
+        case vcpus
+        case memMiB = "mem_mib"
+        case diskGiB = "disk_gib"
+        case diskBytes = "disk_bytes"
+        case ip
+        case ipv6
         case image
-        case region
-        case updatedAt = "updated_at"
+        case forkedFrom = "forked_from"
         case createdAt = "created_at"
+        case updatedAt = "updated_at"
+        case lastActiveAt = "last_active_at"
+        case keepAwake = "keep_awake"
+        case idleTimeoutSeconds = "idle_timeout_s"
+        case wakeOnStopped = "wake_on_stopped"
+        case bootedFromDisk = "booted_from_disk"
+        case connected
+        case desktop
+        case ports
+        case sshKeys = "ssh_keys"
+        case project
+        case exitNode = "exit_node"
+        case stopReason = "stop_reason"
+        case hostStatus = "host_status"
+        case usage
+        case zdr
+        case region
     }
 
+    public init(
+        id: String,
+        name: String,
+        state: String,
+        hostname: String? = nil,
+        size: String? = nil,
+        vcpus: Int? = nil,
+        memMiB: Int? = nil,
+        diskGiB: Int? = nil,
+        diskBytes: Int64? = nil,
+        ip: String? = nil,
+        ipv6: String? = nil,
+        image: String? = nil,
+        forkedFrom: String? = nil,
+        createdAt: String? = nil,
+        updatedAt: String? = nil,
+        lastActiveAt: String? = nil,
+        keepAwake: Bool = false,
+        idleTimeoutSeconds: Int? = nil,
+        wakeOnStopped: Bool = false,
+        bootedFromDisk: Bool = false,
+        connected: Bool = false,
+        desktop: Bool = false,
+        ports: [CloudSandboxPort] = [],
+        sshKeys: [String] = [],
+        project: String? = nil,
+        exitNode: String? = nil,
+        stopReason: String? = nil,
+        hostStatus: String? = nil,
+        usage: CloudSandboxUsage? = nil,
+        zdr: CloudSandboxZDRMeta? = nil,
+        region: String? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.hostname = hostname
+        self.state = state
+        self.size = size
+        self.vcpus = vcpus
+        self.memMiB = memMiB
+        self.diskGiB = diskGiB
+        self.diskBytes = diskBytes
+        self.ip = ip
+        self.ipv6 = ipv6
+        self.image = image
+        self.forkedFrom = forkedFrom
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+        self.lastActiveAt = lastActiveAt
+        self.keepAwake = keepAwake
+        self.idleTimeoutSeconds = idleTimeoutSeconds
+        self.wakeOnStopped = wakeOnStopped
+        self.bootedFromDisk = bootedFromDisk
+        self.connected = connected
+        self.desktop = desktop
+        self.ports = ports
+        self.sshKeys = sshKeys
+        self.project = project
+        self.exitNode = exitNode
+        self.stopReason = stopReason
+        self.hostStatus = hostStatus
+        self.usage = usage
+        self.zdr = zdr
+        self.region = region
+    }
+
+    /// Backwards-compatible initializer accepting `status:`.
     public init(
         id: String,
         name: String,
@@ -3853,12 +4188,14 @@ public struct CloudSandboxSummary: Codable, Sendable, Equatable, Hashable, Ident
         region: String? = nil,
         updatedAt: String? = nil
     ) {
-        self.id = id
-        self.name = name
-        self.status = status
-        self.image = image
-        self.region = region
-        self.updatedAt = updatedAt
+        self.init(
+            id: id,
+            name: name,
+            state: status,
+            image: image,
+            updatedAt: updatedAt,
+            region: region
+        )
     }
 
     public init(from decoder: Decoder) throws {
@@ -3869,41 +4206,224 @@ public struct CloudSandboxSummary: Codable, Sendable, Equatable, Hashable, Ident
         let resolvedID = decodedID ?? resolvedName
         self.id = resolvedID
         self.name = resolvedName
-        let rawStatus = try c.decodeIfPresent(String.self, forKey: .status)
-            ?? c.decodeIfPresent(String.self, forKey: .state)
+        self.hostname = try c.decodeIfPresent(String.self, forKey: .hostname)
+        let rawState = try c.decodeIfPresent(String.self, forKey: .state)
+            ?? c.decodeIfPresent(String.self, forKey: .status)
             ?? "unknown"
-        self.status = rawStatus
+        self.state = rawState
+        self.size = try c.decodeIfPresent(String.self, forKey: .size)
+        self.vcpus = try c.decodeIfPresent(Int.self, forKey: .vcpus)
+        self.memMiB = try c.decodeIfPresent(Int.self, forKey: .memMiB)
+        self.diskGiB = try c.decodeIfPresent(Int.self, forKey: .diskGiB)
+        self.diskBytes = try c.decodeIfPresent(Int64.self, forKey: .diskBytes)
+        self.ip = try c.decodeIfPresent(String.self, forKey: .ip)
+        self.ipv6 = try c.decodeIfPresent(String.self, forKey: .ipv6)
         self.image = try c.decodeIfPresent(String.self, forKey: .image)
+        self.forkedFrom = try c.decodeIfPresent(String.self, forKey: .forkedFrom)
+        let decodedCreatedAt = try c.decodeIfPresent(String.self, forKey: .createdAt)
+        self.createdAt = decodedCreatedAt
+        self.updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt) ?? decodedCreatedAt
+        self.lastActiveAt = try c.decodeIfPresent(String.self, forKey: .lastActiveAt)
+        self.keepAwake = try c.decodeIfPresent(Bool.self, forKey: .keepAwake) ?? false
+        self.idleTimeoutSeconds = try c.decodeIfPresent(Int.self, forKey: .idleTimeoutSeconds)
+        self.wakeOnStopped = try c.decodeIfPresent(Bool.self, forKey: .wakeOnStopped) ?? false
+        self.bootedFromDisk = try c.decodeIfPresent(Bool.self, forKey: .bootedFromDisk) ?? false
+        self.connected = try c.decodeIfPresent(Bool.self, forKey: .connected) ?? false
+        self.desktop = try c.decodeIfPresent(Bool.self, forKey: .desktop) ?? false
+        self.ports = try c.decodeIfPresent([CloudSandboxPort].self, forKey: .ports) ?? []
+        self.sshKeys = try c.decodeIfPresent([String].self, forKey: .sshKeys) ?? []
+        self.project = try c.decodeIfPresent(String.self, forKey: .project)
+        self.exitNode = try c.decodeIfPresent(String.self, forKey: .exitNode)
+        self.stopReason = try c.decodeIfPresent(String.self, forKey: .stopReason)
+        self.hostStatus = try c.decodeIfPresent(String.self, forKey: .hostStatus)
+        self.usage = try c.decodeIfPresent(CloudSandboxUsage.self, forKey: .usage)
+        self.zdr = try c.decodeIfPresent(CloudSandboxZDRMeta.self, forKey: .zdr)
         self.region = try c.decodeIfPresent(String.self, forKey: .region)
-        self.updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt)
-            ?? c.decodeIfPresent(String.self, forKey: .createdAt)
     }
 
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(id, forKey: .id)
         try c.encode(name, forKey: .name)
-        try c.encode(status, forKey: .status)
+        try c.encodeIfPresent(hostname, forKey: .hostname)
+        try c.encode(state, forKey: .state)
+        try c.encodeIfPresent(size, forKey: .size)
+        try c.encodeIfPresent(vcpus, forKey: .vcpus)
+        try c.encodeIfPresent(memMiB, forKey: .memMiB)
+        try c.encodeIfPresent(diskGiB, forKey: .diskGiB)
+        try c.encodeIfPresent(diskBytes, forKey: .diskBytes)
+        try c.encodeIfPresent(ip, forKey: .ip)
+        try c.encodeIfPresent(ipv6, forKey: .ipv6)
         try c.encodeIfPresent(image, forKey: .image)
-        try c.encodeIfPresent(region, forKey: .region)
+        try c.encodeIfPresent(forkedFrom, forKey: .forkedFrom)
+        try c.encodeIfPresent(createdAt, forKey: .createdAt)
         try c.encodeIfPresent(updatedAt, forKey: .updatedAt)
+        try c.encodeIfPresent(lastActiveAt, forKey: .lastActiveAt)
+        try c.encode(keepAwake, forKey: .keepAwake)
+        try c.encodeIfPresent(idleTimeoutSeconds, forKey: .idleTimeoutSeconds)
+        try c.encode(wakeOnStopped, forKey: .wakeOnStopped)
+        try c.encode(bootedFromDisk, forKey: .bootedFromDisk)
+        try c.encode(connected, forKey: .connected)
+        try c.encode(desktop, forKey: .desktop)
+        try c.encode(ports, forKey: .ports)
+        try c.encode(sshKeys, forKey: .sshKeys)
+        try c.encodeIfPresent(project, forKey: .project)
+        try c.encodeIfPresent(exitNode, forKey: .exitNode)
+        try c.encodeIfPresent(stopReason, forKey: .stopReason)
+        try c.encodeIfPresent(hostStatus, forKey: .hostStatus)
+        try c.encodeIfPresent(usage, forKey: .usage)
+        try c.encodeIfPresent(zdr, forKey: .zdr)
+        try c.encodeIfPresent(region, forKey: .region)
+    }
+
+    private var normalizedState: String {
+        state.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
     public var isRunning: Bool {
-        status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "running"
+        normalizedState == "running"
+    }
+
+    public var isSuspended: Bool {
+        normalizedState == "suspended"
+    }
+
+    public var isStopped: Bool {
+        normalizedState == "stopped"
+    }
+
+    public var isFailed: Bool {
+        normalizedState == "failed"
+    }
+
+    public var isTransitioning: Bool {
+        switch normalizedState {
+        case "creating", "starting", "suspending", "resuming",
+             "stopping", "snapshotting", "forking", "resizing", "deleting":
+            return true
+        default:
+            return false
+        }
+    }
+
+    public var parsedSize: CloudSandboxSize? {
+        guard let raw = size?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !raw.isEmpty else {
+            return nil
+        }
+        return CloudSandboxSize(rawValue: raw)
     }
 
     public var displayStatus: String {
-        let cleaned = status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleaned = normalizedState
         switch cleaned {
-        case "running": return "Running"
-        case "stopped": return "Stopped"
-        case "suspended": return "Suspended"
+        case "creating": return "Creating"
         case "starting": return "Starting"
+        case "running": return "Running"
+        case "suspending": return "Suspending"
+        case "suspended": return "Suspended"
+        case "resuming": return "Resuming"
         case "stopping": return "Stopping"
+        case "stopped": return "Stopped"
+        case "snapshotting": return "Snapshotting"
+        case "forking": return "Forking"
+        case "resizing": return "Resizing"
+        case "deleting": return "Deleting"
+        case "deleted": return "Deleted"
+        case "failed": return "Failed"
         default:
             return cleaned.isEmpty ? "Unknown" : cleaned.prefix(1).uppercased() + cleaned.dropFirst()
         }
+    }
+
+    public var imageDisplayName: String {
+        guard let raw = image?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return "Agent"
+        }
+        switch raw.lowercased() {
+        case "agent": return "Agent"
+        case "base": return "Base"
+        case "python": return "Python"
+        case "node": return "Node.js"
+        case "browser": return "Browser"
+        case "dev": return "Developer"
+        case "desktop": return "Desktop"
+        default: return raw
+        }
+    }
+
+    public var sizeSpecLabel: String {
+        let resolvedVCPUs = vcpus ?? parsedSize?.vcpus
+        let resolvedMemMiB = memMiB ?? parsedSize?.memMiB
+        if let v = resolvedVCPUs, let m = resolvedMemMiB, v > 0, m > 0 {
+            if m % 1024 == 0 {
+                return "\(v) vCPU · \(m / 1024) GB"
+            }
+            let gb = Double(m) / 1024.0
+            return String(format: "%d vCPU · %.1f GB", v, gb)
+        }
+        if let parsedSize {
+            return parsedSize.specLabel
+        }
+        if let rawSize = size?.trimmingCharacters(in: .whitespacesAndNewlines), !rawSize.isEmpty {
+            return rawSize.uppercased()
+        }
+        return ""
+    }
+
+    public var detailSpecLine: String {
+        var parts: [String] = [imageDisplayName]
+        let spec = sizeSpecLabel
+        if !spec.isEmpty {
+            parts.append(spec)
+        }
+        if let disk = diskGiB ?? parsedSize?.diskGiB, disk > 0 {
+            parts.append("\(disk) GB")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    public var preferredLifecycleAction: CloudSandboxLifecycleAction? {
+        if isRunning { return .suspend }
+        if isSuspended { return .resume }
+        if isStopped { return .start }
+        return nil
+    }
+
+    public func withOptimisticState(_ newState: String) -> CloudSandboxSummary {
+        CloudSandboxSummary(
+            id: id,
+            name: name,
+            state: newState,
+            hostname: hostname,
+            size: size,
+            vcpus: vcpus,
+            memMiB: memMiB,
+            diskGiB: diskGiB,
+            diskBytes: diskBytes,
+            ip: ip,
+            ipv6: ipv6,
+            image: image,
+            forkedFrom: forkedFrom,
+            createdAt: createdAt,
+            updatedAt: updatedAt,
+            lastActiveAt: lastActiveAt,
+            keepAwake: keepAwake,
+            idleTimeoutSeconds: idleTimeoutSeconds,
+            wakeOnStopped: wakeOnStopped,
+            bootedFromDisk: bootedFromDisk,
+            connected: connected,
+            desktop: desktop,
+            ports: ports,
+            sshKeys: sshKeys,
+            project: project,
+            exitNode: exitNode,
+            stopReason: stopReason,
+            hostStatus: hostStatus,
+            usage: usage,
+            zdr: zdr,
+            region: region
+        )
     }
 }
 
@@ -3921,6 +4441,780 @@ public enum CloudSandboxLifecycleAction: String, Codable, Sendable, Equatable, C
         case .resume: "Resume"
         }
     }
+
+    public var optimisticState: String {
+        switch self {
+        case .start: "starting"
+        case .stop: "stopping"
+        case .suspend: "suspending"
+        case .resume: "resuming"
+        }
+    }
+}
+
+public struct CloudSandboxImage: Codable, Sendable, Equatable, Hashable, Identifiable {
+    public let name: String
+    public let displayName: String
+    public let description: String?
+    public let desktop: Bool
+    public let isDefault: Bool
+    public let sizes: [String]
+    public let tags: [String]
+    public let warmSizes: [String]
+    public let readyHosts: Int
+    public let kernelVersion: String?
+    public let rootfsBytes: Int64?
+    public let builtAt: String?
+
+    public var id: String { name }
+
+    private enum CodingKeys: String, CodingKey {
+        case name
+        case displayName = "display_name"
+        case description
+        case desktop
+        case isDefault = "is_default"
+        case sizes
+        case tags
+        case warmSizes = "warm_sizes"
+        case readyHosts = "ready_hosts"
+        case kernelVersion = "kernel_version"
+        case rootfsBytes = "rootfs_bytes"
+        case builtAt = "built_at"
+    }
+
+    public init(
+        name: String,
+        displayName: String,
+        description: String? = nil,
+        desktop: Bool = false,
+        isDefault: Bool = false,
+        sizes: [String] = ["micro", "s", "m", "l"],
+        tags: [String] = [],
+        warmSizes: [String] = [],
+        readyHosts: Int = 0,
+        kernelVersion: String? = nil,
+        rootfsBytes: Int64? = nil,
+        builtAt: String? = nil
+    ) {
+        self.name = name
+        self.displayName = displayName
+        self.description = description
+        self.desktop = desktop
+        self.isDefault = isDefault
+        self.sizes = sizes
+        self.tags = tags
+        self.warmSizes = warmSizes
+        self.readyHosts = readyHosts
+        self.kernelVersion = kernelVersion
+        self.rootfsBytes = rootfsBytes
+        self.builtAt = builtAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawName = try c.decode(String.self, forKey: .name)
+        self.name = rawName
+        let rawDisplay = try c.decodeIfPresent(String.self, forKey: .displayName)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.displayName = (rawDisplay?.isEmpty == false) ? rawDisplay! : rawName.capitalized
+        self.description = try c.decodeIfPresent(String.self, forKey: .description)
+        self.desktop = try c.decodeIfPresent(Bool.self, forKey: .desktop) ?? false
+        self.isDefault = try c.decodeIfPresent(Bool.self, forKey: .isDefault) ?? false
+        self.sizes = try c.decodeIfPresent([String].self, forKey: .sizes) ?? []
+        self.tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
+        self.warmSizes = try c.decodeIfPresent([String].self, forKey: .warmSizes) ?? []
+        self.readyHosts = try c.decodeIfPresent(Int.self, forKey: .readyHosts) ?? 0
+        self.kernelVersion = try c.decodeIfPresent(String.self, forKey: .kernelVersion)
+        self.rootfsBytes = try c.decodeIfPresent(Int64.self, forKey: .rootfsBytes)
+        self.builtAt = try c.decodeIfPresent(String.self, forKey: .builtAt)
+    }
+
+    public var supportedSizes: [CloudSandboxSize] {
+        let mapped = sizes.compactMap { CloudSandboxSize(rawValue: $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) }
+        if !mapped.isEmpty {
+            return CloudSandboxSize.allCases.filter { mapped.contains($0) }
+        }
+        return desktop ? [.s, .m, .l] : CloudSandboxSize.allCases
+    }
+
+    public func isWarm(for size: CloudSandboxSize) -> Bool {
+        warmSizes.contains { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == size.rawValue }
+    }
+}
+
+public struct CloudSandboxSnapshot: Codable, Sendable, Equatable, Hashable, Identifiable {
+    public let id: String
+    public let name: String
+    public let alias: String?
+    public let gallery: Bool
+    public let createdAt: String
+    public let size: String?
+    public let project: String?
+    public let sourceBox: String?
+    public let diskBytes: Int64?
+    public let memoryBytes: Int64?
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case alias
+        case gallery
+        case createdAt = "created_at"
+        case size
+        case project
+        case sourceBox = "source_box"
+        case diskBytes = "disk_bytes"
+        case memoryBytes = "memory_bytes"
+    }
+
+    public init(
+        id: String,
+        name: String,
+        alias: String? = nil,
+        gallery: Bool = false,
+        createdAt: String = "",
+        size: String? = nil,
+        project: String? = nil,
+        sourceBox: String? = nil,
+        diskBytes: Int64? = nil,
+        memoryBytes: Int64? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.alias = alias
+        self.gallery = gallery
+        self.createdAt = createdAt
+        self.size = size
+        self.project = project
+        self.sourceBox = sourceBox
+        self.diskBytes = diskBytes
+        self.memoryBytes = memoryBytes
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawName = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        self.id = try c.decodeIfPresent(String.self, forKey: .id) ?? rawName
+        self.name = rawName.isEmpty ? self.id : rawName
+        self.alias = try c.decodeIfPresent(String.self, forKey: .alias)
+        self.gallery = try c.decodeIfPresent(Bool.self, forKey: .gallery) ?? false
+        self.createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt) ?? ""
+        self.size = try c.decodeIfPresent(String.self, forKey: .size)
+        self.project = try c.decodeIfPresent(String.self, forKey: .project)
+        self.sourceBox = try c.decodeIfPresent(String.self, forKey: .sourceBox)
+        self.diskBytes = try c.decodeIfPresent(Int64.self, forKey: .diskBytes)
+        self.memoryBytes = try c.decodeIfPresent(Int64.self, forKey: .memoryBytes)
+    }
+
+    public var parsedSize: CloudSandboxSize? {
+        size.flatMap { CloudSandboxSize(rawValue: $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) }
+    }
+
+    public var displayName: String {
+        if let alias = alias?.trimmingCharacters(in: .whitespacesAndNewlines), !alias.isEmpty {
+            return alias
+        }
+        return name
+    }
+}
+
+public struct CloudSandboxSnapshotList: Codable, Sendable, Equatable {
+    public let snapshots: [CloudSandboxSnapshot]
+    public let gallery: [CloudSandboxSnapshot]
+
+    public init(snapshots: [CloudSandboxSnapshot] = [], gallery: [CloudSandboxSnapshot] = []) {
+        self.snapshots = snapshots
+        self.gallery = gallery
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.snapshots = try c.decodeIfPresent([CloudSandboxSnapshot].self, forKey: .snapshots) ?? []
+        self.gallery = try c.decodeIfPresent([CloudSandboxSnapshot].self, forKey: .gallery) ?? []
+    }
+}
+
+public struct CloudSandboxCreateRequest: Codable, Sendable, Equatable {
+    public let name: String?
+    public let size: CloudSandboxSize?
+    public let fromSnapshot: String?
+    public let image: String?
+    public let project: String?
+    public let keepAwake: Bool?
+    public let idleTimeoutSeconds: Int?
+    public let wakeOnStopped: Bool?
+
+    private enum CodingKeys: String, CodingKey {
+        case name
+        case size
+        case fromSnapshot = "from"
+        case image
+        case project
+        case keepAwake = "keep_awake"
+        case idleTimeoutSeconds = "idle_timeout_s"
+        case wakeOnStopped = "wake_on_stopped"
+    }
+
+    public init(
+        name: String? = nil,
+        size: CloudSandboxSize? = nil,
+        fromSnapshot: String? = nil,
+        image: String? = nil,
+        project: String? = nil,
+        keepAwake: Bool? = nil,
+        idleTimeoutSeconds: Int? = nil,
+        wakeOnStopped: Bool? = nil
+    ) {
+        self.name = name
+        self.size = size
+        self.fromSnapshot = fromSnapshot
+        self.image = image
+        self.project = project
+        self.keepAwake = keepAwake
+        self.idleTimeoutSeconds = idleTimeoutSeconds
+        self.wakeOnStopped = wakeOnStopped
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        if let trimmedName = name?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmedName.isEmpty {
+            try c.encode(trimmedName, forKey: .name)
+        }
+        if let from = fromSnapshot?.trimmingCharacters(in: .whitespacesAndNewlines), !from.isEmpty {
+            // Gateway rule: `from` and `image` are mutually exclusive; snapshot pins `size`.
+            try c.encode(from, forKey: .fromSnapshot)
+        } else {
+            if let size {
+                try c.encode(size.rawValue, forKey: .size)
+            }
+            if let img = image?.trimmingCharacters(in: .whitespacesAndNewlines), !img.isEmpty {
+                try c.encode(img, forKey: .image)
+            }
+        }
+        if let project = project?.trimmingCharacters(in: .whitespacesAndNewlines), !project.isEmpty {
+            try c.encode(project, forKey: .project)
+        }
+        try c.encodeIfPresent(keepAwake, forKey: .keepAwake)
+        try c.encodeIfPresent(idleTimeoutSeconds, forKey: .idleTimeoutSeconds)
+        try c.encodeIfPresent(wakeOnStopped, forKey: .wakeOnStopped)
+    }
+}
+
+public struct CloudSandboxPatchRequest: Codable, Sendable, Equatable {
+    public enum IdleTimeoutPatch: Sendable, Equatable, Hashable {
+        case unchanged
+        case clear
+        case seconds(Int)
+    }
+
+    public let keepAwake: Bool?
+    public let idleTimeout: IdleTimeoutPatch
+    public let wakeOnStopped: Bool?
+
+    private enum CodingKeys: String, CodingKey {
+        case keepAwake = "keep_awake"
+        case idleTimeoutSeconds = "idle_timeout_s"
+        case wakeOnStopped = "wake_on_stopped"
+    }
+
+    public init(
+        keepAwake: Bool? = nil,
+        idleTimeout: IdleTimeoutPatch = .unchanged,
+        wakeOnStopped: Bool? = nil
+    ) {
+        self.keepAwake = keepAwake
+        self.idleTimeout = idleTimeout
+        self.wakeOnStopped = wakeOnStopped
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.keepAwake = try c.decodeIfPresent(Bool.self, forKey: .keepAwake)
+        self.wakeOnStopped = try c.decodeIfPresent(Bool.self, forKey: .wakeOnStopped)
+        if c.contains(.idleTimeoutSeconds) {
+            if try c.decodeNil(forKey: .idleTimeoutSeconds) {
+                self.idleTimeout = .clear
+            } else {
+                self.idleTimeout = .seconds(try c.decode(Int.self, forKey: .idleTimeoutSeconds))
+            }
+        } else {
+            self.idleTimeout = .unchanged
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(keepAwake, forKey: .keepAwake)
+        switch idleTimeout {
+        case .unchanged:
+            break
+        case .clear:
+            try c.encodeNil(forKey: .idleTimeoutSeconds)
+        case .seconds(let value):
+            try c.encode(value, forKey: .idleTimeoutSeconds)
+        }
+        try c.encodeIfPresent(wakeOnStopped, forKey: .wakeOnStopped)
+    }
+}
+
+public struct CloudSandboxStats: Codable, Sendable, Equatable {
+    public struct ProcessStats: Codable, Sendable, Equatable {
+        public let cpuNs: UInt64?
+        public let memoryRssBytes: UInt64?
+        public let diskUsedBytes: UInt64?
+        public let netRxBytes: UInt64?
+        public let netTxBytes: UInt64?
+        public let execCount: UInt64?
+        public let uptimeSeconds: UInt64?
+
+        private enum CodingKeys: String, CodingKey {
+            case cpuNs = "cpu_ns"
+            case memoryRssBytes = "memory_rss_bytes"
+            case diskUsedBytes = "disk_used_bytes"
+            case netRxBytes = "net_rx_bytes"
+            case netTxBytes = "net_tx_bytes"
+            case execCount = "exec_count"
+            case uptimeSeconds = "uptime_s"
+        }
+
+        public init(
+            cpuNs: UInt64? = nil,
+            memoryRssBytes: UInt64? = nil,
+            diskUsedBytes: UInt64? = nil,
+            netRxBytes: UInt64? = nil,
+            netTxBytes: UInt64? = nil,
+            execCount: UInt64? = nil,
+            uptimeSeconds: UInt64? = nil
+        ) {
+            self.cpuNs = cpuNs
+            self.memoryRssBytes = memoryRssBytes
+            self.diskUsedBytes = diskUsedBytes
+            self.netRxBytes = netRxBytes
+            self.netTxBytes = netTxBytes
+            self.execCount = execCount
+            self.uptimeSeconds = uptimeSeconds
+        }
+    }
+
+    public struct CgroupStats: Codable, Sendable, Equatable {
+        public let cpuUsec: UInt64?
+        public let memoryCurrentBytes: UInt64?
+        public let memoryPeakBytes: UInt64?
+        public let pidsCurrent: UInt64?
+        public let oomKills: UInt64?
+
+        private enum CodingKeys: String, CodingKey {
+            case cpuUsec = "cpu_usec"
+            case memoryCurrentBytes = "memory_current_bytes"
+            case memoryPeakBytes = "memory_peak_bytes"
+            case pidsCurrent = "pids_current"
+            case oomKills = "oom_kills"
+        }
+
+        public init(
+            cpuUsec: UInt64? = nil,
+            memoryCurrentBytes: UInt64? = nil,
+            memoryPeakBytes: UInt64? = nil,
+            pidsCurrent: UInt64? = nil,
+            oomKills: UInt64? = nil
+        ) {
+            self.cpuUsec = cpuUsec
+            self.memoryCurrentBytes = memoryCurrentBytes
+            self.memoryPeakBytes = memoryPeakBytes
+            self.pidsCurrent = pidsCurrent
+            self.oomKills = oomKills
+        }
+    }
+
+    public struct GuestStats: Codable, Sendable, Equatable {
+        public let cpuNs: UInt64?
+        public let memoryUsedBytes: UInt64?
+        public let memoryTotalBytes: UInt64?
+        public let diskUsedBytes: UInt64?
+        public let netRxBytes: UInt64?
+        public let netTxBytes: UInt64?
+        public let processes: UInt32?
+        public let loadAvg1m: Double?
+        public let bootID: String?
+        public let uptimeSeconds: UInt64?
+
+        private enum CodingKeys: String, CodingKey {
+            case cpuNs = "cpu_ns"
+            case memoryUsedBytes = "memory_used_bytes"
+            case memoryTotalBytes = "memory_total_bytes"
+            case diskUsedBytes = "disk_used_bytes"
+            case netRxBytes = "net_rx_bytes"
+            case netTxBytes = "net_tx_bytes"
+            case processes
+            case loadAvg1m = "load_avg_1m"
+            case bootID = "boot_id"
+            case uptimeSeconds = "uptime_s"
+        }
+
+        public init(
+            cpuNs: UInt64? = nil,
+            memoryUsedBytes: UInt64? = nil,
+            memoryTotalBytes: UInt64? = nil,
+            diskUsedBytes: UInt64? = nil,
+            netRxBytes: UInt64? = nil,
+            netTxBytes: UInt64? = nil,
+            processes: UInt32? = nil,
+            loadAvg1m: Double? = nil,
+            bootID: String? = nil,
+            uptimeSeconds: UInt64? = nil
+        ) {
+            self.cpuNs = cpuNs
+            self.memoryUsedBytes = memoryUsedBytes
+            self.memoryTotalBytes = memoryTotalBytes
+            self.diskUsedBytes = diskUsedBytes
+            self.netRxBytes = netRxBytes
+            self.netTxBytes = netTxBytes
+            self.processes = processes
+            self.loadAvg1m = loadAvg1m
+            self.bootID = bootID
+            self.uptimeSeconds = uptimeSeconds
+        }
+    }
+
+    public let boxID: String
+    public let state: String?
+    public let stats: ProcessStats?
+    public let cgroup: CgroupStats?
+    public let guest: GuestStats?
+    public let firecrackerVersion: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case boxID = "box_id"
+        case state
+        case stats
+        case cgroup
+        case guest
+        case firecrackerVersion = "firecracker_version"
+    }
+
+    public init(
+        boxID: String,
+        state: String? = nil,
+        stats: ProcessStats? = nil,
+        cgroup: CgroupStats? = nil,
+        guest: GuestStats? = nil,
+        firecrackerVersion: String? = nil
+    ) {
+        self.boxID = boxID
+        self.state = state
+        self.stats = stats
+        self.cgroup = cgroup
+        self.guest = guest
+        self.firecrackerVersion = firecrackerVersion
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.boxID = try c.decodeIfPresent(String.self, forKey: .boxID) ?? ""
+        self.state = try c.decodeIfPresent(String.self, forKey: .state)
+        self.stats = try c.decodeIfPresent(ProcessStats.self, forKey: .stats)
+        self.cgroup = try c.decodeIfPresent(CgroupStats.self, forKey: .cgroup)
+        self.guest = try c.decodeIfPresent(GuestStats.self, forKey: .guest)
+        self.firecrackerVersion = try c.decodeIfPresent(String.self, forKey: .firecrackerVersion)
+    }
+
+    public var effectiveUptimeSeconds: UInt64? {
+        guest?.uptimeSeconds ?? stats?.uptimeSeconds
+    }
+
+    public var effectiveMemoryUsedBytes: UInt64? {
+        guest?.memoryUsedBytes ?? cgroup?.memoryCurrentBytes ?? stats?.memoryRssBytes
+    }
+
+    public var effectiveMemoryTotalBytes: UInt64? {
+        guest?.memoryTotalBytes
+    }
+
+    public var effectiveDiskUsedBytes: UInt64? {
+        guest?.diskUsedBytes ?? stats?.diskUsedBytes
+    }
+
+    public var effectiveProcessCount: UInt64? {
+        if let procs = guest?.processes { return UInt64(procs) }
+        return cgroup?.pidsCurrent
+    }
+
+    public var effectiveLoadAvg1m: Double? {
+        guest?.loadAvg1m
+    }
+}
+
+public struct CloudSandboxLogs: Codable, Sendable, Equatable {
+    public let lines: [String]
+
+    public init(lines: [String] = []) {
+        self.lines = lines
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.lines = try c.decodeIfPresent([String].self, forKey: .lines) ?? []
+    }
+}
+
+public struct CloudSandboxEgressPolicy: Codable, Sendable, Equatable {
+    public enum Mode: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
+        case allowAll = "allow_all"
+        case blockAll = "block_all"
+
+        public var displayName: String {
+            switch self {
+            case .allowAll: "Allow all outbound"
+            case .blockAll: "Allow-list only"
+            }
+        }
+    }
+
+    public let mode: Mode
+    public let allow: [String]
+    public let deny: [String]
+
+    public init(mode: Mode = .allowAll, allow: [String] = [], deny: [String] = []) {
+        self.mode = mode
+        self.allow = allow
+        self.deny = deny
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawMode = try c.decodeIfPresent(String.self, forKey: .mode)?.lowercased() ?? "allow_all"
+        self.mode = Mode(rawValue: rawMode) ?? .allowAll
+        self.allow = try c.decodeIfPresent([String].self, forKey: .allow) ?? []
+        self.deny = try c.decodeIfPresent([String].self, forKey: .deny) ?? []
+    }
+}
+
+public struct CloudSandboxLifecycleEvent: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let at: String
+    public let type: String
+    public let action: String?
+    public let eventID: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case at
+        case type
+        case action
+        case eventID = "event_id"
+    }
+
+    public init(
+        id: String,
+        at: String,
+        type: String,
+        action: String? = nil,
+        eventID: String? = nil
+    ) {
+        self.id = id
+        self.at = at
+        self.type = type
+        self.action = action
+        self.eventID = eventID
+    }
+
+    public var inferredBoxState: String? {
+        switch type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "created": "creating"
+        case "starting": "starting"
+        case "started", "resumed", "resized", "running": "running"
+        case "suspending": "suspending"
+        case "suspended": "suspended"
+        case "resuming": "resuming"
+        case "stopping": "stopping"
+        case "stopped": "stopped"
+        case "snapshotting": "snapshotting"
+        case "forking": "forking"
+        case "resizing": "resizing"
+        case "deleting": "deleting"
+        case "deleted": "deleted"
+        case "failed": "failed"
+        default: nil
+        }
+    }
+}
+
+public enum CloudSandboxExecStreamEvent: Sendable, Equatable {
+    case stdout(String)
+    case stderr(String)
+    case exit(
+        exitCode: Int,
+        timedOut: Bool,
+        durationMs: Int64?,
+        stdoutTruncated: Bool,
+        stderrTruncated: Bool
+    )
+    case error(String)
+}
+
+public struct CloudSandboxFileEntry: Codable, Sendable, Equatable, Hashable, Identifiable {
+    public let name: String
+    public let path: String
+    public let isDirectory: Bool
+
+    public var id: String { path }
+
+    public init(name: String, path: String, isDirectory: Bool) {
+        self.name = name
+        self.path = path
+        self.isDirectory = isDirectory
+    }
+
+    /// Parses `ls -1Ap` output for a directory into sorted entries (directories first).
+    public static func parseLsOutput(_ stdout: String, directory: String) -> [CloudSandboxFileEntry] {
+        var cleanDir = directory.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanDir.isEmpty { cleanDir = "/workspace" }
+        while cleanDir.count > 1 && cleanDir.hasSuffix("/") {
+            cleanDir.removeLast()
+        }
+
+        var entries: [CloudSandboxFileEntry] = []
+        for rawLine in stdout.split(whereSeparator: \.isNewline) {
+            let line = String(rawLine)
+            guard !line.isEmpty, line != "./", line != "../" else { continue }
+            let isDir = line.hasSuffix("/")
+            let cleanName = isDir ? String(line.dropLast()) : line
+            guard !cleanName.isEmpty, cleanName != ".", cleanName != ".." else { continue }
+            let fullPath = cleanDir == "/" ? "/\(cleanName)" : "\(cleanDir)/\(cleanName)"
+            entries.append(CloudSandboxFileEntry(name: cleanName, path: fullPath, isDirectory: isDir))
+        }
+        return entries.sorted { lhs, rhs in
+            if lhs.isDirectory != rhs.isDirectory {
+                return lhs.isDirectory && !rhs.isDirectory
+            }
+            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+        }
+    }
+}
+
+public struct CloudSandboxFileReadResult: Sendable, Equatable {
+    public let content: String
+    public let totalBytes: Int64
+    public let isTruncated: Bool
+    public let isBinary: Bool
+
+    public init(content: String, totalBytes: Int64, isTruncated: Bool = false, isBinary: Bool = false) {
+        self.content = content
+        self.totalBytes = totalBytes
+        self.isTruncated = isTruncated
+        self.isBinary = isBinary
+    }
+}
+
+public enum CloudSandboxValidator: Sendable {
+    /// Strict create/rename name rule: `^[a-z0-9][a-z0-9-]{0,23}$` (1..24 chars).
+    public static func isValidCreateOrRenameName(_ raw: String) -> Bool {
+        let bytes = Array(raw.utf8)
+        guard !bytes.isEmpty, bytes.count <= 24 else { return false }
+        let first = bytes[0]
+        let firstValid = (first >= 0x30 && first <= 0x39) || (first >= 0x61 && first <= 0x7A)
+        guard firstValid else { return false }
+        return bytes.dropFirst().allSatisfy { b in
+            (b >= 0x30 && b <= 0x39) || (b >= 0x61 && b <= 0x7A) || b == 0x2D
+        }
+    }
+
+    /// Strict snapshot name rule: `^[A-Za-z0-9._-]{1,48}$` (and never `.` or containing `..`).
+    public static func isValidSnapshotName(_ raw: String) -> Bool {
+        let bytes = Array(raw.utf8)
+        guard !bytes.isEmpty, bytes.count <= 48, raw != ".", !raw.contains("..") else {
+            return false
+        }
+        return bytes.allSatisfy { b in
+            (b >= 0x30 && b <= 0x39)
+                || (b >= 0x41 && b <= 0x5A)
+                || (b >= 0x61 && b <= 0x7A)
+                || b == 0x2E || b == 0x5F || b == 0x2D
+        }
+    }
+
+    /// Exposable port rule: `80` or `1024...65535`, excluding internal guest agent port `49983`.
+    public static func isValidExposePort(_ port: Int) -> Bool {
+        guard port != 49983 else { return false }
+        return port == 80 || (1024...65535).contains(port)
+    }
+
+    /// Desktop streaming ports (`5900`, `6080`) are enforced private-only by the gateway.
+    public static func isPrivateOnlyPort(_ port: Int) -> Bool {
+        port == 5900 || port == 6080
+    }
+
+    /// Resolves a relative sandbox path under `baseDirectory` (default `/workspace`) and
+    /// rejects empty paths, `..`, NUL, `\r`, `\n`, and paths exceeding 4096 UTF-8 bytes.
+    public static func resolveSandboxPath(
+        _ rawPath: String,
+        baseDirectory: String = "/workspace"
+    ) -> String? {
+        guard !rawPath.isEmpty,
+              !rawPath.contains("\0"),
+              !rawPath.contains("\r"),
+              !rawPath.contains("\n"),
+              !rawPath.contains("..") else {
+            return nil
+        }
+        let trimmed = rawPath.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty, trimmed.utf8.count <= 4096 else {
+            return nil
+        }
+
+        let combined: String
+        if trimmed.hasPrefix("/") {
+            combined = trimmed
+        } else {
+            var base = baseDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
+            if base.isEmpty || !base.hasPrefix("/") {
+                base = "/workspace"
+            }
+            while base.count > 1 && base.hasSuffix("/") {
+                base.removeLast()
+            }
+            var relative = trimmed
+            while relative.hasPrefix("./") {
+                relative = String(relative.dropFirst(2))
+            }
+            if relative == "." || relative.isEmpty {
+                combined = base
+            } else {
+                combined = base == "/" ? "/\(relative)" : "\(base)/\(relative)"
+            }
+        }
+
+        // Collapse duplicate slashes while preserving a leading slash.
+        var collapsed = ""
+        collapsed.reserveCapacity(combined.count)
+        var prevWasSlash = false
+        for ch in combined {
+            if ch == "/" {
+                if !prevWasSlash {
+                    collapsed.append(ch)
+                    prevWasSlash = true
+                }
+            } else {
+                collapsed.append(ch)
+                prevWasSlash = false
+            }
+        }
+        if collapsed.count > 1 && collapsed.hasSuffix("/") {
+            collapsed.removeLast()
+        }
+        guard !collapsed.isEmpty,
+              collapsed.utf8.count <= 4096,
+              !collapsed.contains("..") else {
+            return nil
+        }
+        return collapsed
+    }
+
+    /// Safely wraps a value in POSIX single quotes for shell arguments.
+    public static func shellSingleQuote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
 }
 
 public struct CloudSandboxExecResult: Codable, Sendable, Equatable {
@@ -3929,6 +5223,10 @@ public struct CloudSandboxExecResult: Codable, Sendable, Equatable {
     public let exitCode: Int32
     public let running: Bool
     public let jobID: String?
+    public let timedOut: Bool
+    public let durationMs: Int64?
+    public let stdoutTruncated: Bool
+    public let stderrTruncated: Bool
 
     private enum CodingKeys: String, CodingKey {
         case stdout
@@ -3937,6 +5235,10 @@ public struct CloudSandboxExecResult: Codable, Sendable, Equatable {
         case running
         case job
         case jobID = "job_id"
+        case timedOut = "timed_out"
+        case durationMs = "duration_ms"
+        case stdoutTruncated = "stdout_truncated"
+        case stderrTruncated = "stderr_truncated"
     }
 
     public init(
@@ -3944,13 +5246,21 @@ public struct CloudSandboxExecResult: Codable, Sendable, Equatable {
         stderr: String = "",
         exitCode: Int32 = 0,
         running: Bool = false,
-        jobID: String? = nil
+        jobID: String? = nil,
+        timedOut: Bool = false,
+        durationMs: Int64? = nil,
+        stdoutTruncated: Bool = false,
+        stderrTruncated: Bool = false
     ) {
         self.stdout = stdout
         self.stderr = stderr
         self.exitCode = exitCode
         self.running = running
         self.jobID = jobID
+        self.timedOut = timedOut
+        self.durationMs = durationMs
+        self.stdoutTruncated = stdoutTruncated
+        self.stderrTruncated = stderrTruncated
     }
 
     public init(from decoder: Decoder) throws {
@@ -3961,6 +5271,10 @@ public struct CloudSandboxExecResult: Codable, Sendable, Equatable {
         self.running = try c.decodeIfPresent(Bool.self, forKey: .running) ?? false
         self.jobID = try c.decodeIfPresent(String.self, forKey: .job)
             ?? c.decodeIfPresent(String.self, forKey: .jobID)
+        self.timedOut = try c.decodeIfPresent(Bool.self, forKey: .timedOut) ?? false
+        self.durationMs = try c.decodeIfPresent(Int64.self, forKey: .durationMs)
+        self.stdoutTruncated = try c.decodeIfPresent(Bool.self, forKey: .stdoutTruncated) ?? false
+        self.stderrTruncated = try c.decodeIfPresent(Bool.self, forKey: .stderrTruncated) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -3970,6 +5284,10 @@ public struct CloudSandboxExecResult: Codable, Sendable, Equatable {
         try c.encode(exitCode, forKey: .exitCode)
         try c.encode(running, forKey: .running)
         try c.encodeIfPresent(jobID, forKey: .jobID)
+        try c.encode(timedOut, forKey: .timedOut)
+        try c.encodeIfPresent(durationMs, forKey: .durationMs)
+        try c.encode(stdoutTruncated, forKey: .stdoutTruncated)
+        try c.encode(stderrTruncated, forKey: .stderrTruncated)
     }
 }
 
@@ -4017,6 +5335,8 @@ public struct CloudWebBrowseResult: Codable, Sendable, Equatable {
 }
 
 public struct CloudToolCall: Codable, Sendable, Equatable, Hashable, Identifiable {
+    private static let argumentsDecoderLock = OSAllocatedUnfairLock<JSONDecoder>(initialState: JSONDecoder())
+
     public let id: String
     public let name: String
     public let argumentsJSON: String
@@ -4035,7 +5355,7 @@ public struct CloudToolCall: Codable, Sendable, Equatable, Hashable, Identifiabl
 
     public var parsedArguments: JSONValue {
         guard let data = argumentsJSON.data(using: .utf8),
-              let decoded = try? JSONDecoder().decode(JSONValue.self, from: data) else {
+              let decoded = Self.argumentsDecoderLock.withLock({ try? $0.decode(JSONValue.self, from: data) }) else {
             return .object([:])
         }
         return decoded

@@ -157,6 +157,36 @@ struct UITextComplianceTests {
         #expect(!composerSlice.contains("coordinator.activeStatusVerb"))
         #expect(!composerSlice.contains("coordinator.pendingApproval"))
         #expect(!composerSlice.contains("coordinator.isApprovalMinimized"))
+        #expect(!composerSlice.contains("coordinator.dictationAudioLevel"))
+
+        // Build 13 lazy ShareLink + 120 Hz scroll/streaming isolation guards
+        #expect(!rootSrc.contains("ShareLink(item: coordinator.redactedShareText"))
+        #expect(!sidebarSrc.contains("ShareLink(item: coordinator.exportSessionMarkdown"))
+        #expect(rootSrc.contains("final class StreamScrollTracker"))
+        #expect(rootSrc.contains("struct LiveStreamingMessageRow"))
+
+        // Build 13 Cloud Sandbox sheets: native insetGrouped, zero Layer-1 glass, zero billing/infra jargon
+        let sandboxSheetFiles = [
+            repoRoot.appendingPathComponent("ZDRApp/App/Features/CreateCloudSandboxSheetView.swift"),
+            repoRoot.appendingPathComponent("ZDRApp/App/Features/CloudSandboxDetailSheetView.swift")
+        ]
+        let forbiddenInfraTerms = ["microvm", "cgroup", "rootfs", "firecracker", "cidr"]
+        let forbiddenBillingTerms = ["€", "/hr", "eur", "top up", "app/billing", "purchase", "buy credit"]
+        for sheetURL in sandboxSheetFiles {
+            let sheetSrc = try String(contentsOf: sheetURL, encoding: .utf8)
+            #expect(sheetSrc.contains(".listStyle(.insetGrouped)"), "\(sheetURL.lastPathComponent) must use .insetGrouped")
+            #expect(!sheetSrc.contains(".glassEffect"), "\(sheetURL.lastPathComponent) must not apply Layer-1 glass")
+            #expect(!sheetSrc.contains(".zdrGlassChrome"), "\(sheetURL.lastPathComponent) must not apply Layer-1 glass")
+            for literal in extractStringLiterals(from: sheetSrc) {
+                let low = literal.lowercased()
+                for term in forbiddenInfraTerms {
+                    #expect(!low.contains(term), "Forbidden infra term '\(term)' in \(sheetURL.lastPathComponent): \(literal)")
+                }
+                for term in forbiddenBillingTerms {
+                    #expect(!low.contains(term), "Forbidden billing/pricing term '\(term)' in \(sheetURL.lastPathComponent): \(literal)")
+                }
+            }
+        }
 
         #expect(CloudModelPickerView.compactContextLabel(1_048_576) == "1M")
         #expect(CloudModelPickerView.compactContextLabel(262_144) == "262k")
@@ -340,11 +370,11 @@ struct UITextComplianceTests {
         #expect(byType["NSPrivacyAccessedAPICategoryUserDefaults"]?.contains("CA92.1") == true)
         #expect(byType["NSPrivacyAccessedAPICategoryFileTimestamp"]?.contains("C617.1") == true)
 
-        // 3. Build 12 version verification in project.pbxproj
+        // 3. Build 13 version verification in project.pbxproj
         let pbxprojURL = repoRoot.appendingPathComponent("ZDRApp.xcodeproj/project.pbxproj")
         let pbxproj = try String(contentsOf: pbxprojURL, encoding: .utf8)
-        #expect(pbxproj.contains("CURRENT_PROJECT_VERSION = 12;"))
-        #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 11;"))
+        #expect(pbxproj.contains("CURRENT_PROJECT_VERSION = 13;"))
+        #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 12;"))
 
         // 4. AppIntents metadata copy hygiene + App Store ITMS-90626 Siri compliance
         let intentTexts: [String] = [

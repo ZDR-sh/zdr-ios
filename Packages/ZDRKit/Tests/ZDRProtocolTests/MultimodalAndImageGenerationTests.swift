@@ -307,7 +307,7 @@ struct MultimodalAndImageGenerationTests {
         let stub = StubImageGenerator { prompt, style in
             let n = callCount.increment()
             if prompt == "slow cancel test" {
-                try await Task.sleep(nanoseconds: 2_000_000_000)
+                try await Task.sleep(nanoseconds: 10_000_000_000)
             }
             if prompt == "trigger error" {
                 throw ZDRImageGenerationError.unavailableOnDevice

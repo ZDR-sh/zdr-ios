@@ -64,6 +64,7 @@ public actor EphemeralLocalVault {
     private let allowSecureEnclave: Bool
     private var memoryRecords: [String: Data] = [:]
     private var cachedKEMKey: VaultKEMKey?
+    private var directoryProtected = false
 
     public init(
         mode: ZDRStorageMode = .encryptedOnDevice,
@@ -411,14 +412,7 @@ public actor EphemeralLocalVault {
 
     private func loadExistingKEMKey() throws -> VaultKEMKey? {
         if let cachedKEMKey {
-            // Confirm tier lock still exists in Keychain (guards against external burn).
-            if try keychain.load(
-                service: ZDRKeychainService.localVault,
-                account: ZDRVaultKeychainAccount.mlkem768Tier
-            ) != nil {
-                return cachedKEMKey
-            }
-            self.cachedKEMKey = nil
+            return cachedKEMKey
         }
 
         guard let tierData = try keychain.load(
@@ -430,6 +424,7 @@ public actor EphemeralLocalVault {
 
         guard let tierRaw = String(data: tierData, encoding: .utf8),
               let recordedTier = LocalVaultProtectionTier(rawValue: tierRaw) else {
+            cachedKEMKey = nil
             throw ZDRCryptoError.invalidEncoding
         }
 
@@ -438,12 +433,14 @@ public actor EphemeralLocalVault {
             // Fail-closed anti-downgrade invariant: once provisioned on Secure Enclave,
             // NEVER silently downgrade to software on hardware unavailability or load failure.
             guard allowSecureEnclave && SecureEnclave.isAvailable else {
+                cachedKEMKey = nil
                 throw ZDRCryptoError.hardwareKeyUnavailable
             }
             guard let blob = try keychain.load(
                 service: ZDRKeychainService.localVault,
                 account: ZDRVaultKeychainAccount.mlkem768SecureEnclaveBlob
             ) else {
+                cachedKEMKey = nil
                 throw ZDRCryptoError.hardwareKeyUnavailable
             }
             do {
@@ -452,6 +449,7 @@ public actor EphemeralLocalVault {
                 cachedKEMKey = loaded
                 return loaded
             } catch {
+                cachedKEMKey = nil
                 throw ZDRCryptoError.hardwareKeyUnavailable
             }
 
@@ -460,6 +458,7 @@ public actor EphemeralLocalVault {
                 service: ZDRKeychainService.localVault,
                 account: ZDRVaultKeychainAccount.mlkem768SoftwareIC
             ) else {
+                cachedKEMKey = nil
                 throw ZDRCryptoError.invalidKeyLength
             }
             defer { zeroize(&icBlob) }
@@ -469,6 +468,7 @@ public actor EphemeralLocalVault {
                 cachedKEMKey = loaded
                 return loaded
             } catch {
+                cachedKEMKey = nil
                 throw ZDRCryptoError.authenticationFailed
             }
         }
@@ -528,6 +528,7 @@ public actor EphemeralLocalVault {
 
     private func burnOnDiskVaultOnly() throws {
         cachedKEMKey = nil
+        directoryProtected = false
         // Cryptographic erasure FIRST: destroy ML-KEM-768 blobs, tier lock, and legacy v1 key
         // BEFORE removing any files from disk.
         try keychain.delete(
@@ -554,14 +555,23 @@ public actor EphemeralLocalVault {
     }
 
     private func ensureProtectedDirectory() throws {
+        guard !directoryProtected else {
+            return
+        }
         if !fileManager.fileExists(atPath: vaultDirectoryURL.path) {
             try fileManager.createDirectory(
                 at: vaultDirectoryURL,
                 withIntermediateDirectories: true,
                 attributes: [.protectionKey: FileProtectionType.complete]
             )
+        } else {
+            try fileManager.setAttributes(
+                [.protectionKey: FileProtectionType.complete],
+                ofItemAtPath: vaultDirectoryURL.path
+            )
         }
         try excludeFromBackup(vaultDirectoryURL)
+        directoryProtected = true
     }
 
     private func excludeFromBackup(_ url: URL) throws {

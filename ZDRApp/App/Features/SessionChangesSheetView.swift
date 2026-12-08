@@ -28,7 +28,7 @@ struct SessionChangesSheetView: View {
                     .background(ZDRColor.canvas)
                 } else {
                     ScrollView {
-                        VStack(alignment: .leading, spacing: ZDRSpacing.lg) {
+                        LazyVStack(alignment: .leading, spacing: ZDRSpacing.lg) {
                             if !coordinator.sessionDiffs.isEmpty {
                                 diffsSection
                             }
@@ -98,7 +98,7 @@ struct SessionChangesSheetView: View {
     // MARK: - Changed Files
 
     private var diffsSection: some View {
-        VStack(alignment: .leading, spacing: ZDRSpacing.sm) {
+        LazyVStack(alignment: .leading, spacing: ZDRSpacing.sm) {
             HStack(spacing: ZDRSpacing.xs) {
                 Text("Changed files")
                     .font(ZDRTypography.micro.weight(.medium))

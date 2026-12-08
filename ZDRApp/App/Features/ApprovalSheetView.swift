@@ -16,11 +16,15 @@ struct ApprovalSheetView: View {
     @State private var copiedCommand = false
     @State private var copyResetTask: Task<Void, Never>?
     @State private var holdResetToken = 0
+    @State private var hasTimedOutLocally = false
     @State private var warningHapticTick = 0
     @State private var denyHapticTick = 0
     @State private var allowHapticTick = 0
 
     private var isPendingInteraction: Bool {
+        if hasTimedOutLocally {
+            return false
+        }
         if let challenge = coordinator.pendingApproval,
            remainingSeconds(for: challenge, at: Date()) <= 0 {
             return false
@@ -114,63 +118,73 @@ struct ApprovalSheetView: View {
         let hasHiddenChars = sanitizedHeadline.detectedHiddenCharacters
             || sanitizedCommand.detectedHiddenCharacters
             || sanitizedCwd.detectedHiddenCharacters
+        let isExpiredNow = hasTimedOutLocally
+            || remainingSeconds(for: challenge, at: Date()) <= 0
+            || coordinator.approvalState == .expired
 
-        return TimelineView(.animation(minimumInterval: 1.0, paused: !isPendingInteraction)) { context in
-            let remaining = remainingSeconds(for: challenge, at: context.date)
-            let isExpiredNow = remaining <= 0 || coordinator.approvalState == .expired
+        return ScrollView {
+            VStack(alignment: .leading, spacing: ZDRSpacing.md) {
+                provenanceStrip(cwd: sanitizedCwd.displayText)
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: ZDRSpacing.md) {
-                    provenanceStrip(cwd: sanitizedCwd.displayText)
+                Text(sanitizedHeadline.displayText)
+                    .font(ZDRTypography.sheetTitle)
+                    .foregroundStyle(ZDRColor.inkPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
 
-                    Text(sanitizedHeadline.displayText)
-                        .font(ZDRTypography.sheetTitle)
-                        .foregroundStyle(ZDRColor.inkPrimary)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    if challenge.riskTier >= .high {
-                        ZDRSectionNotice(
-                            systemImage: "exclamationmark.triangle.fill",
-                            message: challenge.riskTier == .critical
-                                ? "Critical risk. Review carefully before approving."
-                                : "High risk. Cannot be undone.",
-                            tone: .danger
-                        )
-                        .accessibilityIdentifier("approval.riskBanner")
-                    }
-
-                    if hasHiddenChars {
-                        ZDRSectionNotice(
-                            systemImage: "eye.trianglebadge.exclamationmark",
-                            message: "Hidden characters were revealed in this request. Inspect carefully before approving.",
-                            tone: .danger
-                        )
-                    }
-
-                    commandWell(sanitizedCommand.displayText, toolName: challenge.toolName)
-
-                    metadataTable(
-                        challenge: challenge,
-                        cwd: sanitizedCwd.displayText,
-                        remainingSeconds: remaining
+                if challenge.riskTier >= .high {
+                    ZDRSectionNotice(
+                        systemImage: "exclamationmark.triangle.fill",
+                        message: challenge.riskTier == .critical
+                            ? "Critical risk. Review carefully before approving."
+                            : "High risk. Cannot be undone.",
+                        tone: .danger
                     )
-
-                    if let errorMessage = coordinator.approvalErrorMessage, !errorMessage.isEmpty {
-                        ZDRSectionNotice(
-                            systemImage: "exclamationmark.circle.fill",
-                            message: errorMessage,
-                            tone: .danger
-                        )
-                    }
+                    .accessibilityIdentifier("approval.riskBanner")
                 }
-                .padding(.horizontal, ZDRSpacing.screenMargin)
-                .padding(.top, ZDRSpacing.sm)
-                .padding(.bottom, ZDRSpacing.lg)
+
+                if hasHiddenChars {
+                    ZDRSectionNotice(
+                        systemImage: "eye.trianglebadge.exclamationmark",
+                        message: "Hidden characters were revealed in this request. Inspect carefully before approving.",
+                        tone: .danger
+                    )
+                }
+
+                commandWell(sanitizedCommand.displayText, toolName: challenge.toolName)
+
+                metadataTable(
+                    challenge: challenge,
+                    cwd: sanitizedCwd.displayText
+                )
+
+                if let errorMessage = coordinator.approvalErrorMessage, !errorMessage.isEmpty {
+                    ZDRSectionNotice(
+                        systemImage: "exclamationmark.circle.fill",
+                        message: errorMessage,
+                        tone: .danger
+                    )
+                }
             }
-            .background(ZDRColor.rail)
-            .zdrSoftScrollEdge()
-            .safeAreaBar(edge: .bottom, spacing: 0) {
-                bottomActionBar(challenge: challenge, isExpiredNow: isExpiredNow)
+            .padding(.horizontal, ZDRSpacing.screenMargin)
+            .padding(.top, ZDRSpacing.sm)
+            .padding(.bottom, ZDRSpacing.lg)
+        }
+        .background(ZDRColor.rail)
+        .zdrSoftScrollEdge()
+        .safeAreaBar(edge: .bottom, spacing: 0) {
+            bottomActionBar(challenge: challenge, isExpiredNow: isExpiredNow)
+        }
+        .task(id: challenge.challengeID) {
+            let initialRemaining = remainingSeconds(for: challenge, at: Date())
+            if initialRemaining <= 0 {
+                hasTimedOutLocally = true
+                return
+            }
+            hasTimedOutLocally = false
+            try? await Task.sleep(for: .seconds(initialRemaining))
+            guard !Task.isCancelled else { return }
+            if remainingSeconds(for: challenge, at: Date()) <= 0 {
+                hasTimedOutLocally = true
             }
         }
     }
@@ -283,8 +297,7 @@ struct ApprovalSheetView: View {
 
     private func metadataTable(
         challenge: ApprovalChallenge,
-        cwd: String,
-        remainingSeconds: Int
+        cwd: String
     ) -> some View {
         let shape = RoundedRectangle(cornerRadius: ZDRRadius.card, style: .continuous)
         return VStack(spacing: 0) {
@@ -294,13 +307,21 @@ struct ApprovalSheetView: View {
             Divider().overlay(ZDRColor.hairline).padding(.leading, ZDRSpacing.sm)
             metadataRow(label: "Sandbox", value: challenge.sandboxKind.displayName, monospaced: false)
             Divider().overlay(ZDRColor.hairline).padding(.leading, ZDRSpacing.sm)
-            metadataRow(
-                label: "Expires",
-                value: formatRemaining(remainingSeconds),
-                monospaced: false,
-                valueColor: remainingSeconds <= 60 ? ZDRColor.warning : ZDRColor.inkPrimary,
-                tabular: true
-            )
+            HStack(spacing: ZDRSpacing.sm) {
+                Text("Expires")
+                    .font(ZDRTypography.metadata)
+                    .foregroundStyle(ZDRColor.inkSecondary)
+                    .frame(width: 84, alignment: .leading)
+
+                ApprovalExpiryCountdownLeaf(
+                    challenge: challenge,
+                    isPaused: !isPendingInteraction,
+                    formatRemaining: formatRemaining
+                )
+                .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+            .padding(.horizontal, ZDRSpacing.sm)
+            .padding(.vertical, ZDRSpacing.sm)
         }
         .background(ZDRColor.surface, in: shape)
         .zdrHairlineBorder(in: shape)
@@ -465,13 +486,7 @@ struct ApprovalSheetView: View {
                             if allowsToolOnlyRuleGrant(for: challenge) {
                                 Button {
                                     allowHapticTick += 1
-                                    let grant = ApprovalRuleGrant.toolOnly(toolName: challenge.toolName)
-                                    Task {
-                                        await coordinator.resolvePendingApproval(
-                                            decision: .allowWithRule,
-                                            ruleGrant: grant
-                                        )
-                                    }
+                                    grantSessionRule(.toolOnly(toolName: challenge.toolName))
                                 } label: {
                                     Label("Allow \(challenge.toolName) for this session", systemImage: "checkmark.circle")
                                 }
@@ -479,13 +494,7 @@ struct ApprovalSheetView: View {
                             if let safePrefix {
                                 Button {
                                     allowHapticTick += 1
-                                    let grant = ApprovalRuleGrant.commandPrefix(prefix: safePrefix)
-                                    Task {
-                                        await coordinator.resolvePendingApproval(
-                                            decision: .allowWithRule,
-                                            ruleGrant: grant
-                                        )
-                                    }
+                                    grantSessionRule(.commandPrefix(prefix: safePrefix))
                                 } label: {
                                     Label("Allow \"\(safePrefix)\" for this session", systemImage: "terminal")
                                 }
@@ -534,6 +543,12 @@ struct ApprovalSheetView: View {
         allowsToolOnlyRuleGrant(for: challenge) || suggestedCommandPrefixGrant(for: challenge) != nil
     }
 
+    func grantSessionRule(_ grant: ApprovalRuleGrant) {
+        Task {
+            await coordinator.resolvePendingApproval(decision: .allowWithRule, ruleGrant: grant)
+        }
+    }
+
     private func settledStrip(systemImage: String, label: String, color: Color) -> some View {
         HStack(spacing: ZDRSpacing.xs) {
             Image(systemName: systemImage)
@@ -566,5 +581,25 @@ struct ApprovalSheetView: View {
             }
         }
         return path
+    }
+}
+
+/// Isolated 1 Hz countdown leaf (`P1.5`) so ticking expiry seconds never re-renders
+/// `ApprovalSheetView`'s `ScrollView`, `GlassEffectContainer`, or `HoldToConfirmCapsule`.
+private struct ApprovalExpiryCountdownLeaf: View {
+    let challenge: ApprovalChallenge
+    let isPaused: Bool
+    let formatRemaining: (Int) -> String
+
+    @Environment(\.scenePhase) private var scenePhase
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0, paused: isPaused || scenePhase != .active)) { context in
+            let remaining = challenge.remainingSeconds(at: context.date)
+            Text(formatRemaining(remaining))
+                .font(ZDRTypography.metadata.monospacedDigit())
+                .foregroundStyle(remaining <= 60 ? ZDRColor.warning : ZDRColor.inkPrimary)
+                .lineLimit(1)
+        }
     }
 }

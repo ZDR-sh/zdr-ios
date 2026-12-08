@@ -44,62 +44,137 @@ public enum ZDRAgentPermissionMode: String, Equatable, Hashable, Sendable, CaseI
 
 /// Lifecycle state for a hosted Cloud Sandbox shown in `ZDRAgentControlBar`.
 public enum ZDRCloudSandboxState: Equatable, Hashable, Sendable {
-    case running
-    case stopped
+    case creating
     case starting
+    case running
+    case suspending
+    case suspended
+    case resuming
     case stopping
+    case stopped
+    case snapshotting
+    case forking
+    case resizing
+    case deleting
     case failed(String?)
+
+    /// Maps a backend sandbox state string onto a typed `ZDRCloudSandboxState`.
+    public init(rawState: String, errorMessage: String? = nil) {
+        switch rawState.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "creating", "provisioning":
+            self = .creating
+        case "starting":
+            self = .starting
+        case "running":
+            self = .running
+        case "suspending":
+            self = .suspending
+        case "suspended":
+            self = .suspended
+        case "resuming":
+            self = .resuming
+        case "stopping":
+            self = .stopping
+        case "stopped", "deleted":
+            self = .stopped
+        case "snapshotting":
+            self = .snapshotting
+        case "forking":
+            self = .forking
+        case "resizing":
+            self = .resizing
+        case "deleting":
+            self = .deleting
+        case "failed", "error":
+            self = .failed(errorMessage)
+        default:
+            self = .stopped
+        }
+    }
 
     public var statusLabel: String {
         switch self {
-        case .running: "Running"
-        case .stopped: "Stopped"
+        case .creating: "Creating"
         case .starting: "Starting"
+        case .running: "Running"
+        case .suspending: "Suspending"
+        case .suspended: "Suspended"
+        case .resuming: "Resuming"
         case .stopping: "Stopping"
-        case .failed: "Unavailable"
+        case .stopped: "Stopped"
+        case .snapshotting: "Snapshotting"
+        case .forking: "Forking"
+        case .resizing: "Resizing"
+        case .deleting: "Deleting"
+        case .failed: "Failed"
         }
+    }
+
+    public var displayLabel: String {
+        statusLabel
     }
 
     public var statusSymbol: String {
         switch self {
         case .running: "checkmark.circle.fill"
-        case .stopped: "pause.circle"
-        case .starting, .stopping: "circle.dotted"
+        case .suspended: "pause.circle.fill"
+        case .stopped: "stop.circle"
         case .failed: "exclamationmark.triangle.fill"
+        case .creating, .starting, .suspending, .resuming, .stopping,
+             .snapshotting, .forking, .resizing, .deleting:
+            "circle.dotted"
         }
     }
 
     public var isTransitioning: Bool {
         switch self {
-        case .starting, .stopping: true
-        case .running, .stopped, .failed: false
+        case .creating, .starting, .suspending, .resuming, .stopping,
+             .snapshotting, .forking, .resizing, .deleting:
+            true
+        case .running, .suspended, .stopped, .failed:
+            false
         }
     }
 
     public var lifecycleActionLabel: String? {
         switch self {
-        case .running: "Stop"
+        case .running: "Suspend"
+        case .suspended: "Resume"
         case .stopped, .failed: "Start"
-        case .starting, .stopping: nil
+        case .creating, .starting, .suspending, .resuming, .stopping,
+             .snapshotting, .forking, .resizing, .deleting:
+            nil
         }
     }
 
     public var lifecycleActionSymbol: String? {
         switch self {
-        case .running: "stop.fill"
-        case .stopped: "play.fill"
+        case .running: "pause.fill"
+        case .suspended, .stopped: "play.fill"
         case .failed: "arrow.clockwise"
-        case .starting, .stopping: nil
+        case .creating, .starting, .suspending, .resuming, .stopping,
+             .snapshotting, .forking, .resizing, .deleting:
+            nil
         }
     }
 
-    internal var tone: ZDRStatusTone {
+    public var badgeTone: ZDRStatusTone {
         switch self {
         case .running: .positive
-        case .stopped: .neutral
-        case .starting, .stopping: .warning
+        case .suspended: .warning
         case .failed: .danger
+        case .stopped, .creating, .starting, .suspending, .resuming, .stopping,
+             .snapshotting, .forking, .resizing, .deleting:
+            .neutral
         }
+    }
+
+    public var badgeTint: Color {
+        badgeTone.foreground
+    }
+
+    internal var tone: ZDRStatusTone {
+        badgeTone
     }
 }
 
@@ -111,8 +186,8 @@ public enum ZDRAgentControlContext: Equatable, Hashable, Sendable {
 
 // MARK: - Layer-1 Opaque Agent Control Bar
 
-/// Compact, single-row horizontally adaptive Layer-1 opaque hairline bar (`ZDRColor.surface`
-/// on `ZDRColor.canvas`) surfacing remote workspace context (or Cloud Sandbox lifecycle),
+/// Compact, adaptive Layer-1 opaque hairline bar (`ZDRColor.surface` on `ZDRColor.canvas`)
+/// surfacing remote workspace context or Cloud Sandbox management and lifecycle controls,
 /// 1-tap `Build / Plan` and `Read only / Workspace write` menus, and session changes.
 /// Zero glass, zero gradients.
 public struct ZDRAgentControlBar: View {
@@ -125,6 +200,9 @@ public struct ZDRAgentControlBar: View {
     public let onSelectPermissionMode: ((ZDRAgentPermissionMode) -> Void)?
     public let onTapChanges: (() -> Void)?
     public let onToggleSandboxLifecycle: (() -> Void)?
+    public let onPrimaryAction: (() -> Void)?
+    public let onSecondaryStopAction: (() -> Void)?
+    public let onManageSandbox: (() -> Void)?
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
@@ -139,7 +217,10 @@ public struct ZDRAgentControlBar: View {
         onSelectExecutionMode: ((ZDRAgentExecutionMode) -> Void)? = nil,
         onSelectPermissionMode: ((ZDRAgentPermissionMode) -> Void)? = nil,
         onTapChanges: (() -> Void)? = nil,
-        onToggleSandboxLifecycle: (() -> Void)? = nil
+        onToggleSandboxLifecycle: (() -> Void)? = nil,
+        onPrimaryAction: (() -> Void)? = nil,
+        onSecondaryStopAction: (() -> Void)? = nil,
+        onManageSandbox: (() -> Void)? = nil
     ) {
         self.context = context
         self.executionMode = executionMode
@@ -150,6 +231,9 @@ public struct ZDRAgentControlBar: View {
         self.onSelectPermissionMode = onSelectPermissionMode
         self.onTapChanges = onTapChanges
         self.onToggleSandboxLifecycle = onToggleSandboxLifecycle
+        self.onPrimaryAction = onPrimaryAction
+        self.onSecondaryStopAction = onSecondaryStopAction
+        self.onManageSandbox = onManageSandbox
     }
 
     public nonisolated static func effectivePermissionMode(
@@ -200,18 +284,19 @@ public struct ZDRAgentControlBar: View {
         )
     }
 
-    private var usesStackedPairedLayout: Bool {
-        if case .pairedComputer = context, hasTrailingControls {
-            return true
-        }
-        return false
+    private var effectivePrimarySandboxAction: (() -> Void)? {
+        onPrimaryAction ?? onToggleSandboxLifecycle
+    }
+
+    private var usesStackedLayout: Bool {
+        hasTrailingControls
     }
 
     public var body: some View {
         let shape = RoundedRectangle(cornerRadius: ZDRRadius.tool, style: .continuous)
 
         Group {
-            if usesStackedPairedLayout {
+            if usesStackedLayout {
                 VStack(alignment: .leading, spacing: 0) {
                     contextCluster
                         .padding(.horizontal, ZDRSpacing.sm)
@@ -247,15 +332,8 @@ public struct ZDRAgentControlBar: View {
                 }
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: ZDRSpacing.xs) {
-                        contextCluster
-
-                        if hasTrailingControls {
-                            verticalSeparator
-                            trailingControlChips
-                        }
-                    }
-                    .padding(.horizontal, ZDRSpacing.sm)
+                    contextCluster
+                        .padding(.horizontal, ZDRSpacing.sm)
                 }
                 .scrollEdgeEffectStyle(.soft, for: .horizontal)
                 .frame(minHeight: ZDRSpacing.minTouchTarget)
@@ -292,13 +370,6 @@ public struct ZDRAgentControlBar: View {
         onSelectExecutionMode != nil
             || onSelectPermissionMode != nil
             || (changesLabel != nil && onTapChanges != nil)
-    }
-
-    private var verticalSeparator: some View {
-        Rectangle()
-            .fill(ZDRColor.hairline)
-            .frame(width: 1, height: 18)
-            .accessibilityHidden(true)
     }
 
     @ViewBuilder
@@ -348,17 +419,17 @@ public struct ZDRAgentControlBar: View {
             } else {
                 HStack(spacing: ZDRSpacing.xs) {
                     pathView
-                    if usesStackedPairedLayout {
+                    if usesStackedLayout {
                         Spacer(minLength: ZDRSpacing.xs)
                     }
                     if let cleanBranch, !cleanBranch.isEmpty {
                         branchLabel(cleanBranch, isGitDirty: isGitDirty)
                     }
                 }
-                .frame(maxWidth: usesStackedPairedLayout ? .infinity : nil, alignment: .leading)
+                .frame(maxWidth: usesStackedLayout ? .infinity : nil, alignment: .leading)
             }
         }
-        .frame(minHeight: usesStackedPairedLayout ? 24 : ZDRSpacing.minTouchTarget)
+        .frame(minHeight: usesStackedLayout ? 24 : ZDRSpacing.minTouchTarget)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(Text(pairedComputerAccessibilityLabel(
             path: compactPath,
@@ -404,10 +475,50 @@ public struct ZDRAgentControlBar: View {
 
     private func cloudSandboxCluster(name: String, state: ZDRCloudSandboxState) -> some View {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        return HStack(spacing: ZDRSpacing.xs) {
+
+        return Group {
+            if usesStackedLayout && dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: ZDRSpacing.xs) {
+                    sandboxIdentityControl(name: trimmedName, state: state)
+                    if let primaryAction = effectivePrimarySandboxAction {
+                        sandboxLifecycleControl(
+                            state: state,
+                            primaryAction: primaryAction,
+                            secondaryStopAction: onSecondaryStopAction
+                        )
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                HStack(spacing: ZDRSpacing.xs) {
+                    sandboxIdentityControl(name: trimmedName, state: state)
+
+                    if usesStackedLayout {
+                        Spacer(minLength: ZDRSpacing.xs)
+                    }
+
+                    if let primaryAction = effectivePrimarySandboxAction {
+                        sandboxLifecycleControl(
+                            state: state,
+                            primaryAction: primaryAction,
+                            secondaryStopAction: onSecondaryStopAction
+                        )
+                    }
+                }
+                .frame(maxWidth: usesStackedLayout ? .infinity : nil, alignment: .leading)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func sandboxIdentityControl(name: String, state: ZDRCloudSandboxState) -> some View {
+        let identityRow = HStack(spacing: ZDRSpacing.xs) {
             HStack(spacing: 4) {
                 if state.isTransitioning {
-                    ZDRThinkingPulseMark(size: 10, tint: state.tone.foreground, isActive: true)
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(state.tone.foreground)
+                        .accessibilityHidden(true)
                 } else {
                     Image(systemName: state.statusSymbol)
                         .font(.caption2.weight(.semibold))
@@ -418,53 +529,132 @@ public struct ZDRAgentControlBar: View {
                     .font(ZDRTypography.micro.weight(.medium))
                     .foregroundStyle(state.tone.foreground)
                     .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
             .padding(.horizontal, ZDRSpacing.xs)
             .padding(.vertical, 4)
             .background(state.tone.background, in: Capsule())
             .zdrHairlineBorder(in: Capsule(), color: state.tone.border, strongColor: state.tone.foreground)
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel(Text("Cloud sandbox \(state.statusLabel)"))
 
-            if !trimmedName.isEmpty {
-                Text(trimmedName)
+            if !name.isEmpty {
+                Text(name)
                     .font(ZDRTypography.micro.monospaced())
                     .foregroundStyle(ZDRColor.inkPrimary)
                     .lineLimit(1)
                     .truncationMode(.middle)
+            } else if onManageSandbox != nil {
+                Text("Manage")
+                    .font(ZDRTypography.micro.weight(.medium))
+                    .foregroundStyle(ZDRColor.inkSecondary)
+                    .lineLimit(1)
             }
 
-            if let onToggleSandboxLifecycle {
-                sandboxLifecycleButton(state: state, action: onToggleSandboxLifecycle)
+            if onManageSandbox != nil {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(ZDRColor.inkTertiary)
+                    .accessibilityHidden(true)
             }
+        }
+
+        if let onManageSandbox {
+            let labelText = name.isEmpty
+                ? "Manage cloud sandbox, \(state.statusLabel)"
+                : "Manage cloud sandbox \(name), \(state.statusLabel)"
+            Button {
+                selectionTick += 1
+                onManageSandbox()
+            } label: {
+                identityRow
+                    .frame(minHeight: ZDRSpacing.minTouchTarget, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(ZDRPressScaleButtonStyle())
+            .accessibilityIdentifier("agent.sandboxManageButton")
+            .accessibilityLabel(Text(labelText))
+            .accessibilityHint(Text("Double tap to inspect and manage cloud sandbox."))
+        } else {
+            identityRow
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(Text(
+                    name.isEmpty
+                        ? "Cloud sandbox \(state.statusLabel)"
+                        : "Cloud sandbox \(name), \(state.statusLabel)"
+                ))
         }
     }
 
     @ViewBuilder
-    private func sandboxLifecycleButton(
+    private func sandboxLifecycleControl(
         state: ZDRCloudSandboxState,
-        action: @escaping () -> Void
+        primaryAction: @escaping () -> Void,
+        secondaryStopAction: (() -> Void)?
     ) -> some View {
-        let label = state.lifecycleActionLabel ?? state.statusLabel
-        let symbol = state.lifecycleActionSymbol
-        Button {
-            selectionTick += 1
-            action()
-        } label: {
-            chipChrome(
-                systemImage: symbol,
-                label: label,
-                foreground: state == .running ? ZDRColor.inkPrimary : ZDRColor.primaryActionInk,
-                background: state == .running ? ZDRColor.surfaceElevated : ZDRColor.primaryActionFill,
-                borderColor: state == .running ? ZDRColor.hairlineStrong : ZDRColor.primaryActionFill,
-                showMenuIndicator: false,
-                showPulse: state.isTransitioning
-            )
+        if state.isTransitioning {
+            Button {} label: {
+                chipChrome(
+                    systemImage: nil,
+                    label: state.statusLabel,
+                    foreground: ZDRColor.inkSecondary,
+                    background: ZDRColor.surfaceElevated,
+                    borderColor: ZDRColor.hairline,
+                    showMenuIndicator: false,
+                    showProgress: true
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(true)
+            .accessibilityIdentifier("agent.sandboxLifecycleButton")
+            .accessibilityLabel(Text(state.statusLabel))
+        } else if state == .running, let secondaryStopAction {
+            Menu {
+                Button {
+                    selectionTick += 1
+                    primaryAction()
+                } label: {
+                    Label("Suspend", systemImage: "pause.fill")
+                }
+
+                Button(role: .destructive) {
+                    selectionTick += 1
+                    secondaryStopAction()
+                } label: {
+                    Label("Stop", systemImage: "stop.fill")
+                }
+            } label: {
+                chipChrome(
+                    systemImage: state.lifecycleActionSymbol,
+                    label: state.lifecycleActionLabel ?? "Suspend",
+                    foreground: ZDRColor.inkPrimary,
+                    background: ZDRColor.surfaceElevated,
+                    borderColor: ZDRColor.hairlineStrong,
+                    showMenuIndicator: true
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("agent.sandboxLifecycleButton")
+            .accessibilityLabel(Text("Cloud sandbox lifecycle actions"))
+        } else {
+            let label = state.lifecycleActionLabel ?? state.statusLabel
+            let symbol = state.lifecycleActionSymbol
+            let isSubtleAction = state == .running
+            Button {
+                selectionTick += 1
+                primaryAction()
+            } label: {
+                chipChrome(
+                    systemImage: symbol,
+                    label: label,
+                    foreground: isSubtleAction ? ZDRColor.inkPrimary : ZDRColor.primaryActionInk,
+                    background: isSubtleAction ? ZDRColor.surfaceElevated : ZDRColor.primaryActionFill,
+                    borderColor: isSubtleAction ? ZDRColor.hairlineStrong : ZDRColor.primaryActionFill,
+                    showMenuIndicator: false
+                )
+            }
+            .buttonStyle(ZDRPressScaleButtonStyle())
+            .accessibilityIdentifier("agent.sandboxLifecycleButton")
+            .accessibilityLabel(Text("\(label) cloud sandbox"))
         }
-        .buttonStyle(ZDRPressScaleButtonStyle())
-        .disabled(state.isTransitioning)
-        .accessibilityIdentifier("agent.sandboxLifecycleButton")
-        .accessibilityLabel(Text(state.isTransitioning ? state.statusLabel : "\(label) cloud sandbox"))
     }
 
     internal struct ExecutionModeMenuOption: Identifiable, Equatable, Sendable {
@@ -603,11 +793,14 @@ public struct ZDRAgentControlBar: View {
         background: Color,
         borderColor: Color,
         showMenuIndicator: Bool,
-        showPulse: Bool = false
+        showProgress: Bool = false
     ) -> some View {
         HStack(spacing: 4) {
-            if showPulse {
-                ZDRThinkingPulseMark(size: 10, tint: foreground, isActive: true)
+            if showProgress {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(foreground)
+                    .accessibilityHidden(true)
             } else if let systemImage {
                 Image(systemName: systemImage)
                     .font(.caption2.weight(.medium))

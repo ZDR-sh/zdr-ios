@@ -312,7 +312,11 @@ struct ImageLightboxView: View {
     ) {
         self.payload = payload
         self.onRegenerate = onRegenerate
-        self.decodedImage = UIImage(data: payload.imageData)
+        self.decodedImage = ZDRDecodedImageCache.shared.image(
+            forKey: payload.id,
+            data: payload.imageData,
+            bucket: .full
+        )
         _model = State(
             initialValue: LightboxViewModel(
                 photoSaver: photoSaver,

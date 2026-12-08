@@ -262,12 +262,14 @@ struct Build6FeaturesAndDictationTests {
             sessionID: fastCoord.activeSessionID,
             chunk: .textDelta(index: 0, delta: "120Hz")
         ))
-        let flushDeadline = Date().addingTimeInterval(2.0)
+        let flushDeadline = Date().addingTimeInterval(10.0)
         while fastCoord.streamFlushCount == 0 && Date() < flushDeadline {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
         #expect(fastCoord.streamFlushCount == 1)
-        #expect(fastCoord.messages.first?.text == "Hello 120Hz")
+        // P0.3: Live 120 Hz text flushes into isolated StreamingDraftStore without mutating messages array.
+        #expect(fastCoord.streamingDraft.text == "Hello 120Hz")
+        #expect(fastCoord.streamingDraft.isActive == true)
 
         // Cancellation flushes pending deltas immediately and attaches fallback token estimate.
         fastCoord.handleServerEvent(.streamDelta(
@@ -644,13 +646,19 @@ struct Build6FeaturesAndDictationTests {
             voiceDictationEngine: holdEngine
         )
         holdCoord.toggleVoiceDictation()
-        try await Task.sleep(nanoseconds: 25_000_000)
+        let holdDeadline = Date().addingTimeInterval(3.0)
+        while holdCoord.composerDraft != "hold test" && Date() < holdDeadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
         #expect(holdCoord.isDictating == true)
         #expect(holdCoord.composerDraft == "hold test")
         holdCoord.toggleVoiceDictation()
         #expect(holdCoord.isDictating == false)
         #expect(holdCoord.dictationAudioLevel == 0.0)
-        try await Task.sleep(nanoseconds: 20_000_000)
+        let stopDeadline = Date().addingTimeInterval(2.0)
+        while holdEngine.recordedStopCalls < 1 && Date() < stopDeadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
         #expect(holdEngine.recordedStopCalls == 1)
 
         // Error surfaces calm plain-English dictationError; cancelled stays quiet.

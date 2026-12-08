@@ -552,7 +552,10 @@ struct DeepBranchCoverageTests {
         // Sign in and send draft with attachmentContents while dictating -> stops dictation & sends!
         try await coord.signInWithAPIKey("zdr_deep_test_key_0123456789abcdef")
         coord.toggleVoiceDictation()
-        try await Task.sleep(nanoseconds: 20_000_000)
+        let dictDeadline = Date().addingTimeInterval(2.0)
+        while coord.composerDraft.isEmpty && Date() < dictDeadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
         coord.addAttachment(name: "Notes.md", textContent: "Hello attachment")
         await coord.sendDraft()
         while coord.isGenerating { try? await Task.sleep(nanoseconds: 10_000_000) }

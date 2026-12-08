@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import Network
+import os
 import ZDRCrypto
 
 // MARK: - Connection Preference & Carrier Abstraction
@@ -232,11 +233,34 @@ internal final class URLSessionRemoteWebSocketLink: RemoteWebSocketLink, @unchec
     }
 }
 
-public struct URLSessionRemoteWebSocketConnector: RemoteWebSocketConnector, Sendable {
+public final class URLSessionRemoteWebSocketConnector: RemoteWebSocketConnector, Sendable {
     /// Long-lived WebSocket resource timeout (7 days) so iOS URLSession does not kill active tunnels at 5m.
     private static let longLivedResourceTimeoutSeconds: TimeInterval = 86_400 * 7
 
+    private struct SessionPool: Sendable {
+        var tls13Session: URLSession?
+        var localSession: URLSession?
+    }
+
+    private let poolLock = OSAllocatedUnfairLock<SessionPool>(initialState: SessionPool())
+
     public init() {}
+
+    deinit {
+        invalidateSessions()
+    }
+
+    /// Invalidates any pooled ephemeral WebSocket sessions (for clean disconnect / Burn teardown).
+    public func invalidateSessions() {
+        let (tls, local) = poolLock.withLock { pool -> (URLSession?, URLSession?) in
+            let old = (pool.tls13Session, pool.localSession)
+            pool.tls13Session = nil
+            pool.localSession = nil
+            return old
+        }
+        tls?.invalidateAndCancel()
+        local?.invalidateAndCancel()
+    }
 
     internal static func makeSession(for candidate: RemoteCarrierCandidate) -> URLSession {
         let enforceTLS13 = candidate.requiresTLS13 || candidate.url.scheme?.lowercased() == "wss"
@@ -251,6 +275,33 @@ public struct URLSessionRemoteWebSocketConnector: RemoteWebSocketConnector, Send
             )
     }
 
+    private func sharedSession(for candidate: RemoteCarrierCandidate) -> URLSession {
+        let enforceTLS13 = candidate.requiresTLS13 || candidate.url.scheme?.lowercased() == "wss"
+        return poolLock.withLock { pool in
+            if enforceTLS13 {
+                if let existing = pool.tls13Session {
+                    return existing
+                }
+                let created = ZDRURLSessionFactory.makeEphemeralTLS13Session(
+                    timeoutIntervalForRequest: max(candidate.connectBudgetSeconds, 10.0),
+                    timeoutIntervalForResource: Self.longLivedResourceTimeoutSeconds
+                )
+                pool.tls13Session = created
+                return created
+            } else {
+                if let existing = pool.localSession {
+                    return existing
+                }
+                let created = ZDRURLSessionFactory.makeLocalEphemeralSession(
+                    timeoutIntervalForRequest: max(candidate.connectBudgetSeconds, 10.0),
+                    timeoutIntervalForResource: Self.longLivedResourceTimeoutSeconds
+                )
+                pool.localSession = created
+                return created
+            }
+        }
+    }
+
     public func connect(to candidate: RemoteCarrierCandidate) async throws -> any RemoteWebSocketLink {
         if candidate.requiresTLS13 {
             guard candidate.url.scheme?.lowercased() == "wss",
@@ -259,7 +310,7 @@ public struct URLSessionRemoteWebSocketConnector: RemoteWebSocketConnector, Send
             }
         }
 
-        let session = Self.makeSession(for: candidate)
+        let session = sharedSession(for: candidate)
 
         var request = URLRequest(url: candidate.url)
         request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
@@ -273,7 +324,7 @@ public struct URLSessionRemoteWebSocketConnector: RemoteWebSocketConnector, Send
         let wsTask = session.webSocketTask(with: request)
         wsTask.maximumMessageSize = ZDRRemoteConstants.maxFrameBytes + 4096
         wsTask.resume()
-        return URLSessionRemoteWebSocketLink(task: wsTask, session: session, ownsSession: true)
+        return URLSessionRemoteWebSocketLink(task: wsTask, session: session, ownsSession: false)
     }
 }
 
@@ -285,6 +336,7 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
     public static let defaultKeepalivePongTimeoutSeconds: TimeInterval = 12.0
     public static let defaultReconnectBackoffSeconds: [TimeInterval] = [1.0, 2.0, 4.0, 8.0, 15.0]
     public static let defaultReconnectJitterFraction: Double = 0.15
+    public static let defaultHappyEyeballsHeadStartSeconds: TimeInterval = 0.35
     private static let handshakeTimeoutSeconds: TimeInterval = 8.0
     private static let commandTimeoutSeconds: UInt64 = 120
 
@@ -304,6 +356,7 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
     private let reconnectJitterFraction: Double
     private let autoReconnectEnabled: Bool
     private let maxReconnectAttempts: Int?
+    private let happyEyeballsHeadStartSeconds: TimeInterval
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
@@ -327,8 +380,7 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
     private var pendingPongContinuation: CheckedContinuation<Bool, Never>?
     private var pongCount: UInt64 = 0
     private var pendingReplies: [String: CheckedContinuation<ServerEvent, Error>] = [:]
-    private var seenDurableEventKeys: Set<String> = []
-    private var seenDurableEventOrder: [String] = []
+    private var durableEventDedup = DurableEventDedupRingBuffer(capacity: RemotePQCHarnessTransport.maxSeenEventKeys)
     private var lastReceivedEventSeq: UInt64?
     private var lastPongAt: Date?
     private var lastNetworkSignature: String?
@@ -350,7 +402,8 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
         reconnectBackoffSeconds: [TimeInterval] = RemotePQCHarnessTransport.defaultReconnectBackoffSeconds,
         reconnectJitterFraction: Double = RemotePQCHarnessTransport.defaultReconnectJitterFraction,
         autoReconnectEnabled: Bool = true,
-        maxReconnectAttempts: Int? = nil
+        maxReconnectAttempts: Int? = nil,
+        happyEyeballsHeadStartSeconds: TimeInterval = RemotePQCHarnessTransport.defaultHappyEyeballsHeadStartSeconds
     ) {
         self.pairedHarness = pairedHarness
         self.identityStore = identityStore
@@ -367,6 +420,7 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
         self.reconnectJitterFraction = min(max(0.0, reconnectJitterFraction), 0.5)
         self.autoReconnectEnabled = autoReconnectEnabled
         self.maxReconnectAttempts = maxReconnectAttempts
+        self.happyEyeballsHeadStartSeconds = max(0.01, happyEyeballsHeadStartSeconds)
 
         let initialMode: HarnessTransportMode
         if connectionPreference == .automatic,
@@ -568,8 +622,7 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
         }
 
         failAllPendingReplies(with: ZDRTransportError.notConnected)
-        seenDurableEventKeys.removeAll()
-        seenDurableEventOrder.removeAll()
+        durableEventDedup.removeAll()
         lastReceivedEventSeq = nil
         rekeyInFlight = false
 
@@ -764,17 +817,144 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
 
     // MARK: - Candidate Dialing & Handshake
 
-    private struct DialResult {
+    private struct DialResult: Sendable {
         let link: any RemoteWebSocketLink
-        let session: XWingSession
+        var session: XWingSession
         let readyEvent: ServerEvent
         let readyEnvelopeSeq: UInt64?
         let mode: HarnessTransportMode
         let serverVersion: String
     }
 
+    private enum HappyEyeballsOutcome: Sendable {
+        case connected(index: Int, DialResult)
+        case failed(index: Int, ZDRTransportError)
+        case headStartElapsed
+    }
+
+    /// Happy-Eyeballs staggered race (`P1.7`): dials LAN first, launches Blind Relay fallback after
+    /// `happyEyeballsHeadStartSeconds` (default 350ms) or immediately on fast LAN failure, and cancels
+    /// + cleanly closes/zeroizes whichever leg loses the race.
     private func dialFirstCandidate(
         candidates: [RemoteCarrierCandidate],
+        identity: any DeviceSigningIdentity
+    ) async throws -> DialResult {
+        guard let primary = candidates.first else {
+            throw ZDRTransportError.handshakeFailed
+        }
+
+        // Single candidate or relay-first: dial sequentially without overhead.
+        if candidates.count == 1 || primary.requiresTLS13 {
+            return try await dialCandidatesSequentially(candidates, identity: identity)
+        }
+
+        let fallbacks = Array(candidates.dropFirst())
+        let headStartNs = UInt64(happyEyeballsHeadStartSeconds * 1_000_000_000)
+        let primaryRespondedLock = OSAllocatedUnfairLock<Bool>(initialState: false)
+
+        let outcome: Result<DialResult, ZDRTransportError> = await withTaskGroup(of: HappyEyeballsOutcome.self) { group in
+            // Leg 0: direct LAN/Tailscale candidate starts immediately.
+            group.addTask {
+                let budget = primary.connectBudgetSeconds
+                do {
+                    let result = try await self.dialAndVerifyCandidate(
+                        primary,
+                        identity: identity,
+                        handshakeTimeoutSeconds: budget,
+                        onServerHelloReceived: {
+                            primaryRespondedLock.withLock { $0 = true }
+                        }
+                    )
+                    return .connected(index: 0, result)
+                } catch let err as ZDRTransportError {
+                    return .failed(index: 0, err)
+                } catch is CancellationError {
+                    return .failed(index: 0, .timeout)
+                } catch {
+                    return .failed(index: 0, .networkFailure(error.localizedDescription))
+                }
+            }
+
+            // Head-start timer: launches fallback leg if LAN hasn't received ServerHello within head-start window.
+            group.addTask {
+                do {
+                    try await Task.sleep(nanoseconds: headStartNs)
+                } catch {
+                    return .failed(index: -1, .timeout)
+                }
+                return .headStartElapsed
+            }
+
+            var fallbacksStarted = false
+            var winner: DialResult?
+            var terminalError: ZDRTransportError?
+            var lastError: ZDRTransportError = .handshakeFailed
+
+            func launchFallbacksIfNeeded() {
+                guard !fallbacksStarted, winner == nil else { return }
+                fallbacksStarted = true
+                group.addTask {
+                    do {
+                        let result = try await self.dialCandidatesSequentially(fallbacks, identity: identity)
+                        return .connected(index: 1, result)
+                    } catch let err as ZDRTransportError {
+                        return .failed(index: 1, err)
+                    } catch is CancellationError {
+                        return .failed(index: 1, .timeout)
+                    } catch {
+                        return .failed(index: 1, .networkFailure(error.localizedDescription))
+                    }
+                }
+            }
+
+            while let outcome = await group.next() {
+                switch outcome {
+                case .connected(_, var result):
+                    if winner == nil {
+                        winner = result
+                        group.cancelAll()
+                    } else {
+                        // Losing leg completed right as we canceled: zeroize PQC keys & close socket immediately.
+                        result.session.zeroizeKeys()
+                        await result.link.close()
+                    }
+
+                case .headStartElapsed:
+                    // Only launch Relay if LAN has not yet answered with ServerHello.
+                    if !primaryRespondedLock.withLock({ $0 }) {
+                        launchFallbacksIfNeeded()
+                    }
+
+                case .failed(let idx, let err):
+                    if idx < 0 { continue }
+                    lastError = err
+                    if Self.isTerminalError(err) {
+                        terminalError = err
+                        if idx == 0 && !fallbacksStarted {
+                            group.cancelAll()
+                            break
+                        }
+                    }
+                    if idx == 0 {
+                        // LAN failed fast before head-start elapsed: kick off Relay immediately!
+                        launchFallbacksIfNeeded()
+                    }
+                }
+            }
+
+            if let winner {
+                return .success(winner)
+            }
+            if let terminalError {
+                return .failure(terminalError)
+            }
+            return .failure(lastError)
+        }
+        return try outcome.get()
+    }
+
+    private func dialCandidatesSequentially(
+        _ candidates: [RemoteCarrierCandidate],
         identity: any DeviceSigningIdentity
     ) async throws -> DialResult {
         var lastError: ZDRTransportError = .handshakeFailed
@@ -786,30 +966,10 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
                 : max(candidate.connectBudgetSeconds, Self.handshakeTimeoutSeconds)
 
             do {
-                let (link, establishedSession, readyEvent, readySeq) = try await connectCandidate(
+                return try await dialAndVerifyCandidate(
                     candidate,
                     identity: identity,
                     handshakeTimeoutSeconds: handshakeBudget
-                )
-                guard case .ready(let serverVersion, _, let zdrEnforced) = readyEvent else {
-                    var sess = establishedSession
-                    sess.zeroizeKeys()
-                    await link.close()
-                    throw ZDRTransportError.protocolViolation
-                }
-                guard zdrEnforced else {
-                    var sess = establishedSession
-                    sess.zeroizeKeys()
-                    await link.close()
-                    throw ZDRTransportError.zdrRetentionUnverified
-                }
-                return DialResult(
-                    link: link,
-                    session: establishedSession,
-                    readyEvent: readyEvent,
-                    readyEnvelopeSeq: readySeq,
-                    mode: candidate.mode,
-                    serverVersion: serverVersion
                 )
             } catch let err as ZDRTransportError {
                 lastError = err
@@ -824,10 +984,45 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
         throw lastError
     }
 
+    private func dialAndVerifyCandidate(
+        _ candidate: RemoteCarrierCandidate,
+        identity: any DeviceSigningIdentity,
+        handshakeTimeoutSeconds: TimeInterval,
+        onServerHelloReceived: (@Sendable () -> Void)? = nil
+    ) async throws -> DialResult {
+        let (link, establishedSession, readyEvent, readySeq) = try await connectCandidate(
+            candidate,
+            identity: identity,
+            handshakeTimeoutSeconds: handshakeTimeoutSeconds,
+            onServerHelloReceived: onServerHelloReceived
+        )
+        guard case .ready(let serverVersion, _, let zdrEnforced) = readyEvent else {
+            var sess = establishedSession
+            sess.zeroizeKeys()
+            await link.close()
+            throw ZDRTransportError.protocolViolation
+        }
+        guard zdrEnforced else {
+            var sess = establishedSession
+            sess.zeroizeKeys()
+            await link.close()
+            throw ZDRTransportError.zdrRetentionUnverified
+        }
+        return DialResult(
+            link: link,
+            session: establishedSession,
+            readyEvent: readyEvent,
+            readyEnvelopeSeq: readySeq,
+            mode: candidate.mode,
+            serverVersion: serverVersion
+        )
+    }
+
     private func connectCandidate(
         _ candidate: RemoteCarrierCandidate,
         identity: any DeviceSigningIdentity,
-        handshakeTimeoutSeconds: TimeInterval
+        handshakeTimeoutSeconds: TimeInterval,
+        onServerHelloReceived: (@Sendable () -> Void)? = nil
     ) async throws -> (any RemoteWebSocketLink, XWingSession, ServerEvent, UInt64?) {
         let link = try await withTimeout(seconds: candidate.connectBudgetSeconds) {
             try await self.connector.connect(to: candidate)
@@ -847,13 +1042,18 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
                 throw ZDRTransportError.protocolViolation
             }
             try await withTimeout(seconds: handshakeTimeoutSeconds) {
-                try await link.send(.text(helloJSON))
+                try await withTaskCancellationHandler {
+                    try await link.send(.text(helloJSON))
+                } onCancel: {
+                    Task { await link.close() }
+                }
             }
 
             let serverHelloMsg = try await receiveWithTimeout(
                 link: link,
                 timeoutSeconds: handshakeTimeoutSeconds
             )
+            onServerHelloReceived?()
             let serverHelloData: Data
             switch serverHelloMsg {
             case .text(let text):
@@ -878,7 +1078,11 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
 
             do {
                 try await withTimeout(seconds: handshakeTimeoutSeconds) {
-                    try await link.send(.binary(clientFinishedFrame))
+                    try await withTaskCancellationHandler {
+                        try await link.send(.binary(clientFinishedFrame))
+                    } onCancel: {
+                        Task { await link.close() }
+                    }
                 }
 
                 // Expect first encrypted ServerEvent.ready (`0x03`, epoch 0, seq 0).
@@ -1437,17 +1641,7 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
         guard case .durableEvent(let sessionID, let sessionEvent) = event else {
             return true
         }
-        let key = "\(sessionID):\(sessionEvent.seq)"
-        if seenDurableEventKeys.contains(key) {
-            return false
-        }
-        seenDurableEventKeys.insert(key)
-        seenDurableEventOrder.append(key)
-        if seenDurableEventOrder.count > Self.maxSeenEventKeys {
-            let evicted = seenDurableEventOrder.removeFirst()
-            seenDurableEventKeys.remove(evicted)
-        }
-        return true
+        return durableEventDedup.insertIfNew("\(sessionID):\(sessionEvent.seq)")
     }
 
     private func receiveWithTimeout(
@@ -1455,7 +1649,11 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
         timeoutSeconds: TimeInterval
     ) async throws -> RemoteSocketMessage {
         try await withTimeout(seconds: timeoutSeconds) {
-            try await link.receive()
+            try await withTaskCancellationHandler {
+                try await link.receive()
+            } onCancel: {
+                Task { await link.close() }
+            }
         }
     }
 
@@ -1472,10 +1670,10 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
                 try await Task.sleep(nanoseconds: timeoutNs)
                 throw ZDRTransportError.timeout
             }
+            defer { group.cancelAll() }
             guard let first = try await group.next() else {
                 throw ZDRTransportError.timeout
             }
-            group.cancelAll()
             return first
         }
     }
@@ -1750,7 +1948,11 @@ public actor RemotePairingClient {
         timeoutSeconds: TimeInterval
     ) async throws -> RemoteSocketMessage {
         try await withTimeout(seconds: timeoutSeconds) {
-            try await link.receive()
+            try await withTaskCancellationHandler {
+                try await link.receive()
+            } onCancel: {
+                Task { await link.close() }
+            }
         }
     }
 
@@ -1767,10 +1969,10 @@ public actor RemotePairingClient {
                 try await Task.sleep(nanoseconds: timeoutNs)
                 throw ZDRTransportError.timeout
             }
+            defer { group.cancelAll() }
             guard let first = try await group.next() else {
                 throw ZDRTransportError.timeout
             }
-            group.cancelAll()
             return first
         }
     }

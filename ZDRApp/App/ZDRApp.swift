@@ -1,5 +1,8 @@
 import Observation
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 import ZDRCrypto
 import ZDRDesignSystem
 import ZDRProtocol
@@ -131,6 +134,8 @@ final class ZDRAppSessionController {
     func handleScenePhaseChange(_ newPhase: ScenePhase) {
         switch newPhase {
         case .background:
+            coordinator.setSceneActive(false)
+            flushPendingVaultWritesWithBackgroundTask()
             let isQAScene = Self.isQASceneActive(arguments: processArgumentsProvider())
             if coordinator.lockWithFaceID && !isQAScene {
                 isAppLocked = true
@@ -140,6 +145,7 @@ final class ZDRAppSessionController {
         case .inactive:
             syncPrivacyOverlay(scenePhase: newPhase)
         case .active:
+            coordinator.setSceneActive(true)
             syncPrivacyOverlay(scenePhase: newPhase)
             if isAppLocked {
                 Task { await unlockApp(scenePhase: newPhase) }
@@ -152,6 +158,32 @@ final class ZDRAppSessionController {
         @unknown default:
             syncPrivacyOverlay(scenePhase: newPhase)
         }
+    }
+
+    private func flushPendingVaultWritesWithBackgroundTask() {
+        let coord = coordinator
+        #if canImport(UIKit)
+        var taskID: UIBackgroundTaskIdentifier = .invalid
+        taskID = UIApplication.shared.beginBackgroundTask(withName: "sh.zdr.ios.flushVault") {
+            if taskID != .invalid {
+                let expiring = taskID
+                taskID = .invalid
+                UIApplication.shared.endBackgroundTask(expiring)
+            }
+        }
+        Task { @MainActor in
+            await coord.flushPendingVaultWrites()
+            if taskID != .invalid {
+                let completed = taskID
+                taskID = .invalid
+                UIApplication.shared.endBackgroundTask(completed)
+            }
+        }
+        #else
+        Task { @MainActor in
+            await coord.flushPendingVaultWrites()
+        }
+        #endif
     }
 
     func unlockApp(scenePhase: ScenePhase = .active) async {

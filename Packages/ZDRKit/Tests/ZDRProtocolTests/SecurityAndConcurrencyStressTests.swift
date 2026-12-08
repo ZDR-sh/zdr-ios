@@ -2372,7 +2372,10 @@ struct SecurityAndConcurrencyStressTests {
             voiceDictationEngine: OnDeviceVoiceDictationEngine(backend: StressVoiceBackend(allowSpeechAuth: false))
         )
         throwingVoiceCoord.toggleVoiceDictation()
-        try await Task.sleep(nanoseconds: 50_000_000)
+        let voiceDeadline = Date().addingTimeInterval(10.0)
+        while throwingVoiceCoord.isDictating && Date() < voiceDeadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
         #expect(throwingVoiceCoord.isDictating == false)
         #expect(throwingVoiceCoord.dictationAudioLevel == 0.0)
 

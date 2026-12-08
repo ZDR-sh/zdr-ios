@@ -1,5 +1,46 @@
 import Foundation
 
+/// O(1) fixed-capacity ring buffer for durable event deduplication (`P2.2`),
+/// eliminating O(N) `Array.removeFirst()` shifts at 4096 capacity.
+internal struct DurableEventDedupRingBuffer: Sendable {
+    private let capacity: Int
+    private var seenKeys: Set<String> = []
+    private var ring: [String] = []
+    private var head: Int = 0
+
+    internal var count: Int { seenKeys.count }
+
+    internal init(capacity: Int) {
+        self.capacity = max(1, capacity)
+    }
+
+    /// Inserts `key` and returns `true` if unseen; returns `false` if duplicate.
+    internal mutating func insertIfNew(_ key: String) -> Bool {
+        guard !seenKeys.contains(key) else {
+            return false
+        }
+        if ring.count < capacity {
+            ring.append(key)
+        } else {
+            let evicted = ring[head]
+            seenKeys.remove(evicted)
+            ring[head] = key
+            head += 1
+            if head >= capacity {
+                head = 0
+            }
+        }
+        seenKeys.insert(key)
+        return true
+    }
+
+    internal mutating func removeAll() {
+        seenKeys.removeAll(keepingCapacity: false)
+        ring.removeAll(keepingCapacity: false)
+        head = 0
+    }
+}
+
 /// Mode A: Zero-trust loopback daemon transport (`127.0.0.1` / `localhost` only).
 /// Connects to `zdr-harness` (`zdr serve --port <p>` or `zdr-desktop`) from iOS Simulator.
 public actor LoopbackHarnessTransport: HarnessTransport {
@@ -25,9 +66,8 @@ public actor LoopbackHarnessTransport: HarnessTransport {
     private var receiveTask: Task<Void, Never>?
     private var currentState: TransportConnectionState = .disconnected
 
-    // Bounded FIFO deduplication cache for durable events keyed by "\(sessionID):\(seq)".
-    private var seenDurableEventKeys: Set<String> = []
-    private var seenDurableEventOrder: [String] = []
+    // Bounded O(1) ring-buffer deduplication cache for durable events keyed by "\(sessionID):\(seq)".
+    private var durableEventDedup = DurableEventDedupRingBuffer(capacity: LoopbackHarnessTransport.maxSeenEventKeys)
 
     /// Returns `true` strictly for `127.0.0.1` or `localhost` (case-insensitive).
     public static func isAllowedLoopbackHost(_ rawHost: String) -> Bool {
@@ -184,8 +224,7 @@ public actor LoopbackHarnessTransport: HarnessTransport {
         receiveTask = nil
         webSocketTask?.cancel(with: .normalClosure, reason: nil)
         webSocketTask = nil
-        seenDurableEventKeys.removeAll()
-        seenDurableEventOrder.removeAll()
+        durableEventDedup.removeAll()
         transition(to: .disconnected)
         eventContinuation.finish()
         stateContinuation.finish()
@@ -306,17 +345,7 @@ public actor LoopbackHarnessTransport: HarnessTransport {
         guard case .durableEvent(let sessionID, let sessionEvent) = event else {
             return true
         }
-        let dedupKey = "\(sessionID):\(sessionEvent.seq)"
-        if seenDurableEventKeys.contains(dedupKey) {
-            return false
-        }
-        seenDurableEventKeys.insert(dedupKey)
-        seenDurableEventOrder.append(dedupKey)
-        if seenDurableEventOrder.count > Self.maxSeenEventKeys {
-            let evicted = seenDurableEventOrder.removeFirst()
-            seenDurableEventKeys.remove(evicted)
-        }
-        return true
+        return durableEventDedup.insertIfNew("\(sessionID):\(sessionEvent.seq)")
     }
 
     // MARK: - Private Helpers

@@ -373,107 +373,10 @@ struct PairingSheetView: View {
     // MARK: - Step 2: Verification Code Confirmation
 
     private func verificationView(_ pending: PendingPairingVerification) -> some View {
-        TimelineView(.periodic(from: .now, by: 1.0)) { context in
-            let remaining = Self.remainingSeconds(until: pending.expiresAt, at: context.date)
-            let isExpired = remaining <= 0
-
-            ScrollView {
-                VStack(spacing: ZDRSpacing.xl) {
-                    Spacer(minLength: ZDRSpacing.lg)
-
-                    VStack(spacing: ZDRSpacing.xs) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: ZDRRadius.card, style: .continuous)
-                                .fill(ZDRColor.surfaceElevated)
-                                .frame(width: 56, height: 56)
-                            Image(systemName: "desktopcomputer")
-                                .font(.title2.weight(.medium))
-                                .foregroundStyle(ZDRColor.inkPrimary)
-                        }
-                        .accessibilityHidden(true)
-
-                        Text(pending.displayName)
-                            .font(ZDRTypography.sheetTitle)
-                            .foregroundStyle(ZDRColor.inkPrimary)
-
-                        StatusPillBadge(
-                            systemImage: "lock.shield.fill",
-                            label: pending.connectionLabel,
-                            tone: .positive
-                        )
-                    }
-
-                    VStack(spacing: ZDRSpacing.xs) {
-                        VerificationCodeDisplay(
-                            code: pending.verificationCode,
-                            caption: "Confirm on both devices that this code matches."
-                        )
-                        .accessibilityIdentifier("pairing.verificationCode")
-
-                        Text(Self.formatRemaining(remaining))
-                            .font(ZDRTypography.micro.monospacedDigit())
-                            .foregroundStyle(isExpired || remaining <= 30 ? ZDRColor.warning : ZDRColor.inkTertiary)
-                            .accessibilityIdentifier("pairing.countdownLabel")
-                    }
-
-                    if isExpired {
-                        ZDRSectionNotice(
-                            systemImage: "clock.badge.exclamationmark",
-                            message: "This pairing code expired. Start a fresh pairing code on your computer.",
-                            tone: .warning
-                        )
-                        .accessibilityIdentifier("pairing.expiredNotice")
-                    }
-
-                    Spacer(minLength: ZDRSpacing.lg)
-                }
-                .padding(.horizontal, ZDRSpacing.screenMargin)
-                .frame(maxWidth: .infinity)
-                .containerRelativeFrame(.vertical, alignment: .center)
-            }
-            .zdrSoftScrollEdge()
-            .safeAreaBar(edge: .bottom, spacing: 0) {
-                VStack(spacing: ZDRSpacing.xs) {
-                    if isExpired {
-                        Button {
-                            Task {
-                                await coordinator.cancelPendingPairing()
-                                coordinator.pairingState = .scanning
-                            }
-                        } label: {
-                            Text("Scan a new code")
-                                .font(ZDRTypography.control)
-                                .frame(maxWidth: .infinity, minHeight: 50)
-                        }
-                        .zdrPrimaryGlassButton()
-                        .accessibilityIdentifier("pairing.scanNewCodeButton")
-                    } else {
-                        Button {
-                            Task { await coordinator.confirmPendingPairing() }
-                        } label: {
-                            Text("Confirm and pair")
-                                .font(ZDRTypography.control)
-                                .frame(maxWidth: .infinity, minHeight: 50)
-                        }
-                        .zdrPrimaryGlassButton()
-                        .accessibilityIdentifier("pairing.confirmButton")
-
-                        Button {
-                            Task { await coordinator.cancelPendingPairing() }
-                        } label: {
-                            Text("Codes do not match")
-                                .font(ZDRTypography.control)
-                                .foregroundStyle(ZDRColor.dangerText)
-                                .frame(maxWidth: .infinity, minHeight: 48)
-                        }
-                        .buttonStyle(.glass)
-                        .accessibilityIdentifier("pairing.mismatchButton")
-                    }
-                }
-                .padding(.horizontal, ZDRSpacing.screenMargin)
-                .padding(.vertical, ZDRSpacing.sm)
-            }
-        }
+        PairingVerificationBodyView(
+            coordinator: coordinator,
+            pending: pending
+        )
     }
 
     // MARK: - Step 3: Paired Success, Connecting & Failure
@@ -738,3 +641,147 @@ private final class QRCodeScannerController: UIViewController, AVCaptureMetadata
     }
 }
 #endif
+
+/// Isolated pairing verification body (`P1.5`) confining the 1 Hz countdown tick strictly to
+/// `PairingCountdownLabelLeaf` instead of re-rendering the entire `ScrollView` and `safeAreaBar`.
+private struct PairingVerificationBodyView: View {
+    let coordinator: HarnessCoordinator
+    let pending: PendingPairingVerification
+
+    @State private var isExpired: Bool
+
+    init(coordinator: HarnessCoordinator, pending: PendingPairingVerification) {
+        self.coordinator = coordinator
+        self.pending = pending
+        _isExpired = State(initialValue: PairingSheetView.remainingSeconds(until: pending.expiresAt, at: Date()) <= 0)
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: ZDRSpacing.xl) {
+                Spacer(minLength: ZDRSpacing.lg)
+
+                VStack(spacing: ZDRSpacing.xs) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: ZDRRadius.card, style: .continuous)
+                            .fill(ZDRColor.surfaceElevated)
+                            .frame(width: 56, height: 56)
+                        Image(systemName: "desktopcomputer")
+                            .font(.title2.weight(.medium))
+                            .foregroundStyle(ZDRColor.inkPrimary)
+                    }
+                    .accessibilityHidden(true)
+
+                    Text(pending.displayName)
+                        .font(ZDRTypography.sheetTitle)
+                        .foregroundStyle(ZDRColor.inkPrimary)
+
+                    StatusPillBadge(
+                        systemImage: "lock.shield.fill",
+                        label: pending.connectionLabel,
+                        tone: .positive
+                    )
+                }
+
+                VStack(spacing: ZDRSpacing.xs) {
+                    VerificationCodeDisplay(
+                        code: pending.verificationCode,
+                        caption: "Confirm on both devices that this code matches."
+                    )
+                    .accessibilityIdentifier("pairing.verificationCode")
+
+                    PairingCountdownLabelLeaf(
+                        expiresAt: pending.expiresAt,
+                        isExpired: isExpired
+                    )
+                }
+
+                if isExpired {
+                    ZDRSectionNotice(
+                        systemImage: "clock.badge.exclamationmark",
+                        message: "This pairing code expired. Start a fresh pairing code on your computer.",
+                        tone: .warning
+                    )
+                    .accessibilityIdentifier("pairing.expiredNotice")
+                }
+
+                Spacer(minLength: ZDRSpacing.lg)
+            }
+            .padding(.horizontal, ZDRSpacing.screenMargin)
+            .frame(maxWidth: .infinity)
+            .containerRelativeFrame(.vertical, alignment: .center)
+        }
+        .zdrSoftScrollEdge()
+        .safeAreaBar(edge: .bottom, spacing: 0) {
+            VStack(spacing: ZDRSpacing.xs) {
+                if isExpired {
+                    Button {
+                        Task {
+                            await coordinator.cancelPendingPairing()
+                            coordinator.pairingState = .scanning
+                        }
+                    } label: {
+                        Text("Scan a new code")
+                            .font(ZDRTypography.control)
+                            .frame(maxWidth: .infinity, minHeight: 50)
+                    }
+                    .zdrPrimaryGlassButton()
+                    .accessibilityIdentifier("pairing.scanNewCodeButton")
+                } else {
+                    Button {
+                        Task { await coordinator.confirmPendingPairing() }
+                    } label: {
+                        Text("Confirm and pair")
+                            .font(ZDRTypography.control)
+                            .frame(maxWidth: .infinity, minHeight: 50)
+                    }
+                    .zdrPrimaryGlassButton()
+                    .accessibilityIdentifier("pairing.confirmButton")
+
+                    Button {
+                        Task { await coordinator.cancelPendingPairing() }
+                    } label: {
+                        Text("Codes do not match")
+                            .font(ZDRTypography.control)
+                            .foregroundStyle(ZDRColor.dangerText)
+                            .frame(maxWidth: .infinity, minHeight: 48)
+                    }
+                    .buttonStyle(.glass)
+                    .accessibilityIdentifier("pairing.mismatchButton")
+                }
+            }
+            .padding(.horizontal, ZDRSpacing.screenMargin)
+            .padding(.vertical, ZDRSpacing.sm)
+        }
+        .task(id: pending.expiresAt) {
+            let remaining = PairingSheetView.remainingSeconds(until: pending.expiresAt, at: Date())
+            if remaining <= 0 {
+                isExpired = true
+                return
+            }
+            isExpired = false
+            try? await Task.sleep(for: .seconds(remaining))
+            guard !Task.isCancelled else { return }
+            if PairingSheetView.remainingSeconds(until: pending.expiresAt, at: Date()) <= 0 {
+                isExpired = true
+            }
+        }
+    }
+}
+
+private struct PairingCountdownLabelLeaf: View {
+    let expiresAt: Date
+    let isExpired: Bool
+
+    @Environment(\.scenePhase) private var scenePhase
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0, paused: isExpired || scenePhase != .active)) { context in
+            let remaining = PairingSheetView.remainingSeconds(until: expiresAt, at: context.date)
+            Text(PairingSheetView.formatRemaining(remaining))
+                .font(ZDRTypography.micro.monospacedDigit())
+                .foregroundStyle((remaining <= 30 || isExpired) ? ZDRColor.warning : ZDRColor.inkTertiary)
+                .accessibilityIdentifier("pairing.countdownLabel")
+        }
+    }
+}

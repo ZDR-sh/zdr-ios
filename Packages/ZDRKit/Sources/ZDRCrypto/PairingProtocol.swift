@@ -984,7 +984,7 @@ public struct PairingHarnessSession: Sendable {
 
 // MARK: - Paired Harness Persistence & Revocation
 
-public struct PairedHarnessRecord: Codable, Sendable, Equatable, Identifiable {
+public struct PairedHarnessRecord: Codable, Sendable, Equatable, Hashable, Identifiable {
     public var id: String { harnessID }
     public let harnessID: String
     public let harnessIDRaw: Data
@@ -995,6 +995,20 @@ public struct PairedHarnessRecord: Codable, Sendable, Equatable, Identifiable {
     public let lanHint: String?
     public let relayAccountBound: Bool
     public let pairedAtMs: Int64
+    public let fingerprintHex: String
+    public let fingerprintShort8: String
+
+    private enum CodingKeys: String, CodingKey {
+        case harnessID
+        case harnessIDRaw
+        case displayName
+        case harnessSigPK
+        case harnessStaticKemPK
+        case pairPSK
+        case lanHint
+        case relayAccountBound
+        case pairedAtMs
+    }
 
     public init(
         harnessIDRaw: Data,
@@ -1015,19 +1029,43 @@ public struct PairedHarnessRecord: Codable, Sendable, Equatable, Identifiable {
         self.lanHint = lanHint
         self.relayAccountBound = relayAccountBound
         self.pairedAtMs = pairedAtMs
+        let computedHex = Self.computeFingerprintHex(
+            harnessSigPK: harnessSigPK,
+            harnessStaticKemPK: harnessStaticKemPK
+        )
+        self.fingerprintHex = computedHex
+        self.fingerprintShort8 = String(computedHex.prefix(8))
     }
 
-    public var fingerprintHex: String {
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.harnessID = try container.decode(String.self, forKey: .harnessID)
+        self.harnessIDRaw = try container.decode(Data.self, forKey: .harnessIDRaw)
+        self.displayName = try container.decode(String.self, forKey: .displayName)
+        self.harnessSigPK = try container.decode(Data.self, forKey: .harnessSigPK)
+        self.harnessStaticKemPK = try container.decode(Data.self, forKey: .harnessStaticKemPK)
+        self.pairPSK = try container.decode(Data.self, forKey: .pairPSK)
+        self.lanHint = try container.decodeIfPresent(String.self, forKey: .lanHint)
+        self.relayAccountBound = try container.decode(Bool.self, forKey: .relayAccountBound)
+        self.pairedAtMs = try container.decode(Int64.self, forKey: .pairedAtMs)
+        let computedHex = Self.computeFingerprintHex(
+            harnessSigPK: harnessSigPK,
+            harnessStaticKemPK: harnessStaticKemPK
+        )
+        self.fingerprintHex = computedHex
+        self.fingerprintShort8 = String(computedHex.prefix(8))
+    }
+
+    private static func computeFingerprintHex(
+        harnessSigPK: Data,
+        harnessStaticKemPK: Data
+    ) -> String {
         ZDRHex.encode(
             PairingCrypto.computeFingerprint(
                 harnessSigPK: harnessSigPK,
                 harnessStaticKemPK: harnessStaticKemPK
             )
         )
-    }
-
-    public var fingerprintShort8: String {
-        String(fingerprintHex.prefix(8))
     }
 
     public func relayRoomID(forDeviceID deviceID: String) -> String {

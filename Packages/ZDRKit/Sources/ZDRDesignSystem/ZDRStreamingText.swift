@@ -555,9 +555,14 @@ internal final class ZDRStreamingRevealController {
         }
     }
 
-    func sync(totalLength: Int, isStreaming: Bool, reduceMotion: Bool) {
+    func sync(
+        totalLength: Int,
+        isStreaming: Bool,
+        reduceMotion: Bool,
+        isSceneActive: Bool = true
+    ) {
         pacer.updateTarget(totalLength, isStreaming: isStreaming, reduceMotion: reduceMotion)
-        if isStreaming && !reduceMotion && !pacer.isCaughtUp {
+        if isStreaming && !reduceMotion && isSceneActive && !pacer.isCaughtUp {
             startDisplayDriver()
         } else {
             stopDisplayDriver()
@@ -614,6 +619,7 @@ public struct StreamingTextRevealView: View {
     public let featherWidth: Double
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
     @State private var controller: ZDRStreamingRevealController
 
     public init(
@@ -686,28 +692,40 @@ public struct StreamingTextRevealView: View {
             controller.sync(
                 totalLength: totalLength,
                 isStreaming: isStreaming,
-                reduceMotion: reduceMotion
+                reduceMotion: reduceMotion,
+                isSceneActive: scenePhase == .active
             )
         }
         .onChange(of: totalLength) { _, newLength in
             controller.sync(
                 totalLength: newLength,
                 isStreaming: isStreaming,
-                reduceMotion: reduceMotion
+                reduceMotion: reduceMotion,
+                isSceneActive: scenePhase == .active
             )
         }
         .onChange(of: isStreaming) { _, nowStreaming in
             controller.sync(
                 totalLength: attributedText.characters.count,
                 isStreaming: nowStreaming,
-                reduceMotion: reduceMotion
+                reduceMotion: reduceMotion,
+                isSceneActive: scenePhase == .active
             )
         }
         .onChange(of: reduceMotion) { _, reduced in
             controller.sync(
                 totalLength: attributedText.characters.count,
                 isStreaming: isStreaming,
-                reduceMotion: reduced
+                reduceMotion: reduced,
+                isSceneActive: scenePhase == .active
+            )
+        }
+        .onChange(of: scenePhase) { _, phase in
+            controller.sync(
+                totalLength: attributedText.characters.count,
+                isStreaming: isStreaming,
+                reduceMotion: reduceMotion,
+                isSceneActive: phase == .active
             )
         }
         .onDisappear {
@@ -1018,6 +1036,12 @@ public struct ZDRLaunchRevealMetrics: Equatable, Sendable {
 /// Pure evaluator for `ZDRLaunchRevealModifier` ensuring instant no-op settlement
 /// under `accessibilityReduceMotion` and bounded optical parameters otherwise.
 public enum ZDRLaunchRevealMath: Sendable {
+    /// Returns whether a Gaussian blur pass should be attached to the render tree.
+    /// Avoids leaving an idle offscreen blur pass attached once settled (`radius <= 0.01`).
+    public static func shouldApplyBlur(radius: CGFloat) -> Bool {
+        radius > 0.01
+    }
+
     public static func evaluate(
         appeared: Bool,
         offsetY: CGFloat,
@@ -1034,6 +1058,26 @@ public enum ZDRLaunchRevealMath: Sendable {
             offsetY: offsetY,
             blurRadius: max(0, blurRadius)
         )
+    }
+}
+
+/// Animatable conditional blur modifier that smoothly interpolates active blur frames
+/// and detaches `.blur(radius:)` completely once `radius <= 0.01` so no idle offscreen
+/// blur pass remains attached to settled views.
+internal struct ZDRConditionalBlurModifier: ViewModifier, Animatable {
+    var radius: CGFloat
+
+    nonisolated var animatableData: CGFloat {
+        get { radius }
+        set { radius = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        if ZDRLaunchRevealMath.shouldApplyBlur(radius: radius) {
+            content.blur(radius: radius)
+        } else {
+            content
+        }
     }
 }
 
@@ -1079,7 +1123,7 @@ public struct ZDRLaunchRevealModifier: ViewModifier {
             .opacity(metrics.opacity)
             .scaleEffect(metrics.scale)
             .offset(y: metrics.offsetY)
-            .blur(radius: metrics.blurRadius)
+            .modifier(ZDRConditionalBlurModifier(radius: metrics.blurRadius))
             .animation(animation, value: appeared)
     }
 }

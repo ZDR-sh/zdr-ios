@@ -256,8 +256,7 @@ public struct ZDROnboardingHeroView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-
-    @State private var displayDriver = ZDRProMotionDisplayDriver()
+    @Environment(\.scenePhase) private var scenePhase
 
     public init(
         step: Int,
@@ -293,7 +292,7 @@ public struct ZDROnboardingHeroView: View {
     }
 
     public var body: some View {
-        let shouldAnimate = isActive && !effectiveReduceMotion
+        let shouldAnimate = isActive && !effectiveReduceMotion && scenePhase == .active
         let heroHeight: CGFloat = compact ? 116 : 164
 
         ZStack {
@@ -309,7 +308,7 @@ public struct ZDROnboardingHeroView: View {
                     time: time,
                     isDark: colorScheme == .dark,
                     isHighContrast: contrast == .increased,
-                    reduceMotion: effectiveReduceMotion
+                    reduceMotion: !shouldAnimate
                 )
                 .animation(ZDRMotion.morph(reduceMotion: effectiveReduceMotion), value: step)
             }
@@ -323,15 +322,6 @@ public struct ZDROnboardingHeroView: View {
             minHeight: heroHeight,
             maxHeight: dynamicTypeSize.isAccessibilitySize ? nil : heroHeight
         )
-        .onAppear {
-            displayDriver.setActive(shouldAnimate)
-        }
-        .onChange(of: shouldAnimate) { _, active in
-            displayDriver.setActive(active)
-        }
-        .onDisappear {
-            displayDriver.stop()
-        }
     }
 }
 

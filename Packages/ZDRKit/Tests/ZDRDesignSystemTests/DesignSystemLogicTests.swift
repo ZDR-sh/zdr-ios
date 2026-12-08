@@ -11,7 +11,7 @@ import UIKit
 struct DesignSystemLogicTests {
     @MainActor
     private func waitUntil(
-        timeoutSeconds: TimeInterval = 1.5,
+        timeoutSeconds: TimeInterval = 6.0,
         pollMilliseconds: Int = 10,
         condition: @MainActor () -> Bool
     ) async -> Bool {

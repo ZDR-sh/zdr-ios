@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 // MARK: - Transport Connection State & Mode
 
@@ -289,6 +290,250 @@ public final class ZDRRedirectBlockingDelegate: NSObject, URLSessionTaskDelegate
         completionHandler: @escaping @Sendable (URLRequest?) -> Void
     ) {
         completionHandler(nil)
+    }
+}
+
+/// High-throughput chunked `URLSessionDataDelegate` stream bridge (`P0.6`).
+/// - Refuses ALL 3xx redirects (`willPerformHTTPRedirection` -> `nil`),
+/// - Validates response headers (including fail-closed ZDR retention gates) BEFORE accepting
+///   the first body chunk,
+/// - Enforces an optional strict byte ceiling (`maxTotalBytes`), canceling immediately on overflow,
+/// - Delivers raw `Data` chunks via `AsyncThrowingStream<Data, Error>` with instant cancellation.
+public final class ZDRChunkedHTTPStreamDelegate: NSObject, URLSessionDataDelegate, Sendable {
+    public typealias OpenResult = (response: HTTPURLResponse, chunks: AsyncThrowingStream<Data, Error>)
+
+    private struct State: Sendable {
+        var responseContinuation: CheckedContinuation<OpenResult, Error>?
+        var streamContinuation: AsyncThrowingStream<Data, Error>.Continuation?
+        var stream: AsyncThrowingStream<Data, Error>?
+        var receivedBytes: Int = 0
+        var headerAccepted: Bool = false
+        var terminalError: Error?
+        var isFinished: Bool = false
+    }
+
+    private let maxTotalBytes: Int?
+    private let validateResponse: (@Sendable (HTTPURLResponse) throws -> Void)?
+    private let state: OSAllocatedUnfairLock<State>
+
+    public init(
+        maxTotalBytes: Int? = nil,
+        validateResponse: (@Sendable (HTTPURLResponse) throws -> Void)? = nil
+    ) {
+        self.maxTotalBytes = maxTotalBytes
+        self.validateResponse = validateResponse
+        let (stream, continuation) = AsyncThrowingStream<Data, Error>.makeStream()
+        self.state = OSAllocatedUnfairLock(initialState: State(
+            responseContinuation: nil,
+            streamContinuation: continuation,
+            stream: stream
+        ))
+        super.init()
+    }
+
+    /// Starts `dataTask` on `session` with `self` attached as `task.delegate` and suspends until
+    /// response headers arrive and pass `validateResponse`.
+    public static func open(
+        request: URLRequest,
+        on session: URLSession,
+        maxTotalBytes: Int? = nil,
+        validateResponse: (@Sendable (HTTPURLResponse) throws -> Void)? = nil
+    ) async throws -> OpenResult {
+        let delegate = ZDRChunkedHTTPStreamDelegate(
+            maxTotalBytes: maxTotalBytes,
+            validateResponse: validateResponse
+        )
+        let dataTask = session.dataTask(with: request)
+        dataTask.delegate = delegate
+
+        delegate.installTerminationHandler(for: dataTask)
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<OpenResult, Error>) in
+                let shouldResume = delegate.setResponseContinuation(continuation)
+                if shouldResume {
+                    dataTask.resume()
+                }
+            }
+        } onCancel: {
+            delegate.cancelEarly(task: dataTask)
+        }
+    }
+
+    private func installTerminationHandler(for task: URLSessionDataTask) {
+        let cont = state.withLock { $0.streamContinuation }
+        cont?.onTermination = { @Sendable _ in
+            task.cancel()
+        }
+    }
+
+    private func setResponseContinuation(
+        _ continuation: CheckedContinuation<OpenResult, Error>
+    ) -> Bool {
+        let outcome = state.withLock { s -> (shouldResume: Bool, immediateFailure: Error?) in
+            if s.isFinished {
+                return (false, s.terminalError ?? CancellationError())
+            }
+            s.responseContinuation = continuation
+            return (true, nil)
+        }
+        if let failure = outcome.immediateFailure {
+            continuation.resume(throwing: failure)
+        }
+        return outcome.shouldResume
+    }
+
+    private func cancelEarly(task: URLSessionDataTask) {
+        let (respCont, streamCont) = state.withLock {
+            s -> (CheckedContinuation<OpenResult, Error>?, AsyncThrowingStream<Data, Error>.Continuation?) in
+            guard !s.isFinished else { return (nil, nil) }
+            if !s.headerAccepted {
+                s.isFinished = true
+                s.terminalError = CancellationError()
+                let rc = s.responseContinuation
+                s.responseContinuation = nil
+                let sc = s.streamContinuation
+                s.streamContinuation = nil
+                s.stream = nil
+                return (rc, sc)
+            }
+            return (nil, nil)
+        }
+        task.cancel()
+        respCont?.resume(throwing: CancellationError())
+        streamCont?.finish(throwing: CancellationError())
+    }
+
+    public func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+
+    public func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
+    ) {
+        guard let http = response as? HTTPURLResponse else {
+            let err = ZDRTransportError.protocolViolation
+            failBeforeHeaders(with: err)
+            completionHandler(.cancel)
+            return
+        }
+
+        if let validateResponse {
+            do {
+                try validateResponse(http)
+            } catch {
+                failBeforeHeaders(with: error)
+                completionHandler(.cancel)
+                return
+            }
+        }
+
+        let result: (CheckedContinuation<OpenResult, Error>?, AsyncThrowingStream<Data, Error>?) = state.withLock { s in
+            guard !s.isFinished, !s.headerAccepted else { return (nil, nil) }
+            s.headerAccepted = true
+            let rc = s.responseContinuation
+            s.responseContinuation = nil
+            let st = s.stream
+            s.stream = nil
+            return (rc, st)
+        }
+
+        if let rc = result.0, let stream = result.1 {
+            rc.resume(returning: (response: http, chunks: stream))
+            completionHandler(.allow)
+        } else {
+            completionHandler(.cancel)
+        }
+    }
+
+    public func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard !data.isEmpty else { return }
+
+        let action: (yield: AsyncThrowingStream<Data, Error>.Continuation?, overflow: AsyncThrowingStream<Data, Error>.Continuation?) = state.withLock { s in
+            guard !s.isFinished, s.headerAccepted, let sc = s.streamContinuation else {
+                return (nil, nil)
+            }
+            if let limit = maxTotalBytes, s.receivedBytes + data.count > limit {
+                s.isFinished = true
+                s.terminalError = ZDRTransportError.frameTooLarge
+                s.streamContinuation = nil
+                return (nil, sc)
+            }
+            s.receivedBytes += data.count
+            return (sc, nil)
+        }
+
+        if let overflow = action.overflow {
+            dataTask.cancel()
+            overflow.finish(throwing: ZDRTransportError.frameTooLarge)
+            return
+        }
+        action.yield?.yield(data)
+    }
+
+    public func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let mappedError: Error?
+        if let error {
+            if error is CancellationError {
+                mappedError = CancellationError()
+            } else if let urlErr = error as? URLError, urlErr.code == .cancelled {
+                mappedError = CancellationError()
+            } else {
+                mappedError = ZDRTransportError.networkFailure(error.localizedDescription)
+            }
+        } else {
+            mappedError = nil
+        }
+
+        let (respCont, streamCont, finalError) = state.withLock {
+            s -> (CheckedContinuation<OpenResult, Error>?, AsyncThrowingStream<Data, Error>.Continuation?, Error?) in
+            guard !s.isFinished else { return (nil, nil, nil) }
+            s.isFinished = true
+            let rc = s.responseContinuation
+            s.responseContinuation = nil
+            let sc = s.streamContinuation
+            s.streamContinuation = nil
+            s.stream = nil
+            let err = s.terminalError ?? mappedError
+            return (rc, sc, err)
+        }
+
+        if let rc = respCont {
+            rc.resume(throwing: finalError ?? ZDRTransportError.protocolViolation)
+            streamCont?.finish()
+        } else if let sc = streamCont {
+            if let finalError {
+                sc.finish(throwing: finalError)
+            } else {
+                sc.finish()
+            }
+        }
+    }
+
+    private func failBeforeHeaders(with error: Error) {
+        let (respCont, streamCont) = state.withLock {
+            s -> (CheckedContinuation<OpenResult, Error>?, AsyncThrowingStream<Data, Error>.Continuation?) in
+            guard !s.isFinished else { return (nil, nil) }
+            s.isFinished = true
+            s.terminalError = error
+            let rc = s.responseContinuation
+            s.responseContinuation = nil
+            let sc = s.streamContinuation
+            s.streamContinuation = nil
+            s.stream = nil
+            return (rc, sc)
+        }
+        respCont?.resume(throwing: error)
+        streamCont?.finish(throwing: error)
     }
 }
 

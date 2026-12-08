@@ -1101,6 +1101,10 @@ final class ZDRAppUITests: XCTestCase {
         let lifecycleButton = app.buttons["agent.sandboxLifecycleButton"]
         XCTAssertTrue(lifecycleButton.waitForExistence(timeout: 5))
         lifecycleButton.tap()
+        let suspendMenuItem = app.buttons["Suspend"].firstMatch
+        if suspendMenuItem.waitForExistence(timeout: 2) {
+            suspendMenuItem.tap()
+        }
 
         // 2. Open Targets -> verify Refresh + Reasoning picker + switch model without disconnecting sandbox
         targetPill.tap()
@@ -1150,5 +1154,202 @@ final class ZDRAppUITests: XCTestCase {
         XCTAssertTrue(app.navigationBars["Pair device"].waitForExistence(timeout: 8))
         XCTAssertTrue(app.staticTexts["pairing.countdownLabel"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["pairing.confirmButton"].exists)
+    }
+
+    @MainActor
+    func testBuild13CloudSandboxDetailManagerFlow() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--qa-scene", "cloud-sandbox-detail"]
+        app.launch()
+
+        // 1. Overview header, status pill, and lifecycle action
+        XCTAssertTrue(app.navigationBars["dev-sandbox-eu"].waitForExistence(timeout: 8))
+        XCTAssertTrue(
+            app.otherElements["sandbox.detail.statusPill"].waitForExistence(timeout: 5)
+                || app.staticTexts["sandbox.detail.statusPill"].waitForExistence(timeout: 5)
+        )
+        XCTAssertTrue(app.buttons["sandbox.detail.primaryAction"].waitForExistence(timeout: 5))
+
+        let list = app.collectionViews.firstMatch
+
+        // 2. Push into Quick Shell, run quick chip, verify exit badge, return
+        let shellLink = app.buttons["sandbox.detail.quickShellLink"]
+        for _ in 0..<2 where !shellLink.isHittable {
+            if list.exists { list.swipeUp() } else { app.swipeUp() }
+        }
+        XCTAssertTrue(shellLink.waitForExistence(timeout: 5))
+        shellLink.tap()
+        XCTAssertTrue(app.navigationBars["Quick Shell"].waitForExistence(timeout: 5))
+        let lsChip = app.buttons["sandbox.shell.chip.ls -la"]
+        if lsChip.waitForExistence(timeout: 3) {
+            lsChip.tap()
+            XCTAssertTrue(app.staticTexts["sandbox.shell.exitBadge"].waitForExistence(timeout: 4))
+        }
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(app.navigationBars["dev-sandbox-eu"].waitForExistence(timeout: 5))
+
+        // 3. Push into Files, open New file modal & cancel, return
+        let filesLink = app.buttons["sandbox.detail.filesLink"]
+        XCTAssertTrue(filesLink.waitForExistence(timeout: 5))
+        filesLink.tap()
+        XCTAssertTrue(app.navigationBars["Files"].waitForExistence(timeout: 5))
+        let newFileBtn = app.buttons["sandbox.files.newFileButton"]
+        XCTAssertTrue(newFileBtn.waitForExistence(timeout: 4))
+        newFileBtn.tap()
+        if app.navigationBars["New file"].waitForExistence(timeout: 3) {
+            app.buttons["Cancel"].firstMatch.tap()
+        }
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(app.navigationBars["dev-sandbox-eu"].waitForExistence(timeout: 5))
+
+        // 4. Push into Activity and Logs, verify metrics & log filter, return
+        let telemetryLink = app.buttons["sandbox.detail.telemetryLink"]
+        XCTAssertTrue(telemetryLink.waitForExistence(timeout: 5))
+        telemetryLink.tap()
+        XCTAssertTrue(app.navigationBars["Activity and Logs"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Memory and CPU"].waitForExistence(timeout: 4))
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(app.navigationBars["dev-sandbox-eu"].waitForExistence(timeout: 5))
+
+        // 5. Push into Snapshots, Ports, Network Access, and verify Rename/Upgrade/Delete sheets
+        for _ in 0..<3 where !app.buttons["sandbox.detail.deleteButton"].exists {
+            if list.exists { list.swipeUp() } else { app.swipeUp() }
+        }
+
+        let snapshotsLink = app.buttons["sandbox.detail.snapshotsLink"]
+        XCTAssertTrue(snapshotsLink.exists)
+        snapshotsLink.tap()
+        XCTAssertTrue(app.navigationBars["Snapshots"].waitForExistence(timeout: 5))
+        let takeSnapBtn = app.buttons["sandbox.snapshots.takeButton"]
+        XCTAssertTrue(takeSnapBtn.waitForExistence(timeout: 4))
+        takeSnapBtn.tap()
+        let cancelSnapAlert = app.alerts.buttons["Cancel"].firstMatch
+        if cancelSnapAlert.waitForExistence(timeout: 3) {
+            cancelSnapAlert.tap()
+        }
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(app.navigationBars["dev-sandbox-eu"].waitForExistence(timeout: 5))
+
+        let portsLink = app.buttons["sandbox.detail.portsLink"]
+        XCTAssertTrue(portsLink.exists)
+        portsLink.tap()
+        XCTAssertTrue(app.navigationBars["Ports"].waitForExistence(timeout: 5))
+        let exposeBtn = app.buttons["sandbox.ports.exposeButton"]
+        if exposeBtn.waitForExistence(timeout: 3) {
+            exposeBtn.tap()
+            if app.navigationBars["Expose port"].waitForExistence(timeout: 3) {
+                app.buttons["Cancel"].firstMatch.tap()
+            }
+        }
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(app.navigationBars["dev-sandbox-eu"].waitForExistence(timeout: 5))
+
+        let networkLink = app.buttons["sandbox.detail.networkLink"]
+        XCTAssertTrue(networkLink.exists)
+        networkLink.tap()
+        XCTAssertTrue(app.navigationBars["Network Access"].waitForExistence(timeout: 5))
+        let saveNetBtn = app.buttons["sandbox.network.saveButton"]
+        if saveNetBtn.waitForExistence(timeout: 3) {
+            saveNetBtn.tap()
+        }
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(app.navigationBars["dev-sandbox-eu"].waitForExistence(timeout: 5))
+
+        // Open Rename and Upgrade Size modals and cancel cleanly, then verify Delete button
+        let renameBtn = app.buttons["sandbox.detail.renameButton"]
+        if renameBtn.waitForExistence(timeout: 3), renameBtn.isHittable {
+            renameBtn.tap()
+            if app.navigationBars["Rename sandbox"].waitForExistence(timeout: 3) {
+                app.buttons["Cancel"].firstMatch.tap()
+            }
+        }
+        let resizeBtn = app.buttons["sandbox.detail.resizeButton"]
+        if resizeBtn.waitForExistence(timeout: 3), resizeBtn.isHittable {
+            resizeBtn.tap()
+            if app.navigationBars["Upgrade size"].waitForExistence(timeout: 3) {
+                app.buttons["Cancel"].firstMatch.tap()
+            }
+        }
+        let deleteBtn = app.buttons["sandbox.detail.deleteButton"]
+        XCTAssertTrue(deleteBtn.exists)
+        if deleteBtn.isHittable {
+            deleteBtn.tap()
+            let cancelDelete = app.buttons["Cancel"].firstMatch
+            if cancelDelete.waitForExistence(timeout: 3) {
+                cancelDelete.tap()
+            }
+        }
+    }
+
+    @MainActor
+    func testBuild13CreateCloudSandboxAndSuspendedResumeFlow() throws {
+        // Part A: Create Cloud Sandbox sheet validation, image/snapshot toggle, and cancel
+        let app = XCUIApplication()
+        app.launchArguments = ["--qa-scene", "create-cloud-sandbox"]
+        app.launch()
+
+        XCTAssertTrue(app.navigationBars["New sandbox"].waitForExistence(timeout: 8))
+        let nameField = app.textFields["sandbox.create.nameField"]
+        let submitButton = app.buttons["sandbox.create.submitButton"]
+        let cancelButton = app.buttons["sandbox.create.cancelButton"]
+        XCTAssertTrue(nameField.waitForExistence(timeout: 5))
+        XCTAssertTrue(submitButton.exists)
+        XCTAssertTrue(cancelButton.exists)
+        XCTAssertTrue(submitButton.isEnabled)
+
+        // Invalid uppercase name disables Create
+        nameField.tap()
+        nameField.typeText("Bad_Name")
+        XCTAssertFalse(submitButton.isEnabled)
+
+        // Clear and enter valid lowercase name -> re-enables Create
+        let clearString = String(repeating: XCUIKeyboardKey.delete.rawValue, count: 8)
+        nameField.typeText(clearString)
+        nameField.typeText("dev-box-13")
+        XCTAssertTrue(submitButton.isEnabled)
+
+        // Switch to Snapshot segment and back to Image segment
+        let snapshotSegment = app.segmentedControls["sandbox.create.startingPointPicker"].buttons["Snapshot"]
+        if snapshotSegment.waitForExistence(timeout: 3) {
+            snapshotSegment.tap()
+            let imageSegment = app.segmentedControls["sandbox.create.startingPointPicker"].buttons["Image"]
+            if imageSegment.waitForExistence(timeout: 3) {
+                imageSegment.tap()
+            }
+        }
+
+        // Select Python image + Medium size, then Cancel cleanly
+        let pythonImage = app.buttons["sandbox.create.image.python"]
+        if pythonImage.waitForExistence(timeout: 3) {
+            pythonImage.tap()
+        }
+        cancelButton.tap()
+        XCTAssertTrue(app.navigationBars["New sandbox"].waitForNonExistence(timeout: 5))
+
+        // Part B: Targets sheet `+ New`, info button, and suspended sandbox Resume flow
+        app.terminate()
+        app.launchArguments = ["--qa-scene", "harness-switcher"]
+        app.launch()
+
+        XCTAssertTrue(app.navigationBars["Targets"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["targets.newSandboxButton"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["targets.sandboxInfo.box-dev-sandbox-eu"].waitForExistence(timeout: 5))
+
+        // Select suspended sandbox `py-research-eu` and verify Resume control + Detail manager
+        let suspendedRow = app.buttons["targets.sandbox.py-research-eu"]
+        XCTAssertTrue(suspendedRow.waitForExistence(timeout: 5))
+        suspendedRow.tap()
+        XCTAssertTrue(app.navigationBars["Targets"].waitForNonExistence(timeout: 5))
+
+        let lifecycleButton = app.buttons["agent.sandboxLifecycleButton"]
+        XCTAssertTrue(lifecycleButton.waitForExistence(timeout: 5))
+        XCTAssertTrue(lifecycleButton.label.localizedCaseInsensitiveContains("Resume"))
+        lifecycleButton.tap()
+
+        let manageButton = app.buttons["agent.sandboxManageButton"]
+        XCTAssertTrue(manageButton.waitForExistence(timeout: 5))
+        manageButton.tap()
+        XCTAssertTrue(app.navigationBars["py-research-eu"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["sandbox.detail.primaryAction"].waitForExistence(timeout: 5))
     }
 }
