@@ -386,7 +386,8 @@ struct FinalPrecisionCoverageTests {
                 return c
             },
             allowLoopbackForTesting: true,
-            autoReconnectEnabled: false
+            autoReconnectEnabled: false,
+            happyEyeballsHeadStartSeconds: 30.0
         )
 
         try await transport.connect()
@@ -463,7 +464,8 @@ struct FinalPrecisionCoverageTests {
                 return c
             },
             allowLoopbackForTesting: true,
-            autoReconnectEnabled: false
+            autoReconnectEnabled: false,
+            happyEyeballsHeadStartSeconds: 30.0
         )
         try await bigTransport.connect()
         try await Task.sleep(nanoseconds: 30_000_000)

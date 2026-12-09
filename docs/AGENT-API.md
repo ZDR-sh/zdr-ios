@@ -6,11 +6,18 @@ Owner: iOS client. The gateway is the source of the shapes; this document
 records the exact routes the phone calls, the words each one answers with, and
 the places the platform has no surface the app needs.
 
-The agent surface is chat plus control of the account's one hosted Hermes
+The agent surface is chat plus control of the account's one hosted
 agent. It is not a dashboard: a person opens it to see whether the agent is
 answering, to read the conversation, to answer an approval, or to stop a turn.
 
-## Authentication
+## Origin & Authentication
+
+All `/api/*` account routes (`/api/agents/*`, `/api/accounts`, `/api/chat/*`)
+are served on the web app origin `https://zdr.sh` (`ZDRCloudTransport.webAppOrigin` /
+`appOrigin`), **not** `https://api.zdr.sh` (which serves `/v1/*` API-key routes).
+`HostedAgentHTTPTransport` enforces HTTPS (TLS 1.3 minimum), blocks HTTP 3xx
+redirects so session cookies and bearer tokens are never forwarded across hosts,
+and disables `URLCache`.
 
 The account API is the web console's, and it authenticates the way the console
 does:
@@ -87,7 +94,7 @@ arrives on the turn stream below.
     "last_rebuild": null
   },
   "product": {"fee_eur": "0.00", "allowance_tokens": 2000000, "period": "month", "model": "glm-5.3"},
-  "kinds": [{"id": "hermes", "name": "Hermes", "summary": "Hosted Hermes agent", "available": true}],
+  "kinds": [{"id": "hermes", "name": "Hosted agent", "summary": "Managed cloud agent", "available": true}],
   "default_kind": "hermes"
 }
 ```
@@ -203,7 +210,7 @@ Error bodies are `{"error":{"code","message"}}` with the status. The client maps
 |---|---|
 | 400 `account_required` / `invalid_account` | the `X-Account-Id` header is missing or foreign |
 | 401 | no session: signed out |
-| 402 | prepaid balance empty |
+| 402 | no usage credit remaining on this account |
 | 403 `csrf` / `stepup_required` / `account_suspended` | a session that may not act |
 | 404 | not this account's, or deleted |
 | 409 | the card or the agent changed under the caller |

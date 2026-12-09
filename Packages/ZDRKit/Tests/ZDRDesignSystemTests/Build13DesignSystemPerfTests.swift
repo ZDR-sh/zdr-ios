@@ -571,7 +571,22 @@ struct Build13DesignSystemPerfTests {
                     initiallyExpanded: true
                 )
 
-                // scenePhase-aware animated components
+                // scenePhase-aware animated components & Layer-1 HoldToConfirm + scaling micro badges
+                ZDRMicroBadge("Healthy", systemImage: "heart.text.square", tone: .positive)
+                HoldToConfirmCapsule(
+                    title: "Hold to allow",
+                    holdDurationMs: 900,
+                    isDestructive: false,
+                    systemImage: "checkmark",
+                    useLayer1OpaqueSurface: true
+                ) {}
+                HoldToConfirmCapsule(
+                    title: "Hold to delete",
+                    holdDurationMs: 1400,
+                    isDestructive: true,
+                    systemImage: "trash",
+                    useLayer1OpaqueSurface: true
+                ) {}
                 ZDRThinkingPulseMark(size: 14, isActive: true)
                 ZDRThinkingShimmerText("Thinking", isActive: true)
                 ZDRVoiceWaveformView(audioLevel: 0.65, isListening: true, onStop: {})

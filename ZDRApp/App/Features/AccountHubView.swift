@@ -3,16 +3,40 @@ import ZDRCrypto
 import ZDRDesignSystem
 import ZDRProtocol
 
-/// Account, usage and beta surfaces in one place. This is the product
-/// navigation the app was missing: the account the user pays with, what they
-/// have used this period, and the beta client state, without a dashboard of
-/// decorative metrics.
+/// Modal sheet wrapper for `AccountHubView`, used by `ActiveCoordinatorSheet.accountHub`
+/// and `--qa-scene account-hub`.
+struct AccountHubSheetView: View {
+    @Bindable var coordinator: HarnessCoordinator
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            AccountHubView(coordinator: coordinator)
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
+                            dismiss()
+                        } label: {
+                            Image(systemName: "xmark")
+                        }
+                        .accessibilityLabel(Text("Close"))
+                    }
+                }
+        }
+        .presentationDetents([.large])
+        .presentationDragIndicator(.visible)
+    }
+}
+
+/// Account, read-only usage, beta access, and hosted agent entry point in one calm
+/// native iOS grouped list.
 struct AccountHubView: View {
     @Bindable var coordinator: HarnessCoordinator
 
-    @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.openURL) private var openURL
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    @ScaledMetric(relativeTo: .body) private var iconColumnWidth: CGFloat = 24
 
     @State private var activeAuthModal: AuthModal?
     @State private var showSignOutConfirmation = false
@@ -43,6 +67,7 @@ struct AccountHubView: View {
         .listSectionSpacing(ZDRSpacing.lg)
         .scrollContentBackground(.hidden)
         .background(groupedListBackground)
+        .zdrSoftScrollEdge()
         .navigationTitle("Account")
         .navigationBarTitleDisplayMode(.inline)
         .refreshable {
@@ -69,7 +94,7 @@ struct AccountHubView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("The agent keeps running. This iPhone forgets the account key until you sign in again.")
+            Text("The agent keeps running. This device forgets the account key until you sign in again.")
         }
     }
 
@@ -96,28 +121,34 @@ struct AccountHubView: View {
                 .padding(.vertical, 2)
 
                 if let balance = coordinator.accountBalanceEur {
-                    HStack {
-                        Label("Balance", systemImage: "creditcard")
-                        Spacer()
-                        Text(balance, format: .currency(code: "EUR"))
-                            .monospacedDigit()
-                            .foregroundStyle(ZDRColor.inkPrimary)
-                    }
+                    labeledMetricRow(
+                        icon: "creditcard",
+                        title: "Balance",
+                        value: balance.formatted(.currency(code: "EUR")),
+                        valueColor: ZDRColor.inkPrimary,
+                        monospacedDigits: true
+                    )
                     .accessibilityIdentifier("account.balanceRow")
                 }
 
                 Button(role: .destructive) {
                     showSignOutConfirmation = true
                 } label: {
-                    Label("Sign out", systemImage: "rectangle.portrait.and.arrow.right")
+                    HStack(spacing: ZDRSpacing.sm) {
+                        rowIcon("rectangle.portrait.and.arrow.right", color: ZDRColor.danger)
+                        Text("Sign out")
+                            .font(.body)
+                            .foregroundStyle(ZDRColor.dangerText)
+                    }
                 }
                 .accessibilityIdentifier("account.signOutButton")
 
             case .authorizing(let code, _, _):
-                HStack {
+                HStack(spacing: ZDRSpacing.sm) {
                     ProgressView()
                     Text("Waiting for \(code) to be confirmed")
                         .font(.subheadline)
+                        .foregroundStyle(ZDRColor.inkPrimary)
                 }
                 Button("Cancel sign-in", role: .destructive) {
                     coordinator.cancelCloudDeviceLogin()
@@ -127,23 +158,34 @@ struct AccountHubView: View {
                 Button {
                     activeAuthModal = .deviceLogin
                 } label: {
-                    Label("Sign in with ZDR.sh", systemImage: "person.crop.circle.badge.plus")
+                    HStack(spacing: ZDRSpacing.sm) {
+                        rowIcon("arrow.right.circle", color: ZDRColor.inkPrimary)
+                        Text("Sign in with ZDR.sh")
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(ZDRColor.inkPrimary)
+                    }
                 }
                 .accessibilityIdentifier("account.signInButton")
 
                 Button {
                     activeAuthModal = .apiKey
                 } label: {
-                    Label("Enter API key", systemImage: "key")
+                    HStack(spacing: ZDRSpacing.sm) {
+                        rowIcon("key")
+                        Text("Enter API key")
+                            .font(.body)
+                            .foregroundStyle(ZDRColor.inkPrimary)
+                    }
                 }
                 .accessibilityIdentifier("account.apiKeyButton")
             }
         } header: {
             sectionHeader("Account")
         } footer: {
-            Text("The account your iPhone talks to ZDR with. Zero retention is enforced per request.")
+            Text("The account your device talks to ZDR with. Zero retention is enforced per request.")
         }
         .listRowBackground(groupedRowBackground)
+        .listRowSeparatorTint(ZDRColor.hairline)
     }
 
     // MARK: Usage
@@ -152,18 +194,22 @@ struct AccountHubView: View {
     private var usageSection: some View {
         Section {
             if let usage = coordinator.usageSummary {
-                usageRow("Requests today", value: "\(usage.today.requests)")
-                usageRow("Tokens today", value: "\(usage.today.tokens)")
+                usageRow("Requests today", value: usage.today.requests.formatted(.number))
+                    .accessibilityIdentifier("account.requestsTodayRow")
+                usageRow("Tokens today", value: usage.today.tokens.formatted(.number))
+                    .accessibilityIdentifier("account.tokensTodayRow")
                 if let spend = Double(usage.today.spendEur) {
                     usageRow("Spend today", value: spend.formatted(.currency(code: "EUR")))
+                        .accessibilityIdentifier("account.spendTodayRow")
                 }
                 if let plan = usage.plan, plan.allowance.limit > 0 {
                     usageRow(
                         "Plan allowance",
-                        value: "\(plan.allowance.used) / \(plan.allowance.limit)"
+                        value: "\(plan.allowance.used.formatted(.number)) / \(plan.allowance.limit.formatted(.number))"
                     )
+                    .accessibilityIdentifier("account.planAllowanceRow")
                     if !plan.allowance.resetAt.isEmpty {
-                        Text("Resets \(plan.allowance.resetAt)")
+                        Text(Self.formattedResetLabel(plan.allowance.resetAt))
                             .font(.caption)
                             .foregroundStyle(ZDRColor.inkTertiary)
                     }
@@ -177,24 +223,17 @@ struct AccountHubView: View {
                 Button {
                     Task { await coordinator.refreshAccountAndUsage() }
                 } label: {
-                    Label("Load usage", systemImage: "arrow.clockwise")
+                    HStack(spacing: ZDRSpacing.sm) {
+                        rowIcon("arrow.clockwise")
+                        Text("Load usage")
+                            .font(.body)
+                            .foregroundStyle(ZDRColor.inkPrimary)
+                    }
                 }
             } else {
                 Text("Sign in to see usage.")
                     .font(.footnote)
                     .foregroundStyle(ZDRColor.inkSecondary)
-            }
-
-            Button {
-                openURL(URL(string: "https://zdr.sh/app")!)
-            } label: {
-                HStack {
-                    Label("Open the full dashboard", systemImage: "arrow.up.right.square")
-                    Spacer()
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(ZDRColor.inkTertiary)
-                }
             }
         } header: {
             sectionHeader("Usage")
@@ -202,17 +241,32 @@ struct AccountHubView: View {
             Text("Counts are the account's own usage, not estimates.")
         }
         .listRowBackground(groupedRowBackground)
+        .listRowSeparatorTint(ZDRColor.hairline)
     }
 
+    @ViewBuilder
     private func usageRow(_ title: String, value: String) -> some View {
-        HStack {
-            Text(title)
-                .font(.body)
-                .foregroundStyle(ZDRColor.inkPrimary)
-            Spacer()
-            Text(value)
-                .font(.body.monospacedDigit())
-                .foregroundStyle(ZDRColor.inkSecondary)
+        Group {
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.body)
+                        .foregroundStyle(ZDRColor.inkPrimary)
+                    Text(value)
+                        .font(.body.monospacedDigit())
+                        .foregroundStyle(ZDRColor.inkSecondary)
+                }
+            } else {
+                HStack {
+                    Text(title)
+                        .font(.body)
+                        .foregroundStyle(ZDRColor.inkPrimary)
+                    Spacer()
+                    Text(value)
+                        .font(.body.monospacedDigit())
+                        .foregroundStyle(ZDRColor.inkSecondary)
+                }
+            }
         }
         .accessibilityElement(children: .combine)
     }
@@ -223,23 +277,22 @@ struct AccountHubView: View {
     private var betaSection: some View {
         Section {
             if let beta = coordinator.cloudBetaStatus {
-                HStack {
-                    Label("Beta program", systemImage: "testtube.2")
-                    Spacer()
-                    Text(beta.member ? "Member" : "Not a member")
-                        .font(.subheadline)
-                        .foregroundStyle(beta.member ? ZDRColor.positive : ZDRColor.inkSecondary)
-                }
-                HStack {
-                    Label("Feature switch", systemImage: "switch.2")
-                    Spacer()
-                    Text(beta.product && beta.enabled ? "On" : "Off")
-                        .font(.subheadline)
-                        .foregroundStyle(beta.product && beta.enabled ? ZDRColor.positive : ZDRColor.inkSecondary)
-                }
-                if let features = beta.features.isEmpty ? nil : beta.features.joined(separator: ", ") {
+                labeledMetricRow(
+                    icon: "testtube.2",
+                    title: "Beta program",
+                    value: beta.member ? "Member" : "Not a member",
+                    valueColor: beta.member ? ZDRColor.positive : ZDRColor.inkSecondary
+                )
+                labeledMetricRow(
+                    icon: "switch.2",
+                    title: "Feature switch",
+                    value: beta.product && beta.enabled ? "On" : "Off",
+                    valueColor: beta.product && beta.enabled ? ZDRColor.positive : ZDRColor.inkSecondary
+                )
+                if !beta.features.isEmpty {
+                    let features = beta.displayFeatures.joined(separator: ", ")
                     Text(features)
-                        .font(.caption.monospaced())
+                        .font(.caption)
                         .foregroundStyle(ZDRColor.inkTertiary)
                 }
             } else {
@@ -249,13 +302,14 @@ struct AccountHubView: View {
             }
 
             if coordinator.cloudBetaEnabled {
-                HStack {
-                    Label("MicroVM boxes", systemImage: "shippingbox")
-                    Spacer()
-                    Text("\(coordinator.cloudSandboxes.count)")
-                        .monospacedDigit()
-                        .foregroundStyle(ZDRColor.inkSecondary)
-                }
+                labeledMetricRow(
+                    icon: "shippingbox",
+                    title: "Cloud sandboxes",
+                    value: "\(coordinator.cloudSandboxes.count)",
+                    valueColor: ZDRColor.inkSecondary,
+                    monospacedDigits: true
+                )
+                .accessibilityIdentifier("account.cloudSandboxesRow")
             }
         } header: {
             sectionHeader("Beta client")
@@ -263,6 +317,7 @@ struct AccountHubView: View {
             Text("Beta features are enabled per account. A switch that is off is not a bug.")
         }
         .listRowBackground(groupedRowBackground)
+        .listRowSeparatorTint(ZDRColor.hairline)
     }
 
     // MARK: Agent
@@ -274,7 +329,8 @@ struct AccountHubView: View {
                     .navigationTitle("Hosted agent")
                     .navigationBarTitleDisplayMode(.inline)
             } label: {
-                Label {
+                HStack(alignment: .center, spacing: ZDRSpacing.sm) {
+                    rowIcon("sparkles")
                     VStack(alignment: .leading, spacing: 2) {
                         Text(hostedAgentTitle)
                             .font(.body)
@@ -283,8 +339,6 @@ struct AccountHubView: View {
                             .font(.footnote)
                             .foregroundStyle(ZDRColor.inkSecondary)
                     }
-                } icon: {
-                    ZDRSettingIcon(systemImage: "sparkles", tone: .neutral)
                 }
             }
             .accessibilityIdentifier("account.hostedAgentRow")
@@ -294,6 +348,7 @@ struct AccountHubView: View {
             Text("Your agent's runs, approvals and conversation in one place.")
         }
         .listRowBackground(groupedRowBackground)
+        .listRowSeparatorTint(ZDRColor.hairline)
     }
 
     private var hostedAgentTitle: String {
@@ -310,10 +365,65 @@ struct AccountHubView: View {
         return "Your agent runs on the account above."
     }
 
+    // MARK: Row helpers
+
+    @ViewBuilder
+    private func labeledMetricRow(
+        icon: String,
+        title: String,
+        value: String,
+        valueColor: Color,
+        monospacedDigits: Bool = false
+    ) -> some View {
+        Group {
+            if dynamicTypeSize.isAccessibilitySize {
+                HStack(alignment: .top, spacing: ZDRSpacing.sm) {
+                    rowIcon(icon)
+                        .padding(.top, 2)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(title)
+                            .font(.body)
+                            .foregroundStyle(ZDRColor.inkPrimary)
+                        Text(value)
+                            .font(monospacedDigits ? .subheadline.monospacedDigit() : .subheadline)
+                            .foregroundStyle(valueColor)
+                    }
+                }
+            } else {
+                HStack(spacing: ZDRSpacing.sm) {
+                    rowIcon(icon)
+                    Text(title)
+                        .font(.body)
+                        .foregroundStyle(ZDRColor.inkPrimary)
+                    Spacer()
+                    Text(value)
+                        .font(monospacedDigits ? .subheadline.monospacedDigit() : .subheadline)
+                        .foregroundStyle(valueColor)
+                }
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func rowIcon(_ systemName: String, color: Color = ZDRColor.inkSecondary) -> some View {
+        Image(systemName: systemName)
+            .font(.body)
+            .foregroundStyle(color)
+            .frame(width: iconColumnWidth, alignment: .center)
+            .accessibilityHidden(true)
+    }
+
     private func sectionHeader(_ title: String) -> some View {
         Text(title)
-            .font(.footnote)
+            .font(.footnote.weight(.medium))
             .foregroundStyle(ZDRColor.inkSecondary)
             .textCase(nil)
+    }
+
+    nonisolated static func formattedResetLabel(_ raw: String) -> String {
+        if let date = HostedAgentDateParsing.parse(raw) {
+            return "Resets \(date.formatted(date: .abbreviated, time: .omitted))"
+        }
+        return "Resets \(raw)"
     }
 }

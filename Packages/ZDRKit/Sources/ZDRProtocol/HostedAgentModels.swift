@@ -1,4 +1,42 @@
 import Foundation
+import os
+
+// MARK: - Date parsing
+
+/// Thread-safe shared RFC3339 / ISO-8601 date parser for hosted agent timestamps.
+/// Handles both fractional-second instants (such as Go's RFC3339Nano) and whole-second
+/// RFC3339 strings without allocating an `ISO8601DateFormatter` per SwiftUI render.
+public enum HostedAgentDateParsing: Sendable {
+    private final class Formatters: @unchecked Sendable {
+        let fractional: ISO8601DateFormatter
+        let standard: ISO8601DateFormatter
+
+        init() {
+            let fractionalFormatter = ISO8601DateFormatter()
+            fractionalFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            self.fractional = fractionalFormatter
+
+            let standardFormatter = ISO8601DateFormatter()
+            standardFormatter.formatOptions = [.withInternetDateTime]
+            self.standard = standardFormatter
+        }
+    }
+
+    private static let lock = OSAllocatedUnfairLock(initialState: Formatters())
+
+    public static func parse(_ raw: String) -> Date? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != "0001-01-01T00:00:00Z" else {
+            return nil
+        }
+        return lock.withLock { formatters in
+            if let date = formatters.fractional.date(from: trimmed) {
+                return date
+            }
+            return formatters.standard.date(from: trimmed)
+        }
+    }
+}
 
 // MARK: - Hosted agent wire contract (the account API)
 //
@@ -694,13 +732,19 @@ public struct HostedAgentMessage: Codable, Sendable, Equatable, Identifiable {
         role = try container.decodeIfPresent(HostedAgentMessageRole.self, forKey: .role) ?? .notice
 
         // The store's row keeps the turn's content as parts. The app reads the
-        // text parts; an image part is named, never inlined.
+        // text parts; an image part is named, never inlined. When decoding a
+        // locally encoded `HostedAgentMessage` (which writes `text`), fall back
+        // to `text` so `Codable` round-trips never drop content.
         let parts = try container.decodeIfPresent([Part].self, forKey: .parts) ?? []
-        let text = parts.compactMap { part -> String? in
+        let partsText = parts.compactMap { part -> String? in
             guard part.type == "text" else { return nil }
             return part.text
         }.joined()
-        self.text = text
+        if !partsText.isEmpty {
+            self.text = partsText
+        } else {
+            self.text = try container.decodeIfPresent(String.self, forKey: .text) ?? ""
+        }
 
         createdAt = try container.decodeIfPresent(String.self, forKey: .createdAt)
 
@@ -862,23 +906,26 @@ public struct HostedAgentSSEFrameParser: Sendable {
         if line.hasPrefix(":") {
             return nil
         }
-        guard let colon = line.firstIndex(of: ":") else {
+        guard let colon = line.utf8.firstIndex(of: UInt8(ascii: ":")) else {
             return nil
         }
         let field = String(line[line.startIndex..<colon])
-        var value = String(line[line.index(after: colon)...])
-        if value.hasPrefix(" ") { value.removeFirst() }
+        var valueStart = line.utf8.index(after: colon)
+        if valueStart < line.utf8.endIndex, line.utf8[valueStart] == UInt8(ascii: " ") {
+            valueStart = line.utf8.index(after: valueStart)
+        }
 
         switch field {
         case "event":
-            eventName = value
+            eventName = String(line[valueStart...])
         case "data":
-            bufferedBytes += value.utf8.count
+            let valueBytes = line.utf8.distance(from: valueStart, to: line.utf8.endIndex)
+            bufferedBytes += valueBytes
             guard bufferedBytes <= Self.maxFrameBytes else {
                 reset()
                 return nil
             }
-            dataLines.append(value)
+            dataLines.append(String(line[valueStart...]))
         default:
             break
         }
@@ -1151,6 +1198,8 @@ public struct HostedAgentError: Error, LocalizedError, Sendable, Equatable {
                 sentence = "Your session's security token expired. Try again."
             case "account_suspended":
                 sentence = "This account cannot make requests right now."
+            case "redirect_blocked":
+                sentence = "Unexpected redirect was blocked."
             default:
                 sentence = "This account may not do that right now."
             }
@@ -1161,7 +1210,7 @@ public struct HostedAgentError: Error, LocalizedError, Sendable, Equatable {
         case .gone:
             sentence = "This card expired before it was answered."
         case .paymentRequired:
-            sentence = "Prepaid balance is empty. Top up at zdr.sh to continue."
+            sentence = "No usage credit remaining on this account."
         case .rateLimited:
             sentence = "Too many requests. Try again shortly."
         case .serverUnavailable:
@@ -1183,7 +1232,7 @@ public struct HostedAgentError: Error, LocalizedError, Sendable, Equatable {
 
     public var isRetryable: Bool {
         switch kind {
-        case .offline, .serverUnavailable, .rateLimited, .streamClosed, .notSignedIn:
+        case .offline, .serverUnavailable, .rateLimited, .streamClosed:
             true
         default:
             false

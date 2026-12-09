@@ -332,11 +332,13 @@ public struct HoldToConfirmCapsule: View {
     public let isDisabled: Bool
     public let systemImage: String?
     public let resetTrigger: Int
+    public let useLayer1OpaqueSurface: Bool
     public let onComplete: @MainActor () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
 
     @State private var controller: ZDRHoldToConfirmController
@@ -351,6 +353,7 @@ public struct HoldToConfirmCapsule: View {
         isDisabled: Bool = false,
         systemImage: String? = nil,
         resetTrigger: Int = 0,
+        useLayer1OpaqueSurface: Bool = false,
         onComplete: @escaping @MainActor () -> Void
     ) {
         self.init(
@@ -363,6 +366,7 @@ public struct HoldToConfirmCapsule: View {
             isDisabled: isDisabled,
             systemImage: systemImage,
             resetTrigger: resetTrigger,
+            useLayer1OpaqueSurface: useLayer1OpaqueSurface,
             controller: ZDRHoldToConfirmController(),
             onComplete: onComplete
         )
@@ -378,6 +382,7 @@ public struct HoldToConfirmCapsule: View {
         isDisabled: Bool = false,
         systemImage: String? = nil,
         resetTrigger: Int = 0,
+        useLayer1OpaqueSurface: Bool = false,
         controller: ZDRHoldToConfirmController,
         onComplete: @escaping @MainActor () -> Void
     ) {
@@ -390,6 +395,7 @@ public struct HoldToConfirmCapsule: View {
         self.isDisabled = isDisabled
         self.systemImage = systemImage
         self.resetTrigger = resetTrigger
+        self.useLayer1OpaqueSurface = useLayer1OpaqueSurface
         self._controller = State(initialValue: controller)
         self.onComplete = onComplete
     }
@@ -482,52 +488,103 @@ public struct HoldToConfirmCapsule: View {
         }
     }
 
+    @ViewBuilder
+    private var capsuleLabelContent: some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            VStack(spacing: 2) {
+                HStack(spacing: ZDRSpacing.xs) {
+                    if controller.isCompleted {
+                        Image(systemName: "checkmark")
+                            .font(ZDRTypography.control)
+                            .transition(.opacity)
+                    } else if let systemImage {
+                        Image(systemName: systemImage)
+                            .font(ZDRTypography.control)
+                    }
+                    Text(currentLabel)
+                        .font(ZDRTypography.control)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.center)
+                }
+                if holdDurationMs > 0 && !controller.isCompleted {
+                    let remaining = ZDRHoldToConfirmMath.remainingSeconds(
+                        progress: controller.progress,
+                        targetSeconds: effectiveDurationSeconds
+                    )
+                    Text(String(format: "%.1fs", remaining))
+                        .font(ZDRTypography.micro.monospacedDigit())
+                        .opacity(controller.isHolding ? 0.96 : 0.86)
+                }
+            }
+            .padding(.vertical, ZDRSpacing.xs)
+        } else {
+            HStack(spacing: ZDRSpacing.xs) {
+                if controller.isCompleted {
+                    Image(systemName: "checkmark")
+                        .font(ZDRTypography.control)
+                        .transition(.opacity)
+                } else if let systemImage {
+                    Image(systemName: systemImage)
+                        .font(ZDRTypography.control)
+                }
+
+                Text(currentLabel)
+                    .font(ZDRTypography.control)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+
+                if holdDurationMs > 0 && !controller.isCompleted {
+                    let remaining = ZDRHoldToConfirmMath.remainingSeconds(
+                        progress: controller.progress,
+                        targetSeconds: effectiveDurationSeconds
+                    )
+                    Text(String(format: "%.1fs", remaining))
+                        .font(ZDRTypography.micro.monospacedDigit())
+                        .opacity(controller.isHolding ? 0.96 : 0.86)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
     private var capsuleBody: some View {
-        HStack(spacing: ZDRSpacing.xs) {
-            if controller.isCompleted {
-                Image(systemName: "checkmark")
-                    .font(ZDRTypography.control)
-                    .transition(.opacity)
-            } else if let systemImage {
-                Image(systemName: systemImage)
-                    .font(ZDRTypography.control)
+        let base = capsuleLabelContent
+            .foregroundStyle(activeInk)
+            .padding(.horizontal, ZDRSpacing.md)
+            .frame(maxWidth: .infinity, minHeight: 52)
+            .fixedSize(horizontal: false, vertical: true)
+            .background {
+                GeometryReader { proxy in
+                    Rectangle()
+                        .fill(controller.isCompleted ? (isDestructive ? ZDRColor.danger : ZDRColor.positive) : fillTint)
+                        .frame(width: max(0, proxy.size.width * controller.progress))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .clipShape(Capsule())
+                .allowsHitTesting(false)
             }
 
-            Text(currentLabel)
-                .font(ZDRTypography.control)
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
-
-            if holdDurationMs > 0 && !controller.isCompleted {
-                let remaining = ZDRHoldToConfirmMath.remainingSeconds(
-                    progress: controller.progress,
-                    targetSeconds: effectiveDurationSeconds
+        if useLayer1OpaqueSurface {
+            base
+                .background(
+                    isDestructive ? ZDRColor.dangerTint : ZDRColor.surface,
+                    in: Capsule()
                 )
-                Text(String(format: "%.1fs", remaining))
-                    .font(ZDRTypography.micro.monospacedDigit())
-                    .opacity(controller.isHolding ? 0.96 : 0.86)
-            }
+                .zdrHairlineBorder(
+                    in: Capsule(),
+                    color: isDestructive
+                        ? ZDRColor.danger.opacity(reduceTransparency ? 0.9 : 0.45)
+                        : ZDRColor.hairline
+                )
+        } else {
+            base
+                .zdrGlassChrome(
+                    in: Capsule(),
+                    tint: isDestructive ? ZDRColor.dangerTint : nil,
+                    interactive: !isDisabled && !controller.isCompleted,
+                    borderColor: isDestructive ? ZDRColor.danger.opacity(reduceTransparency ? 0.9 : 0.45) : nil
+                )
         }
-        .foregroundStyle(activeInk)
-        .padding(.horizontal, ZDRSpacing.md)
-        .frame(maxWidth: .infinity, minHeight: 52)
-        .fixedSize(horizontal: false, vertical: true)
-        .background {
-            GeometryReader { proxy in
-                Rectangle()
-                    .fill(controller.isCompleted ? (isDestructive ? ZDRColor.danger : ZDRColor.positive) : fillTint)
-                    .frame(width: max(0, proxy.size.width * controller.progress))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .clipShape(Capsule())
-            .allowsHitTesting(false)
-        }
-        .zdrGlassChrome(
-            in: Capsule(),
-            tint: isDestructive ? ZDRColor.dangerTint : nil,
-            interactive: !isDisabled && !controller.isCompleted,
-            borderColor: isDestructive ? ZDRColor.danger.opacity(reduceTransparency ? 0.9 : 0.45) : nil
-        )
     }
 
     internal func performTap(voiceOverOverride: Bool? = nil, reduceMotionOverride: Bool? = nil) {

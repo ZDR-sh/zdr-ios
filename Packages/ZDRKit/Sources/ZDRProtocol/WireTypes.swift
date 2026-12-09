@@ -3819,6 +3819,25 @@ public struct CloudBetaStatus: Codable, Sendable, Equatable {
         product && enabled && (member || !betaOnly)
     }
 
+    public var displayFeatures: [String] {
+        features.map(Self.displayFeatureName)
+    }
+
+    public static func displayFeatureName(_ raw: String) -> String {
+        let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch normalized {
+        case "sandboxes", "boxes", "microvm":
+            return "Cloud sandboxes"
+        case "hosted-agent", "hosted_agent", "agent":
+            return "Hosted agent"
+        default:
+            return normalized
+                .replacingOccurrences(of: "-", with: " ")
+                .replacingOccurrences(of: "_", with: " ")
+                .capitalized
+        }
+    }
+
     private enum CodingKeys: String, CodingKey {
         case member
         case product

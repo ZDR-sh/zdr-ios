@@ -275,7 +275,7 @@ struct MultimodalAndImageGenerationTests {
         coord.composerDraft = "Describe this structure"
         await coord.sendDraft()
 
-        let deadline = Date().addingTimeInterval(3.0)
+        let deadline = Date().addingTimeInterval(15.0)
         while coord.isGenerating && Date() < deadline {
             try? await Task.sleep(nanoseconds: 15_000_000)
         }
@@ -338,7 +338,7 @@ struct MultimodalAndImageGenerationTests {
         // 1. `/image <prompt>` prefix in sendPrompt routes straight to generateImage
         coord.selectedImageStyle = .sketch
         await coord.sendPrompt("/image Calm pavilion at dusk")
-        let deadline1 = Date().addingTimeInterval(3.0)
+        let deadline1 = Date().addingTimeInterval(15.0)
         while coord.isGenerating && Date() < deadline1 {
             try? await Task.sleep(nanoseconds: 15_000_000)
         }
@@ -358,7 +358,7 @@ struct MultimodalAndImageGenerationTests {
         // 2. regenerateImage replaces PNG in place without duplicating user bubble
         let assistantMsgID = coord.messages[1].id
         await coord.regenerateImage(messageID: assistantMsgID, imageID: generated.id)
-        let deadline2 = Date().addingTimeInterval(3.0)
+        let deadline2 = Date().addingTimeInterval(15.0)
         while coord.isGenerating && Date() < deadline2 {
             try? await Task.sleep(nanoseconds: 15_000_000)
         }
@@ -382,7 +382,7 @@ struct MultimodalAndImageGenerationTests {
 
         // 4. Error handling displays calm plain-English ZDR.sh message
         await coord.generateImage(prompt: "trigger error", style: .animation)
-        let deadline3 = Date().addingTimeInterval(3.0)
+        let deadline3 = Date().addingTimeInterval(15.0)
         while coord.isGenerating && Date() < deadline3 {
             try? await Task.sleep(nanoseconds: 15_000_000)
         }

@@ -83,34 +83,69 @@ public actor HostedAgentHTTPTransport: HostedAgentTransport {
     public static let csrfHeaderName = "X-CSRF-Token"
     public static let accountHeaderName = "X-Account-Id"
 
-    public let apiOrigin: URL
+    public nonisolated let apiOrigin: URL
     private let accountID: String
     private let apiKey: String
     private let session: URLSession
+    private let ownsSession: Bool
+    private let allowLoopbackForTesting: Bool
     private var cachedAccountID: String?
     private var accountLookupDone = false
+
+    private static let pathSegmentAllowedCharacters = CharacterSet.urlPathAllowed
+        .subtracting(CharacterSet(charactersIn: "/?"))
 
     public init(
         apiOrigin: URL,
         accountID: String,
         apiKey: String,
-        session: URLSession = .shared
-    ) {
+        session: URLSession? = nil,
+        allowLoopbackForTesting: Bool = false
+    ) throws {
+        try ZDRCloudTransport.validateOriginURL(apiOrigin, allowLoopback: allowLoopbackForTesting)
         self.apiOrigin = apiOrigin
         self.accountID = accountID
         self.apiKey = apiKey
-        self.session = session
+        self.allowLoopbackForTesting = allowLoopbackForTesting
+        if let session {
+            self.session = session
+            self.ownsSession = false
+        } else {
+            self.session = Self.makeSession()
+            self.ownsSession = true
+        }
     }
 
-    /// The URLSession the app should use: the shared cookie store (so the
-    /// session cookie sign-in left is presented) and no caching for the account
-    /// API, whose answers are all `no-store`.
+    deinit {
+        if ownsSession {
+            session.invalidateAndCancel()
+        }
+    }
+
+    internal nonisolated var sessionConfigurationForTesting: URLSessionConfiguration {
+        session.configuration
+    }
+
+    internal nonisolated var hasRedirectBlockingDelegateForTesting: Bool {
+        session.delegate is ZDRRedirectBlockingDelegate
+    }
+
+    /// The URLSession the app should use: TLS 1.3 minimum, zero URL cache,
+    /// redirect blocking so session cookies and Bearer tokens never leak across
+    /// 3xx redirects, and the shared cookie store so the web session cookie is
+    /// presented to account routes.
     public static func makeSession() -> URLSession {
         let configuration = URLSessionConfiguration.default
+        configuration.tlsMinimumSupportedProtocolVersion = .TLSv13
+        configuration.urlCache = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         configuration.httpShouldSetCookies = true
         configuration.httpCookieStorage = .shared
-        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-        return URLSession(configuration: configuration)
+        return URLSession(
+            configuration: configuration,
+            delegate: ZDRRedirectBlockingDelegate(),
+            delegateQueue: nil
+        )
     }
 
     // MARK: Requests
@@ -123,12 +158,12 @@ public actor HostedAgentHTTPTransport: HostedAgentTransport {
         timeout: TimeInterval = 30
     ) throws -> URLRequest {
         var components = URLComponents(url: apiOrigin, resolvingAgainstBaseURL: false)
-        let basePath = components?.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")) ?? ""
-        var path = path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let basePath = components?.percentEncodedPath.trimmingCharacters(in: CharacterSet(charactersIn: "/")) ?? ""
+        var encodedPath = path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         if !basePath.isEmpty {
-            path = basePath + "/" + path
+            encodedPath = basePath + "/" + encodedPath
         }
-        components?.path = "/" + path
+        components?.percentEncodedPath = "/" + encodedPath
         components?.queryItems = query.isEmpty ? nil : query
         guard let url = components?.url else { throw HostedAgentError(kind: .invalidResponse) }
 
@@ -148,24 +183,51 @@ public actor HostedAgentHTTPTransport: HostedAgentTransport {
             // The double submit the route group checks. Without the cookie the
             // request is still sent: the refusal re-issues it and `perform`
             // retries once with the fresh value.
-            if let token = csrfToken(for: url) {
+            if let token = Self.csrfToken(for: url, response: nil, session: session) {
                 request.setValue(token, forHTTPHeaderField: Self.csrfHeaderName)
             }
         }
         return request
     }
 
-    /// The double-submit token for this origin, from the shared cookie store.
-    /// `URLSession` attaches cookies to the request by itself; a header the
-    /// browser derives from one has to be read explicitly.
-    private func csrfToken(for url: URL) -> String? {
+    /// The double-submit token for this origin, preferring a freshly re-issued
+    /// `Set-Cookie` on a 403 refusal and falling back to the session's cookie store.
+    private nonisolated static func csrfToken(
+        for url: URL,
+        response: HTTPURLResponse?,
+        session: URLSession
+    ) -> String? {
+        if let response,
+           let fields = response.allHeaderFields as? [String: String],
+           let cookie = HTTPCookie.cookies(withResponseHeaderFields: fields, for: url)
+               .first(where: { $0.name == Self.csrfCookieName }) {
+            return cookie.value
+        }
         let storage = session.configuration.httpCookieStorage ?? HTTPCookieStorage.shared
         return storage.cookies(for: url)?.first(where: { $0.name == Self.csrfCookieName })?.value
     }
 
-    private func perform(_ original: URLRequest, retryOnCSRF: Bool = true) async throws -> Data {
+    private func perform(
+        _ original: URLRequest,
+        retryOnCSRF: Bool = true,
+        allowAccountRetry: Bool = true
+    ) async throws -> Data {
+        let (data, _) = try await performWithResponse(
+            original,
+            retryOnCSRF: retryOnCSRF,
+            allowAccountRetry: allowAccountRetry
+        )
+        return data
+    }
+
+    private func performWithResponse(
+        _ original: URLRequest,
+        retryOnCSRF: Bool = true,
+        allowAccountRetry: Bool = true
+    ) async throws -> (Data, HTTPURLResponse) {
         var request = original
-        if request.value(forHTTPHeaderField: Self.accountHeaderName) == nil,
+        if allowAccountRetry,
+           request.value(forHTTPHeaderField: Self.accountHeaderName) == nil,
            let account = await accountIdentifier() {
             request.setValue(account, forHTTPHeaderField: Self.accountHeaderName)
         }
@@ -187,28 +249,38 @@ public actor HostedAgentHTTPTransport: HostedAgentTransport {
            body?.error.code == "csrf" {
             // The refusal re-issues the CSRF cookie; the retry carries it.
             var retry = original
-            if let url = request.url, let token = csrfToken(for: url) {
+            if let url = request.url, let token = Self.csrfToken(for: url, response: http, session: session) {
                 retry.setValue(token, forHTTPHeaderField: Self.csrfHeaderName)
             }
-            return try await perform(retry, retryOnCSRF: false)
+            if let account = request.value(forHTTPHeaderField: Self.accountHeaderName) {
+                retry.setValue(account, forHTTPHeaderField: Self.accountHeaderName)
+            }
+            return try await performWithResponse(
+                retry,
+                retryOnCSRF: false,
+                allowAccountRetry: allowAccountRetry
+            )
         }
         // The account routes name the account in a header. A client that was
         // signed in before it knew the id learns it here, once, from the account
         // list, and the retry carries it.
-        if http.statusCode == 400,
+        if allowAccountRetry,
+           accountID.isEmpty,
+           http.statusCode == 400,
            let code = body?.error.code,
-           code == "account_required" || code == "invalid_account",
-           request.value(forHTTPHeaderField: Self.accountHeaderName) == nil {
-            accountLookupDone = false
-            cachedAccountID = nil
-            if let account = await accountIdentifier() {
+           code == "account_required" || code == "invalid_account" {
+            if let account = await refreshAccountIdentifier() {
                 var retry = original
                 retry.setValue(account, forHTTPHeaderField: Self.accountHeaderName)
-                return try await perform(retry, retryOnCSRF: retryOnCSRF)
+                return try await performWithResponse(
+                    retry,
+                    retryOnCSRF: retryOnCSRF,
+                    allowAccountRetry: false
+                )
             }
         }
         try Self.validate(http: http, data: data)
-        return data
+        return (data, http)
     }
 
     /// The account the `X-Account-Id` header names.
@@ -227,10 +299,17 @@ public actor HostedAgentHTTPTransport: HostedAgentTransport {
         return cachedAccountID
     }
 
+    private func refreshAccountIdentifier() async -> String? {
+        guard accountID.isEmpty else { return accountID }
+        accountLookupDone = false
+        cachedAccountID = nil
+        return await accountIdentifier()
+    }
+
     /// GET /api/accounts: the accounts the signed-in user is a member of.
     public func fetchAccountIDs() async throws -> [String] {
         struct AccountRow: Decodable { var id: String }
-        let data = try await perform(try request(path: "api/accounts"))
+        let data = try await perform(try request(path: "api/accounts"), allowAccountRetry: false)
         let rows = try JSONDecoder().decode([AccountRow].self, from: data)
         return rows.map(\.id)
     }
@@ -268,6 +347,17 @@ public actor HostedAgentHTTPTransport: HostedAgentTransport {
         }
     }
 
+    static func map(_ error: ZDRTransportError) -> HostedAgentError {
+        switch error {
+        case .networkFailure(let detail):
+            return HostedAgentError(kind: .offline, detail: detail)
+        case .protocolViolation, .frameTooLarge:
+            return HostedAgentError(kind: .invalidResponse, detail: error.localizedDescription)
+        default:
+            return HostedAgentError(kind: .streamClosed, detail: error.localizedDescription)
+        }
+    }
+
     private static func validate(http: HTTPURLResponse, data: Data) throws {
         guard !(200..<300).contains(http.statusCode) else { return }
         let requestID = http.value(forHTTPHeaderField: "X-Request-Id")
@@ -277,6 +367,14 @@ public actor HostedAgentHTTPTransport: HostedAgentTransport {
         let retryAfter = (http.value(forHTTPHeaderField: "Retry-After")).flatMap(Int.init)
 
         switch http.statusCode {
+        case 300..<400:
+            throw HostedAgentError(
+                kind: .forbidden,
+                status: http.statusCode,
+                code: code ?? "redirect_blocked",
+                requestID: requestID,
+                detail: detail ?? "Redirects are not permitted on account routes."
+            )
         case 401:
             throw HostedAgentError(kind: .notSignedIn, status: 401, code: code, requestID: requestID, detail: detail)
         case 402:
@@ -420,25 +518,13 @@ public actor HostedAgentHTTPTransport: HostedAgentTransport {
         if let sequence {
             query.append(URLQueryItem(name: "after", value: String(sequence)))
         }
-        let request = try request(
+        let req = try request(
             path: "api/chat/conversations/\(escaped(conversationID))/messages",
             query: query
         )
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await session.data(for: request)
-        } catch let error as URLError {
-            throw Self.map(error)
-        } catch {
-            throw HostedAgentError(kind: .offline, detail: error.localizedDescription)
-        }
-        guard let http = response as? HTTPURLResponse else {
-            throw HostedAgentError(kind: .invalidResponse)
-        }
-        try Self.validate(http: http, data: data)
+        let (data, http) = try await performWithResponse(req)
         let messages = try decode([HostedAgentMessage].self, data)
-        let hasMore = (http.value(forHTTPHeaderField: "X-Has-More")).map { $0 == "true" } ?? false
+        let hasMore = (http.value(forHTTPHeaderField: "X-Has-More")).map { $0.lowercased() == "true" } ?? false
         return HostedAgentMessagePage(messages: messages, hasMore: hasMore)
     }
 
@@ -470,81 +556,135 @@ public actor HostedAgentHTTPTransport: HostedAgentTransport {
             return HostedAgentTurnStream(events: stream) { continuation.finish() }
         }
         let session = self.session
-        let account = await accountIdentifier()
-        let request: URLRequest
+        let initialAccount = await accountIdentifier()
+        let initialRequest: URLRequest
         do {
-            request = try makeTurnRequest(body: body, account: account)
+            initialRequest = try makeTurnRequest(body: body, account: initialAccount)
         } catch {
             continuation.finish(throwing: error)
             return HostedAgentTurnStream(events: stream) { continuation.finish() }
         }
 
-        let task = Task {
+        let task = Task { [weak self] in
             do {
-                let (bytes, response) = try await session.bytes(for: request)
-                guard let http = response as? HTTPURLResponse else {
-                    throw HostedAgentError(kind: .invalidResponse)
-                }
-                if !(200..<300).contains(http.statusCode) {
-                    var data = Data()
-                    for try await byte in bytes {
-                        data.append(byte)
-                        if data.count > 64 * 1024 { break }
+                var currentRequest = initialRequest
+                var retriedCSRF = false
+                var retriedAccount = false
+
+                var opened: ZDRChunkedHTTPStreamDelegate.OpenResult?
+                while opened == nil {
+                    try Task.checkCancellation()
+                    let (http, chunks) = try await ZDRChunkedHTTPStreamDelegate.open(
+                        request: currentRequest,
+                        on: session
+                    )
+                    if !(200..<300).contains(http.statusCode) {
+                        var errorData = Data()
+                        for try await chunk in chunks {
+                            if errorData.count < 64 * 1024 {
+                                let remaining = 64 * 1024 - errorData.count
+                                errorData.append(chunk.prefix(remaining))
+                            }
+                            if errorData.count >= 64 * 1024 { break }
+                        }
+                        let errorBody = try? JSONDecoder().decode(ErrorBody.self, from: errorData)
+                        if http.statusCode == 403,
+                           !retriedCSRF,
+                           errorBody?.error.code == "csrf" {
+                            retriedCSRF = true
+                            if let url = currentRequest.url,
+                               let token = Self.csrfToken(for: url, response: http, session: session) {
+                                currentRequest.setValue(token, forHTTPHeaderField: Self.csrfHeaderName)
+                            }
+                            continue
+                        }
+                        if http.statusCode == 400,
+                           !retriedAccount,
+                           let code = errorBody?.error.code,
+                           code == "account_required" || code == "invalid_account",
+                           let transport = self,
+                           transport.accountID.isEmpty,
+                           let refreshed = await transport.refreshAccountIdentifier() {
+                            retriedAccount = true
+                            currentRequest.setValue(refreshed, forHTTPHeaderField: Self.accountHeaderName)
+                            continue
+                        }
+                        try Self.validate(http: http, data: errorData)
+                        continuation.finish()
+                        return
                     }
-                    try Self.validate(http: http, data: data)
+                    opened = (http, chunks)
+                }
+
+                guard let (_, chunks) = opened else {
                     continuation.finish()
                     return
                 }
 
-                // The body is read as bytes and split here rather than with
-                // `AsyncBytes.lines`: the framing is the paper protocol's, the
-                // line ceiling is ours, and a line that runs away is dropped
-                // instead of buffered without bound.
+                // Chunked SSE line scanning: splits on `0x0A` across Data slices
+                // while enforcing the 4 MiB line/frame ceiling without byte-by-byte
+                // async iteration overhead.
                 var parser = HostedAgentSSEFrameParser()
-                var line = [UInt8]()
+                var lineBuffer = Data()
                 var droppingLine = false
+                let maxLineBytes = HostedAgentSSEFrameParser.maxFrameBytes
 
-                for try await byte in bytes {
-                    try Task.checkCancellation()
-                    if byte == 0x0A {
-                        let text = String(decoding: line, as: UTF8.self)
-                        line.removeAll(keepingCapacity: true)
-                        let dropped = droppingLine
-                        droppingLine = false
-                        guard !dropped else { continue }
-                        if let frame = parser.ingest(line: text),
-                           let event = HostedAgentTurnFrameDecoder.event(for: frame) {
-                            continuation.yield(event)
-                            // [DONE] and an error frame both end the turn; a
-                            // dropped connection does not, and is reported as
-                            // the drop it is.
-                            switch event {
-                            case .done, .failure:
-                                continuation.finish()
-                                return
-                            default:
-                                break
-                            }
+                func emitLine(_ data: Data) -> Bool {
+                    let lineText = String(decoding: data, as: UTF8.self)
+                    if let frame = parser.ingest(line: lineText),
+                       let event = HostedAgentTurnFrameDecoder.event(for: frame) {
+                        continuation.yield(event)
+                        switch event {
+                        case .done, .failure:
+                            continuation.finish()
+                            return true
+                        default:
+                            return false
                         }
-                    } else if !droppingLine {
-                        line.append(byte)
-                        if line.count > HostedAgentSSEFrameParser.maxFrameBytes {
-                            line.removeAll(keepingCapacity: true)
-                            droppingLine = true
+                    }
+                    return false
+                }
+
+                for try await chunk in chunks {
+                    try Task.checkCancellation()
+                    var cursor = chunk.startIndex
+                    while cursor < chunk.endIndex {
+                        if let newlineIndex = chunk[cursor...].firstIndex(of: 0x0A) {
+                            let segment = chunk[cursor..<newlineIndex]
+                            cursor = chunk.index(after: newlineIndex)
+                            if droppingLine {
+                                droppingLine = false
+                                lineBuffer.removeAll(keepingCapacity: true)
+                                continue
+                            }
+                            if lineBuffer.isEmpty {
+                                if segment.count <= maxLineBytes {
+                                    if emitLine(Data(segment)) { return }
+                                }
+                            } else if lineBuffer.count + segment.count <= maxLineBytes {
+                                lineBuffer.append(segment)
+                                let completed = lineBuffer
+                                lineBuffer.removeAll(keepingCapacity: true)
+                                if emitLine(completed) { return }
+                            } else {
+                                lineBuffer.removeAll(keepingCapacity: true)
+                            }
+                        } else {
+                            let remainder = chunk[cursor..<chunk.endIndex]
+                            cursor = chunk.endIndex
+                            if !droppingLine {
+                                if lineBuffer.count + remainder.count > maxLineBytes {
+                                    lineBuffer.removeAll(keepingCapacity: true)
+                                    droppingLine = true
+                                } else {
+                                    lineBuffer.append(remainder)
+                                }
+                            }
                         }
                     }
                 }
-                if !droppingLine, !line.isEmpty,
-                   let frame = parser.ingest(line: String(decoding: line, as: UTF8.self)),
-                   let event = HostedAgentTurnFrameDecoder.event(for: frame) {
-                    continuation.yield(event)
-                    switch event {
-                    case .done, .failure:
-                        continuation.finish()
-                        return
-                    default:
-                        break
-                    }
+                if !droppingLine, !lineBuffer.isEmpty {
+                    if emitLine(lineBuffer) { return }
                 }
                 if let frame = parser.finish(),
                    let event = HostedAgentTurnFrameDecoder.event(for: frame) {
@@ -565,6 +705,8 @@ public actor HostedAgentHTTPTransport: HostedAgentTransport {
                 continuation.finish(throwing: error)
             } catch let error as URLError {
                 continuation.finish(throwing: Self.map(error))
+            } catch let error as ZDRTransportError {
+                continuation.finish(throwing: Self.map(error))
             } catch {
                 continuation.finish(throwing: HostedAgentError(kind: .streamClosed, detail: String(describing: error)))
             }
@@ -580,10 +722,10 @@ public actor HostedAgentHTTPTransport: HostedAgentTransport {
 
     private nonisolated func makeTurnRequest(body: Data, account: String?) throws -> URLRequest {
         var components = URLComponents(url: apiOrigin, resolvingAgainstBaseURL: false)
-        let basePath = components?.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")) ?? ""
-        var path = "api/chat/turns"
-        if !basePath.isEmpty { path = basePath + "/" + path }
-        components?.path = "/" + path
+        let basePath = components?.percentEncodedPath.trimmingCharacters(in: CharacterSet(charactersIn: "/")) ?? ""
+        var encodedPath = "api/chat/turns"
+        if !basePath.isEmpty { encodedPath = basePath + "/" + encodedPath }
+        components?.percentEncodedPath = "/" + encodedPath
         guard let url = components?.url else { throw HostedAgentError(kind: .invalidResponse) }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -599,14 +741,13 @@ public actor HostedAgentHTTPTransport: HostedAgentTransport {
         if !apiKey.isEmpty {
             request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         }
-        let storage = session.configuration.httpCookieStorage ?? HTTPCookieStorage.shared
-        if let token = storage.cookies(for: url)?.first(where: { $0.name == Self.csrfCookieName })?.value {
+        if let token = Self.csrfToken(for: url, response: nil, session: session) {
             request.setValue(token, forHTTPHeaderField: Self.csrfHeaderName)
         }
         return request
     }
 
     private func escaped(_ component: String) -> String {
-        component.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? component
+        component.addingPercentEncoding(withAllowedCharacters: Self.pathSegmentAllowedCharacters) ?? component
     }
 }

@@ -1352,4 +1352,176 @@ final class ZDRAppUITests: XCTestCase {
         XCTAssertTrue(app.navigationBars["py-research-eu"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["sandbox.detail.primaryAction"].waitForExistence(timeout: 5))
     }
+
+    @MainActor
+    func testBuild14HostedAgentSheetAndControls() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--qa-scene", "hosted-agent"]
+        app.launch()
+
+        XCTAssertTrue(app.navigationBars["Agent"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["Atlas"].waitForExistence(timeout: 5))
+
+        let statusLabel = app.staticTexts["agent.statusLabel"]
+        XCTAssertTrue(statusLabel.waitForExistence(timeout: 5))
+        XCTAssertTrue(statusLabel.label.localizedCaseInsensitiveContains("Waiting for your approval"))
+
+        // Verify pending approval card & controls are immediately visible above the fold
+        XCTAssertTrue(app.staticTexts["Fetch release notes from zdr.sh"].waitForExistence(timeout: 5))
+        let denyButton = app.buttons["agent.denyButton"]
+        XCTAssertTrue(denyButton.waitForExistence(timeout: 5))
+        XCTAssertTrue(
+            app.otherElements["agent.holdToAllowButton"].exists
+                || app.buttons["agent.holdToAllowButton"].exists
+        )
+
+        // Deny pending approval so the approval section resolves cleanly
+        if denyButton.isHittable {
+            denyButton.tap()
+        }
+
+        // Scroll to verify conversation message, Control section, and Runs navigation row
+        let list = app.collectionViews.firstMatch
+        for _ in 0..<4 where !app.buttons["Pause agent"].exists {
+            if list.exists { list.swipeUp() } else { app.swipeUp() }
+        }
+        let pauseButton = app.buttons["Pause agent"]
+        if pauseButton.waitForExistence(timeout: 3), pauseButton.isHittable {
+            pauseButton.tap()
+            let resumeButton = app.buttons["Resume agent"]
+            if resumeButton.waitForExistence(timeout: 4) {
+                resumeButton.tap()
+            }
+        }
+        let rebuildButton = app.buttons["Rebuild agent"]
+        if rebuildButton.waitForExistence(timeout: 3), rebuildButton.isHittable {
+            rebuildButton.tap()
+        }
+        let refreshButton = app.buttons["Refresh"]
+        if refreshButton.waitForExistence(timeout: 3), refreshButton.isHittable {
+            refreshButton.tap()
+        }
+        let deleteButton = app.buttons["Delete agent"]
+        if deleteButton.waitForExistence(timeout: 3), deleteButton.isHittable {
+            deleteButton.tap()
+            let keepButton = app.buttons["Keep it"].firstMatch
+            if keepButton.waitForExistence(timeout: 2) {
+                keepButton.tap()
+            } else {
+                // iOS 26/27 confirmationDialog popover dismisses on outside tap
+                app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.15)).tap()
+            }
+        }
+
+        for _ in 0..<4 where !app.buttons["agent.runsRow"].exists {
+            if list.exists { list.swipeUp() } else { app.swipeUp() }
+        }
+
+        let runsRow = app.buttons["agent.runsRow"]
+        XCTAssertTrue(runsRow.waitForExistence(timeout: 5))
+        runsRow.tap()
+        XCTAssertTrue(app.navigationBars["Runs"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Finished"].waitForExistence(timeout: 5))
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(app.navigationBars["Agent"].waitForExistence(timeout: 5))
+
+        // Composer field and Send action
+        let composerField = app.textViews["agent.composerField"].exists
+            ? app.textViews["agent.composerField"]
+            : app.textFields["agent.composerField"]
+        XCTAssertTrue(composerField.waitForExistence(timeout: 5))
+        composerField.tap()
+        composerField.typeText("Status update")
+        let sendButton = app.buttons["agent.sendButton"]
+        XCTAssertTrue(sendButton.waitForExistence(timeout: 4))
+        if sendButton.isEnabled {
+            sendButton.tap()
+        }
+
+        // Dismiss sheet cleanly
+        let closeButton = app.buttons["Close"].firstMatch
+        XCTAssertTrue(closeButton.waitForExistence(timeout: 5))
+        closeButton.tap()
+        XCTAssertTrue(app.navigationBars["Agent"].waitForNonExistence(timeout: 5))
+    }
+
+    @MainActor
+    func testBuild14AccountHubSheet() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--qa-scene", "account-hub"]
+        app.launch()
+
+        XCTAssertTrue(app.navigationBars["Account"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["Alessandro"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["alessandro@zdr.sh"].exists)
+
+        // Balance & Usage rows (calm read-only, zero external dashboard link)
+        XCTAssertTrue(
+            app.otherElements["account.balanceRow"].exists
+                || app.staticTexts["account.balanceRow"].exists
+                || app.staticTexts["Balance"].exists
+        )
+        XCTAssertTrue(
+            app.otherElements["account.requestsTodayRow"].exists
+                || app.staticTexts["account.requestsTodayRow"].exists
+                || app.staticTexts["Requests today"].exists
+        )
+        XCTAssertTrue(
+            app.otherElements["account.tokensTodayRow"].exists
+                || app.staticTexts["account.tokensTodayRow"].exists
+                || app.staticTexts["Tokens today"].exists
+        )
+        XCTAssertTrue(
+            app.otherElements["account.spendTodayRow"].exists
+                || app.staticTexts["account.spendTodayRow"].exists
+                || app.staticTexts["Spend today"].exists
+        )
+
+        // App Store Guideline 3.1.1 & copy hygiene: zero external dashboard CTA, zero MicroVM jargon
+        XCTAssertFalse(app.buttons["Open the full dashboard"].exists)
+        XCTAssertFalse(app.staticTexts["Open the full dashboard"].exists)
+        XCTAssertFalse(app.staticTexts["MicroVM boxes"].exists)
+
+        // Scroll to Beta client (Cloud sandboxes count) and Hosted agent navigation
+        let list = app.collectionViews.firstMatch
+        for _ in 0..<3 where !app.buttons["account.hostedAgentRow"].exists {
+            if list.exists { list.swipeUp() } else { app.swipeUp() }
+        }
+        let sandboxesPredicate = NSPredicate(format: "label CONTAINS 'Cloud sandboxes' AND label CONTAINS '2'")
+        XCTAssertTrue(
+            app.staticTexts.matching(sandboxesPredicate).firstMatch.waitForExistence(timeout: 5)
+                || app.otherElements["account.cloudSandboxesRow"].exists
+                || app.staticTexts["Cloud sandboxes"].exists
+        )
+        XCTAssertFalse(app.staticTexts["MicroVM boxes"].exists)
+
+        let hostedAgentRow = app.buttons["account.hostedAgentRow"]
+        XCTAssertTrue(hostedAgentRow.waitForExistence(timeout: 5))
+        hostedAgentRow.tap()
+        XCTAssertTrue(app.navigationBars["Hosted agent"].waitForExistence(timeout: 5))
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(app.navigationBars["Account"].waitForExistence(timeout: 5))
+
+        // Open Sign out dialog and cancel cleanly
+        for _ in 0..<3 where !app.buttons["account.signOutButton"].exists {
+            if list.exists { list.swipeDown() } else { app.swipeDown() }
+        }
+        let signOutButton = app.buttons["account.signOutButton"]
+        if signOutButton.waitForExistence(timeout: 3), signOutButton.isHittable {
+            signOutButton.tap()
+            let cancelButton = app.buttons["Cancel"].firstMatch
+            if cancelButton.waitForExistence(timeout: 2) {
+                cancelButton.tap()
+            } else {
+                // iOS 26/27 confirmationDialog popover dismisses on outside tap
+                app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.15)).tap()
+            }
+        }
+
+        // Dismiss sheet cleanly
+        let closeButton = app.buttons["Close"].firstMatch
+        XCTAssertTrue(closeButton.waitForExistence(timeout: 5))
+        closeButton.tap()
+        XCTAssertTrue(app.navigationBars["Account"].waitForNonExistence(timeout: 5))
+    }
 }

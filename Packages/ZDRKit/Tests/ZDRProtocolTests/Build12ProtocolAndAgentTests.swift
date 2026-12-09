@@ -1459,7 +1459,10 @@ struct Build12ProtocolAndAgentTests {
         coord.beginEditingMessage(id: "u1")
         coord.composerDraft = "Edited prompt"
         await coord.sendDraft()
-        try await Task.sleep(nanoseconds: 60_000_000)
+        let editDeadline = Date().addingTimeInterval(5.0)
+        while coord.isGenerating && Date() < editDeadline {
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
 
         coord.isGenerating = false
         coord.messages = [
@@ -1467,7 +1470,10 @@ struct Build12ProtocolAndAgentTests {
             ChatMessage(id: "a1", role: .assistant, text: "Old answer")
         ]
         await coord.regenerateAssistantMessage(id: "a1")
-        try await Task.sleep(nanoseconds: 60_000_000)
+        let regenDeadline = Date().addingTimeInterval(5.0)
+        while coord.isGenerating && Date() < regenDeadline {
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
 
         let cmds = await transport.commands()
         #expect(cmds.contains(where: { if case .setModel(_, "glm-5.3", _) = $0 { return true }; return false }))

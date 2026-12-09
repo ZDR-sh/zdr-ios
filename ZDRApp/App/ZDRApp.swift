@@ -232,9 +232,11 @@ struct ZDRApp: App {
         let allowLoopback = false
         #endif
         let coord = HarnessCoordinator(allowLoopbackForTesting: allowLoopback)
-        _sessionController = State(
-            initialValue: ZDRAppSessionController(coordinator: coord)
-        )
+        let controller = ZDRAppSessionController(coordinator: coord)
+        HostedAgentNotificationRouter.shared.isAppLockedProvider = { [weak controller] in
+            controller?.isAppLocked ?? true
+        }
+        _sessionController = State(initialValue: controller)
     }
 
     var body: some Scene {

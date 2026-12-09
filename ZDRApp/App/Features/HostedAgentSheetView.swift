@@ -1,14 +1,15 @@
 import SwiftUI
+import ZDRCrypto
 import ZDRDesignSystem
 import ZDRProtocol
 
 // MARK: - Sheet
 
-/// The account's hosted Hermes agent: status, conversation, approvals and runs.
+/// The account's hosted agent: status, conversation, approvals and runs.
 ///
 /// This is the consumer of `HostedAgentStore`; every state the store can hold
 /// has a visible, honest surface here (signed out, connecting, reconnecting,
-/// offline, no agent, provisioning, needs attention).
+/// offline, no agent, starting, needs attention).
 struct HostedAgentSheetView: View {
     @Bindable var store: HostedAgentStore
     @Environment(\.dismiss) private var dismiss
@@ -31,12 +32,6 @@ struct HostedAgentSheetView: View {
         }
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
-        .task {
-            await store.start()
-        }
-        .onDisappear {
-            Task { await store.stopTurn() }
-        }
     }
 }
 
@@ -50,6 +45,9 @@ struct HostedAgentView: View {
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
     @FocusState private var composerFocused: Bool
 
+    @ScaledMetric(relativeTo: .body) private var iconColumnWidth: CGFloat = 24
+
+    @ScaledMetric(relativeTo: .title3) private var statusIconSize: CGFloat = 28
     @State private var holdResetTrigger = 0
     @State private var showingDeleteConfirmation = false
 
@@ -68,7 +66,8 @@ struct HostedAgentView: View {
                 approvalSection
             }
             conversationSection
-            if store.agent != nil {
+            if let agent = store.agent {
+                controlSection(for: agent)
                 navigationSection
                 notificationSection
             }
@@ -77,9 +76,16 @@ struct HostedAgentView: View {
         .listSectionSpacing(ZDRSpacing.md)
         .scrollContentBackground(.hidden)
         .background(groupedListBackground)
+        .zdrSoftScrollEdge()
         .scrollDismissesKeyboard(.interactively)
         .refreshable {
             await store.refreshAll()
+        }
+        .task {
+            await store.start()
+        }
+        .onDisappear {
+            Task { await store.stopTurn() }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if store.agent != nil, store.agent?.state != .ending {
@@ -120,12 +126,12 @@ struct HostedAgentView: View {
             Section {
                 VStack(alignment: .leading, spacing: ZDRSpacing.sm) {
                     HStack(alignment: .top, spacing: ZDRSpacing.sm) {
-                        ZDRSettingIcon(
-                            systemImage: statusSymbol,
-                            tone: statusTone,
-                            size: 36,
-                            cornerRadius: 10
-                        )
+                        Image(systemName: statusSymbol)
+                            .font(.title3.weight(.medium))
+                            .foregroundStyle(statusColor)
+                            .frame(width: statusIconSize, height: statusIconSize, alignment: .center)
+                            .accessibilityHidden(true)
+
                         VStack(alignment: .leading, spacing: 2) {
                             Text(agent.name)
                                 .font(.headline)
@@ -145,11 +151,18 @@ struct HostedAgentView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
 
-                    HStack(spacing: ZDRSpacing.xs) {
-                        ZDRMicroBadge(agent.kind.capitalized, systemImage: "cpu")
-                        ZDRMicroBadge(agent.health.displayName, systemImage: "heart.text.square", tone: agent.health == .healthy ? .positive : .warning)
-                        if agent.billingSuspended {
-                            ZDRMicroBadge("Billing", systemImage: "creditcard", tone: .danger)
+                    if dynamicTypeSize.isAccessibilitySize {
+                        VStack(alignment: .leading, spacing: ZDRSpacing.xs) {
+                            statusBadges(for: agent)
+                        }
+                    } else {
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: ZDRSpacing.xs) {
+                                statusBadges(for: agent)
+                            }
+                            VStack(alignment: .leading, spacing: ZDRSpacing.xs) {
+                                statusBadges(for: agent)
+                            }
                         }
                     }
                 }
@@ -178,12 +191,12 @@ struct HostedAgentView: View {
 
                 if let run = store.activeRun {
                     HStack(spacing: ZDRSpacing.xs) {
-                        QuietThinkingStatus(text: "Working", detail: run.toolCalls > 0 ? "\(run.toolCalls) tool calls" : nil)
+                        QuietThinkingStatus(text: "Working", detail: run.toolCalls > 0 ? "\(run.toolCalls.formatted(.number)) tool calls" : nil)
                         Spacer()
                         Button("Stop") {
                             Task { await store.stopTurn() }
                         }
-                        .buttonStyle(.glass)
+                        .buttonStyle(Layer1SecondaryCapsuleButtonStyle())
                         .disabled(store.isStopping)
                         .accessibilityIdentifier("agent.stopRunButton")
                     }
@@ -191,74 +204,12 @@ struct HostedAgentView: View {
             } header: {
                 sectionHeader("Status")
             } footer: {
-                // The platform has no stop route for a run: the gateway ends the
-                // run when the request it is streaming to goes away, so "Stop"
-                // closes the connection and the run is marked stopped.
-                Text("Stop ends the turn. Closing the connection is how the platform stops the run; it is marked stopped, not failed.")
-            }
-            .listRowBackground(groupedRowBackground)
-
-            Section {
-                if agent.state == .paused {
-                    Button {
-                        Task { await store.setPaused(false) }
-                    } label: {
-                        Label("Resume agent", systemImage: "play.fill")
-                    }
-                    .disabled(store.isWorkingOnAgent)
-                } else {
-                    Button {
-                        Task { await store.setPaused(true) }
-                    } label: {
-                        Label("Pause agent", systemImage: "pause.fill")
-                    }
-                    .disabled(store.isWorkingOnAgent || agent.state == .starting)
-                }
-
-                Button {
-                    Task { await store.rebuild() }
-                } label: {
-                    Label("Rebuild agent", systemImage: "hammer")
-                }
-                .disabled(store.isWorkingOnAgent)
-
-                Button {
-                    Task { await store.refreshAll() }
-                } label: {
-                    Label("Refresh", systemImage: "arrow.clockwise")
-                }
-                .disabled(store.isLoading)
-
-                Button(role: .destructive) {
-                    showingDeleteConfirmation = true
-                } label: {
-                    Label("Delete agent", systemImage: "trash")
-                }
-                .disabled(store.isWorkingOnAgent)
-                .confirmationDialog(
-                    "Delete your agent?",
-                    isPresented: $showingDeleteConfirmation,
-                    titleVisibility: .visible
-                ) {
-                    Button("Delete agent", role: .destructive) {
-                        Task { await store.deleteAgent() }
-                    }
-                    Button("Keep it", role: .cancel) {}
-                } message: {
-                    Text("Its machine and workspace are erased. This cannot be undone.")
-                }
-            } header: {
-                sectionHeader("Control")
-            } footer: {
-                if let transition = store.transitions.first {
-                    Text("Last state change: \(transition.state.replacingOccurrences(of: "_", with: " ")) at \(transition.at)")
-                } else if let lastCheckedAt = agent.lastCheckedAt, let date = ISO8601DateFormatter().date(from: lastCheckedAt) {
-                    Text("Last checked \(date.formatted(date: .abbreviated, time: .shortened))")
-                } else {
-                    Text("The platform has not checked this agent recently.")
+                if store.activeRun != nil {
+                    Text("Stop ends the current turn immediately.")
                 }
             }
             .listRowBackground(groupedRowBackground)
+            .listRowSeparatorTint(ZDRColor.hairline)
         } else if store.isLoading {
             Section {
                 HStack(spacing: ZDRSpacing.xs) {
@@ -271,7 +222,7 @@ struct HostedAgentView: View {
             .listRowBackground(groupedRowBackground)
         } else if let message = loadFailureMessage {
             Section {
-                VStack(alignment: .leading, spacing: ZDRSpacing.xs) {
+                VStack(alignment: .leading, spacing: ZDRSpacing.sm) {
                     Label(message, systemImage: "wifi.exclamationmark")
                         .font(.subheadline)
                         .foregroundStyle(ZDRColor.dangerText)
@@ -280,9 +231,10 @@ struct HostedAgentView: View {
                     } label: {
                         Label("Try again", systemImage: "arrow.clockwise")
                     }
-                    .buttonStyle(.glass)
+                    .buttonStyle(Layer1SecondaryCapsuleButtonStyle())
                     .accessibilityIdentifier("agent.retryButton")
                 }
+                .padding(.vertical, ZDRSpacing.xxs)
             } header: {
                 sectionHeader("Connection")
             }
@@ -299,6 +251,128 @@ struct HostedAgentView: View {
             }
             .listRowBackground(groupedRowBackground)
         }
+    }
+
+    @ViewBuilder
+    private func statusBadges(for agent: HostedAgent) -> some View {
+        ZDRMicroBadge(agentKindBadgeLabel(for: agent), systemImage: "cpu")
+        ZDRMicroBadge(
+            agent.health.displayName,
+            systemImage: "heart.text.square",
+            tone: agent.health == .healthy ? .positive : .warning
+        )
+        if agent.billingSuspended {
+            ZDRMicroBadge("Account limit", systemImage: "exclamationmark.circle", tone: .warning)
+        }
+    }
+
+    private func agentKindBadgeLabel(for agent: HostedAgent) -> String {
+        if let match = store.kinds.first(where: { $0.id == agent.kind }), !match.name.isEmpty {
+            return match.name
+        }
+        let trimmed = agent.kind.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "Hosted agent" : trimmed.capitalized
+    }
+
+    private func controlSection(for agent: HostedAgent) -> some View {
+        Section {
+            if agent.state == .paused {
+                Button {
+                    Task { await store.setPaused(false) }
+                } label: {
+                    HStack(spacing: ZDRSpacing.sm) {
+                        rowIcon("play.fill")
+                        Text("Resume agent")
+                            .font(.body)
+                            .foregroundStyle(ZDRColor.inkPrimary)
+                    }
+                }
+                .disabled(store.isWorkingOnAgent)
+            } else {
+                Button {
+                    Task { await store.setPaused(true) }
+                } label: {
+                    HStack(spacing: ZDRSpacing.sm) {
+                        rowIcon("pause.fill")
+                        Text("Pause agent")
+                            .font(.body)
+                            .foregroundStyle(ZDRColor.inkPrimary)
+                    }
+                }
+                .disabled(store.isWorkingOnAgent || agent.state == .starting)
+            }
+
+            Button {
+                Task { await store.rebuild() }
+            } label: {
+                HStack(spacing: ZDRSpacing.sm) {
+                    rowIcon("hammer")
+                    Text("Rebuild agent")
+                        .font(.body)
+                        .foregroundStyle(ZDRColor.inkPrimary)
+                }
+            }
+            .disabled(store.isWorkingOnAgent)
+
+            Button {
+                Task { await store.refreshAll() }
+            } label: {
+                HStack(spacing: ZDRSpacing.sm) {
+                    rowIcon("arrow.clockwise")
+                    Text("Refresh")
+                        .font(.body)
+                        .foregroundStyle(ZDRColor.inkPrimary)
+                }
+            }
+            .disabled(store.isLoading)
+
+            Button(role: .destructive) {
+                showingDeleteConfirmation = true
+            } label: {
+                HStack(spacing: ZDRSpacing.sm) {
+                    rowIcon("trash", color: ZDRColor.danger)
+                    Text("Delete agent")
+                        .font(.body)
+                        .foregroundStyle(ZDRColor.dangerText)
+                }
+            }
+            .disabled(store.isWorkingOnAgent)
+            .confirmationDialog(
+                "Delete your agent?",
+                isPresented: $showingDeleteConfirmation,
+                titleVisibility: .visible
+            ) {
+                Button("Delete agent", role: .destructive) {
+                    Task { await store.deleteAgent() }
+                }
+                Button("Keep it", role: .cancel) {}
+            } message: {
+                Text("Its machine and workspace are erased. This cannot be undone.")
+            }
+        } header: {
+            sectionHeader("Control")
+        } footer: {
+            Text(controlFooterText(for: agent))
+        }
+        .listRowBackground(groupedRowBackground)
+        .listRowSeparatorTint(ZDRColor.hairline)
+    }
+
+    private func controlFooterText(for agent: HostedAgent) -> String {
+        if let transition = store.transitions.first {
+            let parsedState = HostedAgentState(wire: transition.state)
+            let readableState = parsedState == .unknown
+                ? transition.state.replacingOccurrences(of: "_", with: " ")
+                : parsedState.displayName
+            if let date = HostedAgentDateParsing.parse(transition.at) {
+                return "Last state change: \(readableState) · \(date.formatted(date: .abbreviated, time: .shortened))"
+            }
+            return "Last state change: \(readableState) at \(transition.at)"
+        }
+        if let lastCheckedAt = agent.lastCheckedAt, let date = HostedAgentDateParsing.parse(lastCheckedAt) {
+            return "Last checked \(date.formatted(date: .abbreviated, time: .shortened))"
+        }
+        return "The platform has not checked this agent recently."
     }
 
     /// A load failure is not an empty account. Show the reason and a retry
@@ -337,6 +411,7 @@ struct HostedAgentView: View {
             Text("Approve or deny the action your agent is blocked on. High-risk actions need a hold.")
         }
         .listRowBackground(groupedRowBackground)
+        .listRowSeparatorTint(ZDRColor.hairline)
     }
 
     // MARK: Conversation
@@ -344,8 +419,8 @@ struct HostedAgentView: View {
     @ViewBuilder
     private var conversationSection: some View {
         Section {
-            if store.messages.isEmpty, store.agent != nil {
-                Text("Ask \(store.agent?.name) to do something, or ask what it is working on.")
+            if store.messages.isEmpty, !store.isStreaming, let agent = store.agent {
+                Text("Ask \(agent.name) to do something, or ask what it is working on.")
                     .font(.subheadline)
                     .foregroundStyle(ZDRColor.inkSecondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -360,13 +435,35 @@ struct HostedAgentView: View {
             }
 
             if store.isStreaming {
-                HStack(alignment: .top, spacing: ZDRSpacing.xs) {
-                    Text(store.liveDraft.isEmpty ? "Thinking" : store.liveDraft)
-                        .font(ZDRTypography.prose)
-                        .foregroundStyle(store.liveDraft.isEmpty ? ZDRColor.inkSecondary : ZDRColor.inkPrimary)
-                        .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: ZDRSpacing.xxs) {
+                    if let toolCaption = Self.toolEventCaption(for: store.lastToolEvent) {
+                        HStack(spacing: ZDRSpacing.xxs) {
+                            Image(systemName: "wrench.and.screwdriver")
+                                .font(.caption2)
+                                .foregroundStyle(ZDRColor.inkTertiary)
+                                .accessibilityHidden(true)
+                            Text(toolCaption)
+                                .font(.caption)
+                                .foregroundStyle(ZDRColor.inkSecondary)
+                                .lineLimit(2)
+                        }
+                        .accessibilityIdentifier("agent.liveToolEvent")
+                    }
+
                     if store.liveDraft.isEmpty {
-                        ProgressView().controlSize(.small)
+                        HStack(alignment: .center, spacing: ZDRSpacing.xs) {
+                            ProgressView().controlSize(.small)
+                            Text("Thinking")
+                                .font(ZDRTypography.prose)
+                                .foregroundStyle(ZDRColor.inkSecondary)
+                        }
+                    } else {
+                        EditorialMarkdownView(
+                            markdown: store.liveDraft,
+                            isStreaming: true,
+                            onCopyCode: { SafePasteboard.copySensitive($0) }
+                        )
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
                 .listRowSeparator(.hidden)
@@ -387,6 +484,23 @@ struct HostedAgentView: View {
         .listRowBackground(Color.clear)
     }
 
+    nonisolated static func toolEventCaption(for event: HostedAgentToolEvent?) -> String? {
+        guard let event else { return nil }
+        let tool = event.tool.trimmingCharacters(in: .whitespacesAndNewlines)
+        let subject = event.subject.trimmingCharacters(in: .whitespacesAndNewlines)
+        let message = event.message.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tool.isEmpty && !subject.isEmpty {
+            return "\(tool) · \(subject)"
+        }
+        if !subject.isEmpty {
+            return subject
+        }
+        if !tool.isEmpty {
+            return tool
+        }
+        return message.isEmpty ? nil : message
+    }
+
     // MARK: Navigation & notifications
 
     private var navigationSection: some View {
@@ -394,46 +508,49 @@ struct HostedAgentView: View {
             NavigationLink {
                 HostedAgentRunsView(store: store)
             } label: {
-                Label {
+                HStack(spacing: ZDRSpacing.sm) {
+                    rowIcon("list.bullet.rectangle")
                     Text("Runs")
-                } icon: {
-                    ZDRSettingIcon(systemImage: "list.bullet.rectangle", tone: .neutral)
+                        .font(.body)
+                        .foregroundStyle(ZDRColor.inkPrimary)
                 }
-                .accessibilityIdentifier("agent.runsRow")
             }
-            .settingsIconSeparatorInsetCompat()
+            .accessibilityIdentifier("agent.runsRow")
         } header: {
             sectionHeader("History")
         }
         .listRowBackground(groupedRowBackground)
+        .listRowSeparatorTint(ZDRColor.hairline)
     }
 
     private var notificationSection: some View {
         Section {
             Toggle(isOn: $store.notificationsEnabled) {
-                Label {
+                HStack(alignment: .top, spacing: ZDRSpacing.sm) {
+                    rowIcon("bell")
+                        .padding(.top, 2)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Alerts on this iPhone")
+                        Text("Alerts on this device")
+                            .font(.body)
+                            .foregroundStyle(ZDRColor.inkPrimary)
                         Text("Approve, finished and attention events.")
                             .font(.footnote)
                             .foregroundStyle(ZDRColor.inkSecondary)
                     }
-                } icon: {
-                    ZDRSettingIcon(systemImage: "bell", tone: .neutral)
                 }
             }
             .tint(ZDRColor.positive)
             .accessibilityIdentifier("agent.notificationsToggle")
-            .settingsIconSeparatorInsetCompat()
         } header: {
             sectionHeader("Notifications")
         } footer: {
-            Text("Remote notifications are delivered by the platform's agent events. While the app is open the same events update this screen.")
+            Text("Local notifications alert you when your agent needs approval or finishes a run.")
         }
         .listRowBackground(groupedRowBackground)
+        .listRowSeparatorTint(ZDRColor.hairline)
     }
 
-    // MARK: Composer
+    // MARK: Composer (Layer 2)
 
     private var composerBar: some View {
         VStack(spacing: 0) {
@@ -443,7 +560,8 @@ struct HostedAgentView: View {
                     .font(ZDRTypography.control)
                     .lineLimit(1...5)
                     .padding(.horizontal, ZDRSpacing.sm)
-                    .padding(.vertical, 9)
+                    .padding(.vertical, 10)
+                    .frame(minHeight: ZDRSpacing.minTouchTarget)
                     .background(ZDRColor.surface, in: RoundedRectangle(cornerRadius: ZDRRadius.composer, style: .continuous))
                     .zdrHairlineBorder(in: RoundedRectangle(cornerRadius: ZDRRadius.composer, style: .continuous), color: ZDRColor.hairline)
                     .focused($composerFocused)
@@ -458,15 +576,15 @@ struct HostedAgentView: View {
                     }
                 } label: {
                     Image(systemName: actionSymbol)
-                        .font(.body.weight(.semibold))
-                        .frame(width: 44, height: 44)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(ZDRColor.primaryActionInk)
+                        .frame(width: ZDRSpacing.minTouchTarget, height: ZDRSpacing.minTouchTarget)
+                        .background(ZDRColor.primaryActionFill, in: Circle())
+                        .opacity(canSend ? 1.0 : 0.35)
                 }
-                .buttonStyle(.glassProminent)
-                .tint(ZDRColor.primaryActionFill)
-                .foregroundStyle(ZDRColor.primaryActionInk)
-                .clipShape(Circle())
+                .buttonStyle(.plain)
                 .disabled(!canSend)
-                .accessibilityLabel(Text(store.isStreaming ? "Stop" : "Send"))
+                .accessibilityLabel(Text((store.isStreaming || store.activeRun != nil) ? "Stop" : "Send"))
                 .accessibilityIdentifier("agent.sendButton")
             }
             .padding(.horizontal, ZDRSpacing.screenMargin)
@@ -476,7 +594,7 @@ struct HostedAgentView: View {
     }
 
     private var canSend: Bool {
-        if store.isStreaming { return true }
+        if store.isStreaming || store.activeRun != nil { return true }
         return !store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
@@ -507,7 +625,7 @@ struct HostedAgentView: View {
         case .connecting, .reconnecting: return "arrow.triangle.2.circlepath"
         case .offline: return "wifi.slash"
         case .failed: return "exclamationmark.triangle"
-        case .signedOut, .idle: return "person.crop.circle"
+        case .signedOut, .idle: return "sparkles"
         }
     }
 
@@ -520,9 +638,17 @@ struct HostedAgentView: View {
         }
     }
 
+    private func rowIcon(_ systemName: String, color: Color = ZDRColor.inkSecondary) -> some View {
+        Image(systemName: systemName)
+            .font(.body)
+            .foregroundStyle(color)
+            .frame(width: iconColumnWidth, alignment: .center)
+            .accessibilityHidden(true)
+    }
+
     private func sectionHeader(_ title: String) -> some View {
         Text(title)
-            .font(.footnote)
+            .font(.footnote.weight(.medium))
             .foregroundStyle(ZDRColor.inkSecondary)
             .textCase(nil)
     }
@@ -538,7 +664,7 @@ private struct HostedAgentCreateView: View {
     @State private var purpose = ""
 
     var body: some View {
-        VStack(alignment: .leading, spacing: ZDRSpacing.xs) {
+        VStack(alignment: .leading, spacing: ZDRSpacing.sm) {
             TextField("Name", text: $name)
                 .textContentType(.nickname)
                 .autocorrectionDisabled()
@@ -548,25 +674,25 @@ private struct HostedAgentCreateView: View {
                 .accessibilityIdentifier("agent.purposeField")
 
             Button {
+                let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                let trimmedPurpose = purpose.trimmingCharacters(in: .whitespacesAndNewlines)
                 Task {
                     await onCreate(
-                        name.isEmpty ? "Hermes" : name,
-                        purpose
+                        trimmedName.isEmpty ? "Assistant" : trimmedName,
+                        trimmedPurpose
                     )
                 }
             } label: {
-                HStack {
+                HStack(spacing: ZDRSpacing.xs) {
                     if isWorking {
                         ProgressView().controlSize(.small)
                     }
                     Text(isWorking ? "Setting up" : "Set up agent")
                         .font(ZDRTypography.control)
                 }
-                .frame(maxWidth: .infinity, minHeight: ZDRSpacing.minTouchTarget)
+                .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.glassProminent)
-            .tint(ZDRColor.primaryActionFill)
-            .foregroundStyle(ZDRColor.primaryActionInk)
+            .buttonStyle(Layer1PrimaryCapsuleButtonStyle())
             .disabled(isWorking)
             .accessibilityIdentifier("agent.createButton")
         }
@@ -581,17 +707,20 @@ private struct HostedAgentApprovalRow: View {
     let isResolving: Bool
     let onDecision: (HostedAgentApprovalDecision) -> Void
 
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @ScaledMetric(relativeTo: .body) private var iconWidth: CGFloat = 24
     @State private var holdReset = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: ZDRSpacing.xs) {
-            HStack(spacing: ZDRSpacing.xs) {
-                ZDRSettingIcon(
-                    systemImage: approval.risk.isHighRisk ? "exclamationmark.triangle.fill" : "hand.raised",
-                    tone: approval.risk.isHighRisk ? .danger : .warning,
-                    size: 26,
-                    cornerRadius: 7
-                )
+            HStack(alignment: .top, spacing: ZDRSpacing.xs) {
+                Image(systemName: approval.risk.isHighRisk ? "exclamationmark.triangle.fill" : "hand.raised")
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(approval.risk.isHighRisk ? ZDRColor.danger : ZDRColor.warning)
+                    .frame(width: iconWidth, alignment: .center)
+                    .padding(.top, 2)
+                    .accessibilityHidden(true)
+
                 Text(approval.summary.isEmpty ? "Your agent needs approval" : approval.summary)
                     .font(.body.weight(.medium))
                     .foregroundStyle(ZDRColor.inkPrimary)
@@ -620,44 +749,60 @@ private struct HostedAgentApprovalRow: View {
                         .font(.footnote)
                         .foregroundStyle(ZDRColor.inkSecondary)
                 }
+            } else if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: ZDRSpacing.xs) {
+                    allowControl(fullWidth: true)
+                    denyButton(fullWidth: true)
+                }
             } else {
                 HStack(spacing: ZDRSpacing.sm) {
-                    Button("Deny", role: .destructive) {
-                        onDecision(.deny)
-                    }
-                    .buttonStyle(.glass)
-                    .frame(minWidth: 96, minHeight: ZDRSpacing.minTouchTarget)
-                    .accessibilityIdentifier("agent.denyButton")
-
+                    denyButton(fullWidth: false)
                     Spacer(minLength: 0)
-
-                    if approval.risk.isHighRisk {
-                        HoldToConfirmCapsule(
-                            title: "Hold to allow",
-                            holdingTitle: "Keep holding",
-                            completedTitle: "Allowed",
-                            holdDurationMs: max(approval.minimumHoldMilliseconds, 900),
-                            isDestructive: false,
-                            systemImage: "checkmark",
-                            resetTrigger: holdReset
-                        ) {
-                            onDecision(.allow)
-                        }
-                        .frame(maxWidth: 220)
-                    } else {
-                        Button("Allow once") {
-                            onDecision(.allow)
-                        }
-                        .buttonStyle(.glassProminent)
-                        .tint(ZDRColor.primaryActionFill)
-                        .foregroundStyle(ZDRColor.primaryActionInk)
-                        .frame(minHeight: ZDRSpacing.minTouchTarget)
-                        .accessibilityIdentifier("agent.allowButton")
-                    }
+                    allowControl(fullWidth: false)
                 }
             }
         }
         .padding(.vertical, ZDRSpacing.xxs)
+    }
+
+    private func denyButton(fullWidth: Bool) -> some View {
+        Button(role: .destructive) {
+            onDecision(.deny)
+        } label: {
+            Text("Deny")
+                .frame(minWidth: fullWidth ? nil : 72, maxWidth: fullWidth ? .infinity : nil)
+        }
+        .buttonStyle(Layer1SecondaryCapsuleButtonStyle(foreground: ZDRColor.dangerText, minHeight: approval.risk.isHighRisk ? 52 : ZDRSpacing.minTouchTarget))
+        .accessibilityIdentifier("agent.denyButton")
+    }
+
+    @ViewBuilder
+    private func allowControl(fullWidth: Bool) -> some View {
+        if approval.risk.isHighRisk {
+            HoldToConfirmCapsule(
+                title: "Hold to allow",
+                holdingTitle: "Keep holding",
+                completedTitle: "Allowed",
+                holdDurationMs: max(approval.minimumHoldMilliseconds, 900),
+                isDestructive: false,
+                systemImage: "checkmark",
+                resetTrigger: holdReset,
+                useLayer1OpaqueSurface: true
+            ) {
+                onDecision(.allow)
+            }
+            .frame(maxWidth: fullWidth ? .infinity : 220)
+            .accessibilityIdentifier("agent.holdToAllowButton")
+        } else {
+            Button {
+                onDecision(.allow)
+            } label: {
+                Text("Allow once")
+                    .frame(maxWidth: fullWidth ? .infinity : nil)
+            }
+            .buttonStyle(Layer1PrimaryCapsuleButtonStyle())
+            .accessibilityIdentifier("agent.allowButton")
+        }
     }
 }
 
@@ -683,12 +828,21 @@ private struct HostedAgentMessageRow: View {
             .accessibilityElement(children: .combine)
 
         case .assistant:
-            Text(message.text.isEmpty ? "…" : message.text)
-                .font(ZDRTypography.prose)
-                .lineSpacing(4)
-                .foregroundStyle(message.state == .failed ? ZDRColor.dangerText : ZDRColor.inkPrimary)
+            if message.state == .failed {
+                Text(message.text.isEmpty ? "Your agent stopped before finishing this answer." : message.text)
+                    .font(ZDRTypography.prose)
+                    .lineSpacing(4)
+                    .foregroundStyle(ZDRColor.dangerText)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+            } else if !message.text.isEmpty {
+                EditorialMarkdownView(
+                    markdown: message.text,
+                    isStreaming: false,
+                    onCopyCode: { SafePasteboard.copySensitive($0) }
+                )
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .textSelection(.enabled)
+            }
 
         case .notice:
             Text(message.text)
@@ -704,6 +858,16 @@ private struct HostedAgentMessageRow: View {
 struct HostedAgentRunsView: View {
     @Bindable var store: HostedAgentStore
 
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var groupedListBackground: Color {
+        colorScheme == .dark ? ZDRColor.canvas : ZDRColor.rail
+    }
+
+    private var groupedRowBackground: Color {
+        colorScheme == .dark ? ZDRColor.surfaceElevated : ZDRColor.surface
+    }
+
     var body: some View {
         List {
             if store.runs.isEmpty {
@@ -718,6 +882,8 @@ struct HostedAgentRunsView: View {
                     HostedAgentRunRow(run: run) {
                         Task { await store.stopActiveRun() }
                     }
+                    .listRowBackground(groupedRowBackground)
+                    .listRowSeparatorTint(ZDRColor.hairline)
                 }
             }
         }
@@ -725,7 +891,8 @@ struct HostedAgentRunsView: View {
         .navigationBarTitleDisplayMode(.inline)
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
-        .background(ZDRColor.canvas)
+        .background(groupedListBackground)
+        .zdrSoftScrollEdge()
         .refreshable {
             await store.refreshAll()
         }
@@ -736,25 +903,46 @@ private struct HostedAgentRunRow: View {
     let run: HostedAgentRun
     let onStop: () -> Void
 
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack {
-                Text(run.state.displayName)
-                    .font(.body.weight(.medium))
-                    .foregroundStyle(stateColor)
-                Spacer()
-                if let started = ISO8601DateFormatter().date(from: run.startedAt) {
-                    Text(started, format: .dateTime.month(.abbreviated).day().hour().minute())
-                        .font(.caption)
-                        .foregroundStyle(ZDRColor.inkTertiary)
+        VStack(alignment: .leading, spacing: 4) {
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(run.state.displayName)
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(stateColor)
+                    if let started = HostedAgentDateParsing.parse(run.startedAt) {
+                        Text(started, format: .dateTime.month(.abbreviated).day().hour().minute())
+                            .font(.caption)
+                            .foregroundStyle(ZDRColor.inkTertiary)
+                    }
                 }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(run.toolCalls.formatted(.number)) tool calls")
+                    Text("\(run.inputTokens.formatted(.number)) in · \(run.outputTokens.formatted(.number)) out").monospacedDigit()
+                }
+                .font(.caption)
+                .foregroundStyle(ZDRColor.inkSecondary)
+            } else {
+                HStack {
+                    Text(run.state.displayName)
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(stateColor)
+                    Spacer()
+                    if let started = HostedAgentDateParsing.parse(run.startedAt) {
+                        Text(started, format: .dateTime.month(.abbreviated).day().hour().minute())
+                            .font(.caption)
+                            .foregroundStyle(ZDRColor.inkTertiary)
+                    }
+                }
+                HStack(spacing: ZDRSpacing.sm) {
+                    Text("\(run.toolCalls.formatted(.number)) tool calls")
+                    Text("\(run.inputTokens.formatted(.number)) in · \(run.outputTokens.formatted(.number)) out").monospacedDigit()
+                }
+                .font(.caption)
+                .foregroundStyle(ZDRColor.inkSecondary)
             }
-            HStack(spacing: ZDRSpacing.sm) {
-                Text("\(run.toolCalls) tool calls")
-                Text("\(run.inputTokens) in · \(run.outputTokens) out").monospacedDigit()
-            }
-            .font(.caption)
-            .foregroundStyle(ZDRColor.inkSecondary)
 
             if let error = run.error, !error.isEmpty {
                 Text(error)
@@ -765,7 +953,8 @@ private struct HostedAgentRunRow: View {
 
             if run.state == .running {
                 Button("Stop", action: onStop)
-                    .font(.subheadline)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(ZDRColor.dangerText)
             }
         }
         .padding(.vertical, 2)
@@ -781,7 +970,40 @@ private struct HostedAgentRunRow: View {
     }
 }
 
-// MARK: - Small helpers
+// MARK: - Layer-1 Opaque Capsule Buttons & Small Helpers
+
+private struct Layer1PrimaryCapsuleButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(ZDRTypography.control)
+            .foregroundStyle(ZDRColor.primaryActionInk)
+            .padding(.horizontal, ZDRSpacing.md)
+            .frame(minHeight: ZDRSpacing.minTouchTarget)
+            .background(ZDRColor.primaryActionFill, in: Capsule())
+            .opacity(isEnabled ? (configuration.isPressed ? 0.84 : 1.0) : 0.45)
+            .contentShape(Capsule())
+    }
+}
+
+private struct Layer1SecondaryCapsuleButtonStyle: ButtonStyle {
+    var foreground: Color = ZDRColor.inkPrimary
+    var minHeight: CGFloat = ZDRSpacing.minTouchTarget
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(ZDRTypography.control)
+            .foregroundStyle(foreground)
+            .padding(.horizontal, ZDRSpacing.md)
+            .frame(minHeight: minHeight)
+            .background(ZDRColor.surface, in: Capsule())
+            .zdrHairlineBorder(in: Capsule(), color: ZDRColor.hairline)
+            .opacity(isEnabled ? (configuration.isPressed ? 0.78 : 1.0) : 0.45)
+            .contentShape(Capsule())
+    }
+}
 
 private struct QuietThinkingStatus: View {
     let text: String
@@ -795,13 +1017,5 @@ private struct QuietThinkingStatus: View {
                 .foregroundStyle(ZDRColor.inkSecondary)
                 .monospacedDigit()
         }
-    }
-}
-
-private extension View {
-    /// Mirrors the settings rows' icon-to-label inset without pulling in the
-    /// private helpers of `SettingsSheetView`.
-    func settingsIconSeparatorInsetCompat() -> some View {
-        padding(.leading, 0)
     }
 }

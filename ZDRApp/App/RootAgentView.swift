@@ -212,6 +212,7 @@ struct RootAgentView: View {
                         },
                         onOpenAgent: {
                             isComposerFocused = false
+                            canvasState.sidebarDrag.reset()
                             coordinator.activeSheet = .hostedAgent
                         },
                         onCloseDragChanged: { translationX in
@@ -285,6 +286,8 @@ struct RootAgentView: View {
                 CreateCloudSandboxSheetView(coordinator: coordinator)
             case .hostedAgent:
                 HostedAgentSheetView(store: coordinator.hostedAgentStore())
+            case .accountHub:
+                AccountHubSheetView(coordinator: coordinator)
             }
         }
         .background {
@@ -3931,8 +3934,20 @@ final class RootCanvasUIState {
     }
 
     static func modalSheet(from activeSheet: ActiveCoordinatorSheet?) -> ActiveCoordinatorSheet? {
-        guard let sheet = activeSheet, sheet != .sessionDrawer else { return nil }
-        return sheet
+        guard let sheet = activeSheet else { return nil }
+        switch sheet {
+        case .sessionDrawer:
+            return nil
+        case .harnessSwitcher,
+             .approval,
+             .pairing,
+             .settings,
+             .cloudSandboxDetail,
+             .createCloudSandbox,
+             .hostedAgent,
+             .accountHub:
+            return sheet
+        }
     }
 
     static func applyModalSheet(_ newValue: ActiveCoordinatorSheet?, to coordinator: HarnessCoordinator) {

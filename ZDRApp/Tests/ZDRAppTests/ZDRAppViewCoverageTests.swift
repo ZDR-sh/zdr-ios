@@ -4037,6 +4037,652 @@ struct ZDRAppViewCoverageTests {
         #expect(rowUI.expandedDiff != nil)
         #expect(rowUI.pendingExternalURL != nil)
     }
+
+    // MARK: - Build 14: AccountHubView, HostedAgentSheetView, HostedAgentRunsView & NotificationRouter Coverage
+
+    @Test @MainActor func accountHubViewAndSheetAllStatesCoverage() async throws {
+        #expect(AccountHubView.AuthModal.deviceLogin.id == "deviceLogin")
+        #expect(AccountHubView.AuthModal.apiKey.id == "apiKey")
+        #expect(AccountHubView.formattedResetLabel("2027-01-01T00:00:00Z").hasPrefix("Resets "))
+        #expect(!AccountHubView.formattedResetLabel("2027-01-01T00:00:00Z").contains("T00:00:00Z"))
+        #expect(AccountHubView.formattedResetLabel("next month") == "Resets next month")
+
+        // Verify RootCanvasUIState modal sheet routing for Build 14 sheets
+        #expect(RootCanvasUIState.modalSheet(from: .accountHub) == .accountHub)
+        #expect(RootCanvasUIState.modalSheet(from: .hostedAgent) == .hostedAgent)
+        #expect(RootCanvasUIState.modalSheet(from: .sessionDrawer) == nil)
+        #expect(RootCanvasUIState.modalSheet(from: nil) == nil)
+
+        #if canImport(UIKit)
+        // 1. Full QA Account Hub sheet (Dark + Warm Paper Light + AX2)
+        let qaHubCoord = makeCoordinator(scene: .accountHub)
+        renderInLiveWindow(AccountHubSheetView(coordinator: qaHubCoord), size: CGSize(width: 393, height: 1500), colorScheme: .dark)
+        renderInLiveWindow(AccountHubSheetView(coordinator: qaHubCoord), size: CGSize(width: 393, height: 1500), colorScheme: .light)
+        renderInLiveWindow(
+            AccountHubSheetView(coordinator: qaHubCoord),
+            size: CGSize(width: 393, height: 1800),
+            colorScheme: .light,
+            dynamicTypeSize: .accessibility2
+        )
+
+        // RootAgentView presenting .accountHub and .hostedAgent sheets
+        renderInLiveWindow(RootAgentView(coordinator: qaHubCoord), colorScheme: .dark)
+        let qaAgentCoord = makeCoordinator(scene: .hostedAgent)
+        renderInLiveWindow(RootAgentView(coordinator: qaAgentCoord), colorScheme: .dark)
+
+        // 2. Signed in with offline fallback usage + non-member / disabled beta (via mocked cloud transport)
+        let protoID = "b14-accounthub-\(UUID().uuidString)"
+        ZDRAppMockURLProtocol.register(id: protoID) { req in
+            let url = req.url ?? URL(string: "https://api.zdr.sh/v1/usage")!
+            let path = url.path
+            let json: String
+            if path.contains("/usage") {
+                json = #"{"balance_eur":"10.00","today":{"spend_eur":"0.15","tokens":500,"requests":2},"offline_fallback":true}"#
+            } else if path.contains("/account") {
+                json = #"{"email":"dev@zdr.sh","slug":"dev","name":"Dev","balance_micros":10000000,"spent_micros":150000}"#
+            } else if path.contains("/beta") {
+                json = #"{"enabled":false,"member":false,"product":false,"tier":"free","beta_only":false,"microvm":false,"features":[]}"#
+            } else if path.contains("/models") {
+                json = #"{"data":[]}"#
+            } else {
+                json = #"{}"#
+            }
+            let resp = HTTPURLResponse(
+                url: url,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (resp, Data(json.utf8))
+        }
+        defer { ZDRAppMockURLProtocol.unregister(id: protoID) }
+
+        let session = ZDRAppMockURLProtocol.makeSession(handlerID: protoID)
+        let transport = try ZDRCloudTransport(apiKey: "zdr_test_b14_hub_0123456789", session: session)
+        let hubSuite = "zdr.test.b14.hub.\(UUID().uuidString)"
+        let hubDefaults = UserDefaults(suiteName: hubSuite) ?? .standard
+        defer { hubDefaults.removePersistentDomain(forName: hubSuite) }
+        let offlineCoord = HarnessCoordinator(
+            keychain: InMemoryKeychainStorage(),
+            userDefaults: hubDefaults,
+            cloudTransport: transport,
+            allowLoopbackForTesting: true
+        )
+        offlineCoord.completeOnboarding()
+        offlineCoord.cloudAuthState = .signedIn(email: "dev@zdr.sh", accountName: "Dev", balanceEur: 10.00)
+        await offlineCoord.refreshAccountAndUsage()
+        #expect(offlineCoord.usageSummary?.offlineFallback == true)
+        renderInLiveWindow(NavigationStack { AccountHubView(coordinator: offlineCoord) }, colorScheme: .dark)
+
+        // 3. Signed in with nil usage ("Load usage") & nil beta status
+        let noUsageCoord = makeCoordinator()
+        noUsageCoord.completeOnboarding()
+        noUsageCoord.cloudAuthState = .signedIn(email: "dev@zdr.sh", accountName: "Dev", balanceEur: nil)
+        renderInLiveWindow(NavigationStack { AccountHubView(coordinator: noUsageCoord) }, colorScheme: .light)
+
+        // 4. Authorizing state
+        let authCoord = makeCoordinator()
+        authCoord.completeOnboarding()
+        authCoord.cloudAuthState = .authorizing(
+            userCode: "ZDR-4821",
+            verificationURL: URL(string: "https://zdr.sh/device")!,
+            expiresAt: Date().addingTimeInterval(300)
+        )
+        renderInLiveWindow(NavigationStack { AccountHubView(coordinator: authCoord) }, colorScheme: .dark)
+
+        // 5. Signed-out state (Dark + Warm Paper Light)
+        let signedOutCoord = makeCoordinator()
+        signedOutCoord.completeOnboarding()
+        signedOutCoord.cloudAuthState = .signedOut
+        renderInLiveWindow(NavigationStack { AccountHubView(coordinator: signedOutCoord) }, colorScheme: .dark)
+        renderInLiveWindow(NavigationStack { AccountHubView(coordinator: signedOutCoord) }, colorScheme: .light)
+        #endif
+    }
+
+    @Test @MainActor func hostedAgentViewsAllStatesRunsAndMarkdownCoverage() async {
+        // Pure toolEventCaption coverage
+        #expect(HostedAgentView.toolEventCaption(for: nil) == nil)
+        #expect(
+            HostedAgentView.toolEventCaption(
+                for: HostedAgentToolEvent(kind: .toolCall, rawType: "tool_call", tool: "shell", subject: "swift test")
+            ) == "shell · swift test"
+        )
+        #expect(
+            HostedAgentView.toolEventCaption(
+                for: HostedAgentToolEvent(kind: .fileChange, rawType: "file_change", subject: "README.md")
+            ) == "README.md"
+        )
+        #expect(
+            HostedAgentView.toolEventCaption(
+                for: HostedAgentToolEvent(kind: .toolCall, rawType: "tool_call", tool: "grep")
+            ) == "grep"
+        )
+        #expect(
+            HostedAgentView.toolEventCaption(
+                for: HostedAgentToolEvent(kind: .other, rawType: "other", message: "Checking status")
+            ) == "Checking status"
+        )
+        #expect(
+            HostedAgentView.toolEventCaption(
+                for: HostedAgentToolEvent(kind: .other, rawType: "other")
+            ) == nil
+        )
+
+        #if canImport(UIKit)
+        // 1. QA Hosted Agent sheet (ready + high-risk approval + Markdown + runs + transitions, Dark + Light + AX2)
+        let qaCoord = makeCoordinator(scene: .hostedAgent)
+        let qaStore = qaCoord.hostedAgentStore()
+        renderInLiveWindow(HostedAgentSheetView(store: qaStore), size: CGSize(width: 393, height: 1800), colorScheme: .dark)
+        renderInLiveWindow(HostedAgentSheetView(store: qaStore), size: CGSize(width: 393, height: 1800), colorScheme: .light)
+        renderInLiveWindow(
+            HostedAgentSheetView(store: qaStore),
+            size: CGSize(width: 393, height: 2200),
+            colorScheme: .light,
+            dynamicTypeSize: .accessibility2
+        )
+
+        // Runs view populated (all run states + valid/invalid dates, Dark + Light + AX2)
+        let runsStore = HostedAgentStore(transport: CoverageMockHostedAgentTransport())
+        runsStore.applyQAPreviewState(
+            agent: HostedAgent(id: "ag-runs", name: "Atlas", state: .ready, kind: "agent", health: .healthy),
+            runs: [
+                HostedAgentRun(id: "r1", startedAt: "2026-12-09T10:00:00Z", state: .running, inputTokens: 400, outputTokens: 120, toolCalls: 2),
+                HostedAgentRun(id: "r2", startedAt: "2026-12-09T09:00:00.250Z", state: .ok, inputTokens: 800, outputTokens: 200, toolCalls: 1),
+                HostedAgentRun(id: "r3", startedAt: "2026-12-09T08:00:00Z", state: .failed, inputTokens: 100, outputTokens: 0, error: "Command timed out.", toolCalls: 0),
+                HostedAgentRun(id: "r4", startedAt: "", state: .stopped, inputTokens: 50, outputTokens: 10, toolCalls: 0),
+                HostedAgentRun(id: "r5", startedAt: "invalid-date", state: .unknown, inputTokens: 0, outputTokens: 0, toolCalls: 0)
+            ],
+            connection: .ready
+        )
+        renderInLiveWindow(NavigationStack { HostedAgentRunsView(store: runsStore) }, colorScheme: .dark)
+        renderInLiveWindow(NavigationStack { HostedAgentRunsView(store: runsStore) }, colorScheme: .light)
+        renderInLiveWindow(
+            NavigationStack { HostedAgentRunsView(store: runsStore) },
+            colorScheme: .dark,
+            dynamicTypeSize: .accessibility2
+        )
+
+        // Runs view empty (Dark + Warm Paper Light)
+        let emptyRunsStore = HostedAgentStore(transport: CoverageMockHostedAgentTransport())
+        emptyRunsStore.applyQAPreviewState(
+            agent: HostedAgent(id: "ag-empty-runs", name: "Atlas", state: .ready, kind: "agent", health: .healthy),
+            runs: [],
+            connection: .ready
+        )
+        renderInLiveWindow(NavigationStack { HostedAgentRunsView(store: emptyRunsStore) }, colorScheme: .dark)
+        renderInLiveWindow(NavigationStack { HostedAgentRunsView(store: emptyRunsStore) }, colorScheme: .light)
+
+        // 2. Signed-out state
+        let signedOutStore = HostedAgentStore(transport: CoverageMockHostedAgentTransport())
+        signedOutStore.applyQAPreviewState(agent: nil, connection: .signedOut)
+        renderInLiveWindow(HostedAgentSheetView(store: signedOutStore), colorScheme: .dark)
+
+        // 3. Loading state (agent == nil, isLoading == true)
+        let loadingTransport = CoverageMockHostedAgentTransport()
+        await loadingTransport.setBlockFetchHome(true)
+        let loadingStore = HostedAgentStore(transport: loadingTransport)
+        let loadingTask = Task { await loadingStore.refreshAll() }
+        await Task.yield()
+        try? await Task.sleep(for: .milliseconds(25))
+        renderInLiveWindow(HostedAgentView(store: loadingStore), colorScheme: .dark)
+        await loadingTransport.resumeFetchHome()
+        await loadingTask.value
+
+        // 4. Offline & Failed (with requestID and without requestID) when agent == nil
+        let offlineStore = HostedAgentStore(transport: CoverageMockHostedAgentTransport())
+        offlineStore.applyQAPreviewState(agent: nil, connection: .offline)
+        renderInLiveWindow(HostedAgentView(store: offlineStore), colorScheme: .dark)
+
+        let failedWithReqStore = HostedAgentStore(transport: CoverageMockHostedAgentTransport())
+        failedWithReqStore.applyQAPreviewState(agent: nil, connection: .failed("Gateway error", "req-991"))
+        renderInLiveWindow(HostedAgentView(store: failedWithReqStore), colorScheme: .dark)
+
+        let failedNoReqStore = HostedAgentStore(transport: CoverageMockHostedAgentTransport())
+        failedNoReqStore.applyQAPreviewState(agent: nil, connection: .failed("Gateway error", nil))
+        renderInLiveWindow(HostedAgentView(store: failedNoReqStore), colorScheme: .light)
+
+        // 5. Empty account create view (idle + working)
+        let createTransport = CoverageMockHostedAgentTransport()
+        let createStore = HostedAgentStore(transport: createTransport)
+        createStore.applyQAPreviewState(agent: nil, connection: .idle)
+        renderInLiveWindow(HostedAgentView(store: createStore), colorScheme: .dark)
+        await createTransport.setBlockCreateAgent(true)
+        let createTask = Task { await createStore.createAgent(name: "Assistant", purpose: "Checks") }
+        await Task.yield()
+        try? await Task.sleep(for: .milliseconds(25))
+        renderInLiveWindow(HostedAgentView(store: createStore), colorScheme: .light)
+        await createTransport.resumeCreateAgent()
+        await createTask.value
+        #expect(createStore.agent != nil)
+
+        // 6. Paused + billingSuspended + notAnswering + reconnecting + empty messages + lastCheckedAt + standard approval + activeRun
+        let richStore = HostedAgentStore(transport: CoverageMockHostedAgentTransport())
+        richStore.applyQAPreviewState(
+            agent: HostedAgent(
+                id: "ag-paused",
+                name: "Nova",
+                purpose: "",
+                state: .paused,
+                billingSuspended: true,
+                kind: "",
+                health: .notAnswering,
+                lastCheckedAt: "2026-12-09T09:15:00Z"
+            ),
+            messages: [],
+            runs: [
+                HostedAgentRun(id: "r-live", startedAt: "2026-12-09T09:14:00Z", state: .running, toolCalls: 3)
+            ],
+            approvals: [
+                HostedAgentApproval(
+                    id: "ap-std",
+                    tool: "write",
+                    effect: "write",
+                    summary: "Update changelog file",
+                    command: "git status",
+                    state: .pending
+                ),
+                HostedAgentApproval(
+                    id: "ap-empty",
+                    tool: "shell",
+                    effect: "execute",
+                    summary: "",
+                    command: "",
+                    state: .pending
+                )
+            ],
+            transitions: [],
+            connection: .reconnecting(attempt: 2, retryInSeconds: 4)
+        )
+        richStore.draft = "Check build"
+        renderInLiveWindow(HostedAgentView(store: richStore), size: CGSize(width: 393, height: 1800), colorScheme: .dark)
+        renderInLiveWindow(
+            HostedAgentView(store: richStore),
+            size: CGSize(width: 393, height: 2200),
+            colorScheme: .light,
+            dynamicTypeSize: .accessibility2
+        )
+
+        // 7. Starting + offline + failed messages + notice + unparseable transition + nil lastCheckedAt
+        let edgeStore = HostedAgentStore(transport: CoverageMockHostedAgentTransport())
+        edgeStore.applyQAPreviewState(
+            agent: HostedAgent(
+                id: "ag-start",
+                name: "Orbit",
+                purpose: "Monitoring",
+                state: .starting,
+                billingSuspended: false,
+                kind: "custom",
+                health: .unchecked,
+                lastCheckedAt: nil
+            ),
+            messages: [
+                HostedAgentMessage(id: "m-notice", role: .notice, text: "Agent started."),
+                HostedAgentMessage(id: "m-fail-1", role: .assistant, text: "Turn interrupted.", state: .failed),
+                HostedAgentMessage(id: "m-fail-2", role: .assistant, text: "", state: .failed)
+            ],
+            runs: [
+                HostedAgentRun(id: "r-zero", startedAt: "2026-12-09T09:14:00Z", state: .running, toolCalls: 0)
+            ],
+            transitions: [
+                HostedAgentTransition(at: "moments ago", state: "needs_attention")
+            ],
+            connection: .offline
+        )
+        renderInLiveWindow(HostedAgentView(store: edgeStore), size: CGSize(width: 393, height: 1600), colorScheme: .dark)
+
+        edgeStore.applyQAPreviewState(
+            agent: HostedAgent(id: "ag-fail", name: "Orbit", state: .ready, kind: "agent", health: .healthy, lastCheckedAt: nil),
+            transitions: [],
+            connection: .failed("Temporary issue", nil)
+        )
+        renderInLiveWindow(HostedAgentView(store: edgeStore), colorScheme: .light)
+
+        // 8. Live streaming state: empty liveDraft + lastToolEvent, then non-empty Markdown liveDraft, plus resolving approval
+        let streamTransport = CoverageMockHostedAgentTransport()
+        let streamStore = HostedAgentStore(transport: streamTransport, notifier: RecordingHostedAgentNotifier())
+        streamStore.applyQAPreviewState(
+            agent: HostedAgent(id: "ag-stream", name: "Atlas", state: .ready, kind: "agent", conversationID: "conv-1", health: .healthy),
+            conversationID: "conv-1",
+            connection: .ready
+        )
+
+        // Turn A: emit tool event while liveDraft is empty
+        await streamTransport.prepareManualTurnStream()
+        streamStore.draft = "Run checks"
+        let sendTaskA = Task { await streamStore.send() }
+        await Task.yield()
+        try? await Task.sleep(for: .milliseconds(30))
+        await streamTransport.emitTurnEvent(
+            .tool(HostedAgentToolEvent(kind: .toolCall, rawType: "tool_call", tool: "shell", subject: "xcodebuild test"))
+        )
+        try? await Task.sleep(for: .milliseconds(25))
+        renderInLiveWindow(HostedAgentView(store: streamStore), size: CGSize(width: 393, height: 1600), colorScheme: .dark)
+        await streamTransport.finishTurnStream()
+        await sendTaskA.value
+
+        // Turn B: emit Markdown text delta while streaming
+        await streamTransport.prepareManualTurnStream()
+        streamStore.draft = "Summarize"
+        let sendTaskB = Task { await streamStore.send() }
+        await Task.yield()
+        try? await Task.sleep(for: .milliseconds(30))
+        await streamTransport.emitTurnEvent(.text("## Build Summary\n\nAll tests **passed**."))
+        try? await Task.sleep(for: .milliseconds(25))
+        renderInLiveWindow(HostedAgentView(store: streamStore), size: CGSize(width: 393, height: 1600), colorScheme: .light)
+        await streamTransport.finishTurnStream()
+        await sendTaskB.value
+
+        // Emit approval and hold decision to render isResolving state
+        let liveApproval = HostedAgentApproval(id: "ap-live", tool: "shell", effect: "read", summary: "Read version", state: .pending)
+        streamStore.applyQAPreviewState(
+            agent: HostedAgent(id: "ag-stream", name: "Atlas", state: .ready, kind: "agent", conversationID: "conv-1", health: .healthy),
+            conversationID: "conv-1",
+            approvals: [liveApproval],
+            connection: .ready
+        )
+        await streamTransport.setBlockDecideApproval(true)
+        let resolveTask = Task { await streamStore.resolve(liveApproval, decision: .allow) }
+        await Task.yield()
+        try? await Task.sleep(for: .milliseconds(25))
+        renderInLiveWindow(HostedAgentView(store: streamStore), size: CGSize(width: 393, height: 1600), colorScheme: .dark)
+        await streamTransport.resumeDecideApproval()
+        await resolveTask.value
+
+        // Exercise store lifecycle operations cleanly
+        await streamStore.setPaused(true)
+        await streamStore.setPaused(false)
+        await streamStore.rebuild()
+        await streamStore.deleteAgent()
+        #expect(streamStore.agent == nil)
+        #endif
+    }
+
+    @Test @MainActor func hostedAgentNotificationRouterAndLockGuardCoverage() {
+        #expect(HostedAgentNotificationRouter.foregroundPresentationOptions == [.banner, .list, .sound])
+
+        #if canImport(UIKit)
+        let delegate = ZDRAppNotificationDelegate()
+        let launched = delegate.application(UIApplication.shared, didFinishLaunchingWithOptions: nil)
+        #expect(launched)
+        #endif
+
+        let router = HostedAgentNotificationRouter()
+        let center = NotificationCenter()
+
+        final class NotificationRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _decisions: [(String, String)] = []
+            private var _openCount = 0
+
+            func recordDecision(_ id: String, _ decision: String) {
+                lock.withLock { _decisions.append((id, decision)) }
+            }
+
+            func recordOpen() {
+                lock.withLock { _openCount += 1 }
+            }
+
+            var decisions: [(String, String)] { lock.withLock { _decisions } }
+            var openCount: Int { lock.withLock { _openCount } }
+        }
+
+        let recorder = NotificationRecorder()
+
+        let decisionObserver = center.addObserver(
+            forName: HostedAgentNotificationAction.decisionNotification,
+            object: nil,
+            queue: nil
+        ) { note in
+            if let id = note.userInfo?[HostedAgentNotificationAction.approvalIDKey] as? String,
+               let decision = note.userInfo?["decision"] as? String {
+                recorder.recordDecision(id, decision)
+            }
+        }
+        let openObserver = center.addObserver(
+            forName: HostedAgentNotificationAction.openAgentNotification,
+            object: nil,
+            queue: nil
+        ) { _ in
+            recorder.recordOpen()
+        }
+        defer {
+            center.removeObserver(decisionObserver)
+            center.removeObserver(openObserver)
+        }
+
+        // 1. Face ID locked: NEVER posts decisionNotification for allow or deny!
+        router.isAppLockedProvider = { true }
+        router.handleNotificationResponse(
+            actionIdentifier: HostedAgentNotificationAction.allow,
+            userInfo: [HostedAgentNotificationAction.approvalIDKey: "ap-locked-1"],
+            notificationCenter: center
+        )
+        router.handleNotificationResponse(
+            actionIdentifier: HostedAgentNotificationAction.deny,
+            userInfo: [HostedAgentNotificationAction.approvalIDKey: "ap-locked-2"],
+            notificationCenter: center
+        )
+        #expect(recorder.decisions.isEmpty)
+        #expect(recorder.openCount == 2)
+
+        // 2. Unlocked: posts decisionNotification for allow and deny when approvalID is present
+        router.isAppLockedProvider = { false }
+        router.handleNotificationResponse(
+            actionIdentifier: HostedAgentNotificationAction.allow,
+            userInfo: [HostedAgentNotificationAction.approvalIDKey: "ap-ok-1"],
+            notificationCenter: center
+        )
+        router.handleNotificationResponse(
+            actionIdentifier: HostedAgentNotificationAction.deny,
+            userInfo: [HostedAgentNotificationAction.approvalIDKey: "ap-ok-2"],
+            notificationCenter: center
+        )
+        #expect(recorder.decisions.count == 2)
+        #expect(recorder.decisions[0].0 == "ap-ok-1" && recorder.decisions[0].1 == HostedAgentApprovalDecision.allow.rawValue)
+        #expect(recorder.decisions[1].0 == "ap-ok-2" && recorder.decisions[1].1 == HostedAgentApprovalDecision.deny.rawValue)
+
+        // 3. Unlocked without approvalID or with open action -> posts openAgentNotification
+        router.handleNotificationResponse(
+            actionIdentifier: HostedAgentNotificationAction.allow,
+            userInfo: [:],
+            notificationCenter: center
+        )
+        router.handleNotificationResponse(
+            actionIdentifier: HostedAgentNotificationAction.open,
+            userInfo: [HostedAgentNotificationAction.approvalIDKey: "ap-ok-3"],
+            notificationCenter: center
+        )
+        #expect(recorder.decisions.count == 2)
+        #expect(recorder.openCount == 4)
+
+        // 4. Nil provider defaults to unlocked
+        router.isAppLockedProvider = nil
+        router.handleNotificationResponse(
+            actionIdentifier: HostedAgentNotificationAction.allow,
+            userInfo: [HostedAgentNotificationAction.approvalIDKey: "ap-nil-provider"],
+            notificationCenter: center
+        )
+        #expect(recorder.decisions.count == 3)
+        #expect(recorder.decisions[2].0 == "ap-nil-provider")
+    }
+}
+
+private actor CoverageMockHostedAgentTransport: HostedAgentTransport {
+    private var blockFetchHome = false
+    private var fetchHomeContinuations: [CheckedContinuation<Void, Never>] = []
+    private var blockCreateAgent = false
+    private var createAgentContinuations: [CheckedContinuation<Void, Never>] = []
+    private var blockDecideApproval = false
+    private var decideApprovalContinuations: [CheckedContinuation<Void, Never>] = []
+    private var turnContinuation: AsyncThrowingStream<HostedAgentTurnEvent, Error>.Continuation?
+    private var pendingStream: AsyncThrowingStream<HostedAgentTurnEvent, Error>?
+
+    private var currentAgent: HostedAgent? = HostedAgent(
+        id: "ag-mock",
+        name: "Atlas",
+        purpose: "Testing",
+        state: .ready,
+        kind: "agent",
+        conversationID: "conv-1",
+        health: .healthy
+    )
+
+    func setBlockFetchHome(_ block: Bool) { blockFetchHome = block }
+    func resumeFetchHome() {
+        blockFetchHome = false
+        let pending = fetchHomeContinuations
+        fetchHomeContinuations.removeAll()
+        for continuation in pending {
+            continuation.resume()
+        }
+    }
+
+    func setBlockCreateAgent(_ block: Bool) { blockCreateAgent = block }
+    func resumeCreateAgent() {
+        blockCreateAgent = false
+        let pending = createAgentContinuations
+        createAgentContinuations.removeAll()
+        for continuation in pending {
+            continuation.resume()
+        }
+    }
+
+    func setBlockDecideApproval(_ block: Bool) { blockDecideApproval = block }
+    func resumeDecideApproval() {
+        blockDecideApproval = false
+        let pending = decideApprovalContinuations
+        decideApprovalContinuations.removeAll()
+        for continuation in pending {
+            continuation.resume()
+        }
+    }
+
+    func prepareManualTurnStream() {
+        let (stream, continuation) = AsyncThrowingStream<HostedAgentTurnEvent, Error>.makeStream()
+        pendingStream = stream
+        turnContinuation = continuation
+    }
+
+    func emitTurnEvent(_ event: HostedAgentTurnEvent) {
+        turnContinuation?.yield(event)
+    }
+
+    func finishTurnStream() {
+        turnContinuation?.yield(.done)
+        turnContinuation?.finish()
+        turnContinuation = nil
+    }
+
+    func fetchHome() async throws -> HostedAgentHome {
+        if blockFetchHome {
+            await withCheckedContinuation { continuation in
+                if blockFetchHome {
+                    fetchHomeContinuations.append(continuation)
+                } else {
+                    continuation.resume()
+                }
+            }
+        }
+        return HostedAgentHome(
+            agent: currentAgent,
+            product: HostedAgentProduct(feeEUR: "0.00", allowanceTokens: 1_000_000, period: "month", model: "glm-5.3"),
+            kinds: [HostedAgentKind(id: "agent", name: "Hosted agent")],
+            defaultKind: "agent"
+        )
+    }
+
+    func createAgent(name: String, purpose: String) async throws -> HostedAgentHome {
+        if blockCreateAgent {
+            await withCheckedContinuation { continuation in
+                if blockCreateAgent {
+                    createAgentContinuations.append(continuation)
+                } else {
+                    continuation.resume()
+                }
+            }
+        }
+        let created = HostedAgent(
+            id: "ag-created",
+            name: name,
+            purpose: purpose,
+            state: .ready,
+            kind: "agent",
+            conversationID: "conv-created",
+            health: .healthy
+        )
+        currentAgent = created
+        return HostedAgentHome(
+            agent: created,
+            product: HostedAgentProduct(feeEUR: "0.00", allowanceTokens: 1_000_000, period: "month", model: "glm-5.3"),
+            kinds: [HostedAgentKind(id: "agent", name: "Hosted agent")],
+            defaultKind: "agent"
+        )
+    }
+
+    func bindConversation(agentID: String) async throws -> HostedAgentConversation {
+        HostedAgentConversation(conversationID: currentAgent?.conversationID ?? "conv-1")
+    }
+
+    func fetchRuns(agentID: String) async throws -> HostedAgentRunList {
+        HostedAgentRunList(runs: [], nextBefore: nil)
+    }
+
+    func fetchTransitions(agentID: String) async throws -> [HostedAgentTransition] { [] }
+
+    func fetchMessages(conversationID: String, after sequence: Int?) async throws -> HostedAgentMessagePage {
+        HostedAgentMessagePage(messages: [], hasMore: false)
+    }
+
+    func decideApproval(
+        agentID: String,
+        approvalID: String,
+        decision: HostedAgentApprovalDecision
+    ) async throws -> HostedAgentApproval {
+        if blockDecideApproval {
+            await withCheckedContinuation { continuation in
+                if blockDecideApproval {
+                    decideApprovalContinuations.append(continuation)
+                } else {
+                    continuation.resume()
+                }
+            }
+        }
+        return HostedAgentApproval(id: approvalID, state: decision == .deny ? .denied : .approved)
+    }
+
+    func setPaused(agentID: String, paused: Bool) async throws -> HostedAgentState {
+        let next: HostedAgentState = paused ? .paused : .ready
+        currentAgent?.state = next
+        return next
+    }
+
+    func rebuild(agentID: String, note: String) async throws -> HostedAgentHome {
+        try await fetchHome()
+    }
+
+    func deleteAgent(agentID: String) async throws {
+        currentAgent = nil
+    }
+
+    func turn(
+        agentID: String,
+        conversationID: String,
+        model: String,
+        turnID: String,
+        text: String
+    ) async -> HostedAgentTurnStream {
+        if let stream = pendingStream {
+            pendingStream = nil
+            return HostedAgentTurnStream(events: stream) { [weak self] in
+                Task { await self?.finishTurnStream() }
+            }
+        }
+        let (stream, continuation) = AsyncThrowingStream<HostedAgentTurnEvent, Error>.makeStream()
+        continuation.yield(.text("Mock reply"))
+        continuation.yield(.done)
+        continuation.finish()
+        return HostedAgentTurnStream(events: stream) { continuation.finish() }
+    }
 }
 
 private final class ZDRAppTestAtomicFlag: @unchecked Sendable {

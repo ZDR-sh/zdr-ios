@@ -1685,6 +1685,10 @@ public struct ZDRMicroBadge: View {
     public let systemImage: String?
     public let tone: ZDRStatusTone
 
+    @ScaledMetric(relativeTo: .caption2) private var horizontalPadding: CGFloat = 6
+    @ScaledMetric(relativeTo: .caption2) private var verticalPadding: CGFloat = 2
+    @ScaledMetric(relativeTo: .caption2) private var iconSpacing: CGFloat = 3
+
     public init(_ label: String, systemImage: String? = nil, tone: ZDRStatusTone = .neutral) {
         self.label = label
         self.systemImage = systemImage
@@ -1692,10 +1696,11 @@ public struct ZDRMicroBadge: View {
     }
 
     public var body: some View {
-        HStack(spacing: 3) {
+        HStack(spacing: iconSpacing) {
             if let systemImage {
                 Image(systemName: systemImage)
-                    .font(.system(size: 9, weight: .semibold))
+                    .font(ZDRTypography.micro.weight(.semibold))
+                    .imageScale(.small)
                     .accessibilityHidden(true)
             }
             Text(label)
@@ -1703,8 +1708,8 @@ public struct ZDRMicroBadge: View {
                 .lineLimit(1)
         }
         .foregroundStyle(tone.foreground)
-        .padding(.horizontal, 6)
-        .padding(.vertical, 2)
+        .padding(.horizontal, horizontalPadding)
+        .padding(.vertical, verticalPadding)
         .background(tone.background, in: Capsule())
         .zdrHairlineBorder(in: Capsule(), color: tone.border, strongColor: tone.foreground)
         .fixedSize(horizontal: true, vertical: false)

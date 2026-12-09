@@ -542,30 +542,39 @@ struct DeepBranchCoverageTests {
 
         // Non-ZDR error & CancellationError in image generation
         await coord.generateImage(prompt: "generic-err", style: .illustration)
-        while coord.isGenerating { try? await Task.sleep(nanoseconds: 10_000_000) }
+        let imgErrDeadline = Date().addingTimeInterval(15.0)
+        while coord.isGenerating && Date() < imgErrDeadline { try? await Task.sleep(nanoseconds: 10_000_000) }
+        #expect(!coord.isGenerating)
         #expect(coord.messages.last?.generatedImages.first?.errorMessage?.contains("[REDACTED:") == true)
 
         await coord.generateImage(prompt: "cancel-inside", style: .sketch)
-        while coord.isGenerating { try? await Task.sleep(nanoseconds: 10_000_000) }
+        let imgCancelDeadline = Date().addingTimeInterval(15.0)
+        while coord.isGenerating && Date() < imgCancelDeadline { try? await Task.sleep(nanoseconds: 10_000_000) }
+        #expect(!coord.isGenerating)
         #expect(coord.messages.last?.generatedImages.first?.errorMessage == ZDRImageGenerationError.cancelled.localizedDescription)
 
         // Sign in and send draft with attachmentContents while dictating -> stops dictation & sends!
         try await coord.signInWithAPIKey("zdr_deep_test_key_0123456789abcdef")
         coord.toggleVoiceDictation()
-        let dictDeadline = Date().addingTimeInterval(2.0)
+        let dictDeadline = Date().addingTimeInterval(10.0)
         while coord.composerDraft.isEmpty && Date() < dictDeadline {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
         coord.addAttachment(name: "Notes.md", textContent: "Hello attachment")
         await coord.sendDraft()
-        while coord.isGenerating { try? await Task.sleep(nanoseconds: 10_000_000) }
+        let draftDeadline = Date().addingTimeInterval(15.0)
+        while coord.isGenerating && Date() < draftDeadline { try? await Task.sleep(nanoseconds: 10_000_000) }
+        #expect(!coord.isGenerating)
         #expect(coord.messages.last?.text == "Attached ok")
 
         // cancelVoiceDictation while active
         coord.toggleVoiceDictation()
         try await Task.sleep(nanoseconds: 20_000_000)
         coord.cancelVoiceDictation()
-        try await Task.sleep(nanoseconds: 20_000_000)
+        let cancelDeadline = Date().addingTimeInterval(5.0)
+        while voice.cancels < 1 && Date() < cancelDeadline {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
         #expect(voice.cancels >= 1)
 
         // All handleTransportError branches
@@ -612,15 +621,21 @@ struct DeepBranchCoverageTests {
         try await coord.attachAndConnect(transport: transport, pairedHarnessID: nil, hydrateStateOnConnect: false)
         coord.activeHarnessSessionID = nil
         await coord.sendPrompt("Run build")
-        while coord.isGenerating { try? await Task.sleep(nanoseconds: 10_000_000) }
+        let harnessSendDeadline = Date().addingTimeInterval(15.0)
+        while coord.isGenerating && Date() < harnessSendDeadline { try? await Task.sleep(nanoseconds: 10_000_000) }
+        #expect(!coord.isGenerating)
         #expect(coord.activeHarnessSessionID == "session-h-new")
 
         // Regenerate & retry on harness target
         await coord.regenerateAssistantMessage()
-        while coord.isGenerating { try? await Task.sleep(nanoseconds: 10_000_000) }
+        let regenDeadline = Date().addingTimeInterval(15.0)
+        while coord.isGenerating && Date() < regenDeadline { try? await Task.sleep(nanoseconds: 10_000_000) }
+        #expect(!coord.isGenerating)
         coord.messages.append(ChatMessage(role: .user, text: "Retry me"))
         await coord.retryLastTurn()
-        while coord.isGenerating { try? await Task.sleep(nanoseconds: 10_000_000) }
+        let retryDeadline = Date().addingTimeInterval(15.0)
+        while coord.isGenerating && Date() < retryDeadline { try? await Task.sleep(nanoseconds: 10_000_000) }
+        #expect(!coord.isGenerating)
 
         // Biometric decline & transport failure in resolvePendingApproval + deny decision
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)

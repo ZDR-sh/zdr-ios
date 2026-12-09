@@ -67,27 +67,72 @@ public protocol HostedAgentNotifying: Sendable {
     func deliver(_ notification: HostedAgentNotification) async
 }
 
-public actor LocalHostedAgentNotifier: HostedAgentNotifying {
-    public static let approvalCategory = "ZDR_AGENT_APPROVAL"
-    public static let runCategory = "ZDR_AGENT_RUN"
-    private let center: UNUserNotificationCenter
-    private var didRegisterCategories = false
+internal protocol HostedAgentNotificationCenterClient: Sendable {
+    func requestAuthorization(options: UNAuthorizationOptions) async throws -> Bool
+    func add(_ request: UNNotificationRequest) async throws
+    func setNotificationCategories(_ categories: Set<UNNotificationCategory>)
+}
 
-    public init(center: UNUserNotificationCenter = .current()) {
+private final class SystemNotificationCenterClient: HostedAgentNotificationCenterClient, @unchecked Sendable {
+    private let center: UNUserNotificationCenter
+
+    init(center: UNUserNotificationCenter) {
         self.center = center
     }
 
+    func requestAuthorization(options: UNAuthorizationOptions) async throws -> Bool {
+        try await center.requestAuthorization(options: options)
+    }
+
+    func add(_ request: UNNotificationRequest) async throws {
+        try await center.add(request)
+    }
+
+    func setNotificationCategories(_ categories: Set<UNNotificationCategory>) {
+        center.setNotificationCategories(categories)
+    }
+}
+
+public actor LocalHostedAgentNotifier: HostedAgentNotifying {
+    public static let approvalCategory = "ZDR_AGENT_APPROVAL"
+    public static let runCategory = "ZDR_AGENT_RUN"
+    private let clientProvider: @Sendable () -> any HostedAgentNotificationCenterClient
+    private var resolvedClient: (any HostedAgentNotificationCenterClient)?
+    private var didRegisterCategories = false
+
+    public init() {
+        self.clientProvider = { SystemNotificationCenterClient(center: .current()) }
+    }
+
+    public init(center: UNUserNotificationCenter) {
+        let client = SystemNotificationCenterClient(center: center)
+        self.clientProvider = { client }
+    }
+
+    internal init(client: any HostedAgentNotificationCenterClient) {
+        self.clientProvider = { client }
+    }
+
+    private func centerClient() -> any HostedAgentNotificationCenterClient {
+        if let resolvedClient { return resolvedClient }
+        let created = clientProvider()
+        resolvedClient = created
+        return created
+    }
+
     public func requestAuthorization() async -> Bool {
-        registerCategoriesIfNeeded()
+        let client = centerClient()
+        registerCategoriesIfNeeded(using: client)
         do {
-            return try await center.requestAuthorization(options: [.alert, .badge, .sound])
+            return try await client.requestAuthorization(options: [.alert, .badge, .sound])
         } catch {
             return false
         }
     }
 
     public func deliver(_ notification: HostedAgentNotification) async {
-        registerCategoriesIfNeeded()
+        let client = centerClient()
+        registerCategoriesIfNeeded(using: client)
         let content = UNMutableNotificationContent()
         content.title = notification.title
         content.body = notification.body
@@ -107,20 +152,19 @@ public actor LocalHostedAgentNotifier: HostedAgentNotifying {
             content: content,
             trigger: nil
         )
-        try? await center.add(request)
+        try? await client.add(request)
     }
 
     /// Categories and actions the notification centre draws. "Allow once" and
     /// "Deny" map to the same decisions as the in-app sheet.
-    private func registerCategoriesIfNeeded() {
+    private func registerCategoriesIfNeeded(using client: any HostedAgentNotificationCenterClient) {
         guard !didRegisterCategories else { return }
         didRegisterCategories = true
-        Self.registerCategories()
+        client.setNotificationCategories(Self.makeCategories())
     }
 
-    /// Registers the categories once. Safe to call from the app delegate at
-    /// launch: duplicate registration replaces the same identifiers.
-    public static func registerCategories(center: UNUserNotificationCenter = .current()) {
+    /// Builds the notification categories used for hosted agent approvals and runs.
+    internal static func makeCategories() -> Set<UNNotificationCategory> {
         let allow = UNNotificationAction(identifier: HostedAgentNotificationAction.allow, title: "Allow once")
         let deny = UNNotificationAction(
             identifier: HostedAgentNotificationAction.deny,
@@ -140,7 +184,13 @@ public actor LocalHostedAgentNotifier: HostedAgentNotifying {
             intentIdentifiers: [],
             options: []
         )
-        center.setNotificationCategories([approval, run])
+        return [approval, run]
+    }
+
+    /// Registers the categories once. Safe to call from the app delegate at
+    /// launch: duplicate registration replaces the same identifiers.
+    public static func registerCategories(center: UNUserNotificationCenter = .current()) {
+        center.setNotificationCategories(makeCategories())
     }
 }
 

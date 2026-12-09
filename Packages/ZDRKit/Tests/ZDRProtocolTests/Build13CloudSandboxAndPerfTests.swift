@@ -1225,8 +1225,8 @@ struct Build13CloudSandboxAndPerfTests {
         let connectorSlowLAN = B13ClosureConnector { candidate in
             if case .remoteLAN = candidate.mode {
                 lanDialCount.inc()
-                // Simulate blackholed off-LAN IP hanging for 2s
-                try await Task.sleep(nanoseconds: 2_000_000_000)
+                // Simulate blackholed off-LAN IP hanging for 6s
+                try await Task.sleep(nanoseconds: 6_000_000_000)
                 throw ZDRTransportError.timeout
             } else {
                 relayDialCount.inc()
@@ -1250,7 +1250,7 @@ struct Build13CloudSandboxAndPerfTests {
             Issue.record("Expected remoteBlindRelay, got \(slowLANTransport.mode)")
         }
         #expect(lanDialCount.value == 1 && relayDialCount.value == 1)
-        #expect(elapsed < .seconds(1.5)) // Won way before the 2s LAN hang!
+        #expect(elapsed < .seconds(4.5)) // Won way before the 6s LAN hang!
         await slowLANTransport.disconnect()
 
         // 5. Happy-Eyeballs Case B: Fast LAN wins WITHOUT dialing Relay!

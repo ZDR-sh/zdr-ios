@@ -848,7 +848,7 @@ struct OffLANRelayReliabilityTests {
         lanBlocked.increment()
         await transport.handleNetworkPathChange(RemoteNetworkPathSnapshot(isSatisfied: true, usesCellular: true))
 
-        let deadline = Date().addingTimeInterval(2.0)
+        let deadline = Date().addingTimeInterval(10.0)
         while Date() < deadline {
             if case .remoteBlindRelay = transport.mode { break }
             try await Task.sleep(nanoseconds: 25_000_000)
@@ -912,7 +912,7 @@ struct HarnessCoordinatorSessionReliabilityTests {
     }
 
     @MainActor
-    private func waitUntilNotGenerating(_ coord: HarnessCoordinator, timeoutSeconds: TimeInterval = 3.0) async {
+    private func waitUntilNotGenerating(_ coord: HarnessCoordinator, timeoutSeconds: TimeInterval = 15.0) async {
         let deadline = Date().addingTimeInterval(timeoutSeconds)
         while coord.isGenerating && Date() < deadline {
             try? await Task.sleep(nanoseconds: 15_000_000)

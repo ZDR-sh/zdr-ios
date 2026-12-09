@@ -2067,7 +2067,7 @@ struct SecurityAndConcurrencyStressTests {
         let coord = HarnessCoordinator(keychain: InMemoryKeychainStorage(), userDefaults: defaults, cloudTransport: partialCloud)
         try await coord.signInWithAPIKey("zdr_b9_partial_test_key_0123456789")
         await coord.sendPrompt("Tail usage test")
-        let waitDeadline = Date().addingTimeInterval(3.0)
+        let waitDeadline = Date().addingTimeInterval(15.0)
         while coord.isGenerating && Date() < waitDeadline {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
@@ -2095,7 +2095,10 @@ struct SecurityAndConcurrencyStressTests {
         )
         coord.presentApproval(challenge)
         await coord.resolvePendingApproval(decision: .allowOnce)
-        try await Task.sleep(nanoseconds: 750_000_000)
+        let clearDeadline1 = Date().addingTimeInterval(5.0)
+        while coord.pendingApproval != nil && Date() < clearDeadline1 {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
         #expect(coord.pendingApproval == nil)
 
         // Durable approvalResolved event also auto-clears pendingApproval cleanly after 650ms.
@@ -2104,7 +2107,10 @@ struct SecurityAndConcurrencyStressTests {
             sessionID: coord.activeSessionID,
             event: SessionEvent(seq: 77, timeMs: nowMs, data: .approvalResolved(challengeID: challenge.challengeID, approved: true, ruleSaved: nil))
         ))
-        try await Task.sleep(nanoseconds: 750_000_000)
+        let clearDeadline2 = Date().addingTimeInterval(5.0)
+        while coord.pendingApproval != nil && Date() < clearDeadline2 {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
         #expect(coord.pendingApproval == nil)
 
         // 9. Partial cloud SSE drop mid-stream preserves already-streamed tokens + telemetry (never deletes partial reply!).

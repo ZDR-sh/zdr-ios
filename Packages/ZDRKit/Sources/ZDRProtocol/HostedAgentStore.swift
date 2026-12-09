@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import os
 
 // MARK: - Hosted agent store
 
@@ -58,31 +59,52 @@ public final class HostedAgentStore {
 
     private let transport: any HostedAgentTransport
     private let notifier: any HostedAgentNotifying
+    private let approvalAuthorizer: (@MainActor @Sendable (HostedAgentApproval) async -> Bool)?
     private let sleep: @Sendable (TimeInterval) async throws -> Void
 
     // MARK: Private state
 
-    private var turnTask: Task<Void, Never>?
-    private var turnStream: HostedAgentTurnStream?
-    private var notificationActionTask: Task<Void, Never>?
-    private var isStarted = false
-    private var lastMessageSequence: Int?
-    private var notifiedApprovalIDs: Set<String> = []
-    private var notifiedRunIDs: Set<String> = []
+    private struct ActiveTasks: Sendable {
+        var turnTask: Task<Void, Never>?
+        var turnStream: HostedAgentTurnStream?
+        var notificationActionTask: Task<Void, Never>?
+
+        mutating func cancelAll() {
+            turnStream?.cancel()
+            turnStream = nil
+            turnTask?.cancel()
+            turnTask = nil
+            notificationActionTask?.cancel()
+            notificationActionTask = nil
+        }
+    }
+
+    @ObservationIgnored private let activeTasks = OSAllocatedUnfairLock(initialState: ActiveTasks())
+    @ObservationIgnored private var burnGeneration: UInt64 = 0
+    @ObservationIgnored private var isStarted = false
+    @ObservationIgnored private var lastMessageSequence: Int?
+    @ObservationIgnored private var notifiedApprovalIDs: Set<String> = []
+    @ObservationIgnored private var notifiedRunIDs: Set<String> = []
     /// Set when the turn ended on the platform's own error frame; the row is
     /// settled as failed and the surface says why.
-    private var turnFailure: String?
+    @ObservationIgnored private var turnFailure: String?
 
     public init(
         transport: any HostedAgentTransport,
         notifier: any HostedAgentNotifying = RecordingHostedAgentNotifier(),
+        approvalAuthorizer: (@MainActor @Sendable (HostedAgentApproval) async -> Bool)? = nil,
         sleep: @escaping @Sendable (TimeInterval) async throws -> Void = { seconds in
             try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
         }
     ) {
         self.transport = transport
         self.notifier = notifier
+        self.approvalAuthorizer = approvalAuthorizer
         self.sleep = sleep
+    }
+
+    deinit {
+        activeTasks.withLock { $0.cancelAll() }
     }
 
     // MARK: Derived state
@@ -109,7 +131,7 @@ public final class HostedAgentStore {
             case .starting: return "Starting"
             case .checking: return "Checking"
             case .rebuilding: return "Rebuilding"
-            case .paused: return agent.billingSuspended ? "Paused by billing" : "Paused"
+            case .paused: return "Paused"
             case .ending: return "Ending"
             case .needsAttention: return "Needs attention"
             case .unknown: return connection.displayName
@@ -141,6 +163,71 @@ public final class HostedAgentStore {
         await refreshAll()
     }
 
+    /// Cancels all active tasks and wipes all hosted agent state for Burn / sign-out.
+    public func resetForBurn() {
+        burnGeneration &+= 1
+        activeTasks.withLock { $0.cancelAll() }
+        isStarted = false
+        agent = nil
+        product = nil
+        kinds = []
+        conversationID = nil
+        messages = []
+        runs = []
+        approvals = []
+        transitions = []
+        liveDraft = ""
+        liveReasoning = ""
+        draft = ""
+        lastToolEvent = nil
+        lastSettlement = nil
+        lastError = nil
+        turnFailure = nil
+        lastMessageSequence = nil
+        notifiedApprovalIDs.removeAll()
+        notifiedRunIDs.removeAll()
+        resolvingApprovalIDs.removeAll()
+        isLoading = false
+        isSending = false
+        isStreaming = false
+        isStopping = false
+        isWorkingOnAgent = false
+        connection = .signedOut
+    }
+
+    /// Populates deterministic preview state for QA scenes with zero network calls.
+    public func applyQAPreviewState(
+        agent: HostedAgent?,
+        product: HostedAgentProduct? = nil,
+        kinds: [HostedAgentKind] = [],
+        conversationID: String? = nil,
+        messages: [HostedAgentMessage] = [],
+        runs: [HostedAgentRun] = [],
+        approvals: [HostedAgentApproval] = [],
+        transitions: [HostedAgentTransition] = [],
+        connection: HostedAgentConnectionState = .ready
+    ) {
+        self.isStarted = true
+        self.agent = agent
+        self.product = product
+        self.kinds = kinds
+        self.conversationID = conversationID ?? agent?.conversationID
+        self.messages = messages
+        self.runs = runs
+        self.approvals = approvals
+        self.transitions = transitions
+        self.connection = connection
+        self.lastMessageSequence = messages.map(\.sequence).max()
+        self.lastError = nil
+        self.isLoading = false
+        self.isSending = false
+        self.isStreaming = false
+        self.isStopping = false
+        self.isWorkingOnAgent = false
+        self.liveDraft = ""
+        self.liveReasoning = ""
+    }
+
     /// Cancels the turn in flight and waits for it to settle.
     ///
     /// There is no stop route: the gateway ends the run when the request it is
@@ -150,8 +237,9 @@ public final class HostedAgentStore {
         guard isStreaming else { return }
         isStopping = true
         defer { isStopping = false }
-        turnStream?.cancel()
-        await turnTask?.value
+        let (stream, task) = activeTasks.withLock { ($0.turnStream, $0.turnTask) }
+        stream?.cancel()
+        await task?.value
     }
 
     public func refreshAll() async {
@@ -207,10 +295,12 @@ public final class HostedAgentStore {
             guard let self else { return }
             await self.performTurn(text: text, agentID: agent.id, agent: agent)
         }
-        turnTask = task
+        activeTasks.withLock { $0.turnTask = task }
         await task.value
-        if turnTask == task {
-            turnTask = nil
+        activeTasks.withLock {
+            if $0.turnTask == task {
+                $0.turnTask = nil
+            }
         }
     }
 
@@ -220,11 +310,20 @@ public final class HostedAgentStore {
     }
 
     private func performTurn(text: String, agentID: String, agent: HostedAgent) async {
+        let generation = burnGeneration
         isSending = true
-        let assistantID = "local-assistant-\(UUID().uuidString)"
-        let userID = "local-user-\(UUID().uuidString)"
-        messages.append(HostedAgentMessage(id: userID, role: .user, text: text, state: .completed))
-        messages.append(HostedAgentMessage(id: assistantID, role: .assistant, text: "", state: .streaming))
+        let turnID = UUID().uuidString
+        let assistantID = "local-assistant-\(turnID)"
+        let userID = "local-user-\(turnID)"
+        messages.append(
+            HostedAgentMessage(
+                id: userID,
+                turnID: turnID,
+                role: .user,
+                text: text,
+                state: .completed
+            )
+        )
         liveDraft = ""
         liveReasoning = ""
         lastToolEvent = nil
@@ -232,14 +331,16 @@ public final class HostedAgentStore {
         isStreaming = true
         connection = .streaming
         defer {
-            isSending = false
-            isStreaming = false
-            turnStream = nil
+            if burnGeneration == generation {
+                isSending = false
+                isStreaming = false
+                activeTasks.withLock { $0.turnStream = nil }
+            }
         }
 
         do {
             let conversation = try await bindConversation(agent: agent)
-            let turnID = UUID().uuidString
+            guard burnGeneration == generation else { return }
             let model = product?.model ?? "hermes"
             let stream = await transport.turn(
                 agentID: agentID,
@@ -248,38 +349,55 @@ public final class HostedAgentStore {
                 turnID: turnID,
                 text: text
             )
-            turnStream = stream
+            guard burnGeneration == generation else {
+                stream.cancel()
+                return
+            }
+            activeTasks.withLock { $0.turnStream = stream }
 
             for try await event in stream.events {
                 try Task.checkCancellation()
+                guard burnGeneration == generation else {
+                    stream.cancel()
+                    return
+                }
                 await apply(event, agentID: agentID)
             }
 
+            guard burnGeneration == generation else { return }
             if let turnFailure {
-                finishAssistantTurn(id: assistantID, state: .failed)
+                finishAssistantTurn(id: assistantID, turnID: turnID, state: .failed)
                 connection = .failed(turnFailure, nil)
             } else {
-                finishAssistantTurn(id: assistantID, state: .completed)
+                finishAssistantTurn(id: assistantID, turnID: turnID, state: .completed)
                 connection = .ready
             }
             await refreshRuns(agentID: agentID)
         } catch is CancellationError {
+            guard burnGeneration == generation else { return }
             // The customer's Stop: the partial answer stays, and the platform
             // has already been told by the closed connection.
-            finishAssistantTurn(id: assistantID, state: .completed)
+            finishAssistantTurn(id: assistantID, turnID: turnID, state: .completed)
             connection = .ready
         } catch {
-            finishAssistantTurn(id: assistantID, state: .failed)
+            guard burnGeneration == generation else { return }
+            finishAssistantTurn(id: assistantID, turnID: turnID, state: .failed)
             applyConnectionError(error)
         }
     }
 
-    private func finishAssistantTurn(id: String, state: HostedAgentMessageState) {
-        if let index = messages.firstIndex(where: { $0.id == id }) {
-            if messages[index].text.isEmpty {
-                messages[index].text = liveDraft
-            }
-            messages[index].state = state
+    private func finishAssistantTurn(id: String, turnID: String, state: HostedAgentMessageState) {
+        let settledText = liveDraft
+        if !settledText.isEmpty || state == .failed {
+            messages.append(
+                HostedAgentMessage(
+                    id: id,
+                    turnID: turnID,
+                    role: .assistant,
+                    text: settledText,
+                    state: state
+                )
+            )
         }
         liveDraft = ""
         liveReasoning = ""
@@ -355,6 +473,16 @@ public final class HostedAgentStore {
         guard !resolvingApprovalIDs.contains(approval.id) else { return }
         resolvingApprovalIDs.insert(approval.id)
         defer { resolvingApprovalIDs.remove(approval.id) }
+
+        if decision != .deny, let approvalAuthorizer {
+            let authorized = await approvalAuthorizer(approval)
+            guard authorized else {
+                lastError = "Confirmation was cancelled. The action was not approved."
+                return
+            }
+        }
+
+        lastError = nil
         do {
             let resolved = try await transport.decideApproval(
                 agentID: agent.id,
@@ -440,6 +568,17 @@ public final class HostedAgentStore {
                 lastMessageSequence = max(lastMessageSequence ?? 0, message.sequence)
             }
             guard !known.contains(message.id) else { continue }
+            if let turnID = message.turnID, !turnID.isEmpty,
+               let localIndex = messages.firstIndex(where: { existing in
+                   existing.role == message.role
+                       && existing.turnID == turnID
+                       && (existing.id.hasPrefix("local-user-") || existing.id.hasPrefix("local-assistant-"))
+               }) {
+                known.remove(messages[localIndex].id)
+                messages[localIndex] = message
+                known.insert(message.id)
+                continue
+            }
             known.insert(message.id)
             messages.append(message)
         }
@@ -537,8 +676,9 @@ public final class HostedAgentStore {
     // MARK: Notifications
 
     private func observeNotificationActions() {
-        guard notificationActionTask == nil else { return }
-        notificationActionTask = Task { [weak self] in
+        let alreadyObserving = activeTasks.withLock { $0.notificationActionTask != nil }
+        guard !alreadyObserving else { return }
+        let task = Task { [weak self] in
             let notifications = NotificationCenter.default.notifications(
                 named: HostedAgentNotificationAction.decisionNotification
             )
@@ -560,6 +700,7 @@ public final class HostedAgentStore {
                 }
             }
         }
+        activeTasks.withLock { $0.notificationActionTask = task }
     }
 
     private func postApprovalNotificationIfNeeded(_ approval: HostedAgentApproval) async {

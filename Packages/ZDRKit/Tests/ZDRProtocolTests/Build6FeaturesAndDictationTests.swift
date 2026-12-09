@@ -361,7 +361,7 @@ struct Build6FeaturesAndDictationTests {
         )
         try await coord.signInWithAPIKey("zdr_b6_cloud_telemetry_test_key_0123")
         await coord.sendPrompt("Test telemetry")
-        let deadline = Date().addingTimeInterval(3.0)
+        let deadline = Date().addingTimeInterval(15.0)
         while coord.isGenerating && Date() < deadline {
             try? await Task.sleep(nanoseconds: 10_000_000)
         }

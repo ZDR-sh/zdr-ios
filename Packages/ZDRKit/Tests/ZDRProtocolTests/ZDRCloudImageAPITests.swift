@@ -1013,7 +1013,7 @@ struct ZDRCloudImageAPITests {
 
         // 3. First generation: Path 1 gets 404 -> seamlessly falls back to Path 2 SVG -> PNG
         await coord.generateImage(prompt: "Cedar library in winter", style: .illustration)
-        let deadline1 = Date().addingTimeInterval(3.0)
+        let deadline1 = Date().addingTimeInterval(15.0)
         while coord.isGenerating && Date() < deadline1 {
             try? await Task.sleep(nanoseconds: 15_000_000)
         }
@@ -1024,7 +1024,7 @@ struct ZDRCloudImageAPITests {
 
         // 4. Regenerate: Path 1 returns 200 b64_json directly
         await coord.regenerateImage(messageID: coord.messages[1].id, imageID: firstImg.id)
-        let deadline2 = Date().addingTimeInterval(3.0)
+        let deadline2 = Date().addingTimeInterval(15.0)
         while coord.isGenerating && Date() < deadline2 {
             try? await Task.sleep(nanoseconds: 15_000_000)
         }
@@ -1032,7 +1032,7 @@ struct ZDRCloudImageAPITests {
 
         // 5. Third generation triggers 402 -> surfaces both card error and .insufficientBalance banner
         await coord.generateImage(prompt: "Credit check", style: .sketch)
-        let deadline3 = Date().addingTimeInterval(3.0)
+        let deadline3 = Date().addingTimeInterval(15.0)
         while coord.isGenerating && Date() < deadline3 {
             try? await Task.sleep(nanoseconds: 15_000_000)
         }

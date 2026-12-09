@@ -63,8 +63,8 @@ struct SettingsSheetView: View {
     var body: some View {
         NavigationStack {
             List {
-                productNavigationSection
                 accountAndModelSection
+                productNavigationSection
                 pairedDevicesSection
                 privacyAndSecuritySection
                 appearanceSection
@@ -143,8 +143,8 @@ struct SettingsSheetView: View {
                 AccountHubView(coordinator: coordinator)
             } label: {
                 HStack(spacing: ZDRSpacing.sm) {
-                    rowIcon("person.crop.circle")
-                    Text("Account, usage and beta")
+                    rowIcon("chart.bar")
+                    Text("Account and usage")
                         .font(.body)
                         .foregroundStyle(ZDRColor.inkPrimary)
                 }
@@ -205,7 +205,7 @@ struct SettingsSheetView: View {
                     activeAuthModal = .deviceLogin
                 } label: {
                     HStack(spacing: ZDRSpacing.sm) {
-                        rowIcon("person.crop.circle.badge.plus", color: ZDRColor.inkPrimary)
+                        rowIcon("arrow.right.circle", color: ZDRColor.inkPrimary)
                         Text("Sign in with ZDR.sh")
                             .font(.body.weight(.medium))
                             .foregroundStyle(ZDRColor.inkPrimary)
@@ -702,7 +702,7 @@ struct SettingsSheetView: View {
 
             if coordinator.isCloudSignedIn {
                 externalLinkRow(
-                    icon: "person.crop.circle",
+                    icon: "slider.horizontal.3",
                     title: "Manage or delete account",
                     urlString: "https://zdr.sh/app/settings"
                 )
