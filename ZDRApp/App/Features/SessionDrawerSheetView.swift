@@ -14,6 +14,7 @@ struct SessionSidebarView: View {
     let onNewSession: () -> Void
     let onOpenSettings: () -> Void
     let onOpenSignIn: () -> Void
+    let onOpenAgent: (() -> Void)?
     let onCloseDragChanged: (CGFloat) -> Void
     let onCloseDragEnded: (CGFloat, CGFloat) -> Void
 
@@ -40,6 +41,7 @@ struct SessionSidebarView: View {
         onNewSession: @escaping () -> Void,
         onOpenSettings: @escaping () -> Void,
         onOpenSignIn: @escaping () -> Void,
+        onOpenAgent: (() -> Void)? = nil,
         onCloseDragChanged: @escaping (CGFloat) -> Void,
         onCloseDragEnded: @escaping (CGFloat, CGFloat) -> Void,
         initialSearchQuery: String = ""
@@ -51,6 +53,7 @@ struct SessionSidebarView: View {
         self.onNewSession = onNewSession
         self.onOpenSettings = onOpenSettings
         self.onOpenSignIn = onOpenSignIn
+        self.onOpenAgent = onOpenAgent
         self.onCloseDragChanged = onCloseDragChanged
         self.onCloseDragEnded = onCloseDragEnded
         _searchQuery = State(initialValue: initialSearchQuery)
@@ -814,6 +817,26 @@ struct SessionSidebarView: View {
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("sessions.burnAllButton")
                     .accessibilityLabel(Text("Burn all sessions"))
+                }
+
+                if coordinator.isCloudSignedIn, let onOpenAgent {
+                    Button {
+                        isSearchFocused = false
+                        selectionHapticTick += 1
+                        onOpenAgent()
+                    } label: {
+                        Image(systemName: "sparkles")
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(ZDRColor.inkPrimary)
+                            .frame(width: 36, height: 36)
+                            .background(ZDRColor.surfaceElevated, in: Circle())
+                            .zdrHairlineBorder(in: Circle())
+                            .frame(width: ZDRSpacing.minTouchTarget, height: ZDRSpacing.minTouchTarget)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("sessions.agentButton")
+                    .accessibilityLabel(Text("Your agent"))
                 }
 
                 Button {

@@ -103,6 +103,22 @@ struct UITextComplianceTests {
         #expect(!componentsSrc.contains(".zdrGlassChrome"))
     }
 
+    @Test func cloudBoardSurfacesAreGone() throws {
+        let repoRoot = try resolveRepoRoot()
+        let appRoot = repoRoot.appendingPathComponent("ZDRApp/App")
+        var hits: [String] = []
+        for file in collectFiles(under: appRoot, pathExtension: "swift") {
+            let source = try String(contentsOf: file, encoding: .utf8)
+            if source.contains("Cloud Board") {
+                hits.append("\(file.lastPathComponent): Cloud Board")
+            }
+            if source.range(of: "\\bBoard\\b", options: .regularExpression) != nil {
+                hits.append("\(file.lastPathComponent): Board")
+            }
+        }
+        #expect(hits.isEmpty, "Cloud Board surfaces remain: \(hits.joined(separator: ", "))")
+    }
+
     @Test func settingsSheetUsesNativeInsetGroupedListWithoutBoxyIconBadges() throws {
         let repoRoot = try resolveRepoRoot()
         let settingsFile = repoRoot.appendingPathComponent(

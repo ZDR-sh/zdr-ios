@@ -654,6 +654,10 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
 
     private let appOrigin: URL
     private let apiOrigin: URL
+
+    /// The configured API origin, so other platform clients (the hosted agent
+    /// surface) speak to the same deployment without a second configuration.
+    public nonisolated var origin: URL { apiOrigin }
     private let allowLoopbackForTesting: Bool
     private var apiKey: String?
     private let projectSlug: String?

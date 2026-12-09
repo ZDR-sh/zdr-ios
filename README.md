@@ -8,6 +8,7 @@ Minimalist native SwiftUI iOS 26+ Liquid Glass agent chat app and remote harness
 
 - **Zero-Data-Retention Cloud Chat:** Stream agent turns directly from ZDR Cloud (`https://api.zdr.sh`) with fail-closed retention enforcement (`X-ZDR-Zero-Retention: true` + mandatory `X-Token-Retention` verification before displaying a byte), RFC 8628 Device Login via `ASWebAuthenticationSession`, and RAM-only ephemeral history by default (with opt-in encrypted local vault and one-tap cryptographic burn).
 - **Secure Remote Harness Control:** Discover and pair with local `zdr-cli` and `zdr-desktop` harnesses via Bonjour (`_zdr-harness._tcp.local.`), direct LAN/Tailscale WebSocket, or blind zero-knowledge relay (`wss://api.zdr.sh/v1/remote/relay`), authenticated with `zdr-remote/v1` (post-quantum `XWingMLKEM768X25519` hybrid KEM + `ML-DSA-65` identity signatures + `ChaCha20-Poly1305` framed E2EE).
+- **Hosted Hermes Agent Control:** The account's hosted agent is a first-class surface: honest connection state (pairing, reconnecting, offline), a streaming conversation, approvals that can be allowed or denied, a running turn that can be stopped, and notifications for approvals and finished or failed runs. See [`docs/AGENT-API.md`](docs/AGENT-API.md).
 - **Consequence-First Approval & Anti-Slop Craft:** Native iOS 26/27 Liquid Glass navigation and composer chrome over calm opaque reading surfaces, untruncated `SF Mono` command previews with hidden-character detection, hold-to-confirm + fresh Face ID biometric gates for high-risk actions, and a dedicated top-level privacy veil for App Switcher protection.
 
 ## Requirements & Xcode Setup
@@ -39,12 +40,14 @@ zdr-ios/
 │       ├── ZDRCryptoTests/           # Crypto interop vectors, pairing, replay/reflection, vault, URL guardrails
 │       └── ZDRProtocolTests/         # Wire parity, cloud ZDR gate, loopback/PQC transport, live Rust E2E
 ├── ZDRApp/
-│   ├── App/                          # ZDRApp, RootAgentView, PrivacyOverlayWindow, and 5 focused feature sheets
+│   ├── App/                          # ZDRApp, RootAgentView, PrivacyOverlayWindow, and focused feature sheets
+│   │   ├── Features/                 # Agent canvas sheets, hosted agent surface, account and usage
 │   ├── Resources/                    # Info.plist (strict ATS + least-privilege prompts), Assets.xcassets
 │   └── Tests/                        # ZDRAppTests (including UITextComplianceTests) & ZDRAppUITests
 └── docs/
     ├── DESIGN.md                     # Visual system, Liquid Glass 2-layer architecture, and 25-point QA rubric
     ├── SECURITY.md                   # Threat model, PQC protocol specification, ZDR invariants, and test vectors
+    ├── AGENT-API.md                  # Hosted agent contract, SSE event schema, notification and APNs hook
     └── RFC-zdr-remote-v1.md          # Cross-repo protocol RFC for zdr-harness, zdr-cli, zdr-desktop, and zdr-ios
 ```
 
@@ -112,4 +115,5 @@ xcodebuild -project ZDRApp.xcodeproj \
 
 - [Design Specification](docs/DESIGN.md)
 - [Security & Zero-Data-Retention Architecture](docs/SECURITY.md)
+- [Hosted agent API & notification contract](docs/AGENT-API.md)
 - [`zdr-remote/v1` Protocol RFC](docs/RFC-zdr-remote-v1.md)

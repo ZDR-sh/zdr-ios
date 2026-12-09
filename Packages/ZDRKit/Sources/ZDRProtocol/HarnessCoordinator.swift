@@ -35,6 +35,7 @@ public enum ActiveCoordinatorSheet: Identifiable, Sendable, Equatable, Hashable 
     case approval
     case cloudSandboxDetail(boxID: String)
     case createCloudSandbox
+    case hostedAgent
 
     public var id: String {
         switch self {
@@ -45,6 +46,7 @@ public enum ActiveCoordinatorSheet: Identifiable, Sendable, Equatable, Hashable 
         case .approval: "approval"
         case .cloudSandboxDetail(let boxID): "cloudSandboxDetail:\(boxID)"
         case .createCloudSandbox: "createCloudSandbox"
+        case .hostedAgent: "hostedAgent"
         }
     }
 }
@@ -885,6 +887,8 @@ public final class HarnessCoordinator {
     public var cloudAuthState: CloudAuthState = .signedOut
     public var cloudAuthError: String?
     public var accountBalanceEur: Double?
+    public private(set) var accountProfile: ZdrAccountProfile?
+    public private(set) var usageSummary: ZdrUsageSummary?
     public var cloudBetaEnabled: Bool = false
     public var cloudBetaStatus: CloudBetaStatus?
     public var cloudSandboxes: [CloudSandboxSummary] = []
@@ -1269,6 +1273,8 @@ public final class HarnessCoordinator {
     @ObservationIgnored private var sandboxWorkspaceFilesCache: [String: [WorkspaceFileEntry]] = [:]
     @ObservationIgnored private var activeSandboxEventSubscriptions: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var lastSyncedVaultMode: ZDRStorageMode?
+    @ObservationIgnored private var hostedAgentStoreStorage: HostedAgentStore?
+    @ObservationIgnored private var hostedAgentStoreKey: String?
 
     private var activeHarnessTransport: (any HarnessTransport)?
     private var harnessEventTask: Task<Void, Never>?
@@ -5540,6 +5546,9 @@ public final class HarnessCoordinator {
         cloudAuthState = .signedOut
         cloudAuthError = nil
         accountBalanceEur = nil
+        accountProfile = nil
+        usageSummary = nil
+        hostedAgentStoreStorage = nil
         cloudBetaStatus = nil
         cloudBetaEnabled = false
         cloudSandboxes = []
@@ -5558,6 +5567,34 @@ public final class HarnessCoordinator {
         } else if activeSheet == .createCloudSandbox {
             activeSheet = nil
         }
+    }
+
+    /// The account's hosted agent surface, created lazily against the same
+    /// deployment and API key as the rest of the platform client.
+    ///
+    /// The store is recreated when the account key changes (sign-in, manual
+    /// key, sign-out) so a stale bearer token can never outlive its session.
+    /// The account id (the `X-Account-Id` header the account routes require) is
+    /// read from the account list on first call, so the surface works without
+    /// the sign-in carrying it.
+    public func hostedAgentStore() -> HostedAgentStore {
+        let key = loadCloudAPIKey() ?? ""
+        if let hostedAgentStoreStorage, hostedAgentStoreKey == key {
+            return hostedAgentStoreStorage
+        }
+        let transport = HostedAgentHTTPTransport(
+            apiOrigin: cloudTransport.origin,
+            accountID: "",
+            apiKey: key,
+            session: HostedAgentHTTPTransport.makeSession()
+        )
+        let store = HostedAgentStore(
+            transport: transport,
+            notifier: LocalHostedAgentNotifier()
+        )
+        hostedAgentStoreStorage = store
+        hostedAgentStoreKey = key
+        return store
     }
 
     public func refreshAccountAndUsage() async {
@@ -5630,6 +5667,8 @@ public final class HarnessCoordinator {
 
         let email = (profile?.email.isEmpty == false) ? profile!.email : fallbackEmail
         let name = (profile?.name.isEmpty == false) ? profile!.name : fallbackName
+        accountProfile = profile
+        usageSummary = usage
         accountBalanceEur = resolvedBalance
         cloudAuthState = .signedIn(email: email, accountName: name, balanceEur: resolvedBalance)
 
@@ -5672,6 +5711,8 @@ public final class HarnessCoordinator {
         hasLoadedRedactionAPIKeySnapshot = true
         await cloudTransport.updateAPIKey(apiKey)
         cloudAuthError = nil
+        hostedAgentStoreStorage = nil
+        hostedAgentStoreKey = nil
 
         await refreshCloudMetadataConcurrently(fallbackEmail: fallbackName, fallbackName: fallbackName)
     }

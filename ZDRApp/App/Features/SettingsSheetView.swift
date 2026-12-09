@@ -63,6 +63,7 @@ struct SettingsSheetView: View {
     var body: some View {
         NavigationStack {
             List {
+                productNavigationSection
                 accountAndModelSection
                 pairedDevicesSection
                 privacyAndSecuritySection
@@ -132,6 +133,44 @@ struct SettingsSheetView: View {
             biometricAuthTask?.cancel()
             biometricAuthTask = nil
         }
+    }
+
+    // MARK: - Section 0: Product Navigation (Account, Usage, Beta, Agent)
+
+    private var productNavigationSection: some View {
+        Section {
+            NavigationLink {
+                AccountHubView(coordinator: coordinator)
+            } label: {
+                HStack(spacing: ZDRSpacing.sm) {
+                    rowIcon("person.crop.circle")
+                    Text("Account, usage and beta")
+                        .font(.body)
+                        .foregroundStyle(ZDRColor.inkPrimary)
+                }
+            }
+            .settingsIconSeparatorInset(iconSeparatorInset)
+            .accessibilityIdentifier("settings.accountHubRow")
+
+            NavigationLink {
+                HostedAgentView(store: coordinator.hostedAgentStore())
+                    .navigationTitle("Hosted agent")
+                    .navigationBarTitleDisplayMode(.inline)
+            } label: {
+                HStack(spacing: ZDRSpacing.sm) {
+                    rowIcon("sparkles")
+                    Text("Hosted agent")
+                        .font(.body)
+                        .foregroundStyle(ZDRColor.inkPrimary)
+                }
+            }
+            .settingsIconSeparatorInset(iconSeparatorInset)
+            .accessibilityIdentifier("settings.hostedAgentRow")
+        } header: {
+            sectionHeader("ZDR")
+        }
+        .listRowBackground(groupedRowBackground)
+        .listRowSeparatorTint(ZDRColor.hairline)
     }
 
     // MARK: - Section 1: Account & Model (Headerless Apple-ID Style Hero Card)

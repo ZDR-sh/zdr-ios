@@ -1,0 +1,1192 @@
+import Foundation
+
+// MARK: - Hosted agent wire contract (the account API)
+//
+// Every type here is the gateway's own JSON: the agent views in
+// `gateway/internal/agents` (home, agent, run, approval, lifecycle event),
+// the conversation store in `gateway/internal/chat` (messages, parts) and the
+// turn stream those two produce (`gateway/internal/chat/agent.go`).
+//
+// The client keeps no second contract. Where the account API answers one of a
+// closed set of words, the words are decoded here and nowhere else, so a
+// surface cannot invent a state the server never sends.
+
+// MARK: Home
+
+/// `GET /api/agents` and the answer `POST /api/agents` gives: the same view.
+public struct HostedAgentHome: Codable, Sendable, Equatable {
+    public var agent: HostedAgent?
+    public var product: HostedAgentProduct
+    public var kinds: [HostedAgentKind]
+    public var defaultKind: String
+
+    public init(
+        agent: HostedAgent? = nil,
+        product: HostedAgentProduct,
+        kinds: [HostedAgentKind] = [],
+        defaultKind: String = "hermes"
+    ) {
+        self.agent = agent
+        self.product = product
+        self.kinds = kinds
+        self.defaultKind = defaultKind
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case agent
+        case product
+        case kinds
+        case defaultKind = "default_kind"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        agent = try container.decodeIfPresent(HostedAgent.self, forKey: .agent)
+        product = try container.decodeIfPresent(HostedAgentProduct.self, forKey: .product)
+            ?? HostedAgentProduct(feeEUR: "0.00", allowanceTokens: 0, period: "", model: "")
+        kinds = try container.decodeIfPresent([HostedAgentKind].self, forKey: .kinds) ?? []
+        defaultKind = try container.decodeIfPresent(String.self, forKey: .defaultKind) ?? "hermes"
+    }
+}
+
+public struct HostedAgentProduct: Codable, Sendable, Equatable {
+    public var feeEUR: String
+    public var allowanceTokens: Int64
+    public var period: String
+    public var model: String
+
+    public init(feeEUR: String, allowanceTokens: Int64, period: String, model: String) {
+        self.feeEUR = feeEUR
+        self.allowanceTokens = allowanceTokens
+        self.period = period
+        self.model = model
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case feeEUR = "fee_eur"
+        case allowanceTokens = "allowance_tokens"
+        case period
+        case model
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        feeEUR = try container.decodeIfPresent(String.self, forKey: .feeEUR) ?? "0.00"
+        allowanceTokens = try container.decodeIfPresent(Int64.self, forKey: .allowanceTokens) ?? 0
+        period = try container.decodeIfPresent(String.self, forKey: .period) ?? ""
+        model = try container.decodeIfPresent(String.self, forKey: .model) ?? ""
+    }
+}
+
+/// One runtime the deployment can start, with whether it can be started today.
+public struct HostedAgentKind: Codable, Sendable, Equatable, Identifiable {
+    public var id: String
+    public var name: String
+    public var summary: String
+    public var available: Bool
+
+    public init(id: String, name: String, summary: String = "", available: Bool = true) {
+        self.id = id
+        self.name = name
+        self.summary = summary
+        self.available = available
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, summary, available
+    }
+}
+
+// MARK: State
+
+/// The agent's customer-facing state. `ready` is the platform's active machine;
+/// the lifecycle words the two lifecycle routes answer with (`active`,
+/// `enrolling`, ...) are accepted and folded into the same cases, because
+/// `POST /pause` and `POST /resume` answer with the lifecycle's own spelling.
+public enum HostedAgentState: String, Sendable, Equatable, CaseIterable {
+    case starting
+    case ready
+    case checking
+    case rebuilding
+    case paused
+    case ending
+    case needsAttention = "needs_attention"
+    case unknown
+
+    /// The customer vocabulary the home view uses, and the lifecycle vocabulary
+    /// the pause and resume routes answer with, in one table.
+    public init(wire: String) {
+        switch wire.lowercased() {
+        case "starting", "requested", "provisioning", "enrolling":
+            self = .starting
+        case "ready", "active":
+            self = .ready
+        case "checking", "quarantined":
+            self = .checking
+        case "rebuilding", "recreating":
+            self = .rebuilding
+        case "paused", "suspended":
+            self = .paused
+        case "ending", "disposing":
+            self = .ending
+        case "needs_attention", "failed":
+            self = .needsAttention
+        default:
+            self = .unknown
+        }
+    }
+
+    /// The word the agent view serves for this state.
+    public var wireValue: String {
+        switch self {
+        case .ready: "ready"
+        case .needsAttention: "needs_attention"
+        default: rawValue
+        }
+    }
+
+    public var displayName: String {
+        switch self {
+        case .starting: "Starting"
+        case .ready: "Running"
+        case .checking: "Checking"
+        case .rebuilding: "Rebuilding"
+        case .paused: "Paused"
+        case .ending: "Ending"
+        case .needsAttention: "Needs attention"
+        case .unknown: "Unknown"
+        }
+    }
+
+    /// A state in which the machine can accept the next turn.
+    public var isAcceptingTurns: Bool {
+        self == .ready
+    }
+}
+
+extension HostedAgentState: Codable {
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = HostedAgentState(wire: raw)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(wireValue)
+    }
+}
+
+public enum HostedAgentHealth: String, Codable, Sendable, Equatable {
+    case healthy
+    case notAnswering = "not_answering"
+    case unchecked
+    case unknown
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = HostedAgentHealth(rawValue: raw.lowercased()) ?? .unknown
+    }
+
+    public var displayName: String {
+        switch self {
+        case .healthy: "Healthy"
+        case .notAnswering: "Not answering"
+        case .unchecked: "Not checked recently"
+        case .unknown: "Unknown"
+        }
+    }
+}
+
+public struct HostedAgentRebuild: Codable, Sendable, Equatable {
+    public var reason: String
+    public var at: String
+
+    public init(reason: String, at: String) {
+        self.reason = reason
+        self.at = at
+    }
+}
+
+// MARK: Agent
+
+public struct HostedAgent: Codable, Sendable, Equatable, Identifiable {
+    public var id: String
+    public var name: String
+    public var purpose: String
+    public var state: HostedAgentState
+    public var billingSuspended: Bool
+    public var kind: String
+    public var conversationID: String?
+    public var createdAt: String
+    public var health: HostedAgentHealth
+    public var lastCheckedAt: String?
+    public var lastRebuild: HostedAgentRebuild?
+
+    public init(
+        id: String,
+        name: String,
+        purpose: String = "",
+        state: HostedAgentState,
+        billingSuspended: Bool = false,
+        kind: String = "hermes",
+        conversationID: String? = nil,
+        createdAt: String = "",
+        health: HostedAgentHealth = .unknown,
+        lastCheckedAt: String? = nil,
+        lastRebuild: HostedAgentRebuild? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.purpose = purpose
+        self.state = state
+        self.billingSuspended = billingSuspended
+        self.kind = kind
+        self.conversationID = conversationID
+        self.createdAt = createdAt
+        self.health = health
+        self.lastCheckedAt = lastCheckedAt
+        self.lastRebuild = lastRebuild
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, purpose, state, kind, health
+        case billingSuspended = "billing_suspended"
+        case conversationID = "conversation_id"
+        case createdAt = "created_at"
+        case lastCheckedAt = "last_checked_at"
+        case lastRebuild = "last_rebuild"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(String.self, forKey: .id) ?? ""
+        name = try container.decodeIfPresent(String.self, forKey: .name) ?? "Your agent"
+        purpose = try container.decodeIfPresent(String.self, forKey: .purpose) ?? ""
+        state = try container.decodeIfPresent(HostedAgentState.self, forKey: .state) ?? .unknown
+        billingSuspended = try container.decodeIfPresent(Bool.self, forKey: .billingSuspended) ?? false
+        kind = try container.decodeIfPresent(String.self, forKey: .kind) ?? "hermes"
+        conversationID = try container.decodeIfPresent(String.self, forKey: .conversationID)
+        createdAt = try container.decodeIfPresent(String.self, forKey: .createdAt) ?? ""
+        health = try container.decodeIfPresent(HostedAgentHealth.self, forKey: .health) ?? .unknown
+        lastCheckedAt = try container.decodeIfPresent(String.self, forKey: .lastCheckedAt)
+        lastRebuild = try container.decodeIfPresent(HostedAgentRebuild.self, forKey: .lastRebuild)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(name, forKey: .name)
+        try container.encode(purpose, forKey: .purpose)
+        try container.encode(state, forKey: .state)
+        try container.encode(billingSuspended, forKey: .billingSuspended)
+        try container.encode(kind, forKey: .kind)
+        try container.encodeIfPresent(conversationID, forKey: .conversationID)
+        try container.encode(createdAt, forKey: .createdAt)
+        try container.encode(health, forKey: .health)
+        try container.encodeIfPresent(lastCheckedAt, forKey: .lastCheckedAt)
+        try container.encodeIfPresent(lastRebuild, forKey: .lastRebuild)
+    }
+}
+
+// MARK: Conversation binding
+
+/// `POST /api/agents/{id}/conversation` answers the conversation the agent is
+/// talked to in. It is the only way to learn the id; the agent view may carry
+/// one too, and both name the same conversation.
+public struct HostedAgentConversation: Codable, Sendable, Equatable {
+    public var conversationID: String
+
+    public init(conversationID: String) {
+        self.conversationID = conversationID
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case conversationID = "conversation_id"
+    }
+}
+
+// MARK: Runs
+
+public enum HostedAgentRunState: String, Codable, Sendable, Equatable {
+    case running
+    case ok
+    case failed
+    case stopped
+    case unknown
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = HostedAgentRunState(rawValue: raw.lowercased()) ?? .unknown
+    }
+
+    public var displayName: String {
+        switch self {
+        case .running: "Running"
+        case .ok: "Finished"
+        case .failed: "Failed"
+        case .stopped: "Stopped"
+        case .unknown: "Unknown"
+        }
+    }
+
+    public var isTerminal: Bool {
+        switch self {
+        case .ok, .failed, .stopped: true
+        case .running, .unknown: false
+        }
+    }
+}
+
+/// One run as `GET /api/agents/{id}/runs` serves it (the gateway's `runView`).
+public struct HostedAgentRun: Codable, Sendable, Equatable, Identifiable {
+    public var id: String
+    public var turnID: String
+    public var startedAt: String
+    public var finishedAt: String?
+    public var state: HostedAgentRunState
+    public var inputTokens: Int64
+    public var outputTokens: Int64
+    public var error: String?
+    public var toolCalls: Int
+    public var workspaceCommit: String?
+    public var toolCapabilities: [String]
+    public var externalEffects: String?
+
+    public init(
+        id: String,
+        turnID: String = "",
+        startedAt: String = "",
+        finishedAt: String? = nil,
+        state: HostedAgentRunState,
+        inputTokens: Int64 = 0,
+        outputTokens: Int64 = 0,
+        error: String? = nil,
+        toolCalls: Int = 0,
+        workspaceCommit: String? = nil,
+        toolCapabilities: [String] = [],
+        externalEffects: String? = nil
+    ) {
+        self.id = id
+        self.turnID = turnID
+        self.startedAt = startedAt
+        self.finishedAt = finishedAt
+        self.state = state
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.error = error
+        self.toolCalls = toolCalls
+        self.workspaceCommit = workspaceCommit
+        self.toolCapabilities = toolCapabilities
+        self.externalEffects = externalEffects
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case turnID = "turn_id"
+        case startedAt = "started_at"
+        case finishedAt = "finished_at"
+        case state
+        case inputTokens = "input_tokens"
+        case outputTokens = "output_tokens"
+        case error
+        case toolCalls = "tool_calls"
+        case workspaceCommit = "workspace_commit"
+        case toolCapabilities = "tool_capabilities"
+        case externalEffects = "external_effects"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(String.self, forKey: .id) ?? ""
+        turnID = try container.decodeIfPresent(String.self, forKey: .turnID) ?? ""
+        startedAt = try container.decodeIfPresent(String.self, forKey: .startedAt) ?? ""
+        finishedAt = try container.decodeIfPresent(String.self, forKey: .finishedAt)
+        state = try container.decodeIfPresent(HostedAgentRunState.self, forKey: .state) ?? .unknown
+        inputTokens = try container.decodeIfPresent(Int64.self, forKey: .inputTokens) ?? 0
+        outputTokens = try container.decodeIfPresent(Int64.self, forKey: .outputTokens) ?? 0
+        error = try container.decodeIfPresent(String.self, forKey: .error)
+        toolCalls = try container.decodeIfPresent(Int.self, forKey: .toolCalls) ?? 0
+        workspaceCommit = try container.decodeIfPresent(String.self, forKey: .workspaceCommit)
+        toolCapabilities = try container.decodeIfPresent([String].self, forKey: .toolCapabilities) ?? []
+        externalEffects = try container.decodeIfPresent(String.self, forKey: .externalEffects)
+    }
+}
+
+/// `GET /api/agents/{id}/runs`: the page, newest first, and the cursor for the
+/// next one. A page without a cursor ended the history.
+public struct HostedAgentRunList: Codable, Sendable, Equatable {
+    public var runs: [HostedAgentRun]
+    public var nextBefore: String?
+
+    public init(runs: [HostedAgentRun], nextBefore: String? = nil) {
+        self.runs = runs
+        self.nextBefore = nextBefore
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case runs
+        case nextBefore = "next_before"
+    }
+}
+
+/// One lifecycle transition as `GET /api/agents/{id}/events` serves it. The
+/// route is a JSON snapshot of the newest transitions, not a stream; it is read
+/// when the surface needs to say when the agent last changed state.
+public struct HostedAgentTransition: Codable, Sendable, Equatable, Identifiable {
+    public var at: String
+    public var state: String
+    public var reason: String?
+    public var health: String?
+
+    public var id: String { "\(at)-\(state)-\(reason ?? "")" }
+
+    public init(at: String, state: String, reason: String? = nil, health: String? = nil) {
+        self.at = at
+        self.state = state
+        self.reason = reason
+        self.health = health
+    }
+}
+
+public struct HostedAgentTransitionList: Codable, Sendable, Equatable {
+    public var events: [HostedAgentTransition]
+
+    public init(events: [HostedAgentTransition]) {
+        self.events = events
+    }
+}
+
+// MARK: Approvals
+
+/// The platform names the tool's effect (`network`, `credentials`, ...). The
+/// risk word is the client's presentation of that classification, used for the
+/// row's tone and the hold before an allow.
+public enum HostedAgentRisk: String, Codable, Sendable, Equatable {
+    case safe, low, medium, high, critical, unknown
+
+    public init(effect: String) {
+        switch effect.lowercased() {
+        case "read", "query", "list":
+            self = .safe
+        case "git_remote", "publish", "write":
+            self = .medium
+        case "network", "credentials", "execute":
+            self = .high
+        default:
+            self = .unknown
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = HostedAgentRisk(rawValue: raw.lowercased())
+            ?? HostedAgentRisk(effect: raw)
+    }
+
+    /// The server's minimum hold time, mirrored locally so the phone and the
+    /// machine agree on what "hold to confirm" means.
+    public var minimumHoldMilliseconds: Int {
+        switch self {
+        case .critical: 1400
+        case .high: 900
+        default: 0
+        }
+    }
+
+    public var isHighRisk: Bool {
+        self == .high || self == .critical
+    }
+}
+
+public enum HostedAgentApprovalState: String, Codable, Sendable, Equatable {
+    case pending
+    case approved
+    case denied
+    case expired
+    case failed
+    case unknown
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = HostedAgentApprovalState(rawValue: raw.lowercased()) ?? .unknown
+    }
+}
+
+/// The decision words `POST /api/agents/{id}/approvals/{approvalId}` parses.
+/// Approving for a session is the same request with `scope: "session"`.
+public enum HostedAgentApprovalDecision: String, Codable, Sendable, Equatable, CaseIterable {
+    case allow = "approve"
+    case deny = "deny"
+    case allowSession = "approve_session"
+
+    public var displayName: String {
+        switch self {
+        case .allow: "Allow once"
+        case .deny: "Deny"
+        case .allowSession: "Allow for this session"
+        }
+    }
+}
+
+/// One approval as the work log serves it (the gateway's `approvalView`). The
+/// resume token is not here and never will be: it is the machine's to verify.
+public struct HostedAgentApproval: Codable, Sendable, Equatable, Identifiable {
+    public var id: String
+    public var runID: String
+    public var callID: String
+    public var tool: String
+    public var effect: String
+    public var summary: String
+    public var command: String
+    public var target: String
+    public var state: HostedAgentApprovalState
+    public var expiresAt: String?
+
+    public init(
+        id: String,
+        runID: String = "",
+        callID: String = "",
+        tool: String = "",
+        effect: String = "",
+        summary: String = "",
+        command: String = "",
+        target: String = "",
+        state: HostedAgentApprovalState = .pending,
+        expiresAt: String? = nil
+    ) {
+        self.id = id
+        self.runID = runID
+        self.callID = callID
+        self.tool = tool
+        self.effect = effect
+        self.summary = summary
+        self.command = command
+        self.target = target
+        self.state = state
+        self.expiresAt = expiresAt
+    }
+
+    public var risk: HostedAgentRisk { HostedAgentRisk(effect: effect) }
+
+    public var minimumHoldMilliseconds: Int { risk.minimumHoldMilliseconds }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case approvalID = "approval_id"
+        case runID = "run_id"
+        case callID = "call_id"
+        case tool, effect, summary, command, target, state
+        case expiresAt = "expires_at"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        if let id = try container.decodeIfPresent(String.self, forKey: .id), !id.isEmpty {
+            self.id = id
+        } else {
+            self.id = try container.decodeIfPresent(String.self, forKey: .approvalID) ?? ""
+        }
+        runID = try container.decodeIfPresent(String.self, forKey: .runID) ?? ""
+        callID = try container.decodeIfPresent(String.self, forKey: .callID) ?? ""
+        tool = try container.decodeIfPresent(String.self, forKey: .tool) ?? ""
+        effect = try container.decodeIfPresent(String.self, forKey: .effect) ?? ""
+        summary = try container.decodeIfPresent(String.self, forKey: .summary) ?? ""
+        command = try container.decodeIfPresent(String.self, forKey: .command) ?? ""
+        target = try container.decodeIfPresent(String.self, forKey: .target) ?? ""
+        state = try container.decodeIfPresent(HostedAgentApprovalState.self, forKey: .state) ?? .unknown
+        expiresAt = Self.decodeInstant(container, forKey: .expiresAt)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(runID, forKey: .runID)
+        try container.encode(callID, forKey: .callID)
+        try container.encode(tool, forKey: .tool)
+        try container.encode(effect, forKey: .effect)
+        try container.encode(summary, forKey: .summary)
+        try container.encode(command, forKey: .command)
+        try container.encode(target, forKey: .target)
+        try container.encode(state, forKey: .state)
+        try container.encodeIfPresent(expiresAt, forKey: .expiresAt)
+    }
+
+    /// `expires_at` is an RFC3339 instant on the read routes and a Go zero time
+    /// on a freshly raised frame. A value that is not a string is no instant.
+    private static func decodeInstant(
+        _ container: KeyedDecodingContainer<CodingKeys>,
+        forKey key: CodingKeys
+    ) -> String? {
+        guard let raw = (try? container.decodeIfPresent(String.self, forKey: key)) ?? nil,
+              raw != "0001-01-01T00:00:00Z" else {
+            return nil
+        }
+        return raw
+    }
+}
+
+// MARK: Conversation transcript
+
+public enum HostedAgentMessageRole: String, Codable, Sendable, Equatable {
+    case user
+    case assistant
+    case notice
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = HostedAgentMessageRole(rawValue: raw.lowercased()) ?? .notice
+    }
+}
+
+public enum HostedAgentMessageState: String, Codable, Sendable, Equatable {
+    case streaming
+    case completed
+    case failed
+    /// The conversation store keeps a turn an edit or a regenerate replaced.
+    case superseded
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = HostedAgentMessageState(rawValue: raw.lowercased()) ?? .completed
+    }
+}
+
+public struct HostedAgentMessage: Codable, Sendable, Equatable, Identifiable {
+    public var id: String
+    public var sequence: Int
+    public var turnID: String?
+    public var role: HostedAgentMessageRole
+    public var text: String
+    public var createdAt: String?
+    public var state: HostedAgentMessageState
+
+    public init(
+        id: String,
+        sequence: Int = 0,
+        turnID: String? = nil,
+        role: HostedAgentMessageRole,
+        text: String,
+        createdAt: String? = nil,
+        state: HostedAgentMessageState = .completed
+    ) {
+        self.id = id
+        self.sequence = sequence
+        self.turnID = turnID
+        self.role = role
+        self.text = text
+        self.createdAt = createdAt
+        self.state = state
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case sequence = "seq"
+        case turnID = "turn_id"
+        case role, text, state, parts
+        case createdAt = "created_at"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(String.self, forKey: .id) ?? ""
+        sequence = try container.decodeIfPresent(Int.self, forKey: .sequence) ?? 0
+        turnID = try container.decodeIfPresent(String.self, forKey: .turnID)
+        role = try container.decodeIfPresent(HostedAgentMessageRole.self, forKey: .role) ?? .notice
+
+        // The store's row keeps the turn's content as parts. The app reads the
+        // text parts; an image part is named, never inlined.
+        let parts = try container.decodeIfPresent([Part].self, forKey: .parts) ?? []
+        let text = parts.compactMap { part -> String? in
+            guard part.type == "text" else { return nil }
+            return part.text
+        }.joined()
+        self.text = text
+
+        createdAt = try container.decodeIfPresent(String.self, forKey: .createdAt)
+
+        let rawState = try container.decodeIfPresent(String.self, forKey: .state) ?? "done"
+        switch rawState.lowercased() {
+        case "done", "completed": state = .completed
+        case "streaming": state = .streaming
+        case "error", "failed": state = .failed
+        case "superseded": state = .superseded
+        default: state = .completed
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(sequence, forKey: .sequence)
+        try container.encodeIfPresent(turnID, forKey: .turnID)
+        try container.encode(role, forKey: .role)
+        try container.encode(text, forKey: .text)
+        try container.encodeIfPresent(createdAt, forKey: .createdAt)
+        try container.encode(state, forKey: .state)
+    }
+
+    private struct Part: Decodable, Sendable {
+        var type: String
+        var text: String?
+    }
+}
+
+/// One page of a conversation's transcript plus the cursor the next read uses.
+public struct HostedAgentMessagePage: Sendable, Equatable {
+    public var messages: [HostedAgentMessage]
+    public var hasMore: Bool
+
+    public init(messages: [HostedAgentMessage], hasMore: Bool) {
+        self.messages = messages
+        self.hasMore = hasMore
+    }
+
+    public var lastSequence: Int? { messages.map(\.sequence).max() }
+}
+
+// MARK: Turn stream
+
+public struct HostedAgentTokenUsage: Sendable, Equatable {
+    public var promptTokens: Int
+    public var completionTokens: Int
+
+    public init(promptTokens: Int, completionTokens: Int) {
+        self.promptTokens = promptTokens
+        self.completionTokens = completionTokens
+    }
+}
+
+public struct HostedAgentSettlement: Sendable, Equatable {
+    public var requestID: String
+    public var priceEUR: String
+    public var model: String
+
+    public init(requestID: String, priceEUR: String, model: String) {
+        self.requestID = requestID
+        self.priceEUR = priceEUR
+        self.model = model
+    }
+}
+
+/// A typed tool event from the agent's machine (the work log's `agent_event`).
+public struct HostedAgentToolEvent: Sendable, Equatable {
+    public enum Kind: String, Sendable, Equatable {
+        case toolCall = "tool_call"
+        case toolOutput = "tool_output"
+        case toolError = "tool_error"
+        case fileChange = "file_change"
+        case securityNotice = "security_notice"
+        case other
+    }
+
+    public var kind: Kind
+    public var rawType: String
+    public var runID: String
+    public var tool: String
+    public var callID: String
+    public var subject: String
+    public var message: String
+
+    public init(
+        kind: Kind,
+        rawType: String,
+        runID: String = "",
+        tool: String = "",
+        callID: String = "",
+        subject: String = "",
+        message: String = ""
+    ) {
+        self.kind = kind
+        self.rawType = rawType
+        self.runID = runID
+        self.tool = tool
+        self.callID = callID
+        self.subject = subject
+        self.message = message
+    }
+}
+
+/// One event of a turn. The stream is the chat turn's own SSE contract: text
+/// and reasoning deltas, the machine's typed tool events, the approvals it
+/// raised, the usage and settlement tail, and the terminal `[DONE]`.
+public enum HostedAgentTurnEvent: Sendable, Equatable {
+    case text(String)
+    case reasoning(String)
+    case tool(HostedAgentToolEvent)
+    case approval(HostedAgentApproval)
+    case approvalResolved(HostedAgentApproval)
+    case usage(HostedAgentTokenUsage)
+    case settlement(HostedAgentSettlement)
+    case notice(code: String, message: String)
+    case finished(reason: String)
+    case done
+    case failure(code: String, message: String)
+    case unsupported(type: String)
+}
+
+// MARK: SSE
+
+/// One server-sent event: its `event:` name (empty when absent) and its `data:`
+/// lines joined with a newline, as the framing allows.
+public struct HostedAgentSSEFrame: Sendable, Equatable {
+    public var event: String
+    public var data: String
+
+    public init(event: String = "", data: String) {
+        self.event = event
+        self.data = data
+    }
+}
+
+/// Server-sent event framing for the turn stream: fields up to a blank line,
+/// `data:` lines joined with a newline, comments and unknown fields ignored, and
+/// an oversized frame dropped rather than buffered without bound.
+public struct HostedAgentSSEFrameParser: Sendable {
+    public static let maxFrameBytes = 4 << 20
+
+    private var dataLines: [String] = []
+    private var eventName = ""
+    private var bufferedBytes = 0
+
+    public init() {}
+
+    /// Feeds one line (without its terminator). Returns a frame when the line
+    /// ends one.
+    public mutating func ingest(line rawLine: String) -> HostedAgentSSEFrame? {
+        var line = rawLine
+        if line.hasSuffix("\r") { line.removeLast() }
+
+        if line.isEmpty {
+            return flush()
+        }
+        if line.hasPrefix(":") {
+            return nil
+        }
+        guard let colon = line.firstIndex(of: ":") else {
+            return nil
+        }
+        let field = String(line[line.startIndex..<colon])
+        var value = String(line[line.index(after: colon)...])
+        if value.hasPrefix(" ") { value.removeFirst() }
+
+        switch field {
+        case "event":
+            eventName = value
+        case "data":
+            bufferedBytes += value.utf8.count
+            guard bufferedBytes <= Self.maxFrameBytes else {
+                reset()
+                return nil
+            }
+            dataLines.append(value)
+        default:
+            break
+        }
+        return nil
+    }
+
+    /// Returns the last frame of a stream whose body ended without a blank line.
+    public mutating func finish() -> HostedAgentSSEFrame? {
+        flush()
+    }
+
+    private mutating func flush() -> HostedAgentSSEFrame? {
+        defer { reset() }
+        guard !dataLines.isEmpty else { return nil }
+        return HostedAgentSSEFrame(event: eventName, data: dataLines.joined(separator: "\n"))
+    }
+
+    private mutating func reset() {
+        dataLines.removeAll(keepingCapacity: false)
+        eventName = ""
+        bufferedBytes = 0
+    }
+}
+
+public enum HostedAgentTurnFrameDecoder {
+    /// Decodes one frame of the turn stream. A frame that carries nothing the
+    /// client acts on answers nil; a frame the client does not know answers
+    /// `.unsupported` so the surface can ignore it without guessing.
+    public static func event(for frame: HostedAgentSSEFrame) -> HostedAgentTurnEvent? {
+        let data = frame.data.trimmingCharacters(in: .whitespacesAndNewlines)
+        if data == "[DONE]" {
+            return .done
+        }
+        guard !data.isEmpty, let root = try? JSONSerialization.jsonObject(with: Data(data.utf8)) else {
+            return data.isEmpty ? nil : .unsupported(type: "unreadable")
+        }
+        guard let object = root as? [String: Any] else {
+            return .unsupported(type: "unreadable")
+        }
+
+        if let error = object["error"] as? [String: Any] {
+            return .failure(
+                code: error["code"] as? String ?? "",
+                message: error["message"] as? String ?? ""
+            )
+        }
+
+        if let type = object["type"] as? String {
+            switch type {
+            case "settled":
+                return .settlement(
+                    HostedAgentSettlement(
+                        requestID: object["request_id"] as? String ?? "",
+                        priceEUR: object["price_eur"] as? String ?? "",
+                        model: object["model"] as? String ?? ""
+                    )
+                )
+            case "notice":
+                return .notice(
+                    code: object["code"] as? String ?? "",
+                    message: object["message"] as? String ?? ""
+                )
+            case "agent_event":
+                return agentEvent(frame: frame, object: object)
+            default:
+                break
+            }
+        }
+
+        if let usage = object["usage"] as? [String: Any] {
+            let parsed = HostedAgentTokenUsage(
+                promptTokens: usage["prompt_tokens"] as? Int ?? 0,
+                completionTokens: usage["completion_tokens"] as? Int ?? 0
+            )
+            if (object["choices"] as? [Any])?.isEmpty ?? true {
+                return .usage(parsed)
+            }
+        }
+
+        guard let choices = object["choices"] as? [[String: Any]], let first = choices.first else {
+            if let type = object["type"] as? String {
+                return .unsupported(type: type)
+            }
+            return nil
+        }
+        if let reason = first["finish_reason"] as? String, !reason.isEmpty {
+            return .finished(reason: reason)
+        }
+        guard let delta = first["delta"] as? [String: Any] else {
+            return nil
+        }
+        if let content = delta["content"] as? String, !content.isEmpty {
+            return .text(content)
+        }
+        if let reasoning = delta["reasoning_content"] as? String ?? delta["reasoning"] as? String,
+           !reasoning.isEmpty {
+            return .reasoning(reasoning)
+        }
+        return nil
+    }
+
+    private static func agentEvent(frame: HostedAgentSSEFrame, object: [String: Any]) -> HostedAgentTurnEvent? {
+        let eventType = (object["event_type"] as? String) ?? frame.event
+        guard let payload = object["event"] as? [String: Any] else {
+            return eventType.isEmpty ? nil : .unsupported(type: eventType)
+        }
+        let runID = object["run_id"] as? String ?? ""
+
+        if eventType == "approval_required" {
+            guard let approval = approval(from: payload, runID: runID) else {
+                return .unsupported(type: eventType)
+            }
+            return .approval(approval)
+        }
+
+        let kind = HostedAgentToolEvent.Kind(rawValue: eventType) ?? .other
+        return .tool(
+            HostedAgentToolEvent(
+                kind: kind,
+                rawType: eventType,
+                runID: runID,
+                tool: payload["tool"] as? String ?? "",
+                callID: payload["call_id"] as? String ?? "",
+                subject: payload["subject"] as? String ?? "",
+                message: (payload["message"] as? String) ?? (payload["output"] as? String) ?? ""
+            )
+        )
+    }
+
+    /// The approval frame carries the safe fields only (`approvalEventFrame`):
+    /// no resume token, no risk word, the effect classifier's name instead.
+    static func approval(from payload: [String: Any], runID: String) -> HostedAgentApproval? {
+        guard let approvalID = payload["approval_id"] as? String, !approvalID.isEmpty else {
+            return nil
+        }
+        var expiresAt: String?
+        if let raw = payload["expires_at"] as? String, raw != "0001-01-01T00:00:00Z" {
+            expiresAt = raw
+        }
+        return HostedAgentApproval(
+            id: approvalID,
+            runID: runID,
+            callID: payload["call_id"] as? String ?? "",
+            tool: payload["tool"] as? String ?? "",
+            effect: payload["effect"] as? String ?? "",
+            summary: payload["summary"] as? String ?? "",
+            command: payload["command"] as? String ?? "",
+            target: payload["target"] as? String ?? "",
+            state: HostedAgentApprovalState(rawValue: ((payload["state"] as? String) ?? "pending").lowercased()) ?? .pending,
+            expiresAt: expiresAt
+        )
+    }
+}
+
+// MARK: - Honest connection state
+
+/// What the phone can actually vouch for. Every screen that shows a connection
+/// reads this value; nothing derives a "connected" badge from optimism.
+///
+/// `streaming` is a turn with an open request. There is no idle socket to keep
+/// warm: the account API has no persistent stream, so "connected" is the last
+/// answer that came back, and `idle` is a surface with nothing loaded yet.
+public enum HostedAgentConnectionState: Sendable, Equatable {
+    case signedOut
+    case idle
+    case connecting
+    case ready
+    /// A turn is in flight and its frames are arriving.
+    case streaming
+    case reconnecting(attempt: Int, retryInSeconds: Int)
+    case offline
+    case failed(String, String?)
+
+    public var displayName: String {
+        switch self {
+        case .signedOut: "Signed out"
+        case .idle: "Ready"
+        case .connecting: "Connecting"
+        case .ready: "Connected"
+        case .streaming: "Streaming"
+        case .reconnecting(let attempt, let retryInSeconds):
+            "Reconnecting (attempt \(attempt)) · retrying in \(retryInSeconds)s"
+        case .offline: "Offline"
+        case .failed: "Needs attention"
+        }
+    }
+
+    public var isConnected: Bool {
+        switch self {
+        case .ready, .streaming: true
+        default: false
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .signedOut: "person.crop.circle.badge.questionmark"
+        case .idle: "circle"
+        case .connecting, .reconnecting: "arrow.triangle.2.circlepath"
+        case .ready: "checkmark.circle"
+        case .streaming: "bolt.horizontal.circle"
+        case .offline: "wifi.slash"
+        case .failed: "exclamationmark.triangle"
+        }
+    }
+}
+
+
+// MARK: - Errors
+
+/// A failed call, described the way the platform describes it: the HTTP status,
+/// the machine code of its error body, the request id the response carried, and
+/// the sentence the gateway wrote for a person.
+public struct HostedAgentError: Error, LocalizedError, Sendable, Equatable {
+    public enum Kind: String, Sendable, Equatable {
+        /// No credential, or the session cookie is gone (401).
+        case notSignedIn
+        /// The session exists but cannot act (403: csrf, stepup_required, beta_required, ...).
+        case forbidden
+        case notFound
+        /// The card or the agent changed under the caller (409).
+        case conflict
+        /// The card is past its deadline (410).
+        case gone
+        case paymentRequired
+        case rateLimited
+        case serverUnavailable
+        case offline
+        case invalidResponse
+        case streamClosed
+        /// An error frame inside a turn stream (`agent_interrupted`, plans, ...).
+        case turn
+    }
+
+    public var kind: Kind
+    public var status: Int?
+    public var code: String?
+    public var requestID: String?
+    public var retryAfterSeconds: Int?
+    public var detail: String?
+
+    public init(
+        kind: Kind,
+        status: Int? = nil,
+        code: String? = nil,
+        requestID: String? = nil,
+        retryAfterSeconds: Int? = nil,
+        detail: String? = nil
+    ) {
+        self.kind = kind
+        self.status = status
+        self.code = code
+        self.requestID = requestID
+        self.retryAfterSeconds = retryAfterSeconds
+        self.detail = detail
+    }
+
+    /// The failure as the surface words it. The request id is appended when the
+    /// response carried one, so a person can quote it to support.
+    public var errorDescription: String? {
+        var sentence: String
+        switch kind {
+        case .notSignedIn:
+            sentence = "Sign in with zdr.sh to reach your agent."
+        case .forbidden:
+            switch code {
+            case "stepup_required":
+                sentence = "Confirm it is you to continue."
+            case "csrf":
+                sentence = "Your session's security token expired. Try again."
+            case "account_suspended":
+                sentence = "This account cannot make requests right now."
+            default:
+                sentence = "This account may not do that right now."
+            }
+        case .notFound:
+            sentence = "You do not have an agent yet, or it was deleted."
+        case .conflict:
+            sentence = detail?.isEmpty == false ? detail! : "Someone already answered this."
+        case .gone:
+            sentence = "This card expired before it was answered."
+        case .paymentRequired:
+            sentence = "Prepaid balance is empty. Top up at zdr.sh to continue."
+        case .rateLimited:
+            sentence = "Too many requests. Try again shortly."
+        case .serverUnavailable:
+            sentence = "ZDR Cloud is not answering right now."
+        case .offline:
+            sentence = "Your agent is unreachable right now."
+        case .invalidResponse:
+            sentence = "ZDR Cloud sent an unreadable answer."
+        case .streamClosed:
+            sentence = "The connection to your agent closed."
+        case .turn:
+            sentence = detail?.isEmpty == false ? detail! : "Your agent stopped before it finished this answer."
+        }
+        if let requestID, !requestID.isEmpty {
+            sentence += " (request \(requestID))"
+        }
+        return sentence
+    }
+
+    public var isRetryable: Bool {
+        switch kind {
+        case .offline, .serverUnavailable, .rateLimited, .streamClosed, .notSignedIn:
+            true
+        default:
+            false
+        }
+    }
+}

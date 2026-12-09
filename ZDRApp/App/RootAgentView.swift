@@ -210,6 +210,10 @@ struct RootAgentView: View {
                             closeSidebar()
                             canvasState.showDeviceLogin = true
                         },
+                        onOpenAgent: {
+                            isComposerFocused = false
+                            coordinator.activeSheet = .hostedAgent
+                        },
                         onCloseDragChanged: { translationX in
                             canvasState.sidebarDrag.updateCloseDrag(
                                 isSidebarOpen: isSidebarOpen,
@@ -279,6 +283,8 @@ struct RootAgentView: View {
                 CloudSandboxDetailSheetView(coordinator: coordinator, boxID: boxID)
             case .createCloudSandbox:
                 CreateCloudSandboxSheetView(coordinator: coordinator)
+            case .hostedAgent:
+                HostedAgentSheetView(store: coordinator.hostedAgentStore())
             }
         }
         .background {

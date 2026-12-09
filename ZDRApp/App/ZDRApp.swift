@@ -221,6 +221,7 @@ final class ZDRAppSessionController {
 @main
 struct ZDRApp: App {
     @Environment(\.scenePhase) private var scenePhase
+    @UIApplicationDelegateAdaptor(ZDRAppNotificationDelegate.self) private var appDelegate
     @State private var sessionController: ZDRAppSessionController
 
     init() {
@@ -264,6 +265,12 @@ struct ZDRApp: App {
             }
             .onChange(of: sessionController.intentRouter.pendingAction) { _, _ in
                 Task { await sessionController.drainPendingIntentIfUnlocked() }
+            }
+            .onReceive(
+                NotificationCenter.default.publisher(for: HostedAgentNotificationAction.openAgentNotification)
+            ) { _ in
+                guard !sessionController.isAppLocked else { return }
+                sessionController.coordinator.activeSheet = .hostedAgent
             }
         }
     }
