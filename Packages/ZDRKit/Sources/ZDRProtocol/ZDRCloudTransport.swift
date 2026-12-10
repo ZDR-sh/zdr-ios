@@ -655,16 +655,16 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
     private let appOrigin: URL
     private let apiOrigin: URL
 
-    /// The configured API origin (`https://api.zdr.sh`), serving `/v1/*` routes.
+    /// The configured API origin, so other platform clients (the hosted agent
+    /// surface) speak to the same deployment without a second configuration.
     public nonisolated var origin: URL { apiOrigin }
 
-    /// The configured web app origin (`https://zdr.sh`), where account session
-    /// routes (`/api/agents/*`, `/api/accounts`, `/api/chat/*`) are served.
-    public nonisolated var webAppOrigin: URL { appOrigin }
-
+    /// The app origin: the host that serves `/api/*` (the account, chat, agent
+    /// and vault routes). It is not the API origin — `/v1/*` lives there, and a
+    /// request for `/api/agents` on the API host is a 404. A platform client
+    /// that speaks the account API takes this one.
+    public nonisolated var accountOrigin: URL { appOrigin }
     private let allowLoopbackForTesting: Bool
-
-    internal nonisolated var allowsLoopbackForTesting: Bool { allowLoopbackForTesting }
     private var apiKey: String?
     private let projectSlug: String?
     private var _session: URLSession?
@@ -896,9 +896,13 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         return URL(string: normalized) ?? url
     }
 
+    /// A loopback host, as RFC 6761 defines the name: `localhost`, any name
+    /// under it (the development stack serves the app and the API on
+    /// `localhost` and `api.localhost`), and the IPv4 literal. A deployment is
+    /// still named by its real host; this is only what a development run uses.
     private static func isLoopbackHost(_ host: String?) -> Bool {
         guard let h = host?.lowercased() else { return false }
-        return h == "127.0.0.1" || h == "localhost"
+        return h == "127.0.0.1" || h == "localhost" || h.hasSuffix(".localhost")
     }
 
     // MARK: - RFC 8628 Device Login

@@ -231,12 +231,33 @@ struct ZDRApp: App {
         #else
         let allowLoopback = false
         #endif
-        let coord = HarnessCoordinator(allowLoopbackForTesting: allowLoopback)
-        let controller = ZDRAppSessionController(coordinator: coord)
-        HostedAgentNotificationRouter.shared.isAppLockedProvider = { [weak controller] in
-            controller?.isAppLocked ?? true
+        #if DEBUG
+        // A development deployment is served on loopback (the app host is the
+        // Vite origin, the API host its sibling), and the build has no other way
+        // to name it: the origins are constants so a production build cannot be
+        // pointed elsewhere by accident. The two environment variables set the
+        // same pair the release build hard-codes, and only a simulator or a
+        // debug build reads them.
+        let environment = ProcessInfo.processInfo.environment
+        let appOrigin = environment["ZDR_APP_ORIGIN"].flatMap(URL.init(string:))
+        let apiOrigin = environment["ZDR_API_ORIGIN"].flatMap(URL.init(string:))
+        let cloud: ZDRCloudTransport?
+        if appOrigin != nil || apiOrigin != nil {
+            cloud = try? ZDRCloudTransport(
+                appOrigin: appOrigin ?? ZDRCloudTransport.defaultAppOrigin,
+                apiOrigin: apiOrigin ?? ZDRCloudTransport.defaultAPIOrigin,
+                allowLoopbackForTesting: true
+            )
+        } else {
+            cloud = nil
         }
-        _sessionController = State(initialValue: controller)
+        let coord = HarnessCoordinator(cloudTransport: cloud, allowLoopbackForTesting: allowLoopback)
+        #else
+        let coord = HarnessCoordinator(allowLoopbackForTesting: allowLoopback)
+        #endif
+        _sessionController = State(
+            initialValue: ZDRAppSessionController(coordinator: coord)
+        )
     }
 
     var body: some Scene {

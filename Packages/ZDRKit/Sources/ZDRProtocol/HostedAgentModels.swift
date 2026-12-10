@@ -200,6 +200,16 @@ public enum HostedAgentState: String, Sendable, Equatable, CaseIterable {
     public var isAcceptingTurns: Bool {
         self == .ready
     }
+
+    /// A state the platform is still working through: the screen polls until it
+    /// reaches one that is not. `paused` and `needsAttention` are settled (they
+    /// wait for the person), and so are `ready` and `ending`.
+    public var isProvisioning: Bool {
+        switch self {
+        case .starting, .checking, .rebuilding: true
+        case .ready, .paused, .ending, .needsAttention, .unknown: false
+        }
+    }
 }
 
 extension HostedAgentState: Codable {
@@ -680,12 +690,22 @@ public enum HostedAgentMessageState: String, Codable, Sendable, Equatable {
     case streaming
     case completed
     case failed
+    /// The turn was cancelled, or its stream was cut before `[DONE]`. The text
+    /// it produced is kept; the state is the platform's `stopped`.
+    case stopped
     /// The conversation store keeps a turn an edit or a regenerate replaced.
     case superseded
 
     public init(from decoder: Decoder) throws {
         let raw = try decoder.singleValueContainer().decode(String.self)
-        self = HostedAgentMessageState(rawValue: raw.lowercased()) ?? .completed
+        switch raw.lowercased() {
+        case "done", "completed": self = .completed
+        case "streaming": self = .streaming
+        case "error", "failed": self = .failed
+        case "stopped", "cancelled", "canceled": self = .stopped
+        case "superseded": self = .superseded
+        default: self = .completed
+        }
     }
 }
 
@@ -753,6 +773,7 @@ public struct HostedAgentMessage: Codable, Sendable, Equatable, Identifiable {
         case "done", "completed": state = .completed
         case "streaming": state = .streaming
         case "error", "failed": state = .failed
+        case "stopped", "cancelled", "canceled": state = .stopped
         case "superseded": state = .superseded
         default: state = .completed
         }
@@ -1218,7 +1239,15 @@ public struct HostedAgentError: Error, LocalizedError, Sendable, Equatable {
         case .offline:
             sentence = "Your agent is unreachable right now."
         case .invalidResponse:
-            sentence = "ZDR Cloud sent an unreadable answer."
+            // The status and machine code are apposite: "unreadable" alone
+            // leaves a person with nothing to quote and support with nothing
+            // to look up.
+            if let status {
+                let code = code.map { " \($0)" } ?? ""
+                sentence = "ZDR Cloud sent an unreadable answer (HTTP \(status)\(code))."
+            } else {
+                sentence = "ZDR Cloud sent an unreadable answer."
+            }
         case .streamClosed:
             sentence = "The connection to your agent closed."
         case .turn:

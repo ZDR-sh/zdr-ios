@@ -34,6 +34,14 @@ but it is not what authenticates `/api/*`: a bare key is answered 401 on the
 account routes. Every `/api/*` handler is mounted behind the session, and
 `X-Account-Id` is mandatory even for a session with one account.
 
+The phone has no browser to hold a cookie, so it signs in the way a native
+client must: `POST /api/auth/session` with the device key as its bearer
+credential (`HostedAgentHTTPTransport.bootstrapSession`). The route answers the
+session cookie every other account route reads, and the transport presents it
+from then on. It is idempotent, rate limited per address, and a deployment that
+does not serve it (404) leaves the client with the key and a 401 the error
+mapping reports as signed out.
+
 The phone learns the account id from `GET /api/accounts` (the accounts the
 signed-in user is a member of) when it was not given one, and sends it on every
 call after that.
@@ -259,13 +267,10 @@ a run, never as a board screen.
 Each is a surface the app needs and the platform does not have. None is faked:
 the client either omits the call or says what it cannot do.
 
-1. No route exchanges the device-login API key for an account session. The
-   device flow (`/api/cli/device`, `/api/cli/device/token`) mints an API key,
-   and every `/api/*` route reads `__Host-rd_session`. The phone sends the key
-   as a bearer token and presents the session cookie from the shared cookie
-   store; on a deployment where the device login is the only sign-in, the
-   account API answers 401 until a session exists. The client reports
-   `signedOut` for it rather than retrying forever.
+1. The device-login key is exchanged for a session at `POST /api/auth/session`
+   (see Authentication). A deployment that has not shipped the route answers
+   404, and the account API then answers 401 until a session exists; the client
+   reports `signedOut` for it rather than retrying forever.
 2. `/v1/me` does not name the account. The client reads the account id from
    `GET /api/accounts` and uses the first account; a person in several accounts
    needs a picker the phone does not have yet.

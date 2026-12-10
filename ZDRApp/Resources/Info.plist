@@ -45,6 +45,21 @@
 		<false/>
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
+		<!-- The development stack serves the app on http://localhost and the API
+		     on http://api.localhost. ATS counts both as "local networking", but
+		     only an unqualified name is exempt without a domain exception: the
+		     API host carries a subdomain of localhost, so it is named here. No
+		     production host is named, and HTTPS stays the only way to reach one. -->
+		<key>NSExceptionDomains</key>
+		<dict>
+			<key>localhost</key>
+			<dict>
+				<key>NSExceptionAllowsInsecureHTTPLoads</key>
+				<true/>
+				<key>NSIncludesSubdomains</key>
+				<true/>
+			</dict>
+		</dict>
 	</dict>
 	<key>NSBonjourServices</key>
 	<array>
