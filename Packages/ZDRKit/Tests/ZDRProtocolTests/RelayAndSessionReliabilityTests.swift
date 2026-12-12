@@ -800,7 +800,11 @@ struct OffLANRelayReliabilityTests {
         }
 
         try await transportB.connect()
-        try await Task.sleep(nanoseconds: 300_000_000)
+        let unauthDeadline = Date().addingTimeInterval(5.0)
+        while !statesB.all.contains(.failed(.unauthorized)) && Date() < unauthDeadline {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        try await Task.sleep(nanoseconds: 120_000_000)
         watchB.cancel()
 
         #expect(connectCountB.value == 2, "Must stop immediately after 1st .unauthorized reconnect refusal (initial + 1 rejected attempt)")

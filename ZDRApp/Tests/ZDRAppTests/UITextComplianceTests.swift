@@ -245,6 +245,19 @@ struct UITextComplianceTests {
         #expect(!notifRouterSrc.contains("UserDefaults.standard.set("))
         #expect(notifRouterSrc.contains("isAppLockedProvider"))
 
+        // Build 16 AppUpdateRequiredView compliance guards
+        let updateGateURL = repoRoot.appendingPathComponent("ZDRApp/App/Features/AppUpdateRequiredView.swift")
+        let updateGateSrc = try String(contentsOf: updateGateURL, encoding: .utf8)
+        #expect(!updateGateSrc.contains(".glassEffect"))
+        #expect(!updateGateSrc.contains(".zdrGlassChrome"))
+        #expect(!updateGateSrc.contains(".buttonStyle(.glass"))
+        #expect(!updateGateSrc.contains("ZDRSettingIcon("))
+        #expect(!updateGateSrc.lowercased().contains("microvm"))
+        #expect(!updateGateSrc.lowercased().contains("hermes"))
+        #expect(!updateGateSrc.contains("iPhone"))
+        #expect(!updateGateSrc.contains("Top up"))
+        #expect(!updateGateSrc.contains("app/billing"))
+
         #expect(CloudModelPickerView.compactContextLabel(1_048_576) == "1M")
         #expect(CloudModelPickerView.compactContextLabel(262_144) == "262k")
     }
@@ -265,7 +278,8 @@ struct UITextComplianceTests {
     @Test @MainActor func runtimeStringsAndQAScenesObeyCopyHygiene() {
         var violations: [String] = []
 
-        // Check all QA scenes
+        // Check all QA scenes (including Build 16 appUpdateRequired)
+        #expect(ZDRQAScene.allCases.contains(.appUpdateRequired))
         for scene in ZDRQAScene.allCases {
             let coordinator = HarnessCoordinator(
                 keychain: InMemoryKeychainStorage(),
@@ -321,6 +335,18 @@ struct UITextComplianceTests {
                 }
                 for approval in agentStore.approvals {
                     strings.append(approval.summary)
+                }
+            }
+            if scene == .appUpdateRequired {
+                #expect(coordinator.isAppUpdateRequired)
+                if let manifest = coordinator.appUpdateStatus.manifest {
+                    strings.append(manifest.latestVersion)
+                    if let notes = manifest.releaseNotes {
+                        strings.append(notes)
+                    }
+                }
+                if let updateErr = coordinator.lastUpdateCheckError {
+                    strings.append(updateErr)
                 }
             }
 
@@ -443,11 +469,11 @@ struct UITextComplianceTests {
         #expect(byType["NSPrivacyAccessedAPICategoryUserDefaults"]?.contains("CA92.1") == true)
         #expect(byType["NSPrivacyAccessedAPICategoryFileTimestamp"]?.contains("C617.1") == true)
 
-        // 3. Build 15 version verification in project.pbxproj, lock-screen router guard & zero remote push registration without entitlement
+        // 3. Build 16 version verification in project.pbxproj, lock-screen router guard & zero remote push registration without entitlement
         let pbxprojURL = repoRoot.appendingPathComponent("ZDRApp.xcodeproj/project.pbxproj")
         let pbxproj = try String(contentsOf: pbxprojURL, encoding: .utf8)
-        #expect(pbxproj.contains("CURRENT_PROJECT_VERSION = 15;"))
-        #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 14;"))
+        #expect(pbxproj.contains("CURRENT_PROJECT_VERSION = 16;"))
+        #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 15;"))
 
         let appEntrySrc = try String(contentsOf: repoRoot.appendingPathComponent("ZDRApp/App/ZDRApp.swift"), encoding: .utf8)
         #expect(appEntrySrc.contains("HostedAgentNotificationRouter.shared.isAppLockedProvider"))

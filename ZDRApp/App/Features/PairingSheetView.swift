@@ -20,6 +20,10 @@ struct PairingSheetView: View {
 
     @FocusState private var isManualFieldFocused: Bool
     @State private var manualCode = ""
+    @State private var manualEntryError: String?
+    @State private var submittedFromManualEntry = false
+    @State private var clipboardEmptyNotice = false
+    @State private var clipboardNoticeResetTask: Task<Void, Never>?
     @State private var copiedPairCommand = false
     @State private var copyCommandResetTask: Task<Void, Never>?
     @State private var pairSuccessBounceTick = 0
@@ -102,7 +106,14 @@ struct PairingSheetView: View {
         }
         .onChange(of: coordinator.pairingState) { _, newState in
             switch newState {
+            case .verifying:
+                manualCode = ""
+                manualEntryError = nil
+                submittedFromManualEntry = false
             case .paired:
+                manualCode = ""
+                manualEntryError = nil
+                submittedFromManualEntry = false
                 successHapticTick += 1
             case .failed:
                 errorHapticTick += 1
@@ -122,7 +133,12 @@ struct PairingSheetView: View {
         .onDisappear {
             copyCommandResetTask?.cancel()
             copyCommandResetTask = nil
+            clipboardNoticeResetTask?.cancel()
+            clipboardNoticeResetTask = nil
             manualCode = ""
+            manualEntryError = nil
+            submittedFromManualEntry = false
+            clipboardEmptyNotice = false
         }
     }
 
@@ -252,7 +268,7 @@ struct PairingSheetView: View {
             Image(systemName: "qrcode.viewfinder")
                 .font(.largeTitle.weight(.light))
                 .foregroundStyle(ZDRColor.inkTertiary)
-            Text("Camera preview requires a physical iPhone.")
+            Text("Camera preview requires a physical device.")
                 .font(ZDRTypography.metadata)
                 .foregroundStyle(ZDRColor.inkSecondary)
                 .multilineTextAlignment(.center)
@@ -312,19 +328,37 @@ struct PairingSheetView: View {
                         .autocorrectionDisabled(true)
                         .textInputAutocapitalization(.never)
                         .focused($isManualFieldFocused)
+                        .onChange(of: manualCode) { _, _ in
+                            if manualEntryError != nil {
+                                manualEntryError = nil
+                            }
+                            if clipboardEmptyNotice {
+                                clipboardEmptyNotice = false
+                            }
+                        }
                         .accessibilityIdentifier("pairing.manualTextField")
 
                     Button {
                         if let pasted = Self.trimmedClipboardPairingURI() {
                             selectionHapticTick += 1
+                            clipboardEmptyNotice = false
+                            manualEntryError = nil
                             manualCode = pasted
+                        } else {
+                            clipboardEmptyNotice = true
+                            clipboardNoticeResetTask?.cancel()
+                            clipboardNoticeResetTask = Task { @MainActor in
+                                try? await Task.sleep(for: .seconds(2.5))
+                                guard !Task.isCancelled else { return }
+                                clipboardEmptyNotice = false
+                            }
                         }
                     } label: {
                         Text("Paste")
                             .font(ZDRTypography.micro.weight(.medium))
                             .foregroundStyle(ZDRColor.inkPrimary)
-                            .padding(.horizontal, ZDRSpacing.xs + 2)
-                            .frame(minHeight: 32)
+                            .padding(.horizontal, ZDRSpacing.sm)
+                            .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: ZDRSpacing.minTouchTarget)
                             .background(ZDRColor.surfaceElevated, in: Capsule())
                             .zdrHairlineBorder(in: Capsule())
                             .contentShape(Capsule())
@@ -336,13 +370,39 @@ struct PairingSheetView: View {
                 .background(ZDRColor.codeWell, in: fieldShape)
                 .zdrHairlineBorder(in: fieldShape, color: ZDRColor.hairlineStrong, strongColor: ZDRColor.hairlineStrong)
 
+                if clipboardEmptyNotice {
+                    Text("Clipboard is empty")
+                        .font(ZDRTypography.micro)
+                        .foregroundStyle(ZDRColor.inkSecondary)
+                        .accessibilityIdentifier("pairing.clipboardEmptyNotice")
+                }
+
+                if let manualEntryError, !manualEntryError.isEmpty {
+                    ZDRSectionNotice(
+                        systemImage: "exclamationmark.triangle.fill",
+                        message: manualEntryError,
+                        tone: .danger
+                    )
+                    .accessibilityIdentifier("pairing.manualErrorNotice")
+                }
+
                 VStack(spacing: ZDRSpacing.xs) {
                     Button {
                         isManualFieldFocused = false
+                        manualEntryError = nil
+                        clipboardEmptyNotice = false
+                        submittedFromManualEntry = true
                         let value = manualCode
-                        manualCode = ""
                         Task {
                             await coordinator.submitPairingURI(value, deviceName: currentDeviceName)
+                            if case .failed(let message) = coordinator.pairingState, submittedFromManualEntry {
+                                manualEntryError = message
+                                coordinator.pairingState = .manualEntry
+                            } else if case .verifying = coordinator.pairingState {
+                                manualCode = ""
+                                manualEntryError = nil
+                                submittedFromManualEntry = false
+                            }
                         }
                     } label: {
                         Text("Continue")
@@ -354,6 +414,8 @@ struct PairingSheetView: View {
 
                     Button {
                         isManualFieldFocused = false
+                        manualEntryError = nil
+                        submittedFromManualEntry = false
                         coordinator.pairingState = .scanning
                     } label: {
                         Text("Scan QR code instead")
@@ -367,6 +429,7 @@ struct PairingSheetView: View {
             .padding(.horizontal, ZDRSpacing.screenMargin)
             .padding(.top, ZDRSpacing.lg)
         }
+        .scrollDismissesKeyboard(.interactively)
         .zdrSoftScrollEdge()
     }
 
@@ -482,8 +545,26 @@ struct PairingSheetView: View {
         #if canImport(UIKit)
         return UIDevice.current.name
         #else
-        return "iPhone"
+        return "ZDR Mobile"
         #endif
+    }
+
+    nonisolated static func verificationIconName(
+        for pending: PendingPairingVerification,
+        discoveredPeers: [DiscoveredHarnessPeer],
+        pairedHarnesses: [PairedHarnessStatus]
+    ) -> String {
+        if let peer = discoveredPeers.first(where: { $0.harnessID == pending.harnessID }) {
+            return peer.kind == .desktop ? "desktopcomputer" : "terminal"
+        }
+        if let harness = pairedHarnesses.first(where: { $0.id == pending.harnessID }) {
+            return harness.kind == .desktop ? "desktopcomputer" : "terminal"
+        }
+        let lower = pending.displayName.lowercased()
+        if lower.contains("cli") || lower.contains("terminal") || lower.contains("linux") || lower.contains("server") {
+            return "terminal"
+        }
+        return "desktopcomputer"
     }
 }
 
@@ -562,6 +643,10 @@ private final class QRCodeScannerController: UIViewController, AVCaptureMetadata
     private let onDetect: @MainActor (String) -> Void
     private let runner = CaptureSessionRunner()
     private var previewLayer: AVCaptureVideoPreviewLayer?
+    private var captureDevice: AVCaptureDevice?
+    private var torchButton: UIButton?
+    private var isTorchOn = false
+    private var isSessionConfigured = false
     private var didEmitCode = false
 
     init(onDetect: @escaping @MainActor (String) -> Void) {
@@ -580,6 +665,14 @@ private final class QRCodeScannerController: UIViewController, AVCaptureMetadata
         configureCaptureSession()
     }
 
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        didEmitCode = false
+        if isSessionConfigured {
+            runner.start()
+        }
+    }
+
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         previewLayer?.frame = view.bounds
@@ -587,10 +680,12 @@ private final class QRCodeScannerController: UIViewController, AVCaptureMetadata
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        setTorch(enabled: false)
         runner.stop()
     }
 
     func stopCaptureSession() {
+        setTorch(enabled: false)
         runner.stop()
     }
 
@@ -603,12 +698,16 @@ private final class QRCodeScannerController: UIViewController, AVCaptureMetadata
         guard let device = AVCaptureDevice.default(for: .video),
               let input = try? AVCaptureDeviceInput(device: device),
               session.canAddInput(input) else {
+            showCameraUnavailableFallback()
             return
         }
         session.addInput(input)
 
         let metadataOutput = AVCaptureMetadataOutput()
-        guard session.canAddOutput(metadataOutput) else { return }
+        guard session.canAddOutput(metadataOutput) else {
+            showCameraUnavailableFallback()
+            return
+        }
         session.addOutput(metadataOutput)
         metadataOutput.setMetadataObjectsDelegate(self, queue: DispatchQueue.main)
         metadataOutput.metadataObjectTypes = [.qr]
@@ -618,8 +717,99 @@ private final class QRCodeScannerController: UIViewController, AVCaptureMetadata
         preview.frame = view.bounds
         view.layer.addSublayer(preview)
         self.previewLayer = preview
+        self.captureDevice = device
+        self.isSessionConfigured = true
+
+        if device.hasTorch && device.isTorchAvailable {
+            installTorchButton()
+        }
 
         runner.start()
+    }
+
+    private func showCameraUnavailableFallback() {
+        let stack = UIStackView()
+        stack.axis = .vertical
+        stack.alignment = .center
+        stack.spacing = 8
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        let iconView = UIImageView(image: UIImage(systemName: "video.slash"))
+        iconView.tintColor = .secondaryLabel
+        iconView.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: 24, weight: .regular)
+
+        let label = UILabel()
+        label.text = "Camera is unavailable on this device. Enter the pairing link manually below."
+        label.font = UIFont.preferredFont(forTextStyle: .footnote)
+        label.adjustsFontForContentSizeCategory = true
+        label.textColor = .secondaryLabel
+        label.textAlignment = .center
+        label.numberOfLines = 0
+
+        stack.addArrangedSubview(iconView)
+        stack.addArrangedSubview(label)
+        view.addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            stack.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+            stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 24),
+            stack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24)
+        ])
+    }
+
+    private func installTorchButton() {
+        let button = UIButton(type: .system)
+        button.translatesAutoresizingMaskIntoConstraints = false
+        button.backgroundColor = UIColor.black.withAlphaComponent(0.55)
+        button.tintColor = .white
+        button.layer.cornerRadius = 22
+        button.clipsToBounds = true
+        button.accessibilityIdentifier = "pairing.torchButton"
+        button.addAction(
+            UIAction { [weak self] _ in
+                self?.toggleTorch()
+            },
+            for: .touchUpInside
+        )
+        view.addSubview(button)
+        NSLayoutConstraint.activate([
+            button.widthAnchor.constraint(equalToConstant: 44),
+            button.heightAnchor.constraint(equalToConstant: 44),
+            button.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+            button.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -12)
+        ])
+        self.torchButton = button
+        updateTorchButtonAppearance()
+    }
+
+    private func toggleTorch() {
+        setTorch(enabled: !isTorchOn)
+    }
+
+    private func setTorch(enabled: Bool) {
+        guard let device = captureDevice, device.hasTorch else { return }
+        do {
+            try device.lockForConfiguration()
+            if enabled && device.isTorchAvailable {
+                try device.setTorchModeOn(level: AVCaptureDevice.maxAvailableTorchLevel)
+                isTorchOn = true
+            } else {
+                device.torchMode = .off
+                isTorchOn = false
+            }
+            device.unlockForConfiguration()
+        } catch {
+            isTorchOn = false
+        }
+        updateTorchButtonAppearance()
+    }
+
+    private func updateTorchButtonAppearance() {
+        guard let torchButton else { return }
+        let symbolName = isTorchOn ? "flashlight.on.fill" : "flashlight.off.fill"
+        let config = UIImage.SymbolConfiguration(pointSize: 16, weight: .medium)
+        torchButton.setImage(UIImage(systemName: symbolName, withConfiguration: config), for: .normal)
+        torchButton.accessibilityLabel = isTorchOn ? "Turn off flashlight" : "Turn on flashlight"
     }
 
     nonisolated func metadataOutput(
@@ -635,6 +825,7 @@ private final class QRCodeScannerController: UIViewController, AVCaptureMetadata
         Task { @MainActor [weak self] in
             guard let self, !self.didEmitCode else { return }
             self.didEmitCode = true
+            self.setTorch(enabled: false)
             self.runner.stop()
             self.onDetect(code)
         }
@@ -662,14 +853,15 @@ private struct PairingVerificationBodyView: View {
                 Spacer(minLength: ZDRSpacing.lg)
 
                 VStack(spacing: ZDRSpacing.xs) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: ZDRRadius.card, style: .continuous)
-                            .fill(ZDRColor.surfaceElevated)
-                            .frame(width: 56, height: 56)
-                        Image(systemName: "desktopcomputer")
-                            .font(.title2.weight(.medium))
-                            .foregroundStyle(ZDRColor.inkPrimary)
-                    }
+                    Image(
+                        systemName: PairingSheetView.verificationIconName(
+                            for: pending,
+                            discoveredPeers: coordinator.discoveredPeers,
+                            pairedHarnesses: coordinator.pairedHarnesses
+                        )
+                    )
+                    .font(.largeTitle.weight(.regular))
+                    .foregroundStyle(ZDRColor.inkPrimary)
                     .accessibilityHidden(true)
 
                     Text(pending.displayName)
@@ -717,8 +909,7 @@ private struct PairingVerificationBodyView: View {
                 if isExpired {
                     Button {
                         Task {
-                            await coordinator.cancelPendingPairing()
-                            coordinator.pairingState = .scanning
+                            await coordinator.resetPendingPairingToScan()
                         }
                     } label: {
                         Text("Scan a new code")
@@ -746,7 +937,7 @@ private struct PairingVerificationBodyView: View {
                             .foregroundStyle(ZDRColor.dangerText)
                             .frame(maxWidth: .infinity, minHeight: 48)
                     }
-                    .buttonStyle(.glass)
+                    .zdrSecondaryGlassButton()
                     .accessibilityIdentifier("pairing.mismatchButton")
                 }
             }

@@ -19,6 +19,10 @@ struct LightboxImagePayload: Identifiable, Equatable {
         messageID != nil && imageItemID != nil
     }
 
+    var isJPEG: Bool {
+        ZDRTransferableImage.detectFormat(from: imageData) == .jpeg
+    }
+
     static func forAttachedPhoto(_ photo: AttachedPhotoItem) -> LightboxImagePayload {
         LightboxImagePayload(
             id: photo.id,
@@ -84,9 +88,21 @@ struct LightboxTransformState: Equatable, Sendable {
         }
     }
 
-    mutating func handleDragChanged(_ translation: CGSize) {
+    mutating func handleDragChanged(_ translation: CGSize, containerSize: CGSize? = nil) {
         if effectiveScale > 1.02 {
-            liveDragOffset = translation
+            if let containerSize, containerSize.width > 0, containerSize.height > 0 {
+                let combined = CGSize(
+                    width: settledOffset.width + translation.width,
+                    height: settledOffset.height + translation.height
+                )
+                let clamped = Self.clampedOffset(combined, scale: effectiveScale, size: containerSize)
+                liveDragOffset = CGSize(
+                    width: clamped.width - settledOffset.width,
+                    height: clamped.height - settledOffset.height
+                )
+            } else {
+                liveDragOffset = translation
+            }
         } else if translation.height > 0 {
             liveDragOffset = CGSize(width: 0, height: translation.height)
         } else {
@@ -146,6 +162,7 @@ final class LightboxViewModel {
     var transform: LightboxTransformState
     var chromeVisible: Bool
     var saveState: ImageLightboxView.PhotoSaveState
+    var saveErrorRequiresSettings: Bool = false
     var copiedImage: Bool
     var successHapticTick = 0
     var selectionHapticTick = 0
@@ -167,6 +184,9 @@ final class LightboxViewModel {
         self.transform = LightboxTransformState(settledScale: initialScale)
         self.chromeVisible = initialChromeVisible
         self.saveState = initialSaveState
+        if case let .error(message) = initialSaveState {
+            self.saveErrorRequiresSettings = message.localizedCaseInsensitiveContains("Settings")
+        }
         self.copiedImage = initialCopiedImage
         self.feedbackResetDelay = feedbackResetDelay
     }
@@ -182,11 +202,13 @@ final class LightboxViewModel {
 
     func dismissError() {
         saveState = .idle
+        saveErrorRequiresSettings = false
     }
 
     func saveToPhotos(imageData: Data) async {
         guard saveState != .saving else { return }
         saveState = .saving
+        saveErrorRequiresSettings = false
         let result = await photoSaver(imageData)
         guard !Task.isCancelled else {
             if saveState == .saving {
@@ -198,9 +220,11 @@ final class LightboxViewModel {
         if nextState == .saved {
             successHapticTick += 1
             saveState = .saved
+            saveErrorRequiresSettings = false
             scheduleFeedbackReset()
         } else {
             saveState = nextState
+            saveErrorRequiresSettings = (result == .permissionDenied)
         }
     }
 
@@ -221,8 +245,8 @@ final class LightboxViewModel {
         transform.handleMagnifyEnded(magnification, containerSize: containerSize)
     }
 
-    func handleDragChanged(_ translation: CGSize) {
-        transform.handleDragChanged(translation)
+    func handleDragChanged(_ translation: CGSize, containerSize: CGSize? = nil) {
+        transform.handleDragChanged(translation, containerSize: containerSize)
     }
 
     func handleDragEnded(
@@ -285,10 +309,12 @@ final class LightboxViewModel {
 /// (Save to Photos, Share, Copy, and Regenerate).
 struct ImageLightboxView: View {
     let payload: LightboxImagePayload
+    let isGenerating: Bool
     let onRegenerate: (() -> Void)?
     private let decodedImage: UIImage?
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
 
@@ -303,6 +329,7 @@ struct ImageLightboxView: View {
 
     init(
         payload: LightboxImagePayload,
+        isGenerating: Bool = false,
         onRegenerate: (() -> Void)? = nil,
         photoSaver: @escaping @Sendable (Data) async -> ZDRPhotoSaveResult = ZDRPhotoLibrarySaver.saveImageData,
         initialScale: CGFloat = 1.0,
@@ -311,6 +338,7 @@ struct ImageLightboxView: View {
         initialCopiedImage: Bool = false
     ) {
         self.payload = payload
+        self.isGenerating = isGenerating
         self.onRegenerate = onRegenerate
         self.decodedImage = ZDRDecodedImageCache.shared.image(
             forKey: payload.id,
@@ -377,15 +405,35 @@ struct ImageLightboxView: View {
                     topGlassBar
                     Spacer(minLength: 0)
                     if case let .error(message) = model.saveState {
-                        ZDRSectionNotice(
-                            systemImage: "exclamationmark.circle",
-                            message: message,
-                            tone: .warning,
-                            actionTitle: "Dismiss",
-                            onAction: { model.dismissError() }
-                        )
-                        .padding(.horizontal, ZDRSpacing.screenMargin)
-                        .padding(.bottom, ZDRSpacing.sm)
+                        if model.saveErrorRequiresSettings {
+                            ZDRSectionNotice(
+                                systemImage: "exclamationmark.circle",
+                                message: message,
+                                tone: .warning,
+                                actionTitle: "Open Settings",
+                                onAction: {
+                                    if let settingsURL = URL(string: UIApplication.openSettingsURLString) {
+                                        openURL(settingsURL)
+                                    }
+                                },
+                                secondaryActionTitle: "Dismiss",
+                                onSecondaryAction: { model.dismissError() }
+                            )
+                            .padding(.horizontal, ZDRSpacing.screenMargin)
+                            .padding(.bottom, ZDRSpacing.sm)
+                            .accessibilityIdentifier("lightbox.saveErrorNotice")
+                        } else {
+                            ZDRSectionNotice(
+                                systemImage: "exclamationmark.circle",
+                                message: message,
+                                tone: .warning,
+                                actionTitle: "Dismiss",
+                                onAction: { model.dismissError() }
+                            )
+                            .padding(.horizontal, ZDRSpacing.screenMargin)
+                            .padding(.bottom, ZDRSpacing.sm)
+                            .accessibilityIdentifier("lightbox.saveErrorNotice")
+                        }
                     }
                     bottomGlassToolbar(uiImage: uiImage)
                 }
@@ -470,13 +518,18 @@ struct ImageLightboxView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(model.saveState == .saving)
+                .disabled(uiImage == nil || model.saveState == .saving)
+                .opacity(uiImage == nil ? 0.4 : 1.0)
                 .accessibilityIdentifier("lightbox.saveButton")
                 .accessibilityLabel(Text(model.saveState == .saved ? "Saved to Photos" : "Save to Photos"))
 
                 if let uiImage {
                     ShareLink(
-                        item: ZDRTransferableImage(pngData: payload.imageData, caption: payload.prompt),
+                        item: ZDRTransferableImage(
+                            pngData: payload.imageData,
+                            caption: payload.prompt,
+                            format: payload.isJPEG ? .jpeg : .png
+                        ),
                         preview: SharePreview(
                             payload.prompt.isEmpty ? "Picture" : payload.prompt,
                             image: Image(uiImage: uiImage)
@@ -512,6 +565,8 @@ struct ImageLightboxView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .disabled(uiImage == nil)
+                .opacity(uiImage == nil ? 0.4 : 1.0)
                 .accessibilityIdentifier("lightbox.copyButton")
                 .accessibilityLabel(Text(model.copiedImage ? "Copied picture" : "Copy picture"))
 
@@ -530,6 +585,8 @@ struct ImageLightboxView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .disabled(isGenerating)
+                    .opacity(isGenerating ? 0.45 : 1.0)
                     .accessibilityIdentifier("lightbox.regenerateButton")
                     .accessibilityLabel(Text("Regenerate picture"))
                 }
@@ -552,7 +609,7 @@ struct ImageLightboxView: View {
             }
 
         let drag = DragGesture(minimumDistance: 8)
-            .onChanged { model.handleDragChanged($0.translation) }
+            .onChanged { model.handleDragChanged($0.translation, containerSize: containerSize) }
             .onEnded { value in
                 let shouldDismiss = withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
                     model.handleDragEnded(

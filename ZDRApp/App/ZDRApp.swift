@@ -22,7 +22,12 @@ final class ZDRAppSessionController {
     var lockErrorMessage: String?
     private(set) var isUnlockInProgress = false
     private(set) var pendingIncomingURL: URL?
+    private(set) var pendingNotificationRoute: ZDRNotificationRoute?
     private(set) var hasBootstrapped = false
+    #if canImport(UIKit)
+    @ObservationIgnored private var activeTurnBackgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+    #endif
+    @ObservationIgnored private var activeTurnBackgroundMonitorTask: Task<Void, Never>?
 
     init(
         coordinator: HarnessCoordinator,
@@ -100,12 +105,54 @@ final class ZDRAppSessionController {
         }
         await bootstrapIfUnlocked()
         await drainPendingIntentIfUnlocked()
+        drainPendingNotificationRouteIfUnlocked()
     }
 
     func bootstrapIfUnlocked() async {
         guard !isAppLocked, !hasBootstrapped else { return }
         hasBootstrapped = true
         await coordinator.bootstrap()
+        Task {
+            await coordinator.refreshNotificationAuthorizationStatus()
+            await coordinator.checkForAppUpdates()
+        }
+    }
+
+    func handleNotificationRoute(_ route: ZDRNotificationRoute) {
+        if isAppLocked {
+            pendingNotificationRoute = route
+            return
+        }
+        applyNotificationRoute(route)
+    }
+
+    func drainPendingNotificationRouteIfUnlocked() {
+        guard !isAppLocked, let route = pendingNotificationRoute else { return }
+        pendingNotificationRoute = nil
+        applyNotificationRoute(route)
+    }
+
+    private func applyNotificationRoute(_ route: ZDRNotificationRoute) {
+        switch route {
+        case .session(let id):
+            if let matching = coordinator.sessions.first(where: { $0.id == id }) {
+                coordinator.openSession(matching)
+            }
+            coordinator.activeSheet = nil
+        case .hostedAgent:
+            coordinator.activeSheet = .hostedAgent
+        case .approval:
+            if let pending = coordinator.pendingApproval, !pending.isExpired() {
+                coordinator.isApprovalMinimized = false
+                coordinator.activeSheet = .approval
+            } else if !coordinator.hostedAgentStore().pendingApprovals.isEmpty {
+                coordinator.activeSheet = .hostedAgent
+            } else if coordinator.pendingApproval != nil {
+                coordinator.isApprovalMinimized = false
+            }
+        case .appUpdate:
+            coordinator.activeSheet = .settings
+        }
     }
 
     func handleIncomingURL(_ url: URL) {
@@ -136,6 +183,7 @@ final class ZDRAppSessionController {
         case .background:
             coordinator.setSceneActive(false)
             flushPendingVaultWritesWithBackgroundTask()
+            beginActiveTurnCompletionBackgroundTaskIfNeeded()
             let isQAScene = Self.isQASceneActive(arguments: processArgumentsProvider())
             if coordinator.lockWithFaceID && !isQAScene {
                 isAppLocked = true
@@ -145,19 +193,68 @@ final class ZDRAppSessionController {
         case .inactive:
             syncPrivacyOverlay(scenePhase: newPhase)
         case .active:
+            endActiveTurnCompletionBackgroundTask()
             coordinator.setSceneActive(true)
             syncPrivacyOverlay(scenePhase: newPhase)
             if isAppLocked {
                 Task { await unlockApp(scenePhase: newPhase) }
             } else {
+                drainPendingNotificationRouteIfUnlocked()
                 Task {
-                    await coordinator.pollDeviceLoginNow()
                     await drainPendingIntentIfUnlocked()
+                    await coordinator.pollDeviceLoginNow()
+                }
+                Task {
+                    await coordinator.refreshNotificationAuthorizationStatus()
+                    await coordinator.checkForAppUpdates()
                 }
             }
         @unknown default:
             syncPrivacyOverlay(scenePhase: newPhase)
         }
+    }
+
+    private func beginActiveTurnCompletionBackgroundTaskIfNeeded() {
+        #if canImport(UIKit)
+        let isHostedStreaming = coordinator.hostedAgentStore().isStreaming
+        guard coordinator.isGenerating || isHostedStreaming else { return }
+
+        endActiveTurnCompletionBackgroundTask()
+        let taskID = UIApplication.shared.beginBackgroundTask(withName: "sh.zdr.ios.activeTurnCompletion") { [weak self] in
+            self?.endActiveTurnCompletionBackgroundTask()
+        }
+        guard taskID != .invalid else { return }
+        activeTurnBackgroundTaskID = taskID
+
+        activeTurnBackgroundMonitorTask = Task { @MainActor [weak self] in
+            let maxWaitChecks = 56 // Bounded to ~28s well inside iOS background execution window.
+            for _ in 0..<maxWaitChecks {
+                guard !Task.isCancelled, let self else { return }
+                let stillGenerating = self.coordinator.isGenerating || self.coordinator.hostedAgentStore().isStreaming
+                if !stillGenerating {
+                    await self.coordinator.flushPendingVaultWrites()
+                    self.endActiveTurnCompletionBackgroundTask()
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+            guard let self else { return }
+            await self.coordinator.flushPendingVaultWrites()
+            self.endActiveTurnCompletionBackgroundTask()
+        }
+        #endif
+    }
+
+    private func endActiveTurnCompletionBackgroundTask() {
+        activeTurnBackgroundMonitorTask?.cancel()
+        activeTurnBackgroundMonitorTask = nil
+        #if canImport(UIKit)
+        if activeTurnBackgroundTaskID != .invalid {
+            let expiring = activeTurnBackgroundTaskID
+            activeTurnBackgroundTaskID = .invalid
+            UIApplication.shared.endBackgroundTask(expiring)
+        }
+        #endif
     }
 
     private func flushPendingVaultWritesWithBackgroundTask() {
@@ -203,11 +300,16 @@ final class ZDRAppSessionController {
                 syncPrivacyOverlay(scenePhase: scenePhase)
                 await bootstrapIfUnlocked()
                 await coordinator.pollDeviceLoginNow()
+                Task {
+                    await coordinator.refreshNotificationAuthorizationStatus()
+                    await coordinator.checkForAppUpdates()
+                }
                 if let deferredURL = pendingIncomingURL {
                     pendingIncomingURL = nil
                     handleIncomingURL(deferredURL)
                 }
                 await drainPendingIntentIfUnlocked()
+                drainPendingNotificationRouteIfUnlocked()
             } else {
                 syncPrivacyOverlay(scenePhase: scenePhase)
             }
@@ -268,8 +370,17 @@ struct ZDRApp: App {
                 ZDRColor.privacyObsidian
                     .ignoresSafeArea()
                 RootAgentView(coordinator: sessionController.coordinator)
-                    .opacity(sessionController.isAppLocked ? 0 : 1)
-                    .allowsHitTesting(!sessionController.isAppLocked)
+                    .opacity(sessionController.isAppLocked || sessionController.coordinator.isAppUpdateRequired ? 0 : 1)
+                    .allowsHitTesting(!sessionController.isAppLocked && !sessionController.coordinator.isAppUpdateRequired)
+                    .accessibilityHidden(sessionController.isAppLocked || sessionController.coordinator.isAppUpdateRequired)
+
+                if sessionController.coordinator.isAppUpdateRequired {
+                    AppUpdateRequiredView(coordinator: sessionController.coordinator)
+                        .opacity(sessionController.isAppLocked ? 0 : 1)
+                        .allowsHitTesting(!sessionController.isAppLocked)
+                        .accessibilityHidden(sessionController.isAppLocked)
+                        .transition(.opacity)
+                }
             }
             .environment(\.zdrHapticsEnabled, sessionController.coordinator.hapticsEnabled)
             .preferredColorScheme(sessionController.resolvedColorScheme)
@@ -292,10 +403,16 @@ struct ZDRApp: App {
                 Task { await sessionController.drainPendingIntentIfUnlocked() }
             }
             .onReceive(
+                NotificationCenter.default.publisher(for: HostedAgentNotificationRouter.routeNotification)
+            ) { notification in
+                if let route = notification.userInfo?[HostedAgentNotificationRouter.routeKey] as? ZDRNotificationRoute {
+                    sessionController.handleNotificationRoute(route)
+                }
+            }
+            .onReceive(
                 NotificationCenter.default.publisher(for: HostedAgentNotificationAction.openAgentNotification)
             ) { _ in
-                guard !sessionController.isAppLocked else { return }
-                sessionController.coordinator.activeSheet = .hostedAgent
+                sessionController.handleNotificationRoute(.hostedAgent)
             }
         }
     }

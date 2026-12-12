@@ -370,6 +370,8 @@ public struct ZDRSectionNotice: View {
     public let secondaryActionTitle: String?
     public let onSecondaryAction: (() -> Void)?
 
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
     public init(
         systemImage: String,
         message: String,
@@ -388,37 +390,59 @@ public struct ZDRSectionNotice: View {
         self.onSecondaryAction = onSecondaryAction
     }
 
+    public nonisolated static func shouldStackActions(
+        dynamicTypeSize: DynamicTypeSize,
+        hasPrimaryAction: Bool,
+        hasSecondaryAction: Bool
+    ) -> Bool {
+        guard hasPrimaryAction || hasSecondaryAction else { return false }
+        if dynamicTypeSize.isAccessibilitySize {
+            return true
+        }
+        return hasPrimaryAction && hasSecondaryAction && dynamicTypeSize >= .xLarge
+    }
+
     public var body: some View {
         let shape = RoundedRectangle(cornerRadius: ZDRRadius.tool, style: .continuous)
-        HStack(alignment: .center, spacing: ZDRSpacing.sm) {
-            Image(systemName: systemImage)
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(tone.foreground)
-                .accessibilityHidden(true)
+        let hasPrimary = actionTitle != nil && onAction != nil
+        let hasSecondary = secondaryActionTitle != nil && onSecondaryAction != nil
+        let hasActions = hasPrimary || hasSecondary
+        let stackActions = Self.shouldStackActions(
+            dynamicTypeSize: dynamicTypeSize,
+            hasPrimaryAction: hasPrimary,
+            hasSecondaryAction: hasSecondary
+        )
 
-            Text(message)
-                .font(ZDRTypography.metadata)
-                .foregroundStyle(tone == .danger ? ZDRColor.dangerText : ZDRColor.inkPrimary)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
+        Group {
+            if stackActions {
+                VStack(alignment: .leading, spacing: ZDRSpacing.xs) {
+                    HStack(alignment: .top, spacing: ZDRSpacing.sm) {
+                        noticeIcon
+                            .padding(.top, 2)
+                        noticeMessage
+                    }
 
-            HStack(spacing: ZDRSpacing.xs) {
-                if let secondaryActionTitle, let onSecondaryAction {
-                    Button(secondaryActionTitle, action: onSecondaryAction)
-                        .font(ZDRTypography.metadata.weight(.medium))
-                        .foregroundStyle(ZDRColor.inkSecondary)
-                        .frame(minHeight: ZDRSpacing.minTouchTarget)
-                        .contentShape(Rectangle())
-                        .buttonStyle(.plain)
+                    if dynamicTypeSize.isAccessibilitySize && hasPrimary && hasSecondary {
+                        VStack(alignment: .leading, spacing: 0) {
+                            noticeActionButtons(stacked: true)
+                        }
+                    } else {
+                        HStack(spacing: ZDRSpacing.md) {
+                            noticeActionButtons(stacked: true)
+                            Spacer(minLength: 0)
+                        }
+                    }
                 }
-
-                if let actionTitle, let onAction {
-                    Button(actionTitle, action: onAction)
-                        .font(ZDRTypography.metadata.weight(.semibold))
-                        .foregroundStyle(ZDRColor.inkPrimary)
-                        .frame(minHeight: ZDRSpacing.minTouchTarget)
-                        .contentShape(Rectangle())
-                        .buttonStyle(.plain)
+            } else {
+                HStack(alignment: dynamicTypeSize.isAccessibilitySize ? .top : .center, spacing: ZDRSpacing.sm) {
+                    noticeIcon
+                        .padding(.top, dynamicTypeSize.isAccessibilitySize ? 2 : 0)
+                    noticeMessage
+                    if hasActions {
+                        HStack(spacing: ZDRSpacing.xs) {
+                            noticeActionButtons(stacked: false)
+                        }
+                    }
                 }
             }
         }
@@ -427,6 +451,52 @@ public struct ZDRSectionNotice: View {
         .background(ZDRColor.surface, in: shape)
         .background(tone.background, in: shape)
         .zdrHairlineBorder(in: shape, color: tone.border, strongColor: tone.foreground)
+    }
+
+    private var noticeIcon: some View {
+        Image(systemName: systemImage)
+            .font(.subheadline.weight(.medium))
+            .foregroundStyle(tone.foreground)
+            .accessibilityHidden(true)
+    }
+
+    private var noticeMessage: some View {
+        Text(message)
+            .font(ZDRTypography.metadata)
+            .foregroundStyle(tone == .danger ? ZDRColor.dangerText : ZDRColor.inkPrimary)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private func noticeActionButtons(stacked: Bool) -> some View {
+        if let secondaryActionTitle, let onSecondaryAction {
+            Button(secondaryActionTitle, action: onSecondaryAction)
+                .font(ZDRTypography.metadata.weight(.medium))
+                .foregroundStyle(ZDRColor.inkSecondary)
+                .fixedSize(horizontal: !stacked, vertical: true)
+                .frame(
+                    minWidth: ZDRSpacing.minTouchTarget,
+                    minHeight: ZDRSpacing.minTouchTarget,
+                    alignment: stacked ? .leading : .center
+                )
+                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+        }
+
+        if let actionTitle, let onAction {
+            Button(actionTitle, action: onAction)
+                .font(ZDRTypography.metadata.weight(.semibold))
+                .foregroundStyle(ZDRColor.inkPrimary)
+                .fixedSize(horizontal: !stacked, vertical: true)
+                .frame(
+                    minWidth: ZDRSpacing.minTouchTarget,
+                    minHeight: ZDRSpacing.minTouchTarget,
+                    alignment: stacked ? .leading : .center
+                )
+                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+        }
     }
 }
 
@@ -1787,6 +1857,37 @@ public enum ZDRVoiceWaveformMath: Sendable {
         return pow(clamped, 0.72)
     }
 
+    public static func formattedElapsedTime(_ seconds: Int) -> String {
+        let clamped = max(0, seconds)
+        let minutes = clamped / 60
+        let remainingSeconds = clamped % 60
+        return String(format: "%d:%02d", minutes, remainingSeconds)
+    }
+
+    public static func statusText(
+        isListening: Bool,
+        isPaused: Bool,
+        elapsedSeconds: Int
+    ) -> String {
+        if elapsedSeconds > 0 {
+            return formattedElapsedTime(elapsedSeconds)
+        }
+        return (isListening && !isPaused) ? "Listening" : "Paused"
+    }
+
+    public static func accessibilityStatusLabel(
+        isListening: Bool,
+        isPaused: Bool,
+        elapsedSeconds: Int
+    ) -> String {
+        let isActive = isListening && !isPaused
+        let base = isActive ? "On-device voice dictation active" : "Voice dictation paused"
+        if elapsedSeconds > 0 {
+            return "\(base), \(formattedElapsedTime(elapsedSeconds))"
+        }
+        return base
+    }
+
     public static func barHeights(
         count: Int,
         audioLevel: Double,
@@ -1829,138 +1930,355 @@ public enum ZDRVoiceWaveformMath: Sendable {
     }
 }
 
-/// Crisp 120 Hz monochrome voice-dictation waveform pill rendered via native `Canvas`.
-/// Automatically runs at 120 Hz ProMotion only while `isListening` is active, and
-/// switches to a calm static level meter under `accessibilityReduceMotion`.
+/// Crisp 120 Hz monochrome voice-dictation bar rendered via native `Canvas` with
+/// optional elapsed timer, native multilingual `Menu` picker, pause/resume, discard,
+/// and direct-send controls. Automatically pauses 120 Hz rendering when paused,
+/// inactive, under `accessibilityReduceMotion`, or backgrounded.
 public struct ZDRVoiceWaveformView: View {
     public let audioLevel: Double
     public let isListening: Bool
     public let barCount: Int
+    public let isPaused: Bool
+    public let elapsedSeconds: Int
+    public let languageBadge: String?
+    public let languageOptions: [(id: String, title: String, isSelected: Bool)]
+    public let onSelectLanguage: ((String) -> Void)?
+    public let canSend: Bool
+    public let onTogglePause: (() -> Void)?
+    public let onDiscard: (() -> Void)?
+    public let onSend: (() -> Void)?
     public let onStop: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
 
     @State private var isDotBright = false
-    @State private var stopTick = 0
+    @State private var actionTick = 0
 
     public init(
         audioLevel: Double,
         isListening: Bool,
         barCount: Int = 18,
+        isPaused: Bool = false,
+        elapsedSeconds: Int = 0,
+        languageBadge: String? = nil,
+        languageOptions: [(id: String, title: String, isSelected: Bool)] = [],
+        onSelectLanguage: ((String) -> Void)? = nil,
+        canSend: Bool = false,
+        onTogglePause: (() -> Void)? = nil,
+        onDiscard: (() -> Void)? = nil,
+        onSend: (() -> Void)? = nil,
         onStop: @escaping () -> Void
     ) {
         self.audioLevel = audioLevel
         self.isListening = isListening
         self.barCount = max(5, barCount)
+        self.isPaused = isPaused
+        self.elapsedSeconds = max(0, elapsedSeconds)
+        self.languageBadge = languageBadge
+        self.languageOptions = languageOptions
+        self.onSelectLanguage = onSelectLanguage
+        self.canSend = canSend
+        self.onTogglePause = onTogglePause
+        self.onDiscard = onDiscard
+        self.onSend = onSend
         self.onStop = onStop
     }
 
+    private var isActivelyRecording: Bool {
+        isListening && !isPaused
+    }
+
+    private var visibleLanguageBadge: String? {
+        guard !languageOptions.isEmpty,
+              let trimmed = languageBadge?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
     public var body: some View {
-        let shouldAnimate = isListening && !reduceMotion && scenePhase == .active
+        let shouldAnimate = isActivelyRecording && !reduceMotion && scenePhase == .active
 
-        HStack(spacing: ZDRSpacing.sm) {
-            HStack(spacing: ZDRSpacing.xs) {
-                Circle()
-                    .fill(isListening ? ZDRColor.danger : ZDRColor.inkTertiary)
-                    .frame(width: 7, height: 7)
-                    .opacity(reduceMotion ? 0.9 : (isListening ? (isDotBright ? 1.0 : 0.35) : 0.5))
-                    .accessibilityHidden(true)
+        Group {
+            if dynamicTypeSize.isAccessibilitySize {
+                let shape = RoundedRectangle(cornerRadius: ZDRRadius.card, style: .continuous)
+                VStack(alignment: .leading, spacing: ZDRSpacing.xxs) {
+                    HStack(spacing: ZDRSpacing.xs) {
+                        statusIndicator
+                        waveformCanvas(shouldAnimate: shouldAnimate)
+                        languageMenuPill
+                    }
+                    .padding(.top, ZDRSpacing.xs)
+                    .padding(.horizontal, ZDRSpacing.sm)
 
-                Text(isListening ? "Listening" : "Paused")
-                    .font(ZDRTypography.metadata.weight(.medium))
-                    .foregroundStyle(ZDRColor.inkPrimary)
-                    .lineLimit(1)
-            }
-
-            TimelineView(
-                .animation(
-                    minimumInterval: StreamingRevealTimeline.proMotionFrameInterval,
-                    paused: !shouldAnimate
-                )
-            ) { context in
-                let time = shouldAnimate ? context.date.timeIntervalSinceReferenceDate : 0.0
-                Canvas { graphics, size in
-                    drawWaveform(in: &graphics, size: size, time: time)
+                    HStack(spacing: ZDRSpacing.xxs) {
+                        if let onDiscard {
+                            discardButton(onDiscard)
+                        }
+                        Spacer(minLength: 0)
+                        if let onTogglePause {
+                            pauseResumeButton(onTogglePause)
+                        }
+                        stopButton
+                        if let onSend, canSend {
+                            sendButton(onSend)
+                        }
+                    }
+                    .padding(.horizontal, ZDRSpacing.xs)
+                    .padding(.bottom, ZDRSpacing.xxs)
                 }
-                .frame(maxWidth: .infinity, minHeight: 24, maxHeight: 24)
-                .accessibilityHidden(true)
+                .background(ZDRColor.surfaceElevated, in: shape)
+                .zdrHairlineBorder(in: shape)
+            } else {
+                HStack(spacing: ZDRSpacing.xs) {
+                    statusIndicator
+                    waveformCanvas(shouldAnimate: shouldAnimate)
+                    languageMenuPill
+                    HStack(spacing: 0) {
+                        if let onDiscard {
+                            discardButton(onDiscard)
+                        }
+                        if let onTogglePause {
+                            pauseResumeButton(onTogglePause)
+                        }
+                        stopButton
+                        if let onSend, canSend {
+                            sendButton(onSend)
+                        }
+                    }
+                }
+                .padding(.leading, ZDRSpacing.sm)
+                .padding(.trailing, ZDRSpacing.xxs)
+                .frame(minHeight: ZDRSpacing.minTouchTarget)
+                .background(ZDRColor.surfaceElevated, in: Capsule())
+                .zdrHairlineBorder(in: Capsule())
             }
+        }
+        .onAppear {
+            syncDotPulse(shouldAnimate: shouldAnimate)
+        }
+        .onChange(of: shouldAnimate) { _, active in
+            syncDotPulse(shouldAnimate: active)
+        }
+        .onDisappear {
+            syncDotPulse(shouldAnimate: false)
+        }
+        .sensoryFeedback(trigger: actionTick) {
+            hapticsEnabled ? .selection : nil
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(
+            Text(
+                ZDRVoiceWaveformMath.accessibilityStatusLabel(
+                    isListening: isListening,
+                    isPaused: isPaused,
+                    elapsedSeconds: elapsedSeconds
+                )
+            )
+        )
+    }
 
-            Button {
-                stopTick += 1
-                onStop()
+    private var statusIndicator: some View {
+        HStack(spacing: ZDRSpacing.xs) {
+            Circle()
+                .fill(isActivelyRecording ? ZDRColor.danger : ZDRColor.warning)
+                .frame(width: 7, height: 7)
+                .opacity(reduceMotion ? 0.9 : (isActivelyRecording ? (isDotBright ? 1.0 : 0.35) : 0.85))
+                .accessibilityHidden(true)
+
+            Text(
+                ZDRVoiceWaveformMath.statusText(
+                    isListening: isListening,
+                    isPaused: isPaused,
+                    elapsedSeconds: elapsedSeconds
+                )
+            )
+            .font(ZDRTypography.metadata.weight(.medium).monospacedDigit())
+            .foregroundStyle(ZDRColor.inkPrimary)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .contentTransition(.numericText())
+        }
+    }
+
+    private func waveformCanvas(shouldAnimate: Bool) -> some View {
+        TimelineView(
+            .animation(
+                minimumInterval: StreamingRevealTimeline.proMotionFrameInterval,
+                paused: !shouldAnimate
+            )
+        ) { context in
+            let time = shouldAnimate ? context.date.timeIntervalSinceReferenceDate : 0.0
+            Canvas { graphics, size in
+                drawWaveform(in: &graphics, size: size, time: time)
+            }
+            .frame(minWidth: 24, maxWidth: .infinity, minHeight: 24, maxHeight: 24)
+            .accessibilityHidden(true)
+        }
+    }
+
+    @ViewBuilder
+    private var languageMenuPill: some View {
+        if let badge = visibleLanguageBadge {
+            Menu {
+                ForEach(languageOptions, id: \.id) { option in
+                    Button {
+                        triggerAction { onSelectLanguage?(option.id) }
+                    } label: {
+                        if option.isSelected {
+                            Label(option.title, systemImage: "checkmark")
+                        } else {
+                            Text(option.title)
+                        }
+                    }
+                }
             } label: {
-                ZStack {
+                HStack(spacing: 4) {
+                    Image(systemName: "globe")
+                        .font(.caption2.weight(.medium))
+                        .accessibilityHidden(true)
+                    Text(badge)
+                        .font(ZDRTypography.micro.weight(.semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                .foregroundStyle(ZDRColor.inkPrimary)
+                .padding(.horizontal, ZDRSpacing.xs)
+                .padding(.vertical, 5)
+                .background(ZDRColor.surface, in: Capsule())
+                .zdrHairlineBorder(in: Capsule(), color: ZDRColor.hairlineStrong, strongColor: ZDRColor.hairlineStrong)
+                .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: ZDRSpacing.minTouchTarget)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("voice.languageMenu")
+            .accessibilityLabel(Text("Dictation language, \(badge)"))
+            .accessibilityHint(Text("Double tap to switch dictation language."))
+        }
+    }
+
+    private func discardButton(_ action: @escaping () -> Void) -> some View {
+        Button { triggerAction(action) } label: {
+            Image(systemName: "xmark")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(ZDRColor.inkSecondary)
+                .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: ZDRSpacing.minTouchTarget)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("voice.discardButton")
+        .accessibilityLabel(Text("Discard dictation"))
+    }
+
+    private func pauseResumeButton(_ action: @escaping () -> Void) -> some View {
+        Button { triggerAction(action) } label: {
+            Image(systemName: isPaused ? "mic.fill" : "pause.fill")
+                .font(.footnote.weight(.semibold))
+                .contentTransition(.symbolEffect(.replace))
+                .foregroundStyle(isPaused ? ZDRColor.inkPrimary : ZDRColor.inkSecondary)
+                .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: ZDRSpacing.minTouchTarget)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("voice.pauseResumeButton")
+        .accessibilityLabel(Text(isPaused ? "Resume dictation" : "Pause dictation"))
+    }
+
+    private var stopButton: some View {
+        let usesCheckmark = onSend != nil
+        let isSecondaryCheck = usesCheckmark && canSend
+        return Button { triggerAction(onStop) } label: {
+            ZStack {
+                if isSecondaryCheck {
+                    Circle()
+                        .fill(ZDRColor.surface)
+                        .frame(width: 32, height: 32)
+                        .zdrHairlineBorder(in: Circle(), color: ZDRColor.hairlineStrong, strongColor: ZDRColor.hairlineStrong)
+                } else {
                     Circle()
                         .fill(ZDRColor.primaryActionFill)
                         .frame(width: 32, height: 32)
-                    RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                        .fill(ZDRColor.primaryActionInk)
-                        .frame(width: 10, height: 10)
                 }
-                .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: ZDRSpacing.minTouchTarget)
-                .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(Text("Stop voice dictation"))
-        }
-        .padding(.leading, ZDRSpacing.sm)
-        .padding(.trailing, ZDRSpacing.xxs)
-        .frame(minHeight: ZDRSpacing.minTouchTarget)
-        .background(ZDRColor.surfaceElevated, in: Capsule())
-        .zdrHairlineBorder(in: Capsule())
-        .onAppear {
-            if shouldAnimate {
-                withAnimation(ZDRMotion.breathe) {
-                    isDotBright = true
+
+                if usesCheckmark {
+                    Image(systemName: "checkmark")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(isSecondaryCheck ? ZDRColor.inkPrimary : ZDRColor.primaryActionInk)
+                } else {
+                    Image(systemName: "stop.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(ZDRColor.primaryActionInk)
                 }
             }
+            .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: ZDRSpacing.minTouchTarget)
+            .contentShape(Circle())
         }
-        .onChange(of: shouldAnimate) { _, active in
-            if active {
-                withAnimation(ZDRMotion.breathe) {
-                    isDotBright = true
-                }
-            } else {
-                var transaction = Transaction()
-                transaction.disablesAnimations = true
-                withTransaction(transaction) {
-                    isDotBright = false
-                }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("voice.stopButton")
+        .accessibilityLabel(Text("Stop voice dictation"))
+    }
+
+    private func sendButton(_ action: @escaping () -> Void) -> some View {
+        Button { triggerAction(action) } label: {
+            ZStack {
+                Circle()
+                    .fill(ZDRColor.primaryActionFill)
+                    .frame(width: 32, height: 32)
+                Image(systemName: "arrow.up")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(ZDRColor.primaryActionInk)
             }
+            .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: ZDRSpacing.minTouchTarget)
+            .contentShape(Circle())
         }
-        .onDisappear {
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("voice.sendButton")
+        .accessibilityLabel(Text("Send dictated message"))
+    }
+
+    private func triggerAction(_ action: () -> Void) {
+        actionTick += 1
+        action()
+    }
+
+    private func syncDotPulse(shouldAnimate: Bool) {
+        if shouldAnimate {
+            withAnimation(ZDRMotion.breathe) {
+                isDotBright = true
+            }
+        } else {
             var transaction = Transaction()
             transaction.disablesAnimations = true
             withTransaction(transaction) {
                 isDotBright = false
             }
         }
-        .sensoryFeedback(trigger: stopTick) {
-            hapticsEnabled ? .selection : nil
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(Text(isListening ? "On-device voice dictation active" : "Voice dictation paused"))
     }
 
     private func drawWaveform(in context: inout GraphicsContext, size: CGSize, time: TimeInterval) {
+        guard size.width > 0 else { return }
+        let barWidth: CGFloat = 2.5
+        let minSpacing: CGFloat = 2.0
+        let maxFittingBars = max(1, Int((size.width + minSpacing) / (barWidth + minSpacing)))
+        let effectiveCount = min(barCount, maxFittingBars)
         let heights = ZDRVoiceWaveformMath.barHeights(
-            count: barCount,
+            count: effectiveCount,
             audioLevel: audioLevel,
             time: time,
-            isListening: isListening,
+            isListening: isActivelyRecording,
             reduceMotion: reduceMotion,
             minHeight: 3.0,
             maxHeight: max(6.0, size.height - 2.0)
         )
         let count = heights.count
-        guard count > 0, size.width > 0 else { return }
+        guard count > 0 else { return }
 
-        let barWidth: CGFloat = 2.5
         let totalBarsWidth = CGFloat(count) * barWidth
-        let spacing = count > 1 ? max(2.0, (size.width - totalBarsWidth) / CGFloat(count - 1)) : 0
+        let spacing = count > 1 ? max(minSpacing, (size.width - totalBarsWidth) / CGFloat(count - 1)) : 0
         let occupiedWidth = totalBarsWidth + spacing * CGFloat(max(0, count - 1))
         let startX = max(0, (size.width - occupiedWidth) * 0.5)
         let midY = size.height * 0.5
@@ -1969,7 +2287,7 @@ public struct ZDRVoiceWaveformView: View {
             let x = startX + CGFloat(index) * (barWidth + spacing)
             let rect = CGRect(x: x, y: midY - height * 0.5, width: barWidth, height: height)
             let normalizedRatio = Double(height / max(size.height, 1.0))
-            let opacity = isListening ? (0.36 + 0.64 * normalizedRatio) : 0.30
+            let opacity = isActivelyRecording ? (0.36 + 0.64 * normalizedRatio) : 0.30
             context.fill(
                 Path(roundedRect: rect, cornerRadius: barWidth * 0.5),
                 with: .color(ZDRColor.inkPrimary.opacity(opacity))

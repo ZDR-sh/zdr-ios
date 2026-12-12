@@ -19,6 +19,7 @@ final class DeviceLoginFlowController {
 
     let authSessionPresenter: WebAuthSessionPresenter
     private var signInTask: Task<Void, Never>?
+    private var pollNowTask: Task<Void, Never>?
     private var autoDismissTask: Task<Void, Never>?
     private var copyResetTask: Task<Void, Never>?
 
@@ -68,8 +69,8 @@ final class DeviceLoginFlowController {
             if let openBrowser {
                 openBrowser(verifyURL)
             } else {
-                authSessionPresenter.open(url: verifyURL) {
-                    coordinator.cancelCloudDeviceLogin()
+                authSessionPresenter.open(url: verifyURL) { [weak self] in
+                    self?.handleBrowserDismissed(coordinator: coordinator)
                 }
             }
         case .failure(let error):
@@ -90,9 +91,18 @@ final class DeviceLoginFlowController {
         if let openBrowser {
             openBrowser(verificationURL)
         } else {
-            authSessionPresenter.open(url: verificationURL) {
-                coordinator.cancelCloudDeviceLogin()
+            authSessionPresenter.open(url: verificationURL) { [weak self] in
+                self?.handleBrowserDismissed(coordinator: coordinator)
             }
+        }
+    }
+
+    /// Keeps RFC 8628 device sign-in alive when the user closes the browser sheet after approving
+    /// and immediately polls for token completion instead of canceling the login session.
+    func handleBrowserDismissed(coordinator: HarnessCoordinator) {
+        pollNowTask?.cancel()
+        pollNowTask = Task { @MainActor in
+            await coordinator.pollDeviceLoginNow()
         }
     }
 
@@ -100,6 +110,8 @@ final class DeviceLoginFlowController {
         selectionTick += 1
         signInTask?.cancel()
         signInTask = nil
+        pollNowTask?.cancel()
+        pollNowTask = nil
         isStarting = false
         authSessionPresenter.close()
         coordinator.cancelCloudDeviceLogin()
@@ -123,6 +135,8 @@ final class DeviceLoginFlowController {
     func cleanup() {
         signInTask?.cancel()
         signInTask = nil
+        pollNowTask?.cancel()
+        pollNowTask = nil
         autoDismissTask?.cancel()
         autoDismissTask = nil
         copyResetTask?.cancel()
@@ -136,6 +150,7 @@ struct DeviceLoginSheetView: View {
     @Bindable var coordinator: HarnessCoordinator
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
     @State private var flow: DeviceLoginFlowController
     @State private var showManualAPIKey = false
@@ -166,89 +181,95 @@ struct DeviceLoginSheetView: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: ZDRSpacing.xl) {
-                Spacer(minLength: ZDRSpacing.lg)
+            ScrollView {
+                VStack(spacing: ZDRSpacing.xl) {
+                    Spacer(minLength: ZDRSpacing.lg)
 
-                ZDRWordmark(size: .regular)
+                    ZDRWordmark(size: .regular)
 
-                switch coordinator.cloudAuthState {
-                case .signedOut:
-                    VStack(spacing: ZDRSpacing.sm) {
-                        Text("Sign in with your ZDR.sh account")
-                            .font(ZDRTypography.sheetTitle)
-                            .foregroundStyle(ZDRColor.inkPrimary)
-                            .multilineTextAlignment(.center)
-                        Text("Confirm sign-in in your browser to receive a dedicated device key stored in your iPhone Keychain.")
-                            .font(ZDRTypography.metadata)
-                            .foregroundStyle(ZDRColor.inkSecondary)
-                            .multilineTextAlignment(.center)
-                    }
-                    .padding(.horizontal, ZDRSpacing.md)
+                    switch coordinator.cloudAuthState {
+                    case .signedOut:
+                        VStack(spacing: ZDRSpacing.sm) {
+                            Text("Sign in with your ZDR.sh account")
+                                .font(ZDRTypography.sheetTitle)
+                                .foregroundStyle(ZDRColor.inkPrimary)
+                                .multilineTextAlignment(.center)
+                            Text("Confirm sign-in in your browser to receive a dedicated device key stored in this device's Keychain.")
+                                .font(ZDRTypography.metadata)
+                                .foregroundStyle(ZDRColor.inkSecondary)
+                                .multilineTextAlignment(.center)
+                        }
+                        .padding(.horizontal, ZDRSpacing.md)
 
-                case .authorizing(let userCode, _, let expiresAt):
-                    TimelineView(.periodic(from: .now, by: 1.0)) { context in
-                        let remaining = Self.remainingSeconds(until: expiresAt, at: context.date)
-                        VStack(spacing: ZDRSpacing.md) {
-                            VerificationCodeDisplay(
-                                code: userCode,
-                                caption: "Enter this code on zdr.sh to finish signing in."
-                            )
+                    case .authorizing(let userCode, _, let expiresAt):
+                        TimelineView(.animation(minimumInterval: 1.0, paused: scenePhase != .active)) { context in
+                            let remaining = Self.remainingSeconds(until: expiresAt, at: context.date)
+                            VStack(spacing: ZDRSpacing.md) {
+                                VerificationCodeDisplay(
+                                    code: userCode,
+                                    caption: "Enter this code on zdr.sh to finish signing in."
+                                )
 
-                            VStack(spacing: ZDRSpacing.xxs) {
-                                HStack(spacing: ZDRSpacing.xs) {
-                                    if remaining > 0 {
-                                        ProgressView()
-                                            .controlSize(.small)
-                                            .tint(ZDRColor.inkSecondary)
+                                VStack(spacing: ZDRSpacing.xxs) {
+                                    HStack(spacing: ZDRSpacing.xs) {
+                                        if remaining > 0 {
+                                            ProgressView()
+                                                .controlSize(.small)
+                                                .tint(ZDRColor.inkSecondary)
+                                        }
+                                        Text(remaining > 0 ? "Waiting for browser confirmation" : "Code expired")
+                                            .font(ZDRTypography.metadata)
+                                            .foregroundStyle(remaining > 0 ? ZDRColor.inkSecondary : ZDRColor.warning)
                                     }
-                                    Text(remaining > 0 ? "Waiting for browser confirmation" : "Code expired")
-                                        .font(ZDRTypography.metadata)
-                                        .foregroundStyle(remaining > 0 ? ZDRColor.inkSecondary : ZDRColor.warning)
-                                }
 
-                                if remaining > 0 {
-                                    Text(Self.formatRemaining(remaining))
-                                        .font(ZDRTypography.micro.monospacedDigit())
-                                        .foregroundStyle(remaining <= 60 ? ZDRColor.warning : ZDRColor.inkTertiary)
-                                        .accessibilityIdentifier("deviceLogin.countdownLabel")
+                                    if remaining > 0 {
+                                        Text(Self.formatRemaining(remaining))
+                                            .font(ZDRTypography.micro.monospacedDigit())
+                                            .foregroundStyle(remaining <= 60 ? ZDRColor.warning : ZDRColor.inkTertiary)
+                                            .accessibilityIdentifier("deviceLogin.countdownLabel")
+                                    }
                                 }
                             }
                         }
+
+                    case .signedIn(let email, _, _):
+                        VStack(spacing: ZDRSpacing.xs) {
+                            Image(systemName: "checkmark.shield.fill")
+                                .font(.system(size: 40))
+                                .foregroundStyle(ZDRColor.positive)
+                            Text("Signed in")
+                                .font(ZDRTypography.sheetTitle)
+                                .foregroundStyle(ZDRColor.inkPrimary)
+                            Text(email)
+                                .font(ZDRTypography.metadata)
+                                .foregroundStyle(ZDRColor.inkSecondary)
+                        }
                     }
 
-                case .signedIn(let email, _, _):
-                    VStack(spacing: ZDRSpacing.xs) {
-                        Image(systemName: "checkmark.shield.fill")
-                            .font(.system(size: 40))
-                            .foregroundStyle(ZDRColor.positive)
-                        Text("Signed in")
-                            .font(ZDRTypography.sheetTitle)
-                            .foregroundStyle(ZDRColor.inkPrimary)
-                        Text(email)
-                            .font(ZDRTypography.metadata)
-                            .foregroundStyle(ZDRColor.inkSecondary)
+                    if let displayedErrorMessage {
+                        ZDRSectionNotice(
+                            systemImage: "exclamationmark.triangle.fill",
+                            message: displayedErrorMessage,
+                            tone: .danger
+                        )
+                        .accessibilityIdentifier("deviceLogin.errorNotice")
                     }
-                }
 
-                if let displayedErrorMessage {
-                    ZDRSectionNotice(
-                        systemImage: "exclamationmark.triangle.fill",
-                        message: displayedErrorMessage,
-                        tone: .danger
-                    )
-                    .accessibilityIdentifier("deviceLogin.errorNotice")
+                    Spacer(minLength: ZDRSpacing.lg)
                 }
-
-                Spacer()
+                .padding(.horizontal, ZDRSpacing.screenMargin)
+                .frame(maxWidth: .infinity)
+                .containerRelativeFrame(.vertical, alignment: .center)
             }
-            .padding(.horizontal, ZDRSpacing.screenMargin)
+            .scrollDismissesKeyboard(.interactively)
+            .zdrSoftScrollEdge()
             .background(ZDRColor.rail)
             .navigationTitle("Sign in")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
-                        coordinator.cancelCloudDeviceLogin()
+                        flow.cancelSignIn(coordinator: coordinator)
                         dismiss()
                     } label: {
                         Image(systemName: "xmark")
@@ -286,25 +307,48 @@ struct DeviceLoginSheetView: View {
                         .zdrSecondaryGlassButton()
                         .disabled(flow.isStarting)
                         .accessibilityIdentifier("deviceLogin.manualKeyButton")
-                    } else if case let .authorizing(userCode, verificationURL, _) = coordinator.cloudAuthState {
-                        Button {
-                            flow.copyAndOpenBrowser(
-                                userCode: userCode,
-                                verificationURL: verificationURL,
-                                coordinator: coordinator
-                            )
-                        } label: {
-                            HStack(spacing: ZDRSpacing.xs) {
-                                Image(systemName: flow.copiedCode ? "checkmark" : "doc.on.doc")
-                                    .font(.footnote.weight(.medium))
-                                    .contentTransition(.symbolEffect(.replace))
-                                Text(flow.copiedCode ? "Code copied, opening browser" : "Copy code and open browser")
-                                    .font(ZDRTypography.control)
+                    } else if case let .authorizing(userCode, verificationURL, expiresAt) = coordinator.cloudAuthState {
+                        TimelineView(.animation(minimumInterval: 1.0, paused: scenePhase != .active)) { context in
+                            let remaining = Self.remainingSeconds(until: expiresAt, at: context.date)
+                            if remaining <= 0 {
+                                Button {
+                                    flow.startSignInTask(coordinator: coordinator)
+                                } label: {
+                                    HStack(spacing: ZDRSpacing.xs) {
+                                        if flow.isStarting {
+                                            ProgressView()
+                                                .controlSize(.small)
+                                                .tint(ZDRColor.primaryActionInk)
+                                        }
+                                        Text(flow.isStarting ? "Starting sign-in" : "Request new code")
+                                            .font(ZDRTypography.control)
+                                    }
+                                    .frame(maxWidth: .infinity, minHeight: 50)
+                                }
+                                .zdrPrimaryGlassButton()
+                                .disabled(flow.isStarting)
+                                .accessibilityIdentifier("deviceLogin.requestNewCodeButton")
+                            } else {
+                                Button {
+                                    flow.copyAndOpenBrowser(
+                                        userCode: userCode,
+                                        verificationURL: verificationURL,
+                                        coordinator: coordinator
+                                    )
+                                } label: {
+                                    HStack(spacing: ZDRSpacing.xs) {
+                                        Image(systemName: flow.copiedCode ? "checkmark" : "doc.on.doc")
+                                            .font(.footnote.weight(.medium))
+                                            .contentTransition(.symbolEffect(.replace))
+                                        Text(flow.copiedCode ? "Code copied, opening browser" : "Copy code and open browser")
+                                            .font(ZDRTypography.control)
+                                    }
+                                    .frame(maxWidth: .infinity, minHeight: 50)
+                                }
+                                .zdrPrimaryGlassButton()
+                                .accessibilityIdentifier("deviceLogin.copyAndOpenButton")
                             }
-                            .frame(maxWidth: .infinity, minHeight: 50)
                         }
-                        .zdrPrimaryGlassButton()
-                        .accessibilityIdentifier("deviceLogin.copyAndOpenButton")
 
                         Button {
                             flow.cancelSignIn(coordinator: coordinator)
@@ -376,11 +420,17 @@ struct ManualAPIKeySheetView: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
     @FocusState private var isKeyFieldFocused: Bool
     @State private var apiKey: String
     @State private var isSaving: Bool
     @State private var errorMessage: String?
+    @State private var clipboardEmptyNotice = false
+    @State private var clipboardNoticeResetTask: Task<Void, Never>?
     @State private var saveTask: Task<Void, Never>?
+    @State private var selectionHapticTick = 0
+    @State private var successHapticTick = 0
+    @State private var errorHapticTick = 0
 
     init(
         coordinator: HarnessCoordinator,
@@ -397,71 +447,98 @@ struct ManualAPIKeySheetView: View {
     var body: some View {
         let fieldShape = RoundedRectangle(cornerRadius: ZDRRadius.tool, style: .continuous)
         NavigationStack {
-            VStack(alignment: .leading, spacing: ZDRSpacing.md) {
-                Text("Enter your ZDR.sh API key")
-                    .font(ZDRTypography.sheetTitle)
-                    .foregroundStyle(ZDRColor.inkPrimary)
-
-                Text("Stored securely in this iPhone Keychain and never backed up to iCloud.")
-                    .font(ZDRTypography.metadata)
-                    .foregroundStyle(ZDRColor.inkSecondary)
-
-                HStack(spacing: ZDRSpacing.xs) {
-                    SecureField("zdr-...", text: $apiKey)
-                        .font(ZDRTypography.inlineCode)
+            ScrollView {
+                VStack(alignment: .leading, spacing: ZDRSpacing.md) {
+                    Text("Enter your ZDR.sh API key")
+                        .font(ZDRTypography.sheetTitle)
                         .foregroundStyle(ZDRColor.inkPrimary)
-                        .keyboardType(.asciiCapable)
-                        .autocorrectionDisabled(true)
-                        .textInputAutocapitalization(.never)
-                        .submitLabel(.done)
-                        .focused($isKeyFieldFocused)
-                        .onSubmit {
-                            guard !isSaving, !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                                return
+
+                    Text("Stored securely in this device's Keychain and never backed up to iCloud.")
+                        .font(ZDRTypography.metadata)
+                        .foregroundStyle(ZDRColor.inkSecondary)
+
+                    HStack(spacing: ZDRSpacing.xs) {
+                        SecureField("zdr-...", text: $apiKey)
+                            .font(ZDRTypography.inlineCode)
+                            .foregroundStyle(ZDRColor.inkPrimary)
+                            .keyboardType(.asciiCapable)
+                            .autocorrectionDisabled(true)
+                            .textInputAutocapitalization(.never)
+                            .submitLabel(.done)
+                            .focused($isKeyFieldFocused)
+                            .onSubmit {
+                                guard !isSaving, !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                                    return
+                                }
+                                isKeyFieldFocused = false
+                                saveTask?.cancel()
+                                saveTask = Task { await saveKey() }
                             }
-                            isKeyFieldFocused = false
-                            saveTask?.cancel()
-                            saveTask = Task { await saveKey() }
-                        }
-                        .onChange(of: apiKey) { _, _ in
-                            if errorMessage != nil {
+                            .onChange(of: apiKey) { _, _ in
+                                if errorMessage != nil {
+                                    errorMessage = nil
+                                }
+                                if clipboardEmptyNotice {
+                                    clipboardEmptyNotice = false
+                                }
+                            }
+
+                        Button {
+                            if let pasted = Self.trimmedClipboardKey() {
+                                selectionHapticTick += 1
+                                clipboardEmptyNotice = false
+                                apiKey = pasted
                                 errorMessage = nil
+                            } else {
+                                clipboardEmptyNotice = true
+                                clipboardNoticeResetTask?.cancel()
+                                clipboardNoticeResetTask = Task { @MainActor in
+                                    try? await Task.sleep(for: .seconds(2.5))
+                                    guard !Task.isCancelled else { return }
+                                    clipboardEmptyNotice = false
+                                }
                             }
+                        } label: {
+                            Text("Paste")
+                                .font(ZDRTypography.micro.weight(.medium))
+                                .foregroundStyle(ZDRColor.inkPrimary)
+                                .padding(.horizontal, ZDRSpacing.sm)
+                                .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: ZDRSpacing.minTouchTarget)
+                                .background(ZDRColor.surfaceElevated, in: Capsule())
+                                .zdrHairlineBorder(in: Capsule())
+                                .contentShape(Capsule())
                         }
-
-                    Button("Paste") {
-                        if let pasted = Self.trimmedClipboardKey() {
-                            apiKey = pasted
-                            errorMessage = nil
-                        }
+                        .buttonStyle(.plain)
+                        .disabled(isSaving)
+                        .accessibilityIdentifier("manualAPIKey.pasteButton")
                     }
-                    .font(ZDRTypography.micro.weight(.medium))
-                    .foregroundStyle(ZDRColor.inkPrimary)
-                    .padding(.horizontal, ZDRSpacing.xs)
+                    .padding(.horizontal, ZDRSpacing.sm)
                     .padding(.vertical, 6)
-                    .background(ZDRColor.surfaceElevated, in: Capsule())
-                    .zdrHairlineBorder(in: Capsule())
-                    .buttonStyle(.plain)
-                    .disabled(isSaving)
-                    .accessibilityIdentifier("manualAPIKey.pasteButton")
-                }
-                .padding(.horizontal, ZDRSpacing.sm)
-                .padding(.vertical, 10)
-                .background(ZDRColor.codeWell, in: fieldShape)
-                .zdrHairlineBorder(in: fieldShape, color: ZDRColor.hairlineStrong, strongColor: ZDRColor.hairlineStrong)
+                    .background(ZDRColor.codeWell, in: fieldShape)
+                    .zdrHairlineBorder(in: fieldShape, color: ZDRColor.hairlineStrong, strongColor: ZDRColor.hairlineStrong)
 
-                if let errorMessage, !errorMessage.isEmpty {
-                    ZDRSectionNotice(
-                        systemImage: "exclamationmark.triangle.fill",
-                        message: errorMessage,
-                        tone: .danger
-                    )
-                }
+                    if clipboardEmptyNotice {
+                        Text("Clipboard is empty")
+                            .font(ZDRTypography.micro)
+                            .foregroundStyle(ZDRColor.inkSecondary)
+                            .accessibilityIdentifier("manualAPIKey.clipboardEmptyNotice")
+                    }
 
-                Spacer()
+                    if let errorMessage, !errorMessage.isEmpty {
+                        ZDRSectionNotice(
+                            systemImage: "exclamationmark.triangle.fill",
+                            message: errorMessage,
+                            tone: .danger
+                        )
+                    }
+                }
+                .padding(.horizontal, ZDRSpacing.screenMargin)
+                .padding(.top, ZDRSpacing.lg)
+                .padding(.bottom, ZDRSpacing.xl)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(.horizontal, ZDRSpacing.screenMargin)
-            .padding(.top, ZDRSpacing.lg)
+            .scrollDismissesKeyboard(.interactively)
+            .zdrSoftScrollEdge()
             .background(ZDRColor.rail)
             .navigationTitle("API key")
             .navigationBarTitleDisplayMode(.inline)
@@ -481,9 +558,16 @@ struct ManualAPIKeySheetView: View {
                     saveTask?.cancel()
                     saveTask = Task { await saveKey() }
                 } label: {
-                    Text(isSaving ? "Verifying key" : "Save key")
-                        .font(ZDRTypography.control)
-                        .frame(maxWidth: .infinity, minHeight: 50)
+                    HStack(spacing: ZDRSpacing.xs) {
+                        if isSaving {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(ZDRColor.primaryActionInk)
+                        }
+                        Text(isSaving ? "Verifying key" : "Save key")
+                            .font(ZDRTypography.control)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 50)
                 }
                 .zdrPrimaryGlassButton()
                 .disabled(isSaving || apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -499,7 +583,18 @@ struct ManualAPIKeySheetView: View {
             .onDisappear {
                 saveTask?.cancel()
                 saveTask = nil
+                clipboardNoticeResetTask?.cancel()
+                clipboardNoticeResetTask = nil
                 apiKey = ""
+            }
+            .sensoryFeedback(trigger: selectionHapticTick) {
+                hapticsEnabled ? .selection : nil
+            }
+            .sensoryFeedback(trigger: successHapticTick) {
+                hapticsEnabled ? .success : nil
+            }
+            .sensoryFeedback(trigger: errorHapticTick) {
+                hapticsEnabled ? .error : nil
             }
         }
         .presentationDetents([.medium])
@@ -539,10 +634,12 @@ struct ManualAPIKeySheetView: View {
             isSaving = false
             guard !Task.isCancelled else { return }
             errorMessage = error
+            errorHapticTick += 1
         } else {
             apiKey = ""
             isSaving = false
             guard !Task.isCancelled else { return }
+            successHapticTick += 1
             dismiss()
         }
     }

@@ -1,5 +1,8 @@
 import Foundation
 import Observation
+#if canImport(UIKit)
+import UIKit
+#endif
 import ZDRCrypto
 
 // MARK: - App Coordination Models
@@ -647,6 +650,7 @@ public enum ZDRQAScene: String, Sendable, CaseIterable {
     case canvasImageGen = "canvas-image-gen"
     case hostedAgent = "hosted-agent"
     case accountHub = "account-hub"
+    case appUpdateRequired = "app-update-required"
 
     public static func fromArguments(_ arguments: [String] = ProcessInfo.processInfo.arguments) -> ZDRQAScene? {
         #if DEBUG
@@ -961,8 +965,62 @@ public final class HarnessCoordinator {
 
     // On-device private voice dictation state
     public var isDictating: Bool = false
+    public var isDictationPaused: Bool = false
     public var dictationAudioLevel: Double = 0.0
+    public var dictationElapsedSeconds: Int = 0
     public var dictationError: String?
+    public var dictationErrorRequiresSettings: Bool = false
+    public var voiceLanguageSelection: ZDRVoiceLanguageSelection = .automatic {
+        didSet {
+            guard !suppressPreferencePersistence else { return }
+            userDefaults.set(voiceLanguageSelection.rawStorageValue, forKey: PrefKey.voiceLanguageSelection)
+        }
+    }
+
+    public var availableVoiceLanguages: [ZDRVoiceLanguageOption] {
+        if let cachedVoiceLanguages {
+            return cachedVoiceLanguages
+        }
+        let options = voiceLanguageOptionsProvider()
+        cachedVoiceLanguages = options
+        return options
+    }
+
+    public var resolvedVoiceLocale: Locale {
+        ZDRVoiceLanguageCatalog.resolveEffectiveLocale(
+            selection: voiceLanguageSelection,
+            keyboardLanguage: keyboardLanguageProvider(),
+            preferredLanguages: preferredLanguagesProvider(),
+            supportedLocales: supportedVoiceLocalesProvider()
+        )
+    }
+
+    public var voiceLanguageBadgeLabel: String {
+        ZDRVoiceLanguageCatalog.shortBadgeLabel(
+            for: voiceLanguageSelection,
+            effectiveLocale: resolvedVoiceLocale
+        )
+    }
+
+    // Privacy-first local notification state
+    public var notificationPreferences: ZDRNotificationPreferences = ZDRNotificationPreferences() {
+        didSet {
+            guard !suppressPreferencePersistence else { return }
+            savePreferences()
+            syncHostedAgentNotificationPreference()
+        }
+    }
+    public var notificationAuthorizationState: ZDRNotificationAuthorizationState = .notDetermined
+
+    // Safe app release policy & grace-period update gate
+    public var appUpdateStatus: ZDRAppUpdateStatus = .upToDate
+    public var isUpdateBannerDismissed: Bool = false
+    public var isCheckingForUpdates: Bool = false
+    public var lastUpdateCheckError: String? = nil
+
+    public var isAppUpdateRequired: Bool {
+        appUpdateStatus.isUpdateRequired
+    }
 
     /// Optional main-actor hook invoked whenever local conversation data is burned
     /// (single-session or full vault burn) so host apps can wipe in-memory render caches
@@ -1261,6 +1319,14 @@ public final class HarnessCoordinator {
     private let customImageGenerator: (any ZDRImageGenerating)?
     private let svgRasterizer: ZDRCloudImageGenerator.SVGRasterizer
     private let voiceDictationEngine: any ZDRVoiceDictationEngine
+    private let notificationDeliverer: any ZDRNotificationDelivering
+    private let appReleaseFetcher: any ZDRAppReleaseFetching
+    private let currentAppVersionProvider: @Sendable () -> ZDRAppVersion
+    private let nowProvider: @Sendable () -> Date
+    private let keyboardLanguageProvider: @MainActor () -> String?
+    private let preferredLanguagesProvider: @Sendable () -> [String]
+    private let supportedVoiceLocalesProvider: @Sendable () -> Set<Locale>?
+    private let voiceLanguageOptionsProvider: @Sendable () -> [ZDRVoiceLanguageOption]
     private let streamCoalesceNanoseconds: UInt64
     private let pairingClient: RemotePairingClient
     private let wsConnector: any RemoteWebSocketConnector
@@ -1279,6 +1345,8 @@ public final class HarnessCoordinator {
     @ObservationIgnored private var lastSyncedVaultMode: ZDRStorageMode?
     @ObservationIgnored private var hostedAgentStoreStorage: HostedAgentStore?
     @ObservationIgnored private var hostedAgentStoreKey: String?
+    @ObservationIgnored private var cachedVoiceLanguages: [ZDRVoiceLanguageOption]?
+    @ObservationIgnored private var deliveredNotificationDedupKeys: Set<String> = []
 
     private var activeHarnessTransport: (any HarnessTransport)?
     private var harnessEventTask: Task<Void, Never>?
@@ -1289,6 +1357,8 @@ public final class HarnessCoordinator {
     private var deviceLoginTask: Task<Void, Never>?
     private var thinkingTimerTask: Task<Void, Never>?
     private var dictationTask: Task<Void, Never>?
+    private var dictationStopTask: Task<Void, Never>?
+    private var dictationTimerTask: Task<Void, Never>?
 
     // Coalesced 120 Hz streaming buffer & response telemetry
     private var activeStreamGeneration: UInt64 = 0
@@ -1303,6 +1373,9 @@ public final class HarnessCoordinator {
     // Voice dictation & draft coordination
     private var dictationGeneration: UInt64 = 0
     private var dictationBaseDraft: String = ""
+    private var voiceTranscriptAccumulator = ZDRVoiceTranscriptAccumulator()
+    private var isStoppingDictation = false
+    private var preEditComposerDraft: String = ""
     private var suppressDraftSync = false
     private var connectionPreferencesByHarness: [String: RemoteConnectionPreference] = [:]
     private var suppressPreferencePersistence = false
@@ -1312,6 +1385,7 @@ public final class HarnessCoordinator {
     private var activeDeviceLoginExpiresAt: Date?
     internal var deviceLoginMaxTransientRetries: Int = 4
     public static let maxCloudSandboxToolRounds = 6
+    public static let updateCheckMinimumIntervalSeconds: TimeInterval = 6 * 60 * 60
 
     // MARK: - Initialization
 
@@ -1327,7 +1401,15 @@ public final class HarnessCoordinator {
         imageGenerator: (any ZDRImageGenerating)? = nil,
         svgRasterizer: ZDRCloudImageGenerator.SVGRasterizer? = nil,
         voiceDictationEngine: any ZDRVoiceDictationEngine = OnDeviceVoiceDictationEngine(),
-        streamCoalesceNanoseconds: UInt64 = HarnessCoordinator.streamCoalesceIntervalNanoseconds
+        streamCoalesceNanoseconds: UInt64 = HarnessCoordinator.streamCoalesceIntervalNanoseconds,
+        notificationDeliverer: any ZDRNotificationDelivering = SystemZDRNotificationDeliverer(),
+        appReleaseFetcher: any ZDRAppReleaseFetching = ZDRHTTPAppReleaseFetcher(),
+        currentAppVersionProvider: @escaping @Sendable () -> ZDRAppVersion = { ZDRAppVersion.currentBundleVersion },
+        nowProvider: @escaping @Sendable () -> Date = { Date() },
+        keyboardLanguageProvider: (@MainActor () -> String?)? = nil,
+        preferredLanguagesProvider: (@Sendable () -> [String])? = nil,
+        supportedVoiceLocalesProvider: (@Sendable () -> Set<Locale>?)? = nil,
+        voiceLanguageOptionsProvider: (@Sendable () -> [ZDRVoiceLanguageOption])? = nil
     ) {
         self.keychain = keychain
         self.userDefaults = userDefaults
@@ -1340,6 +1422,22 @@ public final class HarnessCoordinator {
             try await ZDRSVGRasterizer.rasterize(svg: svg, size: size, alreadySanitized: true)
         }
         self.voiceDictationEngine = voiceDictationEngine
+        self.notificationDeliverer = notificationDeliverer
+        self.appReleaseFetcher = appReleaseFetcher
+        self.currentAppVersionProvider = currentAppVersionProvider
+        self.nowProvider = nowProvider
+        #if canImport(UIKit)
+        self.keyboardLanguageProvider = keyboardLanguageProvider ?? {
+            UITextInputMode.activeInputModes.first?.primaryLanguage
+        }
+        #else
+        self.keyboardLanguageProvider = keyboardLanguageProvider ?? { nil }
+        #endif
+        self.preferredLanguagesProvider = preferredLanguagesProvider ?? { Locale.preferredLanguages }
+        self.supportedVoiceLocalesProvider = supportedVoiceLocalesProvider ?? { nil }
+        self.voiceLanguageOptionsProvider = voiceLanguageOptionsProvider ?? {
+            ZDRVoiceLanguageCatalog.availableOnDeviceOptions()
+        }
         self.streamCoalesceNanoseconds = max(1_000_000, streamCoalesceNanoseconds)
         self.identityStore = DeviceIdentityStore(keychain: keychain)
         self.pairedStore = PairedHarnessStore(keychain: keychain)
@@ -1411,9 +1509,13 @@ public final class HarnessCoordinator {
         #endif
     }
 
-    /// Updates foreground/background scene activity so mDNS Bonjour pauses when backgrounded (`P1.7`).
+    /// Updates foreground/background scene activity so mDNS Bonjour pauses and active
+    /// voice dictation stops cleanly (preserving accumulated text) when backgrounded (`P1.7`).
     public func setSceneActive(_ isActive: Bool) {
         isSceneActive = isActive
+        if !isActive && (isDictating || isDictationPaused) {
+            stopVoiceDictation()
+        }
         updateBonjourDiscoveryState()
     }
 
@@ -1476,6 +1578,8 @@ public final class HarnessCoordinator {
 
         activeTarget = target
         editingUserMessageID = nil
+        preEditComposerDraft = ""
+        isImageCreationMode = false
         bannerError = nil
         pendingApproval = nil
         isApprovalMinimized = false
@@ -1776,8 +1880,11 @@ public final class HarnessCoordinator {
               let message = messages.first(where: { $0.id == messageID && $0.role == .user }) else {
             return
         }
-        if isDictating {
+        if isDictating || isDictationPaused {
             stopVoiceDictation()
+        }
+        if editingUserMessageID == nil {
+            preEditComposerDraft = composerDraft
         }
         isImageCreationMode = false
         editingUserMessageID = message.id
@@ -1788,19 +1895,98 @@ public final class HarnessCoordinator {
     public func cancelEditingMessage() {
         guard editingUserMessageID != nil else { return }
         editingUserMessageID = nil
-        composerDraft = ""
+        let restored = preEditComposerDraft
+        preEditComposerDraft = ""
+        composerDraft = restored
+    }
+
+    private func synthesizePrompt(
+        trimmedPrompt: String,
+        attachments: [String],
+        photos: [AttachedPhotoItem]
+    ) -> String {
+        if !trimmedPrompt.isEmpty {
+            return trimmedPrompt
+        }
+        if !photos.isEmpty && !attachments.isEmpty {
+            return "Review the attached files and photos."
+        }
+        if !photos.isEmpty {
+            return "Describe this photo."
+        }
+        return attachments.count == 1 ? "Review the attached file." : "Review the attached files."
+    }
+
+    private func canDispatchDraft(forPrompt trimmedPrompt: String, isImageMode: Bool) -> Bool {
+        if isAppUpdateRequired {
+            bannerError = CanvasBannerError(
+                kind: .general,
+                message: "Update ZDR.sh to continue sending messages.",
+                retryable: false
+            )
+            return false
+        }
+
+        if isImageMode || Self.parseImageSlashCommand(trimmedPrompt) != nil {
+            if customImageGenerator == nil, !isCloudSignedIn {
+                bannerError = CanvasBannerError(
+                    kind: .unauthorized,
+                    message: ZDRImageGenerationError.signInRequired.localizedDescription,
+                    retryable: false
+                )
+                return false
+            }
+            return true
+        }
+
+        switch activeTarget {
+        case .zdrCloud:
+            guard isCloudSignedIn else {
+                bannerError = CanvasBannerError(
+                    kind: .unauthorized,
+                    message: "Sign in to ZDR Cloud to send messages.",
+                    retryable: false
+                )
+                return false
+            }
+            return true
+        case .cloudSandbox:
+            guard isCloudSignedIn else {
+                bannerError = CanvasBannerError(
+                    kind: .unauthorized,
+                    message: "Sign in to ZDR Cloud to use cloud sandboxes.",
+                    retryable: false
+                )
+                return false
+            }
+            return true
+        case .pairedHarness, .loopback:
+            guard activeHarnessTransport != nil else {
+                bannerError = CanvasBannerError(
+                    kind: .offline,
+                    message: "\(targetDisplayName) is offline",
+                    retryable: true
+                )
+                return false
+            }
+            return true
+        }
     }
 
     public func sendDraft() async {
-        if isDictating {
+        if isDictating || isDictationPaused || isStoppingDictation {
             stopVoiceDictation()
+            await dictationStopTask?.value
         }
         guard !isGenerating else { return }
         let prompt = composerDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         if isImageCreationMode {
             guard !prompt.isEmpty else { return }
+            guard canDispatchDraft(forPrompt: prompt, isImageMode: true) else { return }
             editingUserMessageID = nil
+            preEditComposerDraft = ""
             composerDraft = ""
+            isImageCreationMode = false
             await generateImage(prompt: prompt, style: selectedImageStyle)
             return
         }
@@ -1814,10 +2000,16 @@ public final class HarnessCoordinator {
             let original = messages[editIndex]
             let mergedAttachments = attachments.isEmpty ? original.attachments : attachments
             let mergedPhotos = photos.isEmpty ? original.attachedPhotos : photos
-            guard !prompt.isEmpty || !mergedPhotos.isEmpty else { return }
-            let effectivePrompt = prompt.isEmpty ? "Describe this photo." : prompt
+            guard !prompt.isEmpty || !mergedPhotos.isEmpty || !mergedAttachments.isEmpty else { return }
+            guard canDispatchDraft(forPrompt: prompt, isImageMode: false) else { return }
+            let effectivePrompt = synthesizePrompt(
+                trimmedPrompt: prompt,
+                attachments: mergedAttachments,
+                photos: mergedPhotos
+            )
             let remoteMessageIndex = messages[..<editIndex].filter { $0.role != .notice }.count
             editingUserMessageID = nil
+            preEditComposerDraft = ""
             composerDraft = ""
             pendingAttachments = []
             pendingAttachmentContents = [:]
@@ -1846,9 +2038,15 @@ public final class HarnessCoordinator {
             return
         }
 
+        guard !prompt.isEmpty || !photos.isEmpty || !attachments.isEmpty else { return }
+        guard canDispatchDraft(forPrompt: prompt, isImageMode: false) else { return }
         editingUserMessageID = nil
-        guard !prompt.isEmpty || !photos.isEmpty else { return }
-        let effectivePrompt = prompt.isEmpty ? "Describe this photo." : prompt
+        preEditComposerDraft = ""
+        let effectivePrompt = synthesizePrompt(
+            trimmedPrompt: prompt,
+            attachments: attachments,
+            photos: photos
+        )
         composerDraft = ""
         pendingAttachments = []
         pendingAttachmentContents = [:]
@@ -1863,98 +2061,214 @@ public final class HarnessCoordinator {
 
     // MARK: - 100% On-Device Private Voice Dictation
 
+    public func refreshAvailableVoiceLanguages() {
+        cachedVoiceLanguages = voiceLanguageOptionsProvider()
+    }
+
+    /// Updates the preferred dictation language. If dictation is currently active, commits all
+    /// transcribed segments cleanly and restarts in the newly chosen language with zero text loss.
+    public func setVoiceLanguage(_ selection: ZDRVoiceLanguageSelection) {
+        let wasDictating = isDictating
+        voiceLanguageSelection = selection
+        guard wasDictating else { return }
+
+        composerDraft = voiceTranscriptAccumulator.commitCurrentSegment()
+        dictationGeneration &+= 1
+        dictationTask?.cancel()
+        dictationTask = nil
+        dictationStopTask?.cancel()
+        dictationStopTask = nil
+        isStoppingDictation = false
+        stopDictationTimer()
+        dictationAudioLevel = 0.0
+
+        startVoiceDictation(preservingAccumulator: true)
+    }
+
     /// Toggles private on-device voice dictation, streaming live transcript smoothly into `composerDraft`.
     public func toggleVoiceDictation() {
         if isDictating {
             stopVoiceDictation()
+        } else if isDictationPaused {
+            resumeVoiceDictation()
         } else {
-            startVoiceDictation()
+            startVoiceDictation(preservingAccumulator: false)
         }
     }
 
-    private func startVoiceDictation() {
+    private func startVoiceDictation(preservingAccumulator: Bool = false) {
         dictationGeneration &+= 1
         let generation = dictationGeneration
         dictationTask?.cancel()
+        dictationTask = nil
+        dictationStopTask?.cancel()
+        dictationStopTask = nil
+        isStoppingDictation = false
         dictationError = nil
+        dictationErrorRequiresSettings = false
         dictationAudioLevel = 0.0
-        dictationBaseDraft = composerDraft
+
+        if !preservingAccumulator {
+            dictationBaseDraft = composerDraft
+            voiceTranscriptAccumulator = ZDRVoiceTranscriptAccumulator(baseDraft: composerDraft)
+            dictationElapsedSeconds = 0
+        }
+        isDictationPaused = false
         isDictating = true
+        startDictationTimer(generation: generation)
 
         let engine = voiceDictationEngine
+        let locale = resolvedVoiceLocale
         dictationTask = Task { [weak self] in
             do {
-                let stream = engine.startDictation(locale: .current)
+                let stream = engine.startDictation(locale: locale)
                 for try await event in stream {
                     try Task.checkCancellation()
                     guard let self, self.dictationGeneration == generation else { return }
                     switch event {
                     case .started:
-                        self.isDictating = true
+                        if !self.isStoppingDictation {
+                            self.isDictating = true
+                        }
                     case .audioLevel(let level):
-                        self.dictationAudioLevel = min(max(level, 0.0), 1.0)
+                        if !self.isStoppingDictation {
+                            self.dictationAudioLevel = min(max(level, 0.0), 1.0)
+                        }
                     case .partialTranscript(let partial):
-                        self.composerDraft = ZDRVoiceDictationHelpers.mergeTranscript(
-                            prefix: self.dictationBaseDraft,
-                            liveTranscript: partial
-                        )
+                        self.composerDraft = self.voiceTranscriptAccumulator.applyPartial(partial)
                     case .finalTranscript(let finalText):
-                        let merged = ZDRVoiceDictationHelpers.mergeTranscript(
-                            prefix: self.dictationBaseDraft,
-                            liveTranscript: finalText
-                        )
-                        self.composerDraft = merged
-                        self.dictationBaseDraft = merged
+                        self.composerDraft = self.voiceTranscriptAccumulator.applyFinal(finalText)
                     case .stopped:
+                        self.composerDraft = self.voiceTranscriptAccumulator.commitCurrentSegment()
+                        self.stopDictationTimer()
                         self.isDictating = false
+                        self.isStoppingDictation = false
                         self.dictationAudioLevel = 0.0
                     }
                 }
                 if let self, self.dictationGeneration == generation {
+                    self.composerDraft = self.voiceTranscriptAccumulator.commitCurrentSegment()
+                    self.stopDictationTimer()
                     self.isDictating = false
+                    self.isStoppingDictation = false
                     self.dictationAudioLevel = 0.0
                 }
             } catch is CancellationError {
                 if let self, self.dictationGeneration == generation {
+                    self.stopDictationTimer()
                     self.isDictating = false
+                    self.isStoppingDictation = false
                     self.dictationAudioLevel = 0.0
                 }
             } catch {
                 guard let self, self.dictationGeneration == generation else { return }
                 let mapped = ZDRVoiceDictationHelpers.mapRecognitionError(error)
+                self.composerDraft = self.voiceTranscriptAccumulator.commitCurrentSegment()
+                self.stopDictationTimer()
                 self.isDictating = false
+                self.isDictationPaused = false
+                self.isStoppingDictation = false
                 self.dictationAudioLevel = 0.0
                 if mapped != .cancelled {
                     self.dictationError = mapped.localizedDescription
+                    self.dictationErrorRequiresSettings = mapped.requiresSettingsPermission
                 }
             }
         }
     }
 
-    /// Gracefully stops active on-device voice dictation, preserving transcribed text with zero audio retention.
-    public func stopVoiceDictation() {
-        let wasActive = isDictating || dictationTask != nil
+    /// Pauses active microphone capture while preserving all transcribed segments in `composerDraft`.
+    public func pauseVoiceDictation() {
+        guard isDictating else { return }
+        composerDraft = voiceTranscriptAccumulator.commitCurrentSegment()
         dictationGeneration &+= 1
         dictationTask?.cancel()
         dictationTask = nil
+        dictationStopTask?.cancel()
+        dictationStopTask = nil
+        stopDictationTimer()
         isDictating = false
+        isDictationPaused = true
+        isStoppingDictation = false
         dictationAudioLevel = 0.0
-        dictationBaseDraft = ""
-        guard wasActive else { return }
+
         let engine = voiceDictationEngine
         Task.detached(priority: .utility) {
             await engine.stopDictation()
         }
     }
 
-    /// Immediately cancels active voice dictation and discards audio buffers cleanly.
+    /// Resumes dictation after a pause, appending new speech cleanly after the preserved draft.
+    public func resumeVoiceDictation() {
+        guard !isDictating else { return }
+        if isDictationPaused {
+            if composerDraft != voiceTranscriptAccumulator.composedText {
+                voiceTranscriptAccumulator = ZDRVoiceTranscriptAccumulator(baseDraft: composerDraft)
+            }
+            startVoiceDictation(preservingAccumulator: true)
+        } else {
+            startVoiceDictation(preservingAccumulator: false)
+        }
+    }
+
+    /// Gracefully stops active on-device voice dictation, flushing trailing speech cleanly
+    /// and preserving `composerDraft` with zero audio retention.
+    public func stopVoiceDictation() {
+        let wasCapturing = isDictating || dictationTask != nil
+        let wasPaused = isDictationPaused
+        guard wasCapturing || wasPaused else { return }
+
+        stopDictationTimer()
+        isDictating = false
+        isDictationPaused = false
+        dictationAudioLevel = 0.0
+        dictationBaseDraft = ""
+
+        guard wasCapturing else {
+            composerDraft = voiceTranscriptAccumulator.commitCurrentSegment()
+            return
+        }
+
+        let generation = dictationGeneration
+        isStoppingDictation = true
+        let engine = voiceDictationEngine
+        let activeStreamTask = dictationTask
+        dictationStopTask?.cancel()
+        dictationStopTask = Task { [weak self] in
+            await engine.stopDictation()
+            guard let self, self.dictationGeneration == generation else { return }
+            // Allow any already-yielded trailing `.finalTranscript` event to be consumed on MainActor.
+            await Task.yield()
+            guard self.dictationGeneration == generation else { return }
+            self.composerDraft = self.voiceTranscriptAccumulator.commitCurrentSegment()
+            self.isStoppingDictation = false
+            activeStreamTask?.cancel()
+            if self.dictationTask == activeStreamTask {
+                self.dictationTask = nil
+            }
+        }
+    }
+
+    /// Immediately cancels active voice dictation, discards dictated segments, and restores `dictationBaseDraft`.
     public func cancelVoiceDictation() {
-        let wasActive = isDictating || dictationTask != nil
+        let wasActive = isDictating || isDictationPaused || isStoppingDictation || dictationTask != nil || dictationStopTask != nil
+        let shouldRestoreBase = isDictating || isDictationPaused || isStoppingDictation
         dictationGeneration &+= 1
         dictationTask?.cancel()
         dictationTask = nil
+        dictationStopTask?.cancel()
+        dictationStopTask = nil
+        stopDictationTimer()
         isDictating = false
+        isDictationPaused = false
+        isStoppingDictation = false
         dictationAudioLevel = 0.0
+        dictationElapsedSeconds = 0
+        if shouldRestoreBase {
+            composerDraft = voiceTranscriptAccumulator.discardAndRestoreBase()
+        } else {
+            _ = voiceTranscriptAccumulator.discardAndRestoreBase()
+        }
         dictationBaseDraft = ""
         guard wasActive else { return }
         let engine = voiceDictationEngine
@@ -1963,7 +2277,39 @@ public final class HarnessCoordinator {
         }
     }
 
+    /// Commits and flushes all dictated text, stops dictation, and sends the composer draft.
+    public func sendDictatedDraft() async {
+        if isDictating || isDictationPaused || isStoppingDictation {
+            stopVoiceDictation()
+            await dictationStopTask?.value
+        }
+        await sendDraft()
+    }
+
+    private func startDictationTimer(generation: UInt64) {
+        stopDictationTimer()
+        dictationTimerTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled,
+                      let self,
+                      self.dictationGeneration == generation,
+                      self.isDictating,
+                      !self.isDictationPaused else {
+                    return
+                }
+                self.dictationElapsedSeconds += 1
+            }
+        }
+    }
+
+    private func stopDictationTimer() {
+        dictationTimerTask?.cancel()
+        dictationTimerTask = nil
+    }
+
     internal func waitForDictationIdleForTesting() async {
+        await dictationStopTask?.value
         await dictationTask?.value
     }
 
@@ -1974,11 +2320,24 @@ public final class HarnessCoordinator {
         photos: [AttachedPhotoItem] = []
     ) async {
         guard !isGenerating else { return }
+        if isAppUpdateRequired {
+            bannerError = CanvasBannerError(
+                kind: .general,
+                message: "Update ZDR.sh to continue sending messages.",
+                retryable: false
+            )
+            return
+        }
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty || !photos.isEmpty else { return }
+        guard !trimmed.isEmpty || !photos.isEmpty || !attachments.isEmpty else { return }
+        let effectivePrompt = synthesizePrompt(
+            trimmedPrompt: trimmed,
+            attachments: attachments,
+            photos: photos
+        )
         bannerError = nil
 
-        if let imageCommand = Self.parseImageSlashCommand(trimmed) {
+        if let imageCommand = Self.parseImageSlashCommand(effectivePrompt) {
             guard !imageCommand.isEmpty else {
                 bannerError = CanvasBannerError(
                     kind: .general,
@@ -1994,7 +2353,7 @@ public final class HarnessCoordinator {
         switch activeTarget {
         case .zdrCloud:
             await sendCloudPrompt(
-                trimmed,
+                effectivePrompt,
                 attachments: attachments,
                 attachmentContents: attachmentContents,
                 photos: photos,
@@ -2004,7 +2363,7 @@ public final class HarnessCoordinator {
             await sendCloudSandboxPrompt(
                 sandboxID: sandboxID,
                 sandboxName: sandboxName,
-                prompt: trimmed,
+                prompt: effectivePrompt,
                 attachments: attachments,
                 attachmentContents: attachmentContents,
                 photos: photos,
@@ -2012,7 +2371,7 @@ public final class HarnessCoordinator {
             )
         case .pairedHarness, .loopback:
             await sendHarnessPrompt(
-                trimmed,
+                effectivePrompt,
                 attachments: attachments,
                 attachmentContents: attachmentContents,
                 photos: photos,
@@ -2024,6 +2383,14 @@ public final class HarnessCoordinator {
     /// Generates a zero-retention picture via ZDR.sh Cloud in the active conversation and saves to the local vault.
     public func generateImage(prompt: String, style: ZDRImageStyle? = nil) async {
         guard !isGenerating else { return }
+        if isAppUpdateRequired {
+            bannerError = CanvasBannerError(
+                kind: .general,
+                message: "Update ZDR.sh to continue generating pictures.",
+                retryable: false
+            )
+            return
+        }
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             bannerError = CanvasBannerError(
@@ -2210,6 +2577,10 @@ public final class HarnessCoordinator {
                 )
                 await self.persistCurrentSessionIfPermitted()
                 self.isGenerating = false
+                self.notifyIfEligible(
+                    .imageCompleted(sessionID: targetSessionID, dedupKey: "image-\(imageID)"),
+                    requireBackground: true
+                )
             } catch is CancellationError {
                 guard self.activeSessionID == targetSessionID,
                       self.activeStreamGeneration == streamGeneration else {
@@ -2302,6 +2673,7 @@ public final class HarnessCoordinator {
 
         let userPrompt = messages[userIdx].text
         let userAttachments = messages[userIdx].attachments
+        let userPhotos = messages[userIdx].attachedPhotos
         messages.removeSubrange(targetIdx...)
         bannerError = nil
         saveCurrentSessionSnapshot()
@@ -2312,6 +2684,7 @@ public final class HarnessCoordinator {
                 userPrompt,
                 attachments: userAttachments,
                 attachmentContents: [:],
+                photos: userPhotos,
                 appendUserMessage: false
             )
         case .cloudSandbox(let sandboxID, let sandboxName):
@@ -2321,7 +2694,7 @@ public final class HarnessCoordinator {
                 prompt: userPrompt,
                 attachments: userAttachments,
                 attachmentContents: [:],
-                photos: [],
+                photos: userPhotos,
                 appendUserMessage: false
             )
         case .pairedHarness, .loopback:
@@ -2332,6 +2705,7 @@ public final class HarnessCoordinator {
                 await sendHarnessPrompt(
                     userPrompt,
                     attachments: userAttachments,
+                    photos: userPhotos,
                     appendUserMessage: false
                 )
             }
@@ -2588,6 +2962,15 @@ public final class HarnessCoordinator {
                 approved: approvedValue,
                 reviewerFeedback: effectiveFeedback ?? plan.reviewerFeedback
             )
+        }
+
+        if activeHarnessTransport == nil,
+           case .cloudSandbox = activeTarget,
+           decision == .requestChanges,
+           let effectiveFeedback,
+           !effectiveFeedback.isEmpty,
+           !isGenerating {
+            await sendPrompt("Plan feedback: \(effectiveFeedback)")
         }
     }
 
@@ -3459,7 +3842,7 @@ public final class HarnessCoordinator {
                       self.activeStreamGeneration == streamGeneration else {
                     return
                 }
-                self.finishStreamingMessage(assistantMsg.id)
+                self.finishStreamingMessage(assistantMsg.id, notifyOnCompletion: false)
             } catch {
                 guard let self,
                       self.activeSessionID == targetSessionID,
@@ -3824,7 +4207,7 @@ public final class HarnessCoordinator {
                       self.activeStreamGeneration == streamGeneration else {
                     return
                 }
-                self.finishStreamingMessage(assistantMsg.id)
+                self.finishStreamingMessage(assistantMsg.id, notifyOnCompletion: false)
             } catch {
                 guard self.activeSessionID == targetSessionID,
                       self.activeStreamGeneration == streamGeneration else {
@@ -4414,13 +4797,13 @@ public final class HarnessCoordinator {
                       self.activeSessionID == targetSessionID || self.activeHarnessSessionID == sessionID else {
                     return
                 }
-                self.finishStreamingMessage(assistantMsg.id)
+                self.finishStreamingMessage(assistantMsg.id, notifyOnCompletion: false)
             } catch {
                 guard self.activeStreamGeneration == streamGeneration,
                       self.activeSessionID == targetSessionID || self.activeHarnessSessionID == sessionID else {
                     return
                 }
-                self.finishStreamingMessage(assistantMsg.id)
+                self.finishStreamingMessage(assistantMsg.id, notifyOnCompletion: false)
                 self.handleTransportError(error)
             }
         }
@@ -4558,12 +4941,17 @@ public final class HarnessCoordinator {
         return messages.firstIndex(where: { $0.id == id })
     }
 
-    private func finishStreamingMessage(_ messageID: String, deferPersistenceToCaller: Bool = false) {
+    private func finishStreamingMessage(
+        _ messageID: String,
+        deferPersistenceToCaller: Bool = false,
+        notifyOnCompletion: Bool = true
+    ) {
         commitStreamingDraftToMessages()
         stopThinkingTimer()
         streamingDraft.reset()
         isGenerating = false
         activeStatusVerb = nil
+        var completedPreview: String?
         if let idx = messageIndexFastPath(id: messageID) {
             messages[idx].isStreaming = false
             if Self.isEmptyGhostAssistantMessage(messages[idx]) {
@@ -4573,6 +4961,10 @@ public final class HarnessCoordinator {
                     messages[idx].reasoningDurationSeconds = max(thinkingElapsedSeconds, 1)
                 }
                 applyFinalResponseTelemetry(to: idx)
+                let trimmedReply = messages[idx].text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmedReply.isEmpty {
+                    completedPreview = trimmedReply
+                }
             }
         }
         streamingMessageID = nil
@@ -4583,6 +4975,17 @@ public final class HarnessCoordinator {
             pruneEmptyAssistantPlaceholders: true,
             persistInBackground: !deferPersistenceToCaller
         )
+        if notifyOnCompletion, let completedPreview {
+            notifyIfEligible(
+                .replyCompleted(
+                    sessionID: activeSessionID,
+                    targetName: targetDisplayName,
+                    dedupKey: "reply-\(messageID)",
+                    preview: completedPreview
+                ),
+                requireBackground: true
+            )
+        }
     }
 
     private func applyFinalResponseTelemetry(to index: Int) {
@@ -5077,6 +5480,17 @@ public final class HarnessCoordinator {
         approvalErrorMessage = nil
         approvalState = challenge.isExpired() ? .expired : .pending
         activeSheet = .approval
+        if !challenge.isExpired() {
+            notifyIfEligible(
+                .approvalRequired(
+                    targetName: targetDisplayName,
+                    summary: challenge.consequenceHeadline,
+                    approvalID: challenge.challengeID,
+                    isHostedAgent: false
+                ),
+                requireBackground: true
+            )
+        }
     }
 
     public func minimizeApproval() {
@@ -5287,6 +5701,12 @@ public final class HarnessCoordinator {
         if activeSheet == .pairing {
             activeSheet = nil
         }
+    }
+
+    /// Cancels an active pairing verification and returns to `.scanning` without dismissing the pairing sheet.
+    public func resetPendingPairingToScan() async {
+        await pairingClient.cancelPairing()
+        pairingState = .scanning
     }
 
     public func revokePairedHarness(id harnessID: String) async {
@@ -5597,9 +6017,212 @@ public final class HarnessCoordinator {
             notifier: LocalHostedAgentNotifier(),
             approvalAuthorizer: makeHostedAgentApprovalAuthorizer()
         )
+        wireHostedAgentNotifications(on: store)
         hostedAgentStoreStorage = store
         hostedAgentStoreKey = key
         return store
+    }
+
+    private func wireHostedAgentNotifications(on store: HostedAgentStore) {
+        store.syncNotificationsEnabled(
+            notificationPreferences.isEnabled && notificationPreferences.notifyOnApprovals,
+            authorized: notificationAuthorizationState.canDeliverLocally
+        )
+        store.onTurnCompleted = { [weak self] agentName, turnID in
+            self?.notifyIfEligible(
+                .hostedAgentCompleted(agentName: agentName, dedupKey: "hosted-\(turnID)"),
+                requireBackground: true
+            )
+        }
+        store.onApprovalRequested = { [weak self] agentName, approval in
+            guard let self else { return }
+            let isOnHostedAgentSurface = self.isSceneActive && self.activeSheet == .hostedAgent
+            guard !isOnHostedAgentSurface else { return }
+            self.notifyIfEligible(
+                .approvalRequired(
+                    targetName: agentName,
+                    summary: approval.summary,
+                    approvalID: approval.id,
+                    isHostedAgent: true
+                ),
+                requireBackground: false
+            )
+        }
+    }
+
+    private func syncHostedAgentNotificationPreference() {
+        hostedAgentStoreStorage?.syncNotificationsEnabled(
+            notificationPreferences.isEnabled && notificationPreferences.notifyOnApprovals,
+            authorized: notificationAuthorizationState.canDeliverLocally
+        )
+    }
+
+    // MARK: - Privacy-First Local Notifications
+
+    public func refreshNotificationAuthorizationStatus() async {
+        notificationAuthorizationState = await notificationDeliverer.authorizationStatus()
+        syncHostedAgentNotificationPreference()
+    }
+
+    public func setNotificationsEnabled(_ enabled: Bool) async {
+        if enabled {
+            let granted = await notificationDeliverer.requestAuthorization()
+            notificationAuthorizationState = await notificationDeliverer.authorizationStatus()
+            notificationPreferences.isEnabled = granted
+        } else {
+            notificationPreferences.isEnabled = false
+            notificationAuthorizationState = await notificationDeliverer.authorizationStatus()
+        }
+        syncHostedAgentNotificationPreference()
+    }
+
+    internal func notifyIfEligible(
+        _ event: ZDRAppNotificationEvent,
+        requireBackground: Bool = true
+    ) {
+        guard !isRunningQAScene else { return }
+        guard event.isPermitted(by: notificationPreferences) else { return }
+        if requireBackground {
+            guard !isSceneActive else { return }
+        }
+        guard deliveredNotificationDedupKeys.insert(event.dedupIdentifier).inserted else { return }
+        let preferences = notificationPreferences
+        let deliverer = notificationDeliverer
+        Task {
+            await deliverer.deliver(event, preferences: preferences)
+        }
+    }
+
+    // MARK: - Safe App Release Policy & Grace-Period Update Gate
+
+    public func checkForAppUpdates(force: Bool = false) async {
+        guard !isRunningQAScene else { return }
+        let currentVersion = currentAppVersionProvider()
+        let now = nowProvider()
+        clearStaleUpdateCacheIfVersionChanged(currentVersion: currentVersion)
+
+        if !force,
+           let lastCheckedTimestamp = userDefaults.object(forKey: PrefKey.updateLastCheckedAt) as? TimeInterval {
+            let lastCheckedDate = Date(timeIntervalSince1970: lastCheckedTimestamp)
+            if now.timeIntervalSince(lastCheckedDate) < Self.updateCheckMinimumIntervalSeconds {
+                reevaluateCachedReleaseManifest(currentVersion: currentVersion, now: now)
+                return
+            }
+        }
+
+        isCheckingForUpdates = true
+        lastUpdateCheckError = nil
+        defer { isCheckingForUpdates = false }
+
+        do {
+            guard let manifest = try await appReleaseFetcher.fetchReleaseManifest() else {
+                // Fail-open when offline, 404, or malformed: never block users or App Review.
+                return
+            }
+            userDefaults.set(now.timeIntervalSince1970, forKey: PrefKey.updateLastCheckedAt)
+            if let encoded = try? JSONEncoder().encode(manifest) {
+                userDefaults.set(encoded, forKey: PrefKey.updateCachedManifest)
+            }
+            applyEvaluatedReleaseManifest(manifest, currentVersion: currentVersion, now: now, notify: true)
+        } catch {
+            // Fail-open on transport/fetcher error; surface calm message only on manual force check.
+            if force {
+                let redacted = SecretScanner.redact(error.localizedDescription).redacted
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                lastUpdateCheckError = redacted.isEmpty
+                    ? "Could not check for updates right now."
+                    : redacted
+            }
+        }
+    }
+
+    private func clearStaleUpdateCacheIfVersionChanged(currentVersion: ZDRAppVersion) {
+        let currentKey = "\(currentVersion.shortVersion)#\(currentVersion.build)"
+        let storedKey = userDefaults.string(forKey: PrefKey.updateLastKnownAppVersion)
+        guard storedKey != currentKey else { return }
+        userDefaults.set(currentKey, forKey: PrefKey.updateLastKnownAppVersion)
+        if storedKey != nil {
+            userDefaults.removeObject(forKey: PrefKey.updateLastCheckedAt)
+            userDefaults.removeObject(forKey: PrefKey.updateFirstObservedVersionKey)
+            userDefaults.removeObject(forKey: PrefKey.updateFirstObservedAt)
+            userDefaults.removeObject(forKey: PrefKey.updateCachedManifest)
+            userDefaults.removeObject(forKey: PrefKey.updateLastNotifiedVersionKey)
+            appUpdateStatus = .upToDate
+            isUpdateBannerDismissed = false
+        }
+    }
+
+    private func reevaluateCachedReleaseManifest(currentVersion: ZDRAppVersion, now: Date) {
+        guard let data = userDefaults.data(forKey: PrefKey.updateCachedManifest),
+              let manifest = try? JSONDecoder().decode(ZDRAppReleaseManifest.self, from: data) else {
+            return
+        }
+        applyEvaluatedReleaseManifest(manifest, currentVersion: currentVersion, now: now, notify: false)
+    }
+
+    private func applyEvaluatedReleaseManifest(
+        _ manifest: ZDRAppReleaseManifest,
+        currentVersion: ZDRAppVersion,
+        now: Date,
+        notify: Bool
+    ) {
+        let versionKey = manifest.versionKey
+        let firstObservedAt: Date
+        if userDefaults.string(forKey: PrefKey.updateFirstObservedVersionKey) == versionKey,
+           let storedTS = userDefaults.object(forKey: PrefKey.updateFirstObservedAt) as? TimeInterval {
+            firstObservedAt = Date(timeIntervalSince1970: storedTS)
+        } else {
+            firstObservedAt = now
+            userDefaults.set(versionKey, forKey: PrefKey.updateFirstObservedVersionKey)
+            userDefaults.set(now.timeIntervalSince1970, forKey: PrefKey.updateFirstObservedAt)
+        }
+
+        let previousVersionKey = appUpdateStatus.manifest?.versionKey
+        let evaluated = ZDRAppReleasePolicy.evaluate(
+            current: currentVersion,
+            manifest: manifest,
+            now: now,
+            firstObservedNewerAt: firstObservedAt
+        )
+        if previousVersionKey != versionKey || evaluated.isUpdateRequired {
+            isUpdateBannerDismissed = false
+        }
+        appUpdateStatus = evaluated
+
+        guard notify else { return }
+        switch evaluated {
+        case .upToDate:
+            break
+        case .updateRecommended(let m, let graceEndsAt, _):
+            let remainingHours = graceEndsAt.map { max(1, Int(ceil($0.timeIntervalSince(now) / 3600.0))) }
+            let isUrgent = remainingHours.map { $0 <= 12 } ?? false
+            postAppUpdateNotificationOnce(version: m.latestVersion, versionKey: versionKey, isUrgent: isUrgent, graceHoursRemaining: remainingHours)
+        case .updateRequired(let m, _):
+            postAppUpdateNotificationOnce(version: m.latestVersion, versionKey: "\(versionKey)#required", isUrgent: true, graceHoursRemaining: 0)
+        }
+    }
+
+    private func postAppUpdateNotificationOnce(
+        version: String,
+        versionKey: String,
+        isUrgent: Bool,
+        graceHoursRemaining: Int?
+    ) {
+        guard userDefaults.string(forKey: PrefKey.updateLastNotifiedVersionKey) != versionKey else {
+            return
+        }
+        guard notificationPreferences.isEnabled && notificationPreferences.notifyOnAppUpdates else {
+            return
+        }
+        userDefaults.set(versionKey, forKey: PrefKey.updateLastNotifiedVersionKey)
+        notifyIfEligible(
+            .appUpdateAvailable(
+                version: version,
+                isUrgent: isUrgent,
+                graceHoursRemaining: graceHoursRemaining
+            ),
+            requireBackground: false
+        )
     }
 
     private func makeHostedAgentApprovalAuthorizer() -> @MainActor @Sendable (HostedAgentApproval) async -> Bool {
@@ -5881,12 +6504,15 @@ public final class HarnessCoordinator {
         activeSessionID = newID
         messages = []
         editingUserMessageID = nil
+        preEditComposerDraft = ""
+        isImageCreationMode = false
         setComposerDraftSilently("")
         pendingAttachments = []
         pendingAttachmentContents = [:]
         pendingPhotos = []
         bannerError = nil
         lastResponseMeta = nil
+        clearHarnessAgentState()
 
         if activeTarget.isHarness {
             activeHarnessSessionID = nil
@@ -5914,10 +6540,13 @@ public final class HarnessCoordinator {
         // Always read the authoritative latest copy from `sessions` rather than a potentially stale SwiftUI row value.
         let latest = sessions.first(where: { $0.id == session.id }) ?? session
 
+        clearHarnessAgentState()
         activeSessionID = latest.id
         messages = latest.messages
         selectedModelID = latest.modelID
         editingUserMessageID = nil
+        preEditComposerDraft = ""
+        isImageCreationMode = false
         setComposerDraftSilently(draftsBySessionID[latest.id] ?? "")
         pendingAttachments = []
         pendingAttachmentContents = [:]
@@ -6145,6 +6774,8 @@ public final class HarnessCoordinator {
             activeSessionID = ZDRBrandedID.makeSessionID()
             messages = []
             editingUserMessageID = nil
+            preEditComposerDraft = ""
+            isImageCreationMode = false
             setComposerDraftSilently("")
             pendingAttachments = []
             pendingAttachmentContents = [:]
@@ -6203,7 +6834,13 @@ public final class HarnessCoordinator {
         redactionAPIKeySnapshot = nil
         hasLoadedRedactionAPIKeySnapshot = false
         clearHostedAgentStateAndCookies()
+        deliveredNotificationDedupKeys.removeAll()
+        let delivererToClear = notificationDeliverer
+        Task {
+            await delivererToClear.removeAllDeliveredAndPending()
+        }
         editingUserMessageID = nil
+        preEditComposerDraft = ""
         setComposerDraftSilently("")
         pendingAttachments = []
         pendingAttachmentContents = [:]
@@ -6581,6 +7218,14 @@ public final class HarnessCoordinator {
         static let disableKeyboardLearning = "zdr.pref.disableKeyboardLearning"
         static let connectionPreferences = "zdr.pref.connectionPreferencesByHarness"
         static let onboardingCompleted = "zdr.onboardingCompleted.v1"
+        static let voiceLanguageSelection = "sh.zdr.voiceLanguageSelection"
+        static let notificationPreferences = "sh.zdr.notificationPreferences"
+        static let updateLastCheckedAt = "sh.zdr.appUpdate.lastCheckedAt"
+        static let updateLastKnownAppVersion = "sh.zdr.appUpdate.lastKnownAppVersion"
+        static let updateFirstObservedVersionKey = "sh.zdr.appUpdate.firstObservedVersionKey"
+        static let updateFirstObservedAt = "sh.zdr.appUpdate.firstObservedAt"
+        static let updateCachedManifest = "sh.zdr.appUpdate.cachedManifest"
+        static let updateLastNotifiedVersionKey = "sh.zdr.appUpdate.lastNotifiedVersionKey"
     }
 
     private func migrateExistingUserOnboardingIfNeeded(includeAsyncRestoredState: Bool) {
@@ -6641,6 +7286,13 @@ public final class HarnessCoordinator {
             hasCompletedOnboarding = false
             migrateExistingUserOnboardingIfNeeded(includeAsyncRestoredState: false)
         }
+        if let rawVoiceLang = userDefaults.string(forKey: PrefKey.voiceLanguageSelection) {
+            voiceLanguageSelection = ZDRVoiceLanguageSelection(rawStorageValue: rawVoiceLang)
+        }
+        if let notifData = userDefaults.data(forKey: PrefKey.notificationPreferences),
+           let decodedPrefs = try? JSONDecoder().decode(ZDRNotificationPreferences.self, from: notifData) {
+            notificationPreferences = decodedPrefs
+        }
     }
 
     private func savePreferences() {
@@ -6655,6 +7307,10 @@ public final class HarnessCoordinator {
         userDefaults.set(disableKeyboardLearning, forKey: PrefKey.disableKeyboardLearning)
         let encodedPrefs = connectionPreferencesByHarness.mapValues(\.rawValue)
         userDefaults.set(encodedPrefs, forKey: PrefKey.connectionPreferences)
+        userDefaults.set(voiceLanguageSelection.rawStorageValue, forKey: PrefKey.voiceLanguageSelection)
+        if let encodedNotif = try? JSONEncoder().encode(notificationPreferences) {
+            userDefaults.set(encodedNotif, forKey: PrefKey.notificationPreferences)
+        }
     }
 
     // MARK: - Transcript Conversion Helpers
@@ -6852,6 +7508,9 @@ public final class HarnessCoordinator {
         cloudSandboxSnapshots = []
         cloudSandboxGallerySnapshots = []
         cloudSandboxOperationError = nil
+        appUpdateStatus = .upToDate
+        isUpdateBannerDismissed = false
+        lastUpdateCheckError = nil
         streamingDraft.reset()
         remoteSessions = []
         activePlan = nil
@@ -7833,6 +8492,30 @@ public final class HarnessCoordinator {
             )
             cloudSandboxes = Array(qaCloudSandboxes.prefix(2))
             activeSheet = .accountHub
+
+        case .appUpdateRequired:
+            activeTarget = .zdrCloud
+            connectionState = .disconnected
+            messages = []
+            cloudAuthState = .signedIn(email: "alessandro@zdr.sh", accountName: "Alessandro", balanceEur: 24.50)
+            accountBalanceEur = 24.50
+            let sampleManifest = ZDRAppReleaseManifest(
+                latestVersion: "1.4.0",
+                latestBuild: 42,
+                minimumVersion: "1.4.0",
+                minimumBuild: 40,
+                graceHours: 48,
+                releasedAt: "2026-12-01T00:00:00Z",
+                enforceAfter: "2026-12-03T00:00:00Z",
+                releaseNotes: "Includes multilingual on-device voice dictation, privacy-first local notifications, and reliability fixes.",
+                updateURL: ZDRAppReleasePolicy.defaultUpdateURL.absoluteString
+            )
+            appUpdateStatus = .updateRequired(
+                manifest: sampleManifest,
+                updateURL: ZDRAppReleasePolicy.defaultUpdateURL
+            )
+            isUpdateBannerDismissed = false
+            activeSheet = nil
         }
     }
 }

@@ -17,12 +17,14 @@ final class CloudSandboxDetailViewModel {
     var copiedHostname = false
     var showRenameSheet = false
     var showResizeSheet = false
+    var deferredResizeTarget: CloudSandboxSize?
     var pendingResizeTarget: CloudSandboxSize?
     var showDeleteConfirmation = false
     var forkedBoxToSwitch: CloudSandboxSummary?
     var isForking = false
     var isDeleting = false
     var selectionTick = 0
+    private var copiedHostnameResetTask: Task<Void, Never>?
 
     init(
         coordinator: HarnessCoordinator,
@@ -40,10 +42,32 @@ final class CloudSandboxDetailViewModel {
         coordinator.cloudSandbox(forIdentifier: boxID)
     }
 
-    func copyHostname(_ hostname: String) {
+    func copyHostname(_ hostname: String, resetDelay: Duration = .milliseconds(1800)) {
         selectionTick += 1
         SafePasteboard.copySensitive(hostname)
         copiedHostname = true
+        copiedHostnameResetTask?.cancel()
+        copiedHostnameResetTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: resetDelay)
+            guard !Task.isCancelled, let self else { return }
+            self.copiedHostname = false
+        }
+    }
+
+    func cancelCopyReset() {
+        copiedHostnameResetTask?.cancel()
+        copiedHostnameResetTask = nil
+    }
+
+    func queueResizeFromSheet(_ targetSize: CloudSandboxSize) {
+        deferredResizeTarget = targetSize
+        showResizeSheet = false
+    }
+
+    func handleResizeSheetDismissed() {
+        guard let next = deferredResizeTarget else { return }
+        deferredResizeTarget = nil
+        pendingResizeTarget = next
     }
 
     func triggerLifecycle(action: CloudSandboxLifecycleAction) async {
@@ -51,7 +75,13 @@ final class CloudSandboxDetailViewModel {
         selectionTick += 1
         operationError = nil
         statusBannerMessage = nil
+        let previousBannerID = coordinator.bannerError?.id
         await coordinator.performCloudSandboxLifecycle(identifier: box.id, action: action)
+        if let newBanner = coordinator.bannerError,
+           newBanner.id != previousBannerID,
+           !newBanner.message.isEmpty {
+            operationError = newBanner.message
+        }
     }
 
     func applyPowerPatch(_ patch: CloudSandboxPatchRequest) async {
@@ -101,11 +131,18 @@ final class CloudSandboxDetailViewModel {
         isDeleting = true
         operationError = nil
         defer { isDeleting = false }
+        let previousBannerID = coordinator.bannerError?.id
         do {
             try await coordinator.deleteCloudSandbox(identifier: box.id)
             return true
         } catch {
-            operationError = error.localizedDescription
+            if let newBanner = coordinator.bannerError,
+               newBanner.id != previousBannerID,
+               !newBanner.message.isEmpty {
+                operationError = newBanner.message
+            } else {
+                operationError = error.localizedDescription
+            }
             return false
         }
     }
@@ -207,11 +244,15 @@ struct CloudSandboxDetailSheetView: View {
                     }
                 }
             }
-            .sheet(isPresented: $model.showResizeSheet) {
+            .sheet(
+                isPresented: $model.showResizeSheet,
+                onDismiss: {
+                    model.handleResizeSheetDismissed()
+                }
+            ) {
                 if let box = model.box {
                     SandboxUpgradeSizeSheet(currentBox: box) { targetSize in
-                        model.showResizeSheet = false
-                        model.pendingResizeTarget = targetSize
+                        model.queueResizeFromSheet(targetSize)
                     }
                 }
             }
@@ -269,6 +310,7 @@ struct CloudSandboxDetailSheetView: View {
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
         .task(id: model.boxID) { await model.subscribeToLifecycleEvents() }
+        .onDisappear { model.cancelCopyReset() }
         .sensoryFeedback(trigger: model.selectionTick) {
             hapticsEnabled ? .selection : nil
         }
@@ -317,6 +359,7 @@ struct CloudSandboxDetailSheetView: View {
         .listStyle(.insetGrouped)
         .listSectionSpacing(ZDRSpacing.sm)
         .scrollContentBackground(.hidden)
+        .scrollDismissesKeyboard(.interactively)
         .background(groupedListBackground)
         .zdrSoftScrollEdge()
         .refreshable { await model.refreshBox() }
@@ -893,6 +936,7 @@ struct SandboxRenameSheet: View {
             }
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
+            .scrollDismissesKeyboard(.interactively)
             .background(groupedListBackground)
             .navigationTitle("Rename sandbox")
             .navigationBarTitleDisplayMode(.inline)
@@ -1001,6 +1045,7 @@ final class SandboxShellViewModel {
     var copiedOutput: Bool = false
     var selectionTick = 0
     private var streamTask: Task<Void, Never>?
+    private var copiedOutputResetTask: Task<Void, Never>?
 
     init(
         coordinator: HarnessCoordinator,
@@ -1018,16 +1063,24 @@ final class SandboxShellViewModel {
         self.durationMs = initialDurationMs
     }
 
-    func copyOutput() {
+    func copyOutput(resetDelay: Duration = .milliseconds(1800)) {
         guard !outputText.isEmpty else { return }
         selectionTick += 1
         SafePasteboard.copySensitive(outputText)
         copiedOutput = true
+        copiedOutputResetTask?.cancel()
+        copiedOutputResetTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: resetDelay)
+            guard !Task.isCancelled, let self else { return }
+            self.copiedOutput = false
+        }
     }
 
     func cancel() {
         streamTask?.cancel()
         streamTask = nil
+        copiedOutputResetTask?.cancel()
+        copiedOutputResetTask = nil
         isRunning = false
     }
 
@@ -1038,6 +1091,7 @@ final class SandboxShellViewModel {
         selectionTick += 1
         commandInput = trimmed
         outputText = ""
+        copiedOutput = false
         exitCode = nil
         durationMs = nil
         timedOut = false
@@ -1239,7 +1293,7 @@ struct SandboxShellSubView: View {
                         }
                     }
 
-                    ScrollView(.horizontal, showsIndicators: true) {
+                    ScrollView([.horizontal, .vertical], showsIndicators: true) {
                         Text(model.outputText.isEmpty ? "Command output appears here." : model.outputText)
                             .font(ZDRTypography.codeBlock)
                             .foregroundStyle(model.outputText.isEmpty ? ZDRColor.inkTertiary : ZDRColor.inkPrimary)
@@ -1247,7 +1301,7 @@ struct SandboxShellSubView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .padding(ZDRSpacing.sm)
-                    .frame(minHeight: 140, alignment: .topLeading)
+                    .frame(minHeight: 140, maxHeight: 260, alignment: .topLeading)
                     .background(ZDRColor.codeWell, in: RoundedRectangle(cornerRadius: ZDRRadius.tool, style: .continuous))
                     .zdrHairlineBorder(in: RoundedRectangle(cornerRadius: ZDRRadius.tool, style: .continuous))
                 }
@@ -1259,6 +1313,7 @@ struct SandboxShellSubView: View {
         }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
+        .scrollDismissesKeyboard(.interactively)
         .background(groupedListBackground)
         .zdrSoftScrollEdge()
         .navigationTitle("Quick Shell")
@@ -1479,6 +1534,7 @@ struct SandboxFilesSubView: View {
         }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
+        .scrollDismissesKeyboard(.interactively)
         .background(groupedListBackground)
         .zdrSoftScrollEdge()
         .refreshable { await model.loadDirectory(model.currentDirectory) }
@@ -1540,6 +1596,7 @@ final class SandboxFileEditorViewModel {
     var isBinary: Bool = false
     var isLoading: Bool = false
     var isSaving: Bool = false
+    var showDiscardConfirmation: Bool = false
     var errorMessage: String?
     var statusMessage: String?
     var selectionTick = 0
@@ -1562,8 +1619,17 @@ final class SandboxFileEditorViewModel {
         }
     }
 
+    var hasUnsavedChanges: Bool {
+        !isLoading && !isBinary && !isTruncated && content != originalContent
+    }
+
     var canSave: Bool {
-        !isLoading && !isSaving && !isBinary && !isTruncated && content != originalContent
+        hasUnsavedChanges && !isSaving
+    }
+
+    func discardChanges() {
+        content = originalContent
+        showDiscardConfirmation = false
     }
 
     func copyContent() {
@@ -1617,6 +1683,7 @@ final class SandboxFileEditorViewModel {
 
 struct SandboxFileEditorSubView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dismiss) private var dismiss
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
     @State private var model: SandboxFileEditorViewModel
 
@@ -1694,8 +1761,11 @@ struct SandboxFileEditorSubView: View {
                 TextEditor(text: $model.content)
                     .font(ZDRTypography.codeBlock)
                     .foregroundStyle(ZDRColor.inkPrimary)
+                    .autocorrectionDisabled(true)
+                    .textInputAutocapitalization(.never)
                     .scrollContentBackground(.hidden)
-                    .disabled(model.isTruncated)
+                    .scrollDismissesKeyboard(.interactively)
+                    .disabled(model.isTruncated || model.isSaving)
                     .padding(ZDRSpacing.sm)
                     .background(ZDRColor.codeWell)
                     .accessibilityIdentifier("sandbox.fileEditor.textEditor")
@@ -1704,16 +1774,58 @@ struct SandboxFileEditorSubView: View {
         .background(groupedListBackground)
         .navigationTitle((model.filePath as NSString).lastPathComponent)
         .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(model.hasUnsavedChanges)
+        .interactiveDismissDisabled(model.hasUnsavedChanges)
         .toolbar {
+            if model.hasUnsavedChanges {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        model.showDiscardConfirmation = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "chevron.backward")
+                                .font(.body.weight(.semibold))
+                            Text("Back")
+                        }
+                    }
+                    .disabled(model.isSaving)
+                    .accessibilityIdentifier("sandbox.fileEditor.backButton")
+                }
+            }
             ToolbarItemGroup(placement: .topBarTrailing) {
                 if !model.isBinary && !model.content.isEmpty {
                     Button { model.copyContent() } label: { Image(systemName: "doc.on.doc") }
                         .accessibilityLabel(Text("Copy file content"))
                 }
-                Button("Save") { Task { await model.saveFile() } }
-                    .disabled(!model.canSave)
-                    .accessibilityIdentifier("sandbox.fileEditor.saveButton")
+                Button {
+                    Task { await model.saveFile() }
+                } label: {
+                    if model.isSaving {
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("Saving")
+                        }
+                    } else {
+                        Text("Save")
+                    }
+                }
+                .disabled(!model.canSave)
+                .accessibilityIdentifier("sandbox.fileEditor.saveButton")
             }
+        }
+        .confirmationDialog(
+            "Discard unsaved changes?",
+            isPresented: $model.showDiscardConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Discard changes", role: .destructive) {
+                model.discardChanges()
+                dismiss()
+            }
+            Button("Keep editing", role: .cancel) {}
+        } message: {
+            Text("Your edits to \((model.filePath as NSString).lastPathComponent) have not been saved.")
         }
         .task {
             if model.originalContent.isEmpty && !model.isBinary && model.totalBytes == 0 {
@@ -1809,14 +1921,18 @@ struct SandboxNewFileSheet: View {
                 Section {
                     TextEditor(text: $model.fileContent)
                         .font(ZDRTypography.codeBlock)
+                        .autocorrectionDisabled(true)
+                        .textInputAutocapitalization(.never)
                         .frame(minHeight: 140)
                         .listRowBackground(groupedRowBackground)
+                        .accessibilityIdentifier("sandbox.newFile.contentEditor")
                 } header: {
                     Text("Initial content").font(.footnote.weight(.medium)).foregroundStyle(ZDRColor.inkSecondary).textCase(nil)
                 }
             }
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
+            .scrollDismissesKeyboard(.interactively)
             .background(groupedListBackground)
             .navigationTitle("New file")
             .navigationBarTitleDisplayMode(.inline)
@@ -1825,8 +1941,18 @@ struct SandboxNewFileSheet: View {
                     Button("Cancel") { dismiss() }.disabled(model.isSaving)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Create") {
+                    Button {
                         Task { if await model.create() { dismiss() } }
+                    } label: {
+                        if model.isSaving {
+                            HStack(spacing: 6) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("Creating")
+                            }
+                        } else {
+                            Text("Create")
+                        }
                     }
                     .disabled(!model.isValidName || model.isSaving)
                     .accessibilityIdentifier("sandbox.newFile.createButton")
@@ -2017,6 +2143,7 @@ struct SandboxTelemetrySubView: View {
         }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
+        .scrollDismissesKeyboard(.interactively)
         .background(groupedListBackground)
         .zdrSoftScrollEdge()
         .refreshable { await model.refreshTelemetry() }
@@ -2401,6 +2528,7 @@ struct SandboxSnapshotsSubView: View {
         }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
+        .scrollDismissesKeyboard(.interactively)
         .background(groupedListBackground)
         .zdrSoftScrollEdge()
         .refreshable { await model.loadSnapshotsIfNeeded() }
@@ -2502,6 +2630,7 @@ final class SandboxPortsViewModel {
     var copiedPort: Int?
     var showExposeSheet: Bool = false
     var selectionTick = 0
+    private var copiedPortResetTask: Task<Void, Never>?
 
     init(coordinator: HarnessCoordinator, boxID: String, initialPorts: [CloudSandboxPort]? = nil) {
         self.coordinator = coordinator
@@ -2509,11 +2638,23 @@ final class SandboxPortsViewModel {
         self.ports = initialPorts ?? coordinator.cloudSandbox(forIdentifier: boxID)?.ports ?? []
     }
 
-    func copyURL(for port: CloudSandboxPort) {
+    func copyURL(for port: CloudSandboxPort, resetDelay: Duration = .milliseconds(1800)) {
         guard !port.url.isEmpty else { return }
         selectionTick += 1
         SafePasteboard.copySensitive(port.url)
         copiedPort = port.port
+        copiedPortResetTask?.cancel()
+        let portNumber = port.port
+        copiedPortResetTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: resetDelay)
+            guard !Task.isCancelled, let self, self.copiedPort == portNumber else { return }
+            self.copiedPort = nil
+        }
+    }
+
+    func cancelCopyReset() {
+        copiedPortResetTask?.cancel()
+        copiedPortResetTask = nil
     }
 
     func refreshPorts() async {
@@ -2569,6 +2710,8 @@ final class SandboxPortsViewModel {
 
 struct SandboxPortsSubView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.openURL) private var openURL
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
     @State private var model: SandboxPortsViewModel
 
@@ -2637,6 +2780,7 @@ struct SandboxPortsSubView: View {
         }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
+        .scrollDismissesKeyboard(.interactively)
         .background(groupedListBackground)
         .zdrSoftScrollEdge()
         .refreshable { await model.refreshPorts() }
@@ -2648,6 +2792,7 @@ struct SandboxPortsSubView: View {
             }
         }
         .task { await model.refreshPorts() }
+        .onDisappear { model.cancelCopyReset() }
         .sensoryFeedback(trigger: model.selectionTick) {
             hapticsEnabled ? .selection : nil
         }
@@ -2659,36 +2804,99 @@ struct SandboxPortsSubView: View {
             get: { port.access == .public },
             set: { makePublic in Task { await model.updateAccess(for: port, makePublic: makePublic) } }
         )
+        let validatedPublicURL: ValidatedExternalURL? = port.access == .public
+            ? SafeURLValidator.validateExternalLink(port.url)
+            : nil
 
         return VStack(alignment: .leading, spacing: ZDRSpacing.xs) {
-            HStack {
-                Text("Port \(port.port)").font(.body.monospacedDigit().weight(.medium)).foregroundStyle(ZDRColor.inkPrimary)
-                Spacer()
-                if isPrivateOnly {
-                    Text("Private only").font(.caption).foregroundStyle(ZDRColor.inkTertiary)
-                } else {
-                    Toggle("Public", isOn: isPublicBinding)
-                        .labelsHidden()
-                        .tint(ZDRColor.positive)
-                        .accessibilityLabel(Text("Public access for port \(port.port)"))
+            if isPrivateOnly {
+                HStack {
+                    Text("Port \(port.port)")
+                        .font(.body.monospacedDigit().weight(.medium))
+                        .foregroundStyle(ZDRColor.inkPrimary)
+                    Spacer()
+                    Text("Private only")
+                        .font(.caption)
+                        .foregroundStyle(ZDRColor.inkTertiary)
+                }
+            } else if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: ZDRSpacing.xs) {
+                    Text("Port \(port.port)")
+                        .font(.body.monospacedDigit().weight(.medium))
+                        .foregroundStyle(ZDRColor.inkPrimary)
+                    Toggle(isOn: isPublicBinding) {
+                        Text("Public URL")
+                            .font(.subheadline)
+                            .foregroundStyle(ZDRColor.inkSecondary)
+                    }
+                    .tint(ZDRColor.positive)
+                    .accessibilityLabel(Text("Public URL for port \(port.port)"))
+                }
+            } else {
+                HStack(spacing: ZDRSpacing.sm) {
+                    Text("Port \(port.port)")
+                        .font(.body.monospacedDigit().weight(.medium))
+                        .foregroundStyle(ZDRColor.inkPrimary)
+                    Spacer(minLength: ZDRSpacing.xs)
+                    Toggle(isOn: isPublicBinding) {
+                        Text("Public URL")
+                            .font(.subheadline)
+                            .foregroundStyle(ZDRColor.inkSecondary)
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                    .tint(ZDRColor.positive)
+                    .accessibilityLabel(Text("Public URL for port \(port.port)"))
                 }
             }
 
             if !port.url.isEmpty {
-                Button { model.copyURL(for: port) } label: {
-                    HStack(spacing: 5) {
-                        Text(port.url).font(.caption.monospaced()).foregroundStyle(ZDRColor.inkSecondary).lineLimit(1).truncationMode(.middle)
-                        Image(systemName: model.copiedPort == port.port ? "checkmark" : "doc.on.doc")
-                            .font(.caption2)
-                            .foregroundStyle(model.copiedPort == port.port ? ZDRColor.positive : ZDRColor.inkTertiary)
+                HStack(alignment: .center, spacing: ZDRSpacing.sm) {
+                    Button { model.copyURL(for: port) } label: {
+                        HStack(spacing: 5) {
+                            Text(port.url)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(ZDRColor.inkSecondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Image(systemName: model.copiedPort == port.port ? "checkmark" : "doc.on.doc")
+                                .font(.caption2)
+                                .foregroundStyle(model.copiedPort == port.port ? ZDRColor.positive : ZDRColor.inkTertiary)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(Text(model.copiedPort == port.port ? "Copied URL for port \(port.port)" : "Copy URL for port \(port.port)"))
+                    .accessibilityIdentifier("sandbox.ports.copy.\(port.port)")
+
+                    if let validated = validatedPublicURL {
+                        Button {
+                            model.selectionTick += 1
+                            openURL(validated.url)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text("Open")
+                                    .font(.caption.weight(.medium))
+                                Image(systemName: "arrow.up.right")
+                                    .font(.caption2.weight(.semibold))
+                            }
+                            .foregroundStyle(ZDRColor.inkPrimary)
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: 36)
+                            .background(ZDRColor.surface, in: Capsule())
+                            .zdrHairlineBorder(in: Capsule())
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(Text("Open public URL for port \(port.port)"))
+                        .accessibilityIdentifier("sandbox.ports.open.\(port.port)")
                     }
                 }
-                .buttonStyle(.plain)
             }
         }
         .padding(.vertical, 2)
         .listRowBackground(groupedRowBackground)
-        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button(role: .destructive) { Task { await model.deletePort(port.port) } } label: {
                 Label("Remove", systemImage: "trash")
             }
@@ -2796,6 +3004,7 @@ struct SandboxExposePortSheet: View {
             }
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
+            .scrollDismissesKeyboard(.interactively)
             .background(groupedListBackground)
             .navigationTitle("Expose port")
             .navigationBarTitleDisplayMode(.inline)
@@ -2886,7 +3095,21 @@ final class SandboxNetworkViewModel {
         isLoading = false
     }
 
+    func commitPendingEntries() {
+        let cleanedAllow = newAllowEntry.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanedAllow.isEmpty {
+            if !allowEntries.contains(cleanedAllow) { allowEntries.append(cleanedAllow) }
+            newAllowEntry = ""
+        }
+        let cleanedDeny = newDenyEntry.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanedDeny.isEmpty {
+            if !denyEntries.contains(cleanedDeny) { denyEntries.append(cleanedDeny) }
+            newDenyEntry = ""
+        }
+    }
+
     func savePolicy() async {
+        commitPendingEntries()
         isSaving = true
         errorMessage = nil
         statusMessage = nil
@@ -3039,6 +3262,7 @@ struct SandboxNetworkSubView: View {
         }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
+        .scrollDismissesKeyboard(.interactively)
         .background(groupedListBackground)
         .zdrSoftScrollEdge()
         .navigationTitle("Network Access")

@@ -62,14 +62,23 @@ final class ZDRAppUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Paired devices"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["Privacy and security"].waitForExistence(timeout: 5))
 
-        // Scroll native insetGrouped list to materialize lower sections
+        // Scroll native insetGrouped list to materialize lower sections (Build 16 adds Voice & Notifications)
         let settingsList = app.collectionViews.firstMatch
-        if settingsList.exists {
-            settingsList.swipeUp()
-        } else {
-            app.swipeUp()
+        for _ in 0..<4 where !app.staticTexts["Appearance"].exists {
+            if settingsList.exists {
+                settingsList.swipeUp()
+            } else {
+                app.swipeUp()
+            }
         }
         XCTAssertTrue(app.staticTexts["Appearance"].waitForExistence(timeout: 5))
+        for _ in 0..<4 where !app.staticTexts["About"].exists {
+            if settingsList.exists {
+                settingsList.swipeUp()
+            } else {
+                app.swipeUp()
+            }
+        }
         XCTAssertTrue(app.staticTexts["About"].waitForExistence(timeout: 5))
     }
 
@@ -101,9 +110,13 @@ final class ZDRAppUITests: XCTestCase {
 
         XCTAssertTrue(app.navigationBars["Models"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["ZDR Cloud models"].waitForExistence(timeout: 5))
-        let effortSegment = app.segmentedControls.firstMatch.buttons["High"]
-        if effortSegment.waitForExistence(timeout: 2) {
-            effortSegment.tap()
+        let reasoningMenu = app.buttons["modelPicker.reasoningMenu"]
+        if reasoningMenu.waitForExistence(timeout: 3) {
+            reasoningMenu.tap()
+            let highOption = app.buttons["High"].firstMatch
+            if highOption.waitForExistence(timeout: 2) {
+                highOption.tap()
+            }
         }
         let secondModel = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'settings.model.'")).element(boundBy: 1)
         if secondModel.waitForExistence(timeout: 3) {
@@ -114,36 +127,37 @@ final class ZDRAppUITests: XCTestCase {
 
         XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5))
 
-        // Scroll to verify Lock with Face ID, Private keyboard, Haptics, Appearance, Burn, and Sign out
+        // Scroll to verify Lock with Face ID, Private keyboard, Haptics, Burn, Appearance, About, and Sign out
         let settingsList = app.collectionViews.firstMatch
-        if settingsList.exists {
-            settingsList.swipeUp()
-        } else {
-            app.swipeUp()
+        let burnAllBtn = app.buttons["settings.burnAllDataButton"]
+        for _ in 0..<3 where !burnAllBtn.exists {
+            if settingsList.exists {
+                settingsList.swipeUp()
+            } else {
+                app.swipeUp()
+            }
         }
         let faceIDToggle = app.switches["settings.lockWithFaceIDToggle"].firstMatch
-        if faceIDToggle.waitForExistence(timeout: 3), (faceIDToggle.value as? String) == "0" {
+        if faceIDToggle.waitForExistence(timeout: 2), faceIDToggle.isHittable, (faceIDToggle.value as? String) == "0" {
             faceIDToggle.tap()
         }
         let privateKeyboardToggle = app.switches["Private keyboard"].firstMatch
-        if privateKeyboardToggle.waitForExistence(timeout: 3) {
+        if privateKeyboardToggle.waitForExistence(timeout: 2), privateKeyboardToggle.isHittable {
             privateKeyboardToggle.tap()
             privateKeyboardToggle.tap()
         }
         let hapticsToggle = app.switches["Haptic feedback"].firstMatch
-        if hapticsToggle.waitForExistence(timeout: 3) {
+        if hapticsToggle.waitForExistence(timeout: 2), hapticsToggle.isHittable {
             hapticsToggle.tap()
             hapticsToggle.tap()
         }
-        let lightSegment = app.segmentedControls["settings.appearancePicker"].buttons["Light"]
-        if lightSegment.waitForExistence(timeout: 3) {
-            lightSegment.tap()
-            let systemSegment = app.segmentedControls["settings.appearancePicker"].buttons["System"]
-            if systemSegment.waitForExistence(timeout: 2) {
-                systemSegment.tap()
+        for _ in 0..<2 where !burnAllBtn.isHittable {
+            if settingsList.exists {
+                settingsList.swipeUp()
+            } else {
+                app.swipeUp()
             }
         }
-        let burnAllBtn = app.buttons["settings.burnAllDataButton"]
         XCTAssertTrue(burnAllBtn.waitForExistence(timeout: 5))
         burnAllBtn.tap()
         let burnQuery = app.buttons.matching(NSPredicate(format: "label == 'Burn all local data'"))
@@ -155,8 +169,23 @@ final class ZDRAppUITests: XCTestCase {
         } else if app.sheets.buttons["Burn all local data"].waitForExistence(timeout: 2) {
             app.sheets.buttons["Burn all local data"].tap()
         }
+        for _ in 0..<4 where !app.staticTexts["Appearance"].exists {
+            if settingsList.exists {
+                settingsList.swipeUp()
+            } else {
+                app.swipeUp()
+            }
+        }
         XCTAssertTrue(app.staticTexts["Appearance"].waitForExistence(timeout: 5))
-        for _ in 0..<3 where !app.staticTexts["About"].exists {
+        let lightSegment = app.segmentedControls["settings.appearancePicker"].buttons["Light"]
+        if lightSegment.waitForExistence(timeout: 3), lightSegment.isHittable {
+            lightSegment.tap()
+            let systemSegment = app.segmentedControls["settings.appearancePicker"].buttons["System"]
+            if systemSegment.waitForExistence(timeout: 2), systemSegment.isHittable {
+                systemSegment.tap()
+            }
+        }
+        for _ in 0..<4 where !app.staticTexts["About"].exists {
             if settingsList.exists {
                 settingsList.swipeUp()
             } else {
@@ -164,12 +193,28 @@ final class ZDRAppUITests: XCTestCase {
             }
         }
         XCTAssertTrue(app.staticTexts["About"].waitForExistence(timeout: 5))
-        if settingsList.exists {
-            settingsList.swipeUp()
-        }
         let signOutBtn = app.buttons["settings.signOutButton"]
-        if signOutBtn.waitForExistence(timeout: 3) {
+        for _ in 0..<3 where !signOutBtn.exists {
+            if settingsList.exists {
+                settingsList.swipeUp()
+            } else {
+                app.swipeUp()
+            }
+        }
+        if signOutBtn.waitForExistence(timeout: 3), signOutBtn.isHittable {
             signOutBtn.tap()
+            // Build 16 gates Sign out behind a confirmation dialog
+            let signOutQuery = app.buttons.matching(NSPredicate(format: "label == 'Sign out'"))
+            if signOutQuery.count >= 2 {
+                let confirmSignOut = signOutQuery.element(boundBy: signOutQuery.count - 1)
+                if confirmSignOut.waitForExistence(timeout: 3) {
+                    confirmSignOut.tap()
+                }
+            } else if app.sheets.buttons["Sign out"].waitForExistence(timeout: 2) {
+                app.sheets.buttons["Sign out"].tap()
+            } else if app.buttons["Cancel"].firstMatch.waitForExistence(timeout: 2) {
+                app.buttons["Cancel"].firstMatch.tap()
+            }
         }
         let closeSettings = app.buttons["Close"].firstMatch
         if closeSettings.waitForExistence(timeout: 3) {
@@ -418,9 +463,18 @@ final class ZDRAppUITests: XCTestCase {
         XCTAssertTrue(pairButton.waitForExistence(timeout: 5))
         pairButton.tap()
 
+        let copyCommandBtn = app.buttons["pairing.copyCommandButton"]
+        if copyCommandBtn.waitForExistence(timeout: 3) {
+            copyCommandBtn.tap()
+        }
+
         let enterManual = app.buttons["pairing.enterManualButton"]
         XCTAssertTrue(enterManual.waitForExistence(timeout: 5))
         enterManual.tap()
+        let pasteManualBtn = app.buttons["pairing.pasteButton"]
+        if pasteManualBtn.waitForExistence(timeout: 3) {
+            pasteManualBtn.tap()
+        }
         let manualField = app.textViews["pairing.manualTextField"].exists
             ? app.textViews["pairing.manualTextField"]
             : app.textFields["pairing.manualTextField"]
@@ -430,11 +484,17 @@ final class ZDRAppUITests: XCTestCase {
         let continueBtn = app.buttons["Continue"].firstMatch
         if continueBtn.waitForExistence(timeout: 3) {
             continueBtn.tap()
-            let tryAgainBtn = app.buttons["Try again"].firstMatch
-            if tryAgainBtn.waitForExistence(timeout: 4) {
-                tryAgainBtn.tap()
-                XCTAssertTrue(enterManual.waitForExistence(timeout: 5))
-                enterManual.tap()
+            // Build 16 preserves manual entry input and displays an inline error notice
+            let manualError = app.otherElements["pairing.manualErrorNotice"].exists
+                ? app.otherElements["pairing.manualErrorNotice"]
+                : app.staticTexts["pairing.manualErrorNotice"]
+            if !manualError.waitForExistence(timeout: 3) {
+                let tryAgainBtn = app.buttons["Try again"].firstMatch
+                if tryAgainBtn.waitForExistence(timeout: 2) {
+                    tryAgainBtn.tap()
+                    XCTAssertTrue(enterManual.waitForExistence(timeout: 5))
+                    enterManual.tap()
+                }
             }
         }
 
@@ -503,16 +563,26 @@ final class ZDRAppUITests: XCTestCase {
         XCTAssertTrue(clearButton.waitForExistence(timeout: 5))
         clearButton.tap()
         XCTAssertTrue(app.staticTexts["No matching conversations"].waitForNonExistence(timeout: 5))
+        // Dismiss search keyboard so lower sidebar actions (Delete, Burn All, Account row) are unhindered
+        if app.keyboards.count > 0 {
+            searchField.typeText("\n")
+        }
 
-        // Delete a conversation via context menu
+        // Delete a conversation via context menu (Build 16 requires destructive confirmation)
         let rowCountBeforeDelete = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'sessions.row.'")).count
-        if rowCountBeforeDelete >= 2 {
-            let lastRow = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'sessions.row.'")).element(boundBy: rowCountBeforeDelete - 1)
-            if lastRow.waitForExistence(timeout: 3) {
-                lastRow.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).press(forDuration: 1.0)
+        if rowCountBeforeDelete >= 1 {
+            let rowToDelete = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'sessions.row.'")).firstMatch
+            if rowToDelete.waitForExistence(timeout: 3) {
+                rowToDelete.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).press(forDuration: 1.0)
                 let deleteAction = app.buttons["Delete"].firstMatch
                 if deleteAction.waitForExistence(timeout: 3) {
                     deleteAction.tap()
+                    let confirmDelete = app.buttons["Delete conversation"].firstMatch
+                    if confirmDelete.waitForExistence(timeout: 3) {
+                        confirmDelete.tap()
+                    } else if app.buttons["Cancel"].firstMatch.waitForExistence(timeout: 2) {
+                        app.buttons["Cancel"].firstMatch.tap()
+                    }
                 }
             }
         }
@@ -566,6 +636,8 @@ final class ZDRAppUITests: XCTestCase {
             let accountRow = app.buttons["sessions.accountRow"]
             if accountRow.waitForExistence(timeout: 3) {
                 accountRow.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+                // Build 16: bottom account row opens Account Hub while the gear button opens Settings
+                XCTAssertTrue(app.navigationBars["Account"].waitForExistence(timeout: 5))
             }
         }
     }
@@ -691,12 +763,14 @@ final class ZDRAppUITests: XCTestCase {
         }
 
         let settingsList = app.collectionViews.firstMatch
-        if settingsList.exists {
-            settingsList.swipeUp()
-        } else {
-            app.swipeUp()
-        }
         let burnButton = app.buttons["settings.burnAllDataButton"]
+        for _ in 0..<3 where !burnButton.isHittable {
+            if settingsList.exists {
+                settingsList.swipeUp()
+            } else {
+                app.swipeUp()
+            }
+        }
         XCTAssertTrue(burnButton.waitForExistence(timeout: 5))
         burnButton.tap()
         let cancelBtn = app.buttons["Cancel"].firstMatch
@@ -1077,6 +1151,20 @@ final class ZDRAppUITests: XCTestCase {
                 _ = renameAlert.waitForNonExistence(timeout: 4)
             }
         }
+        // Exercise remote session delete confirmation dialog (Build 16)
+        if remoteRow1.waitForExistence(timeout: 3) {
+            remoteRow1.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).press(forDuration: 1.0)
+            let deleteRemote = app.buttons["Delete"].firstMatch
+            if deleteRemote.waitForExistence(timeout: 3) {
+                deleteRemote.tap()
+                let confirmRemoteDelete = app.buttons["Delete conversation"].firstMatch
+                if confirmRemoteDelete.waitForExistence(timeout: 3) {
+                    confirmRemoteDelete.tap()
+                } else if app.buttons["Cancel"].firstMatch.waitForExistence(timeout: 2) {
+                    app.buttons["Cancel"].firstMatch.tap()
+                }
+            }
+        }
         let remoteRow2 = app.buttons["sessions.remoteRow.remote-qa-2"]
         if remoteRow2.waitForExistence(timeout: 4) {
             remoteRow2.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
@@ -1393,9 +1481,23 @@ final class ZDRAppUITests: XCTestCase {
                 resumeButton.tap()
             }
         }
-        let rebuildButton = app.buttons["Rebuild agent"]
+        let rebuildButton = app.buttons["agent.rebuildButton"].exists
+            ? app.buttons["agent.rebuildButton"]
+            : app.buttons["Rebuild agent"]
         if rebuildButton.waitForExistence(timeout: 3), rebuildButton.isHittable {
             rebuildButton.tap()
+            // Build 16 gates Rebuild behind a confirmation dialog
+            let rebuildQuery = app.buttons.matching(NSPredicate(format: "label == 'Rebuild agent'"))
+            if rebuildQuery.count >= 2 {
+                let confirmRebuild = rebuildQuery.element(boundBy: rebuildQuery.count - 1)
+                if confirmRebuild.waitForExistence(timeout: 3) {
+                    confirmRebuild.tap()
+                }
+            } else if app.buttons["Cancel"].firstMatch.waitForExistence(timeout: 2) {
+                app.buttons["Cancel"].firstMatch.tap()
+            } else {
+                app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.15)).tap()
+            }
         }
         let refreshButton = app.buttons["Refresh"]
         if refreshButton.waitForExistence(timeout: 3), refreshButton.isHittable {
@@ -1490,6 +1592,7 @@ final class ZDRAppUITests: XCTestCase {
         let sandboxesPredicate = NSPredicate(format: "label CONTAINS 'Cloud sandboxes' AND label CONTAINS '2'")
         XCTAssertTrue(
             app.staticTexts.matching(sandboxesPredicate).firstMatch.waitForExistence(timeout: 5)
+                || app.buttons["account.cloudSandboxesRow"].exists
                 || app.otherElements["account.cloudSandboxesRow"].exists
                 || app.staticTexts["Cloud sandboxes"].exists
         )
@@ -1518,10 +1621,148 @@ final class ZDRAppUITests: XCTestCase {
             }
         }
 
-        // Dismiss sheet cleanly
-        let closeButton = app.buttons["Close"].firstMatch
-        XCTAssertTrue(closeButton.waitForExistence(timeout: 5))
-        closeButton.tap()
-        XCTAssertTrue(app.navigationBars["Account"].waitForNonExistence(timeout: 5))
+        // Tap Cloud sandboxes row to verify navigation to Targets (Build 16)
+        let sandboxesRow = app.buttons["account.cloudSandboxesRow"]
+        for _ in 0..<3 where !sandboxesRow.isHittable {
+            if list.exists { list.swipeUp() } else { app.swipeUp() }
+        }
+        if sandboxesRow.waitForExistence(timeout: 3), sandboxesRow.isHittable {
+            sandboxesRow.tap()
+            if app.navigationBars["Targets"].waitForExistence(timeout: 4) {
+                app.buttons["Close"].firstMatch.tap()
+            }
+        } else {
+            // Dismiss sheet cleanly
+            let closeButton = app.buttons["Close"].firstMatch
+            XCTAssertTrue(closeButton.waitForExistence(timeout: 5))
+            closeButton.tap()
+            XCTAssertTrue(app.navigationBars["Account"].waitForNonExistence(timeout: 5))
+        }
+    }
+
+    @MainActor
+    func testBuild16UpdateGateAndSettingsVoiceNotifications() throws {
+        // 1. Update-required gate (--qa-scene app-update-required)
+        let app = XCUIApplication()
+        app.launchArguments = ["--qa-scene", "app-update-required"]
+        app.launch()
+
+        let gateRoot = app.otherElements["updateGate.root"].exists
+            ? app.otherElements["updateGate.root"]
+            : app.descendants(matching: .any)["updateGate.root"]
+        XCTAssertTrue(gateRoot.waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["updateGate.title"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["updateGate.updateButton"].waitForExistence(timeout: 5))
+        let recheckButton = app.buttons["updateGate.recheckButton"]
+        XCTAssertTrue(recheckButton.waitForExistence(timeout: 5))
+        let burnButton = app.buttons["updateGate.burnButton"]
+        XCTAssertTrue(burnButton.waitForExistence(timeout: 5))
+
+        // Exercise Check again button and Burn local data confirmation dialog on update gate
+        if recheckButton.isHittable {
+            recheckButton.tap()
+        }
+        if burnButton.isHittable {
+            burnButton.tap()
+            let cancelBurn = app.buttons["Cancel"].firstMatch
+            if cancelBurn.waitForExistence(timeout: 3) {
+                cancelBurn.tap()
+            } else {
+                app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.15)).tap()
+            }
+        }
+
+        // 2. Settings renders Voice & Dictation, Notifications, Check for updates, and History downgrade confirmation
+        app.terminate()
+        app.launchArguments = ["--qa-scene", "settings"]
+        app.launch()
+
+        XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 8))
+        let settingsList = app.collectionViews.firstMatch
+
+        // Trigger destructive history downgrade confirmation dialogs and cancel cleanly
+        let historyPicker = app.buttons["settings.historyPolicyPicker"].firstMatch
+        for _ in 0..<4 where !historyPicker.isHittable {
+            if settingsList.exists { settingsList.swipeUp() } else { app.swipeUp() }
+        }
+        if historyPicker.waitForExistence(timeout: 4), historyPicker.isHittable {
+            historyPicker.tap()
+            let tempOption = app.buttons["Temporary (RAM only)"].firstMatch
+            if tempOption.waitForExistence(timeout: 3) {
+                tempOption.tap()
+                let cancelDowngrade = app.buttons["Cancel"].firstMatch
+                if cancelDowngrade.waitForExistence(timeout: 3) {
+                    cancelDowngrade.tap()
+                } else {
+                    app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.15)).tap()
+                }
+            }
+            if historyPicker.isHittable {
+                historyPicker.tap()
+                let autoBurnOption = app.buttons["Auto-burn after 24 hours"].firstMatch
+                if autoBurnOption.waitForExistence(timeout: 3) {
+                    autoBurnOption.tap()
+                    let cancelDowngrade = app.buttons["Cancel"].firstMatch
+                    if cancelDowngrade.waitForExistence(timeout: 3) {
+                        cancelDowngrade.tap()
+                    } else {
+                        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.15)).tap()
+                    }
+                }
+            }
+        }
+
+        let voicePicker = app.buttons["settings.voiceLanguagePicker"]
+        for _ in 0..<5 where !voicePicker.exists {
+            if settingsList.exists { settingsList.swipeUp() } else { app.swipeUp() }
+        }
+        XCTAssertTrue(voicePicker.waitForExistence(timeout: 5))
+        if voicePicker.isHittable {
+            voicePicker.tap()
+            let autoOption = app.buttons["Automatic"].firstMatch
+            if autoOption.waitForExistence(timeout: 3) {
+                autoOption.tap()
+            } else {
+                app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.15)).tap()
+            }
+        }
+
+        let notificationsToggle = app.switches["settings.notificationsToggle"].firstMatch
+        for _ in 0..<4 where !notificationsToggle.exists {
+            if settingsList.exists { settingsList.swipeUp() } else { app.swipeUp() }
+        }
+        XCTAssertTrue(notificationsToggle.waitForExistence(timeout: 5))
+
+        let checkUpdatesRow = app.buttons["settings.checkForUpdatesRow"]
+        for _ in 0..<5 where !checkUpdatesRow.exists {
+            if settingsList.exists { settingsList.swipeUp() } else { app.swipeUp() }
+        }
+        XCTAssertTrue(checkUpdatesRow.waitForExistence(timeout: 5))
+        if checkUpdatesRow.isHittable {
+            checkUpdatesRow.tap()
+        }
+
+        // 3. Plan "Request changes" opens inline feedback banner and sends revision feedback
+        app.terminate()
+        app.launchArguments = ["--qa-scene", "canvas-agent-plan"]
+        app.launch()
+
+        let reviseButton = app.buttons["agent.planReviseButton"]
+        XCTAssertTrue(reviseButton.waitForExistence(timeout: 8))
+        reviseButton.tap()
+        let feedbackBanner = app.otherElements["composer.planFeedbackBanner"].exists
+            ? app.otherElements["composer.planFeedbackBanner"]
+            : app.descendants(matching: .any)["composer.planFeedbackBanner"]
+        XCTAssertTrue(feedbackBanner.waitForExistence(timeout: 5))
+
+        let textField = app.textViews["composer.textField"].exists
+            ? app.textViews["composer.textField"]
+            : app.textFields["composer.textField"]
+        XCTAssertTrue(textField.waitForExistence(timeout: 5))
+        textField.tap()
+        textField.typeText("Add a unit test for timeout recovery")
+        let sendFeedbackBtn = app.buttons["composer.actionButton"]
+        XCTAssertTrue(sendFeedbackBtn.waitForExistence(timeout: 4))
+        sendFeedbackBtn.tap()
     }
 }

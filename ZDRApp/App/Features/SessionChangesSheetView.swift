@@ -9,12 +9,25 @@ struct SessionChangesSheetView: View {
     @Bindable var coordinator: HarnessCoordinator
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
 
     @State private var pendingRewindCheckpoint: CheckpointInfo?
-    @State private var isRewinding = false
+    @State private var isRewinding: Bool
+    @State private var rewindingCheckpointID: String?
+    @State private var rewindErrorMessage: String?
     @State private var selectionTick = 0
     @State private var rewindTick = 0
+
+    init(
+        coordinator: HarnessCoordinator,
+        initialIsRewinding: Bool = false,
+        initialRewindError: String? = nil
+    ) {
+        self.coordinator = coordinator
+        _isRewinding = State(initialValue: initialIsRewinding)
+        _rewindErrorMessage = State(initialValue: initialRewindError)
+    }
 
     var body: some View {
         NavigationStack {
@@ -29,6 +42,16 @@ struct SessionChangesSheetView: View {
                 } else {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: ZDRSpacing.lg) {
+                            if let rewindErrorMessage, !rewindErrorMessage.isEmpty {
+                                ZDRSectionNotice(
+                                    systemImage: "exclamationmark.triangle.fill",
+                                    message: rewindErrorMessage,
+                                    tone: .danger,
+                                    actionTitle: "Dismiss",
+                                    onAction: { self.rewindErrorMessage = nil }
+                                )
+                                .accessibilityIdentifier("changes.rewindErrorNotice")
+                            }
                             if !coordinator.sessionDiffs.isEmpty {
                                 diffsSection
                             }
@@ -71,9 +94,7 @@ struct SessionChangesSheetView: View {
                     pendingRewindCheckpoint = nil
                     rewindTick += 1
                     Task {
-                        isRewinding = true
-                        await coordinator.rewindToCheckpoint(id: checkpoint.id)
-                        isRewinding = false
+                        await performRewind(to: checkpoint)
                     }
                 }
                 Button("Cancel", role: .cancel) {
@@ -118,7 +139,6 @@ struct SessionChangesSheetView: View {
                     removedLines: diff.removedLines,
                     maxHeight: nil,
                     onCopy: { text in
-                        selectionTick += 1
                         SafePasteboard.copySensitive(text)
                     }
                 )
@@ -138,6 +158,13 @@ struct SessionChangesSheetView: View {
                     .font(ZDRTypography.micro.weight(.medium))
                     .foregroundStyle(ZDRColor.inkSecondary)
                     .accessibilityAddTraits(.isHeader)
+                if isRewinding {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(ZDRColor.inkSecondary)
+                        .accessibilityLabel(Text("Rewinding workspace"))
+                        .accessibilityIdentifier("changes.rewindingIndicator")
+                }
                 Spacer(minLength: ZDRSpacing.xs)
                 Text("\(coordinator.checkpoints.count)")
                     .font(ZDRTypography.micro.monospacedDigit())
@@ -158,48 +185,108 @@ struct SessionChangesSheetView: View {
         }
     }
 
+    @ViewBuilder
     private func checkpointRow(_ checkpoint: CheckpointInfo) -> some View {
-        HStack(spacing: ZDRSpacing.sm) {
-            Image(systemName: "clock.arrow.circlepath")
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(ZDRColor.inkSecondary)
-                .frame(width: 22, alignment: .center)
-                .accessibilityHidden(true)
+        Group {
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: ZDRSpacing.xs) {
+                    HStack(alignment: .top, spacing: ZDRSpacing.sm) {
+                        Image(systemName: "clock.arrow.circlepath")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(ZDRColor.inkSecondary)
+                            .frame(width: 22, alignment: .center)
+                            .padding(.top, 2)
+                            .accessibilityHidden(true)
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text(checkpoint.label)
-                    .font(ZDRTypography.listTitle)
-                    .foregroundStyle(ZDRColor.inkPrimary)
-                    .fixedSize(horizontal: false, vertical: true)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(checkpoint.label)
+                                .font(ZDRTypography.listTitle)
+                                .foregroundStyle(ZDRColor.inkPrimary)
+                                .fixedSize(horizontal: false, vertical: true)
 
-                Text(Self.formattedCheckpointTime(createdAtMs: checkpoint.createdAtMs))
-                    .font(ZDRTypography.micro.monospacedDigit())
-                    .foregroundStyle(ZDRColor.inkTertiary)
+                            Text(Self.formattedCheckpointTime(createdAtMs: checkpoint.createdAtMs))
+                                .font(ZDRTypography.micro.monospacedDigit())
+                                .foregroundStyle(ZDRColor.inkTertiary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+
+                    rewindButton(for: checkpoint)
+                }
+            } else {
+                HStack(spacing: ZDRSpacing.sm) {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(ZDRColor.inkSecondary)
+                        .frame(width: 22, alignment: .center)
+                        .accessibilityHidden(true)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(checkpoint.label)
+                            .font(ZDRTypography.listTitle)
+                            .foregroundStyle(ZDRColor.inkPrimary)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        Text(Self.formattedCheckpointTime(createdAtMs: checkpoint.createdAtMs))
+                            .font(ZDRTypography.micro.monospacedDigit())
+                            .foregroundStyle(ZDRColor.inkTertiary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    rewindButton(for: checkpoint)
+                }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            Button {
-                selectionTick += 1
-                pendingRewindCheckpoint = checkpoint
-            } label: {
-                Text("Rewind")
-                    .font(ZDRTypography.micro.weight(.semibold))
-                    .foregroundStyle(ZDRColor.inkPrimary)
-                    .padding(.horizontal, ZDRSpacing.sm)
-                    .frame(minHeight: 34)
-                    .background(ZDRColor.surfaceElevated, in: Capsule())
-                    .zdrHairlineBorder(in: Capsule(), color: ZDRColor.hairlineStrong, strongColor: ZDRColor.hairlineStrong)
-                    .frame(minHeight: ZDRSpacing.minTouchTarget)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(ZDRPressScaleButtonStyle())
-            .disabled(isRewinding)
-            .accessibilityIdentifier("changes.rewindButton.\(checkpoint.id)")
         }
         .padding(.horizontal, ZDRSpacing.md)
         .padding(.vertical, ZDRSpacing.xs)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("changes.checkpoint.\(checkpoint.id)")
+    }
+
+    private func rewindButton(for checkpoint: CheckpointInfo) -> some View {
+        let isRewindingThis = isRewinding && rewindingCheckpointID == checkpoint.id
+        return Button {
+            selectionTick += 1
+            pendingRewindCheckpoint = checkpoint
+        } label: {
+            HStack(spacing: 6) {
+                if isRewindingThis {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(ZDRColor.inkPrimary)
+                }
+                Text(isRewindingThis ? "Rewinding" : "Rewind")
+                    .font(ZDRTypography.micro.weight(.semibold))
+                    .foregroundStyle(ZDRColor.inkPrimary)
+            }
+            .padding(.horizontal, ZDRSpacing.sm)
+            .frame(minHeight: 34)
+            .background(ZDRColor.surfaceElevated, in: Capsule())
+            .zdrHairlineBorder(in: Capsule(), color: ZDRColor.hairlineStrong, strongColor: ZDRColor.hairlineStrong)
+            .frame(minHeight: ZDRSpacing.minTouchTarget)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(ZDRPressScaleButtonStyle())
+        .disabled(isRewinding)
+        .accessibilityIdentifier("changes.rewindButton.\(checkpoint.id)")
+    }
+
+    @MainActor
+    private func performRewind(to checkpoint: CheckpointInfo) async {
+        isRewinding = true
+        rewindingCheckpointID = checkpoint.id
+        rewindErrorMessage = nil
+        let previousBannerID = coordinator.bannerError?.id
+        defer {
+            isRewinding = false
+            rewindingCheckpointID = nil
+        }
+        await coordinator.rewindToCheckpoint(id: checkpoint.id)
+        if let newBanner = coordinator.bannerError,
+           newBanner.id != previousBannerID,
+           !newBanner.message.isEmpty {
+            rewindErrorMessage = newBanner.message
+        }
     }
 
     nonisolated static func formattedCheckpointTime(createdAtMs: Int64, now: Date = Date()) -> String {

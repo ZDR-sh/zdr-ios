@@ -3,22 +3,79 @@ import UIKit
 import UserNotifications
 import ZDRProtocol
 
-/// Bridges the local system notification centre to the hosted agent surface.
+/// Bridges the local system notification centre to in-app ZDR.sh routes.
 ///
-/// The categories and actions are registered in `LocalHostedAgentNotifier`;
-/// this object translates local notification responses into in-app actions while
-/// enforcing the Face ID lock boundary so approval decisions can never be
-/// resolved while the app is locked.
+/// Categories and actions for both hosted agent notifications and general
+/// privacy-first local notifications are registered together in `install()`.
+/// This router translates local notification responses into in-app navigation
+/// or approval actions while strictly enforcing the Face ID lock boundary so
+/// approval decisions can never be resolved while the app is locked.
 final class HostedAgentNotificationRouter: NSObject, UNUserNotificationCenterDelegate, @unchecked Sendable {
     static let shared = HostedAgentNotificationRouter()
     static let foregroundPresentationOptions: UNNotificationPresentationOptions = [.banner, .list, .sound]
+    static let routeNotification = Notification.Name("sh.zdr.notification.route")
+    static let routeKey = "zdr_route"
 
     /// Supplies the current Face ID app-lock state. Wired by `ZDRApp` at launch.
     @MainActor
     var isAppLockedProvider: (@MainActor () -> Bool)?
 
+    static func allNotificationCategories() -> Set<UNNotificationCategory> {
+        let allow = UNNotificationAction(
+            identifier: HostedAgentNotificationAction.allow,
+            title: "Allow once"
+        )
+        let deny = UNNotificationAction(
+            identifier: HostedAgentNotificationAction.deny,
+            title: "Deny",
+            options: [.destructive]
+        )
+        let open = UNNotificationAction(
+            identifier: HostedAgentNotificationAction.open,
+            title: "Open agent"
+        )
+        let hostedApproval = UNNotificationCategory(
+            identifier: LocalHostedAgentNotifier.approvalCategory,
+            actions: [allow, deny],
+            intentIdentifiers: [],
+            options: []
+        )
+        let hostedRun = UNNotificationCategory(
+            identifier: LocalHostedAgentNotifier.runCategory,
+            actions: [open],
+            intentIdentifiers: [],
+            options: []
+        )
+        let reply = UNNotificationCategory(
+            identifier: ZDRNotificationCategory.reply,
+            actions: [],
+            intentIdentifiers: [],
+            options: []
+        )
+        let image = UNNotificationCategory(
+            identifier: ZDRNotificationCategory.image,
+            actions: [],
+            intentIdentifiers: [],
+            options: []
+        )
+        let approval = UNNotificationCategory(
+            identifier: ZDRNotificationCategory.approval,
+            actions: [],
+            intentIdentifiers: [],
+            options: []
+        )
+        let update = UNNotificationCategory(
+            identifier: ZDRNotificationCategory.update,
+            actions: [],
+            intentIdentifiers: [],
+            options: []
+        )
+        return [hostedApproval, hostedRun, reply, image, approval, update]
+    }
+
     func install() {
         LocalHostedAgentNotifier.registerCategories()
+        UNUserNotificationCenter.current().setNotificationCategories(Self.allNotificationCategories())
         UNUserNotificationCenter.current().delegate = self
     }
 
@@ -26,7 +83,7 @@ final class HostedAgentNotificationRouter: NSObject, UNUserNotificationCenterDel
         _ center: UNUserNotificationCenter,
         willPresent notification: UNNotification
     ) async -> UNNotificationPresentationOptions {
-        // The agent surface shows the same facts inline. A banner is still the
+        // The active surface shows the same facts inline. A banner is still the
         // right ambient signal while the app is in the foreground.
         Self.foregroundPresentationOptions
     }
@@ -36,12 +93,13 @@ final class HostedAgentNotificationRouter: NSObject, UNUserNotificationCenterDel
         didReceive response: UNNotificationResponse
     ) async {
         let actionIdentifier = response.actionIdentifier
-        let approvalID = HostedAgentNotificationAction.approvalID(
-            from: response.notification.request.content.userInfo
-        )
+        let userInfo = response.notification.request.content.userInfo
+        let approvalID = HostedAgentNotificationAction.approvalID(from: userInfo)
+        let route = ZDRNotificationRoute.from(userInfo: userInfo) ?? .hostedAgent
         await dispatchNotificationResponse(
             actionIdentifier: actionIdentifier,
-            approvalID: approvalID
+            approvalID: approvalID,
+            route: route
         )
     }
 
@@ -52,9 +110,11 @@ final class HostedAgentNotificationRouter: NSObject, UNUserNotificationCenterDel
         notificationCenter: NotificationCenter = .default
     ) {
         let approvalID = HostedAgentNotificationAction.approvalID(from: userInfo)
+        let route = ZDRNotificationRoute.from(userInfo: userInfo) ?? .hostedAgent
         dispatchNotificationResponse(
             actionIdentifier: actionIdentifier,
             approvalID: approvalID,
+            route: route,
             notificationCenter: notificationCenter
         )
     }
@@ -63,16 +123,24 @@ final class HostedAgentNotificationRouter: NSObject, UNUserNotificationCenterDel
     private func dispatchNotificationResponse(
         actionIdentifier: String,
         approvalID: String?,
+        route: ZDRNotificationRoute,
         notificationCenter: NotificationCenter = .default
     ) {
         let isLocked = isAppLockedProvider?() ?? false
         if isLocked {
             // Never post approval decisions while the app is Face ID locked.
-            // Opening the agent surface is already gated on !sessionController.isAppLocked.
+            // Always post the route so `ZDRAppSessionController` can defer it until unlock.
             notificationCenter.post(
-                name: HostedAgentNotificationAction.openAgentNotification,
-                object: nil
+                name: Self.routeNotification,
+                object: nil,
+                userInfo: [Self.routeKey: route]
             )
+            if route == .hostedAgent {
+                notificationCenter.post(
+                    name: HostedAgentNotificationAction.openAgentNotification,
+                    object: nil
+                )
+            }
             return
         }
 
@@ -90,9 +158,16 @@ final class HostedAgentNotificationRouter: NSObject, UNUserNotificationCenterDel
         }
 
         notificationCenter.post(
-            name: HostedAgentNotificationAction.openAgentNotification,
-            object: nil
+            name: Self.routeNotification,
+            object: nil,
+            userInfo: [Self.routeKey: route]
         )
+        if route == .hostedAgent {
+            notificationCenter.post(
+                name: HostedAgentNotificationAction.openAgentNotification,
+                object: nil
+            )
+        }
     }
 }
 

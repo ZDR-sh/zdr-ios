@@ -1,3 +1,4 @@
+import LocalAuthentication
 import SwiftUI
 #if canImport(UIKit)
 import UIKit
@@ -30,14 +31,23 @@ final class OnboardingFlowController {
     var apiKey: String
     var isVerifyingAPIKey: Bool
     var apiKeyError: String?
+    var clipboardEmptyNotice = false
+    var isAuthenticatingFaceID = false
+    var faceIDNoticeMessage: String?
+    var faceIDNoticeIsError = false
 
     var selectionHapticTick = 0
     var successHapticTick = 0
 
     private let authSessionPresenter: WebAuthSessionPresenter
+    private let biometricGate: any BiometricAuthenticating
+    private let canEvaluateDevicePasscode: @Sendable () -> Bool
     private var deviceLoginTask: Task<Void, Never>?
+    private var pollNowTask: Task<Void, Never>?
     private var verifyAPIKeyTask: Task<Void, Never>?
     private var copyCodeResetTask: Task<Void, Never>?
+    private var clipboardNoticeResetTask: Task<Void, Never>?
+    private var biometricAuthTask: Task<Void, Never>?
 
     init(
         initialStep: Step = .welcome,
@@ -47,7 +57,11 @@ final class OnboardingFlowController {
         initialIsVerifyingAPIKey: Bool = false,
         initialAPIKeyError: String? = nil,
         initialDeviceLoginError: String? = nil,
-        authSessionPresenter: WebAuthSessionPresenter = WebAuthSessionPresenter()
+        authSessionPresenter: WebAuthSessionPresenter = WebAuthSessionPresenter(),
+        biometricGate: any BiometricAuthenticating = BiometricApprovalGate(),
+        canEvaluateDevicePasscode: @escaping @Sendable () -> Bool = {
+            LAContext().canEvaluatePolicy(.deviceOwnerAuthentication, error: nil)
+        }
     ) {
         self.step = initialStep
         self.hasAppeared = initialHasAppeared
@@ -57,6 +71,8 @@ final class OnboardingFlowController {
         self.apiKeyError = initialAPIKeyError
         self.deviceLoginError = initialDeviceLoginError
         self.authSessionPresenter = authSessionPresenter
+        self.biometricGate = biometricGate
+        self.canEvaluateDevicePasscode = canEvaluateDevicePasscode
     }
 
     var canVerifyAPIKey: Bool {
@@ -72,6 +88,11 @@ final class OnboardingFlowController {
     func goToConnect() {
         selectionHapticTick += 1
         step = .connect
+    }
+
+    func goToReady() {
+        selectionHapticTick += 1
+        step = .ready
     }
 
     func goBack(coordinator: HarnessCoordinator) {
@@ -121,6 +142,9 @@ final class OnboardingFlowController {
         if apiKeyError != nil {
             apiKeyError = nil
         }
+        if clipboardEmptyNotice {
+            clipboardEmptyNotice = false
+        }
     }
 
     @discardableResult
@@ -131,13 +155,31 @@ final class OnboardingFlowController {
         nil
         #endif
     }) -> Bool {
-        guard let raw = readPasteboard() else { return false }
+        guard let raw = readPasteboard() else {
+            showClipboardEmptyNotice()
+            return false
+        }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
+        guard !trimmed.isEmpty else {
+            showClipboardEmptyNotice()
+            return false
+        }
+        clipboardEmptyNotice = false
+        clipboardNoticeResetTask?.cancel()
         apiKey = trimmed
         apiKeyError = nil
         selectionHapticTick += 1
         return true
+    }
+
+    private func showClipboardEmptyNotice() {
+        clipboardEmptyNotice = true
+        clipboardNoticeResetTask?.cancel()
+        clipboardNoticeResetTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(2.5))
+            guard !Task.isCancelled, let self else { return }
+            self.clipboardEmptyNotice = false
+        }
     }
 
     func beginDeviceLogin(
@@ -169,8 +211,8 @@ final class OnboardingFlowController {
             if let openBrowser {
                 openBrowser(verifyURL)
             } else {
-                authSessionPresenter.open(url: verifyURL) {
-                    coordinator.cancelCloudDeviceLogin()
+                authSessionPresenter.open(url: verifyURL) { [weak self] in
+                    self?.handleBrowserDismissed(coordinator: coordinator)
                 }
             }
         case .failure(let error):
@@ -191,8 +233,62 @@ final class OnboardingFlowController {
         coordinator: HarnessCoordinator
     ) {
         copyUserCode(userCode)
-        authSessionPresenter.open(url: verificationURL) {
-            coordinator.cancelCloudDeviceLogin()
+        authSessionPresenter.open(url: verificationURL) { [weak self] in
+            self?.handleBrowserDismissed(coordinator: coordinator)
+        }
+    }
+
+    /// Keeps RFC 8628 sign-in alive when the user closes the browser sheet after approving
+    /// and immediately polls for token completion instead of canceling the login session.
+    func handleBrowserDismissed(coordinator: HarnessCoordinator) {
+        pollNowTask?.cancel()
+        pollNowTask = Task { @MainActor in
+            await coordinator.pollDeviceLoginNow()
+        }
+    }
+
+    func setLockWithFaceID(_ enabled: Bool, coordinator: HarnessCoordinator) {
+        if enabled {
+            guard canEvaluateDevicePasscode() else {
+                coordinator.lockWithFaceID = false
+                faceIDNoticeMessage = "Set a device passcode in Settings before turning on Face ID lock."
+                faceIDNoticeIsError = false
+                return
+            }
+            faceIDNoticeMessage = nil
+            faceIDNoticeIsError = false
+            coordinator.lockWithFaceID = true
+        } else {
+            biometricAuthTask?.cancel()
+            biometricAuthTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.confirmDisableFaceIDLock(coordinator: coordinator)
+            }
+        }
+    }
+
+    @discardableResult
+    func confirmDisableFaceIDLock(coordinator: HarnessCoordinator) async -> Bool {
+        guard !isAuthenticatingFaceID else { return false }
+        isAuthenticatingFaceID = true
+        faceIDNoticeMessage = nil
+        faceIDNoticeIsError = false
+        defer { isAuthenticatingFaceID = false }
+        do {
+            let confirmed = try await biometricGate.confirmHighRiskApproval(
+                reason: "Confirm disabling Face ID app lock."
+            )
+            guard !Task.isCancelled else { return false }
+            if confirmed {
+                coordinator.lockWithFaceID = false
+                return true
+            }
+            return false
+        } catch {
+            guard !Task.isCancelled else { return false }
+            faceIDNoticeMessage = error.localizedDescription
+            faceIDNoticeIsError = true
+            return false
         }
     }
 
@@ -212,6 +308,8 @@ final class OnboardingFlowController {
         selectionHapticTick += 1
         deviceLoginTask?.cancel()
         deviceLoginTask = nil
+        pollNowTask?.cancel()
+        pollNowTask = nil
         isStartingDeviceLogin = false
         authSessionPresenter.close()
         coordinator.cancelCloudDeviceLogin()
@@ -280,10 +378,16 @@ final class OnboardingFlowController {
     func cleanup() {
         deviceLoginTask?.cancel()
         deviceLoginTask = nil
+        pollNowTask?.cancel()
+        pollNowTask = nil
         verifyAPIKeyTask?.cancel()
         verifyAPIKeyTask = nil
         copyCodeResetTask?.cancel()
         copyCodeResetTask = nil
+        clipboardNoticeResetTask?.cancel()
+        clipboardNoticeResetTask = nil
+        biometricAuthTask?.cancel()
+        biometricAuthTask = nil
         authSessionPresenter.close()
         apiKey = ""
     }
@@ -326,7 +430,11 @@ struct OnboardingSetupView: View {
         initialAPIKey: String = "",
         initialIsVerifyingAPIKey: Bool = false,
         initialAPIKeyError: String? = nil,
-        initialDeviceLoginError: String? = nil
+        initialDeviceLoginError: String? = nil,
+        biometricGate: any BiometricAuthenticating = BiometricApprovalGate(),
+        canEvaluateDevicePasscode: @escaping @Sendable () -> Bool = {
+            LAContext().canEvaluatePolicy(.deviceOwnerAuthentication, error: nil)
+        }
     ) {
         self.coordinator = coordinator
         self.onPairComputer = onPairComputer
@@ -339,7 +447,9 @@ struct OnboardingSetupView: View {
                 initialAPIKey: initialAPIKey,
                 initialIsVerifyingAPIKey: initialIsVerifyingAPIKey,
                 initialAPIKeyError: initialAPIKeyError,
-                initialDeviceLoginError: initialDeviceLoginError
+                initialDeviceLoginError: initialDeviceLoginError,
+                biometricGate: biometricGate,
+                canEvaluateDevicePasscode: canEvaluateDevicePasscode
             )
         )
     }
@@ -638,22 +748,29 @@ struct OnboardingSetupView: View {
     private var connectStepContent: some View {
         VStack(spacing: ZDRSpacing.md) {
             VStack(spacing: ZDRSpacing.xs) {
-                Text("Connect to ZDR.sh")
+                Text(coordinator.isCloudSignedIn ? "Connected to ZDR.sh" : "Connect to ZDR.sh")
                     .font(ZDRTypography.sheetTitle)
                     .foregroundStyle(ZDRColor.inkPrimary)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityAddTraits(.isHeader)
 
-                Text("Sign in with your account or paste an API key to start chatting.")
-                    .font(ZDRTypography.metadata)
-                    .foregroundStyle(ZDRColor.inkSecondary)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, ZDRSpacing.sm)
+                Text(
+                    coordinator.isCloudSignedIn
+                        ? "Your account is active with zero data retention."
+                        : "Sign in with your account or paste an API key to start chatting."
+                )
+                .font(ZDRTypography.metadata)
+                .foregroundStyle(ZDRColor.inkSecondary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, ZDRSpacing.sm)
             }
 
-            if case let .authorizing(userCode, verificationURL, expiresAt) = coordinator.cloudAuthState {
+            if case let .signedIn(email, _, _) = coordinator.cloudAuthState {
+                signedInConnectStack(email: email)
+                    .transition(.opacity)
+            } else if case let .authorizing(userCode, verificationURL, expiresAt) = coordinator.cloudAuthState {
                 inlineDeviceLoginCard(
                     userCode: userCode,
                     verificationURL: verificationURL,
@@ -667,6 +784,95 @@ struct OnboardingSetupView: View {
         }
     }
 
+    private func signedInConnectStack(email: String) -> some View {
+        let cardShape = RoundedRectangle(cornerRadius: ZDRRadius.sheetCard, style: .continuous)
+
+        return VStack(spacing: ZDRSpacing.sm) {
+            HStack(spacing: ZDRSpacing.sm) {
+                Image(systemName: "checkmark.shield.fill")
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(ZDRColor.positive)
+                    .frame(width: iconColumnWidth, alignment: .center)
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Signed in as \(email)")
+                        .font(ZDRTypography.listTitle)
+                        .foregroundStyle(ZDRColor.inkPrimary)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                        .truncationMode(.middle)
+                        .fixedSize(horizontal: false, vertical: dynamicTypeSize.isAccessibilitySize)
+                    Text("Zero retention active")
+                        .font(ZDRTypography.metadata)
+                        .foregroundStyle(ZDRColor.positive)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.horizontal, ZDRSpacing.md)
+            .padding(.vertical, ZDRSpacing.sm + 2)
+            .background(ZDRColor.surface, in: cardShape)
+            .clipShape(cardShape)
+            .zdrHairlineBorder(in: cardShape)
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("onboarding.signedInStatusCard")
+
+            Button {
+                withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+                    flow.goToReady()
+                }
+            } label: {
+                Text("Continue")
+                    .font(ZDRTypography.control)
+                    .frame(maxWidth: .infinity, minHeight: 50)
+            }
+            .zdrPrimaryGlassButton()
+            .accessibilityIdentifier("onboarding.signedInContinueButton")
+
+            if !nearbyPeers.isEmpty {
+                nearbyPeersCard
+            }
+
+            Button {
+                isAPIKeyFocused = false
+                flow.selectionHapticTick += 1
+                onPairComputer()
+            } label: {
+                HStack(spacing: ZDRSpacing.sm) {
+                    Image(systemName: "qrcode.viewfinder")
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(ZDRColor.inkSecondary)
+                        .frame(width: iconColumnWidth, alignment: .center)
+                        .accessibilityHidden(true)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Pair a computer")
+                            .font(ZDRTypography.listTitle)
+                            .foregroundStyle(ZDRColor.inkPrimary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text("Control ZDR on Mac or Linux privately")
+                            .font(ZDRTypography.metadata)
+                            .foregroundStyle(ZDRColor.inkSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(ZDRColor.inkTertiary)
+                        .accessibilityHidden(true)
+                }
+                .padding(.horizontal, ZDRSpacing.md)
+                .padding(.vertical, ZDRSpacing.sm + 2)
+                .frame(minHeight: 56)
+                .background(ZDRColor.surface, in: cardShape)
+                .zdrHairlineBorder(in: cardShape)
+                .contentShape(cardShape)
+            }
+            .buttonStyle(ZDRPressScaleButtonStyle())
+            .accessibilityIdentifier("onboarding.pairComputerButton")
+        }
+    }
+
     private func inlineDeviceLoginCard(
         userCode: String,
         verificationURL: URL,
@@ -674,7 +880,7 @@ struct OnboardingSetupView: View {
     ) -> some View {
         let cardShape = RoundedRectangle(cornerRadius: ZDRRadius.sheetCard, style: .continuous)
 
-        return TimelineView(.periodic(from: .now, by: 1.0)) { context in
+        return TimelineView(.animation(minimumInterval: 1.0, paused: scenePhase != .active)) { context in
             let remaining = DeviceLoginSheetView.remainingSeconds(until: expiresAt, at: context.date)
 
             VStack(spacing: ZDRSpacing.md) {
@@ -713,24 +919,44 @@ struct OnboardingSetupView: View {
                     .accessibilityIdentifier("onboarding.deviceLoginError")
                 }
 
-                Button {
-                    flow.copyCodeAndOpenVerificationURL(
-                        userCode: userCode,
-                        verificationURL: verificationURL,
-                        coordinator: coordinator
-                    )
-                } label: {
-                    HStack(spacing: ZDRSpacing.xs) {
-                        Image(systemName: flow.copiedUserCode ? "checkmark" : "doc.on.doc")
-                            .font(.footnote.weight(.medium))
-                            .contentTransition(.symbolEffect(.replace))
-                        Text(flow.copiedUserCode ? "Code copied, opening browser" : "Copy code and open browser")
-                            .font(ZDRTypography.control)
+                if remaining <= 0 {
+                    Button {
+                        flow.beginDeviceLogin(coordinator: coordinator)
+                    } label: {
+                        HStack(spacing: ZDRSpacing.xs) {
+                            if flow.isStartingDeviceLogin {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .tint(ZDRColor.primaryActionInk)
+                            }
+                            Text(flow.isStartingDeviceLogin ? "Starting sign-in" : "Request new code")
+                                .font(ZDRTypography.control)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 48)
                     }
-                    .frame(maxWidth: .infinity, minHeight: 48)
+                    .zdrPrimaryGlassButton()
+                    .disabled(flow.isStartingDeviceLogin)
+                    .accessibilityIdentifier("onboarding.requestNewCodeButton")
+                } else {
+                    Button {
+                        flow.copyCodeAndOpenVerificationURL(
+                            userCode: userCode,
+                            verificationURL: verificationURL,
+                            coordinator: coordinator
+                        )
+                    } label: {
+                        HStack(spacing: ZDRSpacing.xs) {
+                            Image(systemName: flow.copiedUserCode ? "checkmark" : "doc.on.doc")
+                                .font(.footnote.weight(.medium))
+                                .contentTransition(.symbolEffect(.replace))
+                            Text(flow.copiedUserCode ? "Code copied, opening browser" : "Copy code and open browser")
+                                .font(ZDRTypography.control)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 48)
+                    }
+                    .zdrPrimaryGlassButton()
+                    .accessibilityIdentifier("onboarding.openBrowserButton")
                 }
-                .zdrPrimaryGlassButton()
-                .accessibilityIdentifier("onboarding.openBrowserButton")
 
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: ZDRSpacing.xs) {
@@ -867,7 +1093,7 @@ struct OnboardingSetupView: View {
                     ZDRHairlineDivider()
 
                     VStack(alignment: .leading, spacing: ZDRSpacing.sm) {
-                        Text("Stored securely in this iPhone Keychain and never backed up to iCloud.")
+                        Text("Stored securely in this device's Keychain and never backed up to iCloud.")
                             .font(ZDRTypography.metadata)
                             .foregroundStyle(ZDRColor.inkSecondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -897,8 +1123,8 @@ struct OnboardingSetupView: View {
                                 Text("Paste")
                                     .font(ZDRTypography.metadata.weight(.medium))
                                     .foregroundStyle(ZDRColor.inkPrimary)
-                                    .padding(.horizontal, ZDRSpacing.xs)
-                                    .frame(minHeight: 34)
+                                    .padding(.horizontal, ZDRSpacing.sm)
+                                    .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: ZDRSpacing.minTouchTarget)
                                     .background(ZDRColor.surfaceElevated, in: Capsule())
                                     .zdrHairlineBorder(in: Capsule())
                                     .contentShape(Capsule())
@@ -907,9 +1133,16 @@ struct OnboardingSetupView: View {
                             .accessibilityIdentifier("onboarding.pasteAPIKeyButton")
                         }
                         .padding(.horizontal, ZDRSpacing.sm)
-                        .padding(.vertical, ZDRSpacing.xs)
+                        .padding(.vertical, 6)
                         .background(ZDRColor.codeWell, in: fieldShape)
                         .zdrHairlineBorder(in: fieldShape, color: ZDRColor.hairlineStrong, strongColor: ZDRColor.hairlineStrong)
+
+                        if flow.clipboardEmptyNotice {
+                            Text("Clipboard is empty")
+                                .font(ZDRTypography.micro)
+                                .foregroundStyle(ZDRColor.inkSecondary)
+                                .accessibilityIdentifier("onboarding.clipboardEmptyNotice")
+                        }
 
                         if let apiKeyError = flow.apiKeyError, !apiKeyError.isEmpty {
                             ZDRSectionNotice(
@@ -1114,6 +1347,15 @@ struct OnboardingSetupView: View {
             .background(ZDRColor.surface, in: cardShape)
             .clipShape(cardShape)
             .zdrHairlineBorder(in: cardShape)
+
+            if let faceIDNotice = flow.faceIDNoticeMessage, !faceIDNotice.isEmpty {
+                ZDRSectionNotice(
+                    systemImage: flow.faceIDNoticeIsError ? "exclamationmark.triangle.fill" : "info.circle",
+                    message: faceIDNotice,
+                    tone: flow.faceIDNoticeIsError ? .danger : .neutral
+                )
+                .accessibilityIdentifier("onboarding.faceIDNotice")
+            }
         }
     }
 
@@ -1273,7 +1515,14 @@ struct OnboardingSetupView: View {
     }
 
     private var readyFaceIDRow: some View {
-        Toggle(isOn: $coordinator.lockWithFaceID) {
+        let faceIDBinding = Binding<Bool>(
+            get: { coordinator.lockWithFaceID },
+            set: { newValue in
+                flow.setLockWithFaceID(newValue, coordinator: coordinator)
+            }
+        )
+
+        return Toggle(isOn: faceIDBinding) {
             HStack(spacing: ZDRSpacing.sm) {
                 Image(systemName: "faceid")
                     .font(.body.weight(.medium))
@@ -1294,6 +1543,7 @@ struct OnboardingSetupView: View {
             }
         }
         .tint(ZDRColor.positive)
+        .disabled(flow.isAuthenticatingFaceID)
         .padding(.horizontal, ZDRSpacing.md)
         .padding(.vertical, ZDRSpacing.sm + 2)
         .accessibilityIdentifier("onboarding.faceIDToggle")

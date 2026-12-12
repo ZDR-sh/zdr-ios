@@ -4,21 +4,107 @@ import UniformTypeIdentifiers
 import UIKit
 #endif
 
-// MARK: - Transferable PNG Wrapper for Native ShareLink
+// MARK: - Format-Aware Transferable Image Wrapper for Native ShareLink
 
 public struct ZDRTransferableImage: Transferable, Sendable {
+    public enum ImageFormat: Sendable, Equatable {
+        case png
+        case jpeg
+    }
+
+    public enum ExportError: Error, Sendable, Equatable {
+        case formatMismatch
+    }
+
     public let pngData: Data
     public let caption: String
+    public let format: ImageFormat
 
-    public init(pngData: Data, caption: String) {
+    public init(pngData: Data, caption: String, format: ImageFormat = .png) {
         self.pngData = pngData
         self.caption = caption
+        self.format = format
+    }
+
+    public var contentType: UTType {
+        format == .jpeg ? .jpeg : .png
+    }
+
+    public static func detectFormat(from data: Data) -> ImageFormat {
+        if data.count >= 3 {
+            let b0 = data[data.startIndex]
+            let b1 = data[data.index(after: data.startIndex)]
+            let b2 = data[data.index(data.startIndex, offsetBy: 2)]
+            if b0 == 0xFF && b1 == 0xD8 && b2 == 0xFF {
+                return .jpeg
+            }
+        }
+        return .png
     }
 
     public static var transferRepresentation: some TransferRepresentation {
         DataRepresentation(exportedContentType: .png) { item in
-            item.pngData
+            guard item.format == .png else { throw ExportError.formatMismatch }
+            return item.pngData
         }
+        .exportingCondition { item in
+            item.format == .png
+        }
+
+        DataRepresentation(exportedContentType: .jpeg) { item in
+            guard item.format == .jpeg else { throw ExportError.formatMismatch }
+            return item.pngData
+        }
+        .exportingCondition { item in
+            item.format == .jpeg
+        }
+    }
+}
+
+// MARK: - Honest Async Image Save Controller
+
+/// Coordinates async image saves so positive confirmation feedback and haptics only
+/// appear after the caller confirms the Photos write succeeded.
+@Observable
+@MainActor
+internal final class ZDRImageSaveController {
+    var isSaving: Bool = false
+    internal private(set) var saveTask: Task<Void, Never>?
+
+    init(isSaving: Bool = false) {
+        self.isSaving = isSaving
+    }
+
+    func performSave(
+        onSaveAsync: (@MainActor () async -> Bool)?,
+        onSave: (() -> Void)?,
+        feedback: ZDRTransientFeedbackState,
+        feedbackDuration: TimeInterval = 1.8
+    ) {
+        guard !isSaving else { return }
+        if let onSaveAsync {
+            isSaving = true
+            saveTask?.cancel()
+            saveTask = Task { @MainActor [weak self] in
+                let succeeded = await onSaveAsync()
+                guard let self, !Task.isCancelled else { return }
+                self.isSaving = false
+                self.saveTask = nil
+                if succeeded {
+                    feedback.trigger(duration: feedbackDuration)
+                }
+            }
+        } else if let onSave {
+            feedback.trigger(duration: feedbackDuration) {
+                onSave()
+            }
+        }
+    }
+
+    func cancel() {
+        saveTask?.cancel()
+        saveTask = nil
+        isSaving = false
     }
 }
 
@@ -353,7 +439,7 @@ public struct ZDRImageGeneratingCanvas: View {
 // MARK: - Iris Blur-to-Sharp Generated Image Card
 
 /// Displays an in-chat generated image with an iris blur-to-sharp reveal when
-/// creation completes, quiet 1-line caption, and understated Save/Share/Regenerate controls.
+/// creation completes, quiet 1-line caption, and understated Save/Copy/Share/Regenerate controls.
 public struct ZDRGeneratedImageCard: View {
     public let imageID: String?
     public let prompt: String
@@ -364,13 +450,18 @@ public struct ZDRGeneratedImageCard: View {
     public let createdAt: Date
     public let onTapImage: (() -> Void)?
     public let onSave: (() -> Void)?
+    public let onSaveAsync: (@MainActor () async -> Bool)?
+    public let onCopy: (() -> Void)?
     public let onRegenerate: (() -> Void)?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
 
     @State private var isRevealed: Bool
     @State private var saveFeedback: ZDRTransientFeedbackState
+    @State private var copyFeedback: ZDRTransientFeedbackState
+    @State private var saveController: ZDRImageSaveController
     @State private var revealSuccessTick = 0
 
     public init(
@@ -383,6 +474,8 @@ public struct ZDRGeneratedImageCard: View {
         createdAt: Date = Date(),
         onTapImage: (() -> Void)? = nil,
         onSave: (() -> Void)? = nil,
+        onSaveAsync: (@MainActor () async -> Bool)? = nil,
+        onCopy: (() -> Void)? = nil,
         onRegenerate: (() -> Void)? = nil
     ) {
         self.init(
@@ -394,8 +487,12 @@ public struct ZDRGeneratedImageCard: View {
             errorMessage: errorMessage,
             createdAt: createdAt,
             saveFeedback: ZDRTransientFeedbackState(),
+            copyFeedback: ZDRTransientFeedbackState(),
+            saveController: ZDRImageSaveController(),
             onTapImage: onTapImage,
             onSave: onSave,
+            onSaveAsync: onSaveAsync,
+            onCopy: onCopy,
             onRegenerate: onRegenerate
         )
     }
@@ -409,8 +506,12 @@ public struct ZDRGeneratedImageCard: View {
         errorMessage: String? = nil,
         createdAt: Date = Date(),
         saveFeedback: ZDRTransientFeedbackState,
+        copyFeedback: ZDRTransientFeedbackState = ZDRTransientFeedbackState(),
+        saveController: ZDRImageSaveController = ZDRImageSaveController(),
         onTapImage: (() -> Void)? = nil,
         onSave: (() -> Void)? = nil,
+        onSaveAsync: (@MainActor () async -> Bool)? = nil,
+        onCopy: (() -> Void)? = nil,
         onRegenerate: (() -> Void)? = nil
     ) {
         self.imageID = imageID
@@ -421,14 +522,22 @@ public struct ZDRGeneratedImageCard: View {
         self.errorMessage = errorMessage
         self.createdAt = createdAt
         self._saveFeedback = State(initialValue: saveFeedback)
+        self._copyFeedback = State(initialValue: copyFeedback)
+        self._saveController = State(initialValue: saveController)
         self.onTapImage = onTapImage
         self.onSave = onSave
+        self.onSaveAsync = onSaveAsync
+        self.onCopy = onCopy
         self.onRegenerate = onRegenerate
 
         // Existing images from saved sessions render crisp immediately;
         // newly generated images animate from iris blur to full sharpness.
         let isFreshlyFinished = pngData != nil && !isGenerating && Date().timeIntervalSince(createdAt) < 4.0
         self._isRevealed = State(initialValue: pngData != nil && !isGenerating && !isFreshlyFinished)
+    }
+
+    private var hasSaveAction: Bool {
+        onSaveAsync != nil || onSave != nil
     }
 
     public var body: some View {
@@ -451,22 +560,33 @@ public struct ZDRGeneratedImageCard: View {
                     onAction: onRegenerate
                 )
                 .frame(maxWidth: 320, alignment: .leading)
+            } else if pngData != nil {
+                ZDRSectionNotice(
+                    systemImage: "photo.badge.exclamationmark",
+                    message: "Could not display this image.",
+                    tone: .warning,
+                    actionTitle: onRegenerate != nil ? "Regenerate" : nil,
+                    onAction: onRegenerate
+                )
+                .frame(maxWidth: 320, alignment: .leading)
+                .accessibilityIdentifier("generatedImage.decodeFallbackNotice")
             }
         }
         .onAppear {
-            if !isGenerating && pngData != nil && !isRevealed {
+            if !isGenerating, let pngData, makePlatformImage(from: pngData) != nil, !isRevealed {
                 triggerIrisReveal()
             }
         }
         .onChange(of: isGenerating) { wasGenerating, nowGenerating in
             if nowGenerating {
                 isRevealed = false
-            } else if wasGenerating && pngData != nil {
+            } else if wasGenerating, let pngData, makePlatformImage(from: pngData) != nil {
                 triggerIrisReveal()
             }
         }
         .onChange(of: pngData != nil) { hadData, hasData in
-            if !hadData && hasData && !isGenerating {
+            if !hadData && hasData && !isGenerating,
+               let pngData, makePlatformImage(from: pngData) != nil {
                 triggerIrisReveal()
             }
         }
@@ -476,8 +596,13 @@ public struct ZDRGeneratedImageCard: View {
         .sensoryFeedback(trigger: saveFeedback.isActive) {
             (hapticsEnabled && saveFeedback.isActive) ? .selection : nil
         }
+        .sensoryFeedback(trigger: copyFeedback.isActive) {
+            (hapticsEnabled && copyFeedback.isActive) ? .selection : nil
+        }
         .onDisappear {
+            saveController.cancel()
             saveFeedback.cancel()
+            copyFeedback.cancel()
         }
     }
 
@@ -510,7 +635,7 @@ public struct ZDRGeneratedImageCard: View {
             .accessibilityLabel(Text("Generated \(styleLabel.lowercased()) image: \(prompt)"))
             .accessibilityHint(Text("Double tap to inspect full screen and zoom."))
 
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 2) {
                 if !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Text(prompt)
                         .font(ZDRTypography.metadata)
@@ -520,65 +645,169 @@ public struct ZDRGeneratedImageCard: View {
                         .frame(maxWidth: 300, alignment: .leading)
                 }
 
-                HStack(spacing: ZDRSpacing.md) {
-                    if onSave != nil {
-                        Button {
-                            saveFeedback.trigger(duration: 1.8) { onSave?() }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: saveFeedback.isActive ? "checkmark" : "square.and.arrow.down")
-                                    .font(.caption.weight(.medium))
-                                    .contentTransition(.symbolEffect(.replace))
-                                Text(saveFeedback.isActive ? "Saved" : "Save")
-                                    .font(ZDRTypography.micro.weight(.medium))
-                            }
-                            .foregroundStyle(saveFeedback.isActive ? ZDRColor.positive : ZDRColor.inkSecondary)
-                            .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: 28, alignment: .leading)
-                            .contentShape(Rectangle().inset(by: -8))
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(Text(saveFeedback.isActive ? "Saved image" : "Save image"))
-                    }
+                actionControls(pngData: pngData, image: image)
+                    .frame(maxWidth: 300, alignment: .leading)
+            }
+        }
+    }
 
-                    ShareLink(
-                        item: ZDRTransferableImage(pngData: pngData, caption: prompt),
-                        preview: SharePreview(prompt.isEmpty ? "Generated image" : prompt, image: image)
-                    ) {
-                        HStack(spacing: 4) {
-                            Image(systemName: "square.and.arrow.up")
-                                .font(.caption.weight(.medium))
-                            Text("Share")
-                                .font(ZDRTypography.micro.weight(.medium))
-                        }
-                        .foregroundStyle(ZDRColor.inkSecondary)
-                        .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: 28, alignment: .leading)
-                        .contentShape(Rectangle().inset(by: -8))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(Text("Share image"))
-
-                    if let onRegenerate {
-                        Button {
-                            onRegenerate()
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "arrow.clockwise")
-                                    .font(.caption.weight(.medium))
-                                Text("Regenerate")
-                                    .font(ZDRTypography.micro.weight(.medium))
-                            }
-                            .foregroundStyle(ZDRColor.inkSecondary)
-                            .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: 28, alignment: .leading)
-                            .contentShape(Rectangle().inset(by: -8))
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(Text("Regenerate image"))
-                    }
-
+    @ViewBuilder
+    private func actionControls(pngData: Data, image: Image) -> some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: 0) {
+                saveActionButton
+                copyActionButton
+                shareActionButton(pngData: pngData, image: image)
+                regenerateActionButton
+            }
+        } else {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: ZDRSpacing.sm) {
+                    saveActionButton
+                    copyActionButton
+                    shareActionButton(pngData: pngData, image: image)
+                    regenerateActionButton
                     Spacer(minLength: 0)
                 }
-                .frame(maxWidth: 300, alignment: .leading)
+
+                VStack(alignment: .leading, spacing: 0) {
+                    if hasSaveAction || onCopy != nil {
+                        HStack(spacing: ZDRSpacing.md) {
+                            saveActionButton
+                            copyActionButton
+                            Spacer(minLength: 0)
+                        }
+                    }
+                    HStack(spacing: ZDRSpacing.md) {
+                        shareActionButton(pngData: pngData, image: image)
+                        regenerateActionButton
+                        Spacer(minLength: 0)
+                    }
+                }
             }
+        }
+    }
+
+    @ViewBuilder
+    private var saveActionButton: some View {
+        if hasSaveAction {
+            Button {
+                saveController.performSave(
+                    onSaveAsync: onSaveAsync,
+                    onSave: onSave,
+                    feedback: saveFeedback
+                )
+            } label: {
+                HStack(spacing: 4) {
+                    if saveController.isSaving {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(ZDRColor.inkSecondary)
+                            .accessibilityHidden(true)
+                    } else {
+                        Image(systemName: saveFeedback.isActive ? "checkmark" : "square.and.arrow.down")
+                            .font(.caption.weight(.medium))
+                            .contentTransition(.symbolEffect(.replace))
+                            .accessibilityHidden(true)
+                    }
+                    Text(saveController.isSaving ? "Saving" : (saveFeedback.isActive ? "Saved" : "Save"))
+                        .font(ZDRTypography.micro.weight(.medium))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(
+                    saveController.isSaving
+                        ? ZDRColor.inkTertiary
+                        : (saveFeedback.isActive ? ZDRColor.positive : ZDRColor.inkSecondary)
+                )
+                .fixedSize(horizontal: !dynamicTypeSize.isAccessibilitySize, vertical: true)
+                .padding(.horizontal, 4)
+                .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: ZDRSpacing.minTouchTarget, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(saveController.isSaving)
+            .accessibilityIdentifier("generatedImage.saveButton")
+            .accessibilityLabel(
+                Text(saveController.isSaving ? "Saving image" : (saveFeedback.isActive ? "Saved image" : "Save image"))
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var copyActionButton: some View {
+        if let onCopy {
+            Button {
+                copyFeedback.trigger(duration: 1.8) { onCopy() }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: copyFeedback.isActive ? "checkmark" : "doc.on.doc")
+                        .font(.caption.weight(.medium))
+                        .contentTransition(.symbolEffect(.replace))
+                        .accessibilityHidden(true)
+                    Text(copyFeedback.isActive ? "Copied" : "Copy")
+                        .font(ZDRTypography.micro.weight(.medium))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(copyFeedback.isActive ? ZDRColor.positive : ZDRColor.inkSecondary)
+                .fixedSize(horizontal: !dynamicTypeSize.isAccessibilitySize, vertical: true)
+                .padding(.horizontal, 4)
+                .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: ZDRSpacing.minTouchTarget, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("generatedImage.copyButton")
+            .accessibilityLabel(Text(copyFeedback.isActive ? "Copied image" : "Copy image"))
+        }
+    }
+
+    private func shareActionButton(pngData: Data, image: Image) -> some View {
+        let format = ZDRTransferableImage.detectFormat(from: pngData)
+        return ShareLink(
+            item: ZDRTransferableImage(pngData: pngData, caption: prompt, format: format),
+            preview: SharePreview(prompt.isEmpty ? "Generated image" : prompt, image: image)
+        ) {
+            HStack(spacing: 4) {
+                Image(systemName: "square.and.arrow.up")
+                    .font(.caption.weight(.medium))
+                    .accessibilityHidden(true)
+                Text("Share")
+                    .font(ZDRTypography.micro.weight(.medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(ZDRColor.inkSecondary)
+            .fixedSize(horizontal: !dynamicTypeSize.isAccessibilitySize, vertical: true)
+            .padding(.horizontal, 4)
+            .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: ZDRSpacing.minTouchTarget, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("generatedImage.shareButton")
+        .accessibilityLabel(Text("Share image"))
+    }
+
+    @ViewBuilder
+    private var regenerateActionButton: some View {
+        if let onRegenerate {
+            Button {
+                onRegenerate()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.caption.weight(.medium))
+                        .accessibilityHidden(true)
+                    Text("Regenerate")
+                        .font(ZDRTypography.micro.weight(.medium))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(ZDRColor.inkSecondary)
+                .fixedSize(horizontal: !dynamicTypeSize.isAccessibilitySize, vertical: true)
+                .padding(.horizontal, 4)
+                .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: ZDRSpacing.minTouchTarget, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("generatedImage.regenerateButton")
+            .accessibilityLabel(Text("Regenerate image"))
         }
     }
 

@@ -7,11 +7,12 @@ import ZDRProtocol
 /// and `--qa-scene account-hub`.
 struct AccountHubSheetView: View {
     @Bindable var coordinator: HarnessCoordinator
+    var onOpenTargets: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
-            AccountHubView(coordinator: coordinator)
+            AccountHubView(coordinator: coordinator, onOpenTargets: onOpenTargets)
                 .toolbar {
                     ToolbarItem(placement: .topBarTrailing) {
                         Button {
@@ -32,6 +33,7 @@ struct AccountHubSheetView: View {
 /// native iOS grouped list.
 struct AccountHubView: View {
     @Bindable var coordinator: HarnessCoordinator
+    var onOpenTargets: (() -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -40,6 +42,10 @@ struct AccountHubView: View {
 
     @State private var activeAuthModal: AuthModal?
     @State private var showSignOutConfirmation = false
+    @State private var isRefreshingAccount = false
+    @State private var refreshErrorMessage: String?
+    @State private var didCopyDeviceCode = false
+    @State private var copyResetTask: Task<Void, Never>?
 
     enum AuthModal: String, Identifiable {
         case deviceLogin
@@ -59,8 +65,10 @@ struct AccountHubView: View {
     var body: some View {
         List {
             accountSection
-            usageSection
-            betaSection
+            if coordinator.isCloudSignedIn {
+                usageSection
+                betaSection
+            }
             agentSection
         }
         .listStyle(.insetGrouped)
@@ -71,10 +79,14 @@ struct AccountHubView: View {
         .navigationTitle("Account")
         .navigationBarTitleDisplayMode(.inline)
         .refreshable {
-            await coordinator.refreshAccountAndUsage()
+            await performRefresh()
         }
         .task {
-            await coordinator.refreshAccountAndUsage()
+            await performRefresh()
+        }
+        .onDisappear {
+            copyResetTask?.cancel()
+            copyResetTask = nil
         }
         .sheet(item: $activeAuthModal) { modal in
             switch modal {
@@ -105,17 +117,25 @@ struct AccountHubView: View {
         Section {
             switch coordinator.cloudAuthState {
             case .signedIn(let email, let accountName, _):
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(accountName)
-                        .font(.headline)
-                        .foregroundStyle(ZDRColor.inkPrimary)
-                    Text(email)
-                        .font(.subheadline)
-                        .foregroundStyle(ZDRColor.inkSecondary)
-                    if let profile = coordinator.accountProfile, !profile.slug.isEmpty {
-                        Text(profile.slug)
-                            .font(.caption)
-                            .foregroundStyle(ZDRColor.inkTertiary)
+                HStack(alignment: .center, spacing: ZDRSpacing.sm) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(accountName)
+                            .font(.headline)
+                            .foregroundStyle(ZDRColor.inkPrimary)
+                        Text(email)
+                            .font(.subheadline)
+                            .foregroundStyle(ZDRColor.inkSecondary)
+                        if let profile = coordinator.accountProfile, !profile.slug.isEmpty {
+                            Text(profile.slug)
+                                .font(.caption)
+                                .foregroundStyle(ZDRColor.inkTertiary)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                    if isRefreshingAccount {
+                        ProgressView()
+                            .controlSize(.small)
+                            .accessibilityLabel(Text("Refreshing account"))
                     }
                 }
                 .padding(.vertical, 2)
@@ -129,6 +149,18 @@ struct AccountHubView: View {
                         monospacedDigits: true
                     )
                     .accessibilityIdentifier("account.balanceRow")
+                }
+
+                if let refreshErrorMessage {
+                    HStack(alignment: .top, spacing: ZDRSpacing.sm) {
+                        rowIcon("exclamationmark.circle", color: ZDRColor.warning)
+                            .padding(.top, 2)
+                        Text(refreshErrorMessage)
+                            .font(.footnote)
+                            .foregroundStyle(ZDRColor.inkSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .accessibilityIdentifier("account.refreshErrorRow")
                 }
 
                 Button(role: .destructive) {
@@ -150,6 +182,31 @@ struct AccountHubView: View {
                         .font(.subheadline)
                         .foregroundStyle(ZDRColor.inkPrimary)
                 }
+
+                Button {
+                    activeAuthModal = .deviceLogin
+                } label: {
+                    HStack(spacing: ZDRSpacing.sm) {
+                        rowIcon("arrow.right.circle", color: ZDRColor.inkPrimary)
+                        Text("Resume sign-in")
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(ZDRColor.inkPrimary)
+                    }
+                }
+                .accessibilityIdentifier("account.resumeSignInButton")
+
+                Button {
+                    copyDeviceCode(code)
+                } label: {
+                    HStack(spacing: ZDRSpacing.sm) {
+                        rowIcon(didCopyDeviceCode ? "checkmark" : "doc.on.doc", color: didCopyDeviceCode ? ZDRColor.positive : ZDRColor.inkSecondary)
+                        Text(didCopyDeviceCode ? "Code copied" : "Copy code")
+                            .font(.body)
+                            .foregroundStyle(didCopyDeviceCode ? ZDRColor.positive : ZDRColor.inkPrimary)
+                    }
+                }
+                .accessibilityIdentifier("account.copyCodeButton")
+
                 Button("Cancel sign-in", role: .destructive) {
                     coordinator.cancelCloudDeviceLogin()
                 }
@@ -221,15 +278,22 @@ struct AccountHubView: View {
                 }
             } else if coordinator.isCloudSignedIn {
                 Button {
-                    Task { await coordinator.refreshAccountAndUsage() }
+                    Task { await performRefresh() }
                 } label: {
                     HStack(spacing: ZDRSpacing.sm) {
-                        rowIcon("arrow.clockwise")
-                        Text("Load usage")
+                        if isRefreshingAccount {
+                            ProgressView()
+                                .controlSize(.small)
+                                .frame(width: iconColumnWidth, alignment: .center)
+                        } else {
+                            rowIcon("arrow.clockwise")
+                        }
+                        Text(isRefreshingAccount ? "Loading usage" : "Load usage")
                             .font(.body)
                             .foregroundStyle(ZDRColor.inkPrimary)
                     }
                 }
+                .disabled(isRefreshingAccount)
             } else {
                 Text("Sign in to see usage.")
                     .font(.footnote)
@@ -302,13 +366,27 @@ struct AccountHubView: View {
             }
 
             if coordinator.cloudBetaEnabled {
-                labeledMetricRow(
-                    icon: "shippingbox",
-                    title: "Cloud sandboxes",
-                    value: "\(coordinator.cloudSandboxes.count)",
-                    valueColor: ZDRColor.inkSecondary,
-                    monospacedDigits: true
-                )
+                Button {
+                    if let onOpenTargets {
+                        onOpenTargets()
+                    } else {
+                        coordinator.activeSheet = .harnessSwitcher
+                    }
+                } label: {
+                    HStack(spacing: ZDRSpacing.sm) {
+                        labeledMetricRow(
+                            icon: "shippingbox",
+                            title: "Cloud sandboxes",
+                            value: "\(coordinator.cloudSandboxes.count)",
+                            valueColor: ZDRColor.inkSecondary,
+                            monospacedDigits: true
+                        )
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(ZDRColor.inkTertiary)
+                            .accessibilityHidden(true)
+                    }
+                }
                 .accessibilityIdentifier("account.cloudSandboxesRow")
             }
         } header: {
@@ -325,9 +403,12 @@ struct AccountHubView: View {
     private var agentSection: some View {
         Section {
             NavigationLink {
-                HostedAgentView(store: coordinator.hostedAgentStore())
-                    .navigationTitle("Hosted agent")
-                    .navigationBarTitleDisplayMode(.inline)
+                HostedAgentView(
+                    store: coordinator.hostedAgentStore(),
+                    onRequestSignIn: { activeAuthModal = .deviceLogin }
+                )
+                .navigationTitle("Hosted agent")
+                .navigationBarTitleDisplayMode(.inline)
             } label: {
                 HStack(alignment: .center, spacing: ZDRSpacing.sm) {
                     rowIcon("sparkles")
@@ -418,6 +499,29 @@ struct AccountHubView: View {
             .font(.footnote.weight(.medium))
             .foregroundStyle(ZDRColor.inkSecondary)
             .textCase(nil)
+    }
+
+    private func performRefresh() async {
+        guard coordinator.isCloudSignedIn, !coordinator.isRunningQAScene else { return }
+        guard !isRefreshingAccount else { return }
+        isRefreshingAccount = true
+        refreshErrorMessage = nil
+        defer { isRefreshingAccount = false }
+        await coordinator.refreshAccountAndUsage()
+        if coordinator.accountProfile == nil && coordinator.usageSummary == nil {
+            refreshErrorMessage = "Could not refresh account details right now. Pull down to try again."
+        }
+    }
+
+    private func copyDeviceCode(_ code: String) {
+        SafePasteboard.copySensitive(code)
+        didCopyDeviceCode = true
+        copyResetTask?.cancel()
+        copyResetTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.8))
+            guard !Task.isCancelled else { return }
+            didCopyDeviceCode = false
+        }
     }
 
     nonisolated static func formattedResetLabel(_ raw: String) -> String {

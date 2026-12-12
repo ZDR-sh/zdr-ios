@@ -1,4 +1,9 @@
+import Observation
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
+import UserNotifications
 import ZDRCrypto
 import ZDRDesignSystem
 import ZDRProtocol
@@ -12,11 +17,12 @@ import ZDRProtocol
 /// offline, no agent, starting, needs attention).
 struct HostedAgentSheetView: View {
     @Bindable var store: HostedAgentStore
+    var onRequestSignIn: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
-            HostedAgentView(store: store)
+            HostedAgentView(store: store, onRequestSignIn: onRequestSignIn)
                 .navigationTitle("Agent")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
@@ -35,21 +41,165 @@ struct HostedAgentSheetView: View {
     }
 }
 
+// MARK: - Local On-Device Voice Dictation Controller
+
+@MainActor
+@Observable
+final class HostedAgentVoiceDictationController {
+    var isDictating = false
+    var audioLevel: Double = 0
+    var errorMessage: String?
+    var errorRequiresSettings = false
+
+    @ObservationIgnored private let engine: any ZDRVoiceDictationEngine
+    @ObservationIgnored private var accumulator = ZDRVoiceTranscriptAccumulator()
+    @ObservationIgnored private var dictationTask: Task<Void, Never>?
+    @ObservationIgnored private var generation: UInt64 = 0
+
+    init(engine: any ZDRVoiceDictationEngine = OnDeviceVoiceDictationEngine()) {
+        self.engine = engine
+    }
+
+    func toggle(into store: HostedAgentStore) {
+        if isDictating {
+            stop(into: store)
+        } else {
+            start(into: store)
+        }
+    }
+
+    func start(into store: HostedAgentStore) {
+        generation &+= 1
+        let activeGen = generation
+        dictationTask?.cancel()
+        dictationTask = nil
+        errorMessage = nil
+        errorRequiresSettings = false
+        audioLevel = 0
+        accumulator = ZDRVoiceTranscriptAccumulator(baseDraft: store.draft)
+        isDictating = true
+
+        let savedSelection = ZDRVoiceLanguageSelection(
+            rawStorageValue: UserDefaults.standard.string(forKey: "sh.zdr.voiceLanguageSelection")
+        )
+        let locale = ZDRVoiceLanguageCatalog.resolveEffectiveLocale(selection: savedSelection)
+        let activeEngine = engine
+
+        dictationTask = Task { [weak self, weak store] in
+            do {
+                let stream = activeEngine.startDictation(locale: locale)
+                for try await event in stream {
+                    try Task.checkCancellation()
+                    guard let self, self.generation == activeGen else { return }
+                    switch event {
+                    case .started:
+                        self.isDictating = true
+                    case .audioLevel(let level):
+                        self.audioLevel = min(max(level, 0.0), 1.0)
+                    case .partialTranscript(let partial):
+                        let composed = self.accumulator.applyPartial(partial)
+                        store?.draft = composed
+                    case .finalTranscript(let finalText):
+                        let composed = self.accumulator.applyFinal(finalText)
+                        store?.draft = composed
+                    case .stopped:
+                        let composed = self.accumulator.commitCurrentSegment()
+                        store?.draft = composed
+                        self.isDictating = false
+                        self.audioLevel = 0
+                    }
+                }
+                if let self, self.generation == activeGen {
+                    let composed = self.accumulator.commitCurrentSegment()
+                    store?.draft = composed
+                    self.isDictating = false
+                    self.audioLevel = 0
+                }
+            } catch is CancellationError {
+                if let self, self.generation == activeGen {
+                    self.isDictating = false
+                    self.audioLevel = 0
+                }
+            } catch {
+                guard let self, self.generation == activeGen else { return }
+                let mapped = ZDRVoiceDictationHelpers.mapRecognitionError(error)
+                let composed = self.accumulator.commitCurrentSegment()
+                store?.draft = composed
+                self.isDictating = false
+                self.audioLevel = 0
+                if mapped != .cancelled {
+                    self.errorMessage = mapped.localizedDescription
+                    self.errorRequiresSettings = mapped.requiresSettingsPermission
+                }
+            }
+        }
+    }
+
+    func stop(into store: HostedAgentStore) {
+        guard isDictating || dictationTask != nil else { return }
+        let activeGen = generation
+        isDictating = false
+        audioLevel = 0
+        let activeEngine = engine
+        let runningTask = dictationTask
+        Task { @MainActor [weak self, weak store] in
+            await activeEngine.stopDictation()
+            await Task.yield()
+            guard let self, self.generation == activeGen else { return }
+            store?.draft = self.accumulator.commitCurrentSegment()
+            runningTask?.cancel()
+            if self.dictationTask == runningTask {
+                self.dictationTask = nil
+            }
+        }
+    }
+
+    func cancel() {
+        let wasActive = isDictating || dictationTask != nil
+        generation &+= 1
+        dictationTask?.cancel()
+        dictationTask = nil
+        isDictating = false
+        audioLevel = 0
+        guard wasActive else { return }
+        let activeEngine = engine
+        Task.detached(priority: .utility) {
+            await activeEngine.cancelDictation()
+        }
+    }
+}
+
 // MARK: - Content
 
 struct HostedAgentView: View {
     @Bindable var store: HostedAgentStore
+    var onRequestSignIn: (() -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
+    @Environment(\.openURL) private var openURL
+    @Environment(\.scenePhase) private var scenePhase
     @FocusState private var composerFocused: Bool
 
     @ScaledMetric(relativeTo: .body) private var iconColumnWidth: CGFloat = 24
-
     @ScaledMetric(relativeTo: .title3) private var statusIconSize: CGFloat = 28
-    @State private var holdResetTrigger = 0
+
+    @State private var showingRebuildConfirmation = false
     @State private var showingDeleteConfirmation = false
+    @State private var systemNotificationAuth: UNAuthorizationStatus
+    @State private var dictation: HostedAgentVoiceDictationController
+
+    init(
+        store: HostedAgentStore,
+        onRequestSignIn: (() -> Void)? = nil,
+        initialSystemNotificationAuth: UNAuthorizationStatus = .notDetermined,
+        initialDictation: HostedAgentVoiceDictationController? = nil
+    ) {
+        self.store = store
+        self.onRequestSignIn = onRequestSignIn
+        _systemNotificationAuth = State(initialValue: initialSystemNotificationAuth)
+        _dictation = State(initialValue: initialDictation ?? HostedAgentVoiceDictationController())
+    }
 
     private var groupedListBackground: Color {
         colorScheme == .dark ? ZDRColor.canvas : ZDRColor.rail
@@ -80,12 +230,22 @@ struct HostedAgentView: View {
         .scrollDismissesKeyboard(.interactively)
         .refreshable {
             await store.refreshAll()
+            await refreshSystemNotificationStatus()
         }
         .task {
-            await store.start()
+            await store.refreshIfIdle()
+            await refreshSystemNotificationStatus()
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .active {
+                Task { await refreshSystemNotificationStatus() }
+            }
+        }
+        .onChange(of: store.notificationsEnabled) { _, _ in
+            Task { await refreshSystemNotificationStatus() }
         }
         .onDisappear {
-            Task { await store.stopTurn() }
+            dictation.cancel()
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if store.agent != nil, store.agent?.state != .ending {
@@ -100,9 +260,39 @@ struct HostedAgentView: View {
                     .zdrHairlineBorder(in: RoundedRectangle(cornerRadius: ZDRRadius.card, style: .continuous), color: ZDRColor.hairline)
             }
         }
-        .sensoryFeedback(trigger: holdResetTrigger) {
-            hapticsEnabled ? .impact(weight: .light, intensity: 0.6) : nil
+    }
+
+    private func refreshSystemNotificationStatus() async {
+        guard Bundle.main.bundleURL.pathExtension == "app" else { return }
+        let settings = await UNUserNotificationCenter.current().notificationSettings()
+        systemNotificationAuth = settings.authorizationStatus
+    }
+
+    private func openValidatedExternalURL(_ url: URL) {
+        guard url.scheme?.lowercased() == "https",
+              let validated = SafeURLValidator.validateExternalLink(url.absoluteString) else {
+            return
         }
+        openURL(validated.url)
+    }
+
+    private func retryPromptText(for failedMessage: HostedAgentMessage) -> String? {
+        if let turnID = failedMessage.turnID, !turnID.isEmpty,
+           let matched = store.messages.last(where: { $0.role == .user && $0.turnID == turnID }) {
+            let trimmed = matched.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        guard let idx = store.messages.firstIndex(where: { $0.id == failedMessage.id }) else {
+            return nil
+        }
+        for i in stride(from: idx - 1, through: 0, by: -1) {
+            let msg = store.messages[i]
+            if msg.role == .user {
+                let trimmed = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { return trimmed }
+            }
+        }
+        return nil
     }
 
     // MARK: Status
@@ -116,9 +306,17 @@ struct HostedAgentView: View {
                 } description: {
                     Text("Your agent runs on your ZDR account. Sign in to see its state and talk to it.")
                 } actions: {
-                    Text("Settings, then Sign in with ZDR.sh.")
-                        .font(.footnote)
-                        .foregroundStyle(ZDRColor.inkSecondary)
+                    if let onRequestSignIn {
+                        Button("Sign in") {
+                            onRequestSignIn()
+                        }
+                        .buttonStyle(Layer1PrimaryCapsuleButtonStyle())
+                        .accessibilityIdentifier("agent.signInButton")
+                    } else {
+                        Text("Settings, then Sign in with ZDR.sh.")
+                            .font(.footnote)
+                            .foregroundStyle(ZDRColor.inkSecondary)
+                    }
                 }
             }
             .listRowBackground(Color.clear)
@@ -303,7 +501,7 @@ struct HostedAgentView: View {
             }
 
             Button {
-                Task { await store.rebuild() }
+                showingRebuildConfirmation = true
             } label: {
                 HStack(spacing: ZDRSpacing.sm) {
                     rowIcon("hammer")
@@ -313,6 +511,19 @@ struct HostedAgentView: View {
                 }
             }
             .disabled(store.isWorkingOnAgent)
+            .accessibilityIdentifier("agent.rebuildButton")
+            .confirmationDialog(
+                "Rebuild your agent?",
+                isPresented: $showingRebuildConfirmation,
+                titleVisibility: .visible
+            ) {
+                Button("Rebuild agent") {
+                    Task { await store.rebuild() }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Rebuilding restarts the agent environment and may interrupt active work.")
+            }
 
             Button {
                 Task { await store.refreshAll() }
@@ -401,7 +612,6 @@ struct HostedAgentView: View {
                     approval: approval,
                     isResolving: store.resolvingApprovalIDs.contains(approval.id)
                 ) { decision in
-                    holdResetTrigger += 1
                     Task { await store.resolve(approval, decision: decision) }
                 }
             }
@@ -428,14 +638,36 @@ struct HostedAgentView: View {
             }
 
             ForEach(store.messages) { message in
-                HostedAgentMessageRow(message: message)
-                    .listRowSeparator(.hidden)
-                    .listRowInsets(EdgeInsets(top: 3, leading: ZDRSpacing.md, bottom: 3, trailing: ZDRSpacing.md))
-                    .listRowBackground(Color.clear)
+                let retryPrompt: String? = (message.role == .assistant && message.state == .failed)
+                    ? retryPromptText(for: message)
+                    : nil
+                HostedAgentMessageRow(
+                    message: message,
+                    onOpenSafeURL: openValidatedExternalURL,
+                    onRetry: retryPrompt.map { promptText in
+                        {
+                            guard !store.isSending, !store.isStreaming else { return }
+                            store.draft = promptText
+                            Task { await store.send() }
+                        }
+                    }
+                )
+                .listRowSeparator(.hidden)
+                .listRowInsets(EdgeInsets(top: 3, leading: ZDRSpacing.md, bottom: 3, trailing: ZDRSpacing.md))
+                .listRowBackground(Color.clear)
             }
 
             if store.isStreaming {
                 VStack(alignment: .leading, spacing: ZDRSpacing.xxs) {
+                    if !store.liveReasoning.isEmpty {
+                        ZDRReasoningDisclosure(
+                            reasoningText: store.liveReasoning,
+                            isStreaming: store.liveDraft.isEmpty,
+                            onCopy: { SafePasteboard.copySensitive($0) }
+                        )
+                        .accessibilityIdentifier("agent.liveReasoning")
+                    }
+
                     if let toolCaption = Self.toolEventCaption(for: store.lastToolEvent) {
                         HStack(spacing: ZDRSpacing.xxs) {
                             Image(systemName: "wrench.and.screwdriver")
@@ -451,17 +683,20 @@ struct HostedAgentView: View {
                     }
 
                     if store.liveDraft.isEmpty {
-                        HStack(alignment: .center, spacing: ZDRSpacing.xs) {
-                            ProgressView().controlSize(.small)
-                            Text("Thinking")
-                                .font(ZDRTypography.prose)
-                                .foregroundStyle(ZDRColor.inkSecondary)
+                        if store.liveReasoning.isEmpty {
+                            HStack(alignment: .center, spacing: ZDRSpacing.xs) {
+                                ProgressView().controlSize(.small)
+                                Text("Thinking")
+                                    .font(ZDRTypography.prose)
+                                    .foregroundStyle(ZDRColor.inkSecondary)
+                            }
                         }
                     } else {
                         EditorialMarkdownView(
                             markdown: store.liveDraft,
                             isStreaming: true,
-                            onCopyCode: { SafePasteboard.copySensitive($0) }
+                            onCopyCode: { SafePasteboard.copySensitive($0) },
+                            onOpenSafeURL: openValidatedExternalURL
                         )
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
@@ -541,6 +776,27 @@ struct HostedAgentView: View {
             }
             .tint(ZDRColor.positive)
             .accessibilityIdentifier("agent.notificationsToggle")
+
+            if systemNotificationAuth == .denied {
+                HStack(alignment: .center, spacing: ZDRSpacing.sm) {
+                    rowIcon("bell.slash", color: ZDRColor.warning)
+                    Text("Notifications are turned off in Settings.")
+                        .font(.footnote)
+                        .foregroundStyle(ZDRColor.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: ZDRSpacing.xs)
+                    #if canImport(UIKit)
+                    Button("Open Settings") {
+                        if let settingsURL = URL(string: UIApplication.openSettingsURLString) {
+                            openURL(settingsURL)
+                        }
+                    }
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(ZDRColor.inkPrimary)
+                    .accessibilityIdentifier("agent.openNotificationSettingsButton")
+                    #endif
+                }
+            }
         } header: {
             sectionHeader("Notifications")
         } footer: {
@@ -550,45 +806,127 @@ struct HostedAgentView: View {
         .listRowSeparatorTint(ZDRColor.hairline)
     }
 
-    // MARK: Composer (Layer 2)
+    // MARK: Composer (Layer 1 Opaque Surface)
 
     private var composerBar: some View {
-        VStack(spacing: 0) {
-            ZDRHairlineDivider()
-            HStack(alignment: .bottom, spacing: ZDRSpacing.xs) {
-                TextField("Message \(store.agent?.name ?? "your agent")", text: $store.draft, axis: .vertical)
-                    .font(ZDRTypography.control)
-                    .lineLimit(1...5)
-                    .padding(.horizontal, ZDRSpacing.sm)
-                    .padding(.vertical, 10)
-                    .frame(minHeight: ZDRSpacing.minTouchTarget)
-                    .background(ZDRColor.surface, in: RoundedRectangle(cornerRadius: ZDRRadius.composer, style: .continuous))
-                    .zdrHairlineBorder(in: RoundedRectangle(cornerRadius: ZDRRadius.composer, style: .continuous), color: ZDRColor.hairline)
-                    .focused($composerFocused)
-                    .disabled(store.agent?.state.isAcceptingTurns == false)
-                    .accessibilityIdentifier("agent.composerField")
+        let acceptsInput = store.agent?.state.isAcceptingTurns != false
+        let isBusy = store.isStreaming || store.activeRun != nil
 
-                Button {
-                    if store.isStreaming || store.activeRun != nil {
-                        Task { await store.stopTurn() }
-                    } else {
-                        Task { await store.send() }
-                    }
-                } label: {
-                    Image(systemName: actionSymbol)
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(ZDRColor.primaryActionInk)
-                        .frame(width: ZDRSpacing.minTouchTarget, height: ZDRSpacing.minTouchTarget)
-                        .background(ZDRColor.primaryActionFill, in: Circle())
-                        .opacity(canSend ? 1.0 : 0.35)
+        return VStack(spacing: ZDRSpacing.xs) {
+            ZDRHairlineDivider()
+
+            if let errorMessage = dictation.errorMessage, !errorMessage.isEmpty {
+                #if canImport(UIKit)
+                if dictation.errorRequiresSettings {
+                    ZDRSectionNotice(
+                        systemImage: "mic.slash",
+                        message: errorMessage,
+                        tone: .warning,
+                        actionTitle: "Open Settings",
+                        onAction: {
+                            if let settingsURL = URL(string: UIApplication.openSettingsURLString) {
+                                openURL(settingsURL)
+                            }
+                        },
+                        secondaryActionTitle: "Dismiss",
+                        onSecondaryAction: {
+                            dictation.errorMessage = nil
+                            dictation.errorRequiresSettings = false
+                        }
+                    )
+                    .padding(.horizontal, ZDRSpacing.screenMargin)
+                } else {
+                    ZDRSectionNotice(
+                        systemImage: "mic.slash",
+                        message: errorMessage,
+                        tone: .warning,
+                        actionTitle: "Dismiss",
+                        onAction: {
+                            dictation.errorMessage = nil
+                            dictation.errorRequiresSettings = false
+                        }
+                    )
+                    .padding(.horizontal, ZDRSpacing.screenMargin)
                 }
-                .buttonStyle(.plain)
-                .disabled(!canSend)
-                .accessibilityLabel(Text((store.isStreaming || store.activeRun != nil) ? "Stop" : "Send"))
-                .accessibilityIdentifier("agent.sendButton")
+                #else
+                ZDRSectionNotice(
+                    systemImage: "mic.slash",
+                    message: errorMessage,
+                    tone: .warning,
+                    actionTitle: "Dismiss",
+                    onAction: {
+                        dictation.errorMessage = nil
+                        dictation.errorRequiresSettings = false
+                    }
+                )
+                .padding(.horizontal, ZDRSpacing.screenMargin)
+                #endif
             }
-            .padding(.horizontal, ZDRSpacing.screenMargin)
-            .padding(.vertical, ZDRSpacing.xs)
+
+            if dictation.isDictating {
+                ZDRVoiceWaveformView(
+                    audioLevel: dictation.audioLevel,
+                    isListening: dictation.isDictating,
+                    onStop: { dictation.stop(into: store) }
+                )
+                .padding(.horizontal, ZDRSpacing.screenMargin)
+                .padding(.vertical, ZDRSpacing.xs)
+                .accessibilityIdentifier("agent.voiceWaveform")
+            } else {
+                HStack(alignment: .bottom, spacing: ZDRSpacing.xs) {
+                    TextField("Message \(store.agent?.name ?? "your agent")", text: $store.draft, axis: .vertical)
+                        .font(ZDRTypography.control)
+                        .lineLimit(1...5)
+                        .padding(.horizontal, ZDRSpacing.sm)
+                        .padding(.vertical, 10)
+                        .frame(minHeight: ZDRSpacing.minTouchTarget)
+                        .background(ZDRColor.surface, in: RoundedRectangle(cornerRadius: ZDRRadius.composer, style: .continuous))
+                        .zdrHairlineBorder(in: RoundedRectangle(cornerRadius: ZDRRadius.composer, style: .continuous), color: ZDRColor.hairline)
+                        .focused($composerFocused)
+                        .disabled(!acceptsInput)
+                        .accessibilityIdentifier("agent.composerField")
+
+                    if !isBusy {
+                        Button {
+                            composerFocused = false
+                            dictation.toggle(into: store)
+                        } label: {
+                            Image(systemName: "mic")
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundStyle(ZDRColor.inkPrimary)
+                                .frame(width: ZDRSpacing.minTouchTarget, height: ZDRSpacing.minTouchTarget)
+                                .background(ZDRColor.surface, in: Circle())
+                                .zdrHairlineBorder(in: Circle(), color: ZDRColor.hairline)
+                                .opacity(acceptsInput ? 1.0 : 0.35)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!acceptsInput)
+                        .accessibilityLabel(Text("Dictate message"))
+                        .accessibilityIdentifier("agent.micButton")
+                    }
+
+                    Button {
+                        if isBusy {
+                            Task { await store.stopTurn() }
+                        } else {
+                            Task { await store.send() }
+                        }
+                    } label: {
+                        Image(systemName: actionSymbol)
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(ZDRColor.primaryActionInk)
+                            .frame(width: ZDRSpacing.minTouchTarget, height: ZDRSpacing.minTouchTarget)
+                            .background(ZDRColor.primaryActionFill, in: Circle())
+                            .opacity(canSend ? 1.0 : 0.35)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canSend)
+                    .accessibilityLabel(Text(isBusy ? "Stop" : "Send"))
+                    .accessibilityIdentifier("agent.sendButton")
+                }
+                .padding(.horizontal, ZDRSpacing.screenMargin)
+                .padding(.vertical, ZDRSpacing.xs)
+            }
         }
         .background(groupedListBackground)
     }
@@ -709,7 +1047,6 @@ private struct HostedAgentApprovalRow: View {
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ScaledMetric(relativeTo: .body) private var iconWidth: CGFloat = 24
-    @State private var holdReset = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: ZDRSpacing.xs) {
@@ -786,7 +1123,6 @@ private struct HostedAgentApprovalRow: View {
                 holdDurationMs: max(approval.minimumHoldMilliseconds, 900),
                 isDestructive: false,
                 systemImage: "checkmark",
-                resetTrigger: holdReset,
                 useLayer1OpaqueSurface: true
             ) {
                 onDecision(.allow)
@@ -810,6 +1146,8 @@ private struct HostedAgentApprovalRow: View {
 
 private struct HostedAgentMessageRow: View {
     let message: HostedAgentMessage
+    let onOpenSafeURL: (URL) -> Void
+    let onRetry: (() -> Void)?
 
     var body: some View {
         switch message.role {
@@ -824,26 +1162,64 @@ private struct HostedAgentMessageRow: View {
                     .background(ZDRColor.surface, in: RoundedRectangle(cornerRadius: ZDRRadius.bubble, style: .continuous))
                     .zdrHairlineBorder(in: RoundedRectangle(cornerRadius: ZDRRadius.bubble, style: .continuous), color: ZDRColor.hairline)
                     .textSelection(.enabled)
+                    .contextMenu {
+                        if !message.text.isEmpty {
+                            Button {
+                                SafePasteboard.copySensitive(message.text)
+                            } label: {
+                                Label("Copy message", systemImage: "doc.on.doc")
+                            }
+                        }
+                    }
             }
             .accessibilityElement(children: .combine)
 
         case .assistant:
             if message.state == .failed {
-                Text(message.text.isEmpty ? "Your agent stopped before finishing this answer." : message.text)
-                    .font(ZDRTypography.prose)
-                    .lineSpacing(4)
-                    .foregroundStyle(ZDRColor.dangerText)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .textSelection(.enabled)
+                VStack(alignment: .leading, spacing: ZDRSpacing.xs) {
+                    Text(message.text.isEmpty ? "Your agent stopped before finishing this answer." : message.text)
+                        .font(ZDRTypography.prose)
+                        .lineSpacing(4)
+                        .foregroundStyle(ZDRColor.dangerText)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+
+                    if let onRetry {
+                        Button {
+                            onRetry()
+                        } label: {
+                            Label("Try again", systemImage: "arrow.clockwise")
+                        }
+                        .buttonStyle(Layer1SecondaryCapsuleButtonStyle())
+                        .accessibilityIdentifier("agent.retryMessageButton")
+                    }
+                }
+                .contextMenu {
+                    if !message.text.isEmpty {
+                        Button {
+                            SafePasteboard.copySensitive(message.text)
+                        } label: {
+                            Label("Copy response", systemImage: "doc.on.doc")
+                        }
+                    }
+                }
             } else if !message.text.isEmpty || message.state == .stopped {
                 VStack(alignment: .leading, spacing: 2) {
                     if !message.text.isEmpty {
                         EditorialMarkdownView(
                             markdown: message.text,
                             isStreaming: false,
-                            onCopyCode: { SafePasteboard.copySensitive($0) }
+                            onCopyCode: { SafePasteboard.copySensitive($0) },
+                            onOpenSafeURL: onOpenSafeURL
                         )
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .contextMenu {
+                            Button {
+                                SafePasteboard.copySensitive(message.text)
+                            } label: {
+                                Label("Copy response", systemImage: "doc.on.doc")
+                            }
+                        }
                     }
                     if message.state == .stopped {
                         Text("Stopped")

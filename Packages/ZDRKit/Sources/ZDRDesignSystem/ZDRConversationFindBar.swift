@@ -192,7 +192,8 @@ public struct ZDRConversationFindBar: View {
                         searchField
                     }
                     .padding(.top, ZDRSpacing.xs)
-                    .padding(.horizontal, ZDRSpacing.md)
+                    .padding(.leading, ZDRSpacing.md)
+                    .padding(.trailing, query.isEmpty ? ZDRSpacing.md : ZDRSpacing.xxs)
 
                     HStack(spacing: ZDRSpacing.xs) {
                         counterView
@@ -253,20 +254,39 @@ public struct ZDRConversationFindBar: View {
     }
 
     private var searchField: some View {
-        TextField("Find in conversation", text: $query)
-            .font(ZDRTypography.control)
-            .foregroundStyle(ZDRColor.inkPrimary)
-            .textInputAutocapitalization(.never)
-            .autocorrectionDisabled(disableKeyboardLearning)
-            .submitLabel(.search)
-            .focused(isFocused)
-            .onSubmit {
-                if hasMatches {
-                    selectionTick += 1
-                    onNext()
+        HStack(spacing: 0) {
+            TextField("Find in conversation", text: $query)
+                .font(ZDRTypography.control)
+                .foregroundStyle(ZDRColor.inkPrimary)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled(disableKeyboardLearning)
+                .submitLabel(.search)
+                .focused(isFocused)
+                .onSubmit {
+                    if hasMatches {
+                        selectionTick += 1
+                        onNext()
+                    }
                 }
+                .accessibilityIdentifier("canvas.findTextField")
+
+            if !query.isEmpty {
+                Button {
+                    selectionTick += 1
+                    query = ""
+                    isFocused.wrappedValue = true
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(ZDRColor.inkTertiary)
+                        .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: ZDRSpacing.minTouchTarget)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("findBar.clearQueryButton")
+                .accessibilityLabel(Text("Clear search text"))
             }
-            .accessibilityIdentifier("canvas.findTextField")
+        }
     }
 
     @ViewBuilder

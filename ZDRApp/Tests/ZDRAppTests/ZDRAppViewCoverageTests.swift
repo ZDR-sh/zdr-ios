@@ -3,6 +3,7 @@ import Foundation
 import SwiftUI
 import Testing
 import UniformTypeIdentifiers
+import UserNotifications
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -21,7 +22,8 @@ struct ZDRAppViewCoverageTests {
         colorScheme: ColorScheme = .dark,
         dynamicTypeSize: DynamicTypeSize = .large,
         reduceMotion: Bool = false,
-        hapticsEnabled: Bool = true
+        hapticsEnabled: Bool = true,
+        runLoopSeconds: TimeInterval = 0.03
     ) {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         guard let scene = scenes.first else {
@@ -45,8 +47,14 @@ struct ZDRAppViewCoverageTests {
 
         host.view.setNeedsLayout()
         host.view.layoutIfNeeded()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        RunLoop.main.run(until: Date().addingTimeInterval(runLoopSeconds))
+        host.view.setNeedsLayout()
         host.view.layoutIfNeeded()
+        if runLoopSeconds >= 0.08 {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.06))
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+        }
 
         window.isHidden = true
         window.rootViewController = nil
@@ -79,6 +87,20 @@ struct ZDRAppViewCoverageTests {
         return image.pngData() ?? Data([0x89, 0x50, 0x4E, 0x47])
         #else
         return Data([0x89, 0x50, 0x4E, 0x47])
+        #endif
+    }
+
+    @MainActor
+    private func makeSampleJPEGData() -> Data {
+        #if canImport(UIKit)
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 32, height: 32))
+        let image = renderer.image { ctx in
+            UIColor.systemBlue.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 32, height: 32))
+        }
+        return image.jpegData(compressionQuality: 0.85) ?? Data([0xFF, 0xD8, 0xFF, 0xE0])
+        #else
+        return Data([0xFF, 0xD8, 0xFF, 0xE0])
         #endif
     }
 
@@ -2784,10 +2806,12 @@ struct ZDRAppViewCoverageTests {
         #expect(approvalView.suggestedCommandPrefixGrant(for: editChallenge) == nil)
         #expect(approvalView.allowsSessionRuleGrant(for: editChallenge))
 
-        // SettingsSheetView read-only credit balance formatting
-        #expect(SettingsSheetView.formattedCreditBalance(24.50) == "€24.50 credit")
-        #expect(SettingsSheetView.formattedCreditBalance(0) == "€0.00 credit")
-        #expect(SettingsSheetView.formattedCreditBalance(-5) == "€0.00 credit")
+        // SettingsSheetView read-only locale-aware credit balance formatting
+        let expected2450 = "\(24.50.formatted(.currency(code: "EUR"))) credit"
+        let expectedZero = "\(0.0.formatted(.currency(code: "EUR"))) credit"
+        #expect(SettingsSheetView.formattedCreditBalance(24.50) == expected2450)
+        #expect(SettingsSheetView.formattedCreditBalance(0) == expectedZero)
+        #expect(SettingsSheetView.formattedCreditBalance(-5) == expectedZero)
         #expect(SettingsSheetView.formattedCreditBalance(nil) == nil)
         #expect(SettingsSheetView.formattedCreditBalance(.nan) == nil)
         #expect(SettingsSheetView.formattedCreditBalance(.infinity) == nil)
@@ -4506,6 +4530,1739 @@ struct ZDRAppViewCoverageTests {
         )
         #expect(recorder.decisions.count == 3)
         #expect(recorder.decisions[2].0 == "ap-nil-provider")
+    }
+
+    // MARK: - Build 16: Update Gate, Notification Routing, Voice Dictation, Lightbox, Settings & Hardening Coverage
+
+    @Test @MainActor func build16AppUpdateRequiredViewAllStatesAndAppearances() {
+        #if canImport(UIKit)
+        // 1. Standard QA update-required gate in Dark, Warm Paper Light, and AX2
+        let qaCoord = makeCoordinator(scene: .appUpdateRequired)
+        #expect(qaCoord.isAppUpdateRequired)
+        renderInLiveWindow(
+            AppUpdateRequiredView(
+                coordinator: qaCoord,
+                currentVersion: ZDRAppVersion(shortVersion: "1.3.0", build: 16)
+            ),
+            size: CGSize(width: 393, height: 1200),
+            colorScheme: .dark
+        )
+        renderInLiveWindow(
+            AppUpdateRequiredView(
+                coordinator: qaCoord,
+                currentVersion: ZDRAppVersion(shortVersion: "1.3.0", build: 16)
+            ),
+            size: CGSize(width: 393, height: 1200),
+            colorScheme: .light
+        )
+        renderInLiveWindow(
+            AppUpdateRequiredView(
+                coordinator: qaCoord,
+                currentVersion: ZDRAppVersion(shortVersion: "1.3.0", build: 16)
+            ),
+            size: CGSize(width: 393, height: 1600),
+            colorScheme: .dark,
+            dynamicTypeSize: .accessibility2
+        )
+
+        // 2. Checking state + error notice + haptics disabled
+        qaCoord.isCheckingForUpdates = true
+        qaCoord.lastUpdateCheckError = "Could not check for updates right now."
+        renderInLiveWindow(
+            AppUpdateRequiredView(coordinator: qaCoord),
+            size: CGSize(width: 393, height: 1200),
+            colorScheme: .light,
+            hapticsEnabled: false
+        )
+
+        // 3. Manifest with build == 0 and blank/nil release notes + default bundle version
+        let minimalManifest = ZDRAppReleaseManifest(
+            latestVersion: "1.5.0",
+            latestBuild: 0,
+            releaseNotes: "   \n  "
+        )
+        let minimalCoord = makeCoordinator()
+        minimalCoord.appUpdateStatus = .updateRequired(
+            manifest: minimalManifest,
+            updateURL: ZDRAppReleasePolicy.defaultUpdateURL
+        )
+        renderInLiveWindow(
+            AppUpdateRequiredView(
+                coordinator: minimalCoord,
+                currentVersion: ZDRAppVersion(shortVersion: "1.3.0", build: 0)
+            ),
+            size: CGSize(width: 393, height: 1200),
+            colorScheme: .dark
+        )
+
+        // 4. Nil manifest fallback (.upToDate)
+        let upToDateCoord = makeCoordinator()
+        upToDateCoord.appUpdateStatus = .upToDate
+        renderInLiveWindow(
+            AppUpdateRequiredView(coordinator: upToDateCoord),
+            size: CGSize(width: 393, height: 1200),
+            colorScheme: .light
+        )
+        #endif
+    }
+
+    @Test @MainActor func build16SessionControllerNotificationRoutingAndBackgroundTurnTask() async {
+        // 1. Locked deferral -> unlock drains .session(id:)
+        let coord1 = makeCoordinator(scene: .sessionDrawer)
+        let targetSession = ConversationSession(
+            id: "s-route-target",
+            title: "Build 16 Notification Target",
+            targetName: "ZDR Cloud",
+            messages: [ChatMessage(role: .assistant, text: "Ready to review.")]
+        )
+        coord1.sessions.insert(targetSession, at: 0)
+        coord1.activeSheet = .settings
+        coord1.lockWithFaceID = true
+
+        let controller1 = ZDRAppSessionController(
+            coordinator: coord1,
+            intentRouter: ZDRIntentRouter(),
+            appLockGate: CoverageMockBiometricGate(result: .success(true)),
+            overlayPresenter: { _, _ in },
+            processArgumentsProvider: { ["ZDRApp"] }
+        )
+        #expect(controller1.isAppLocked)
+
+        controller1.handleNotificationRoute(.session(id: targetSession.id))
+        #expect(controller1.pendingNotificationRoute == .session(id: targetSession.id))
+        #expect(coord1.activeSheet == .settings)
+
+        // Draining while still locked is a no-op
+        controller1.drainPendingNotificationRouteIfUnlocked()
+        #expect(controller1.pendingNotificationRoute == .session(id: targetSession.id))
+
+        await controller1.unlockApp(scenePhase: .active)
+        #expect(!controller1.isAppLocked)
+        #expect(controller1.pendingNotificationRoute == nil)
+        #expect(coord1.activeSessionID == targetSession.id)
+        #expect(coord1.activeSheet == nil)
+
+        // Unlocked immediate .session(id:) with missing ID clears activeSheet cleanly
+        coord1.activeSheet = .settings
+        controller1.handleNotificationRoute(.session(id: "non-existent-session"))
+        #expect(coord1.activeSheet == nil)
+
+        // 2. Locked deferral -> unlock drains .hostedAgent
+        controller1.handleScenePhaseChange(.background)
+        #expect(controller1.isAppLocked)
+        controller1.handleNotificationRoute(.hostedAgent)
+        #expect(controller1.pendingNotificationRoute == .hostedAgent)
+        await controller1.unlockApp(scenePhase: .active)
+        #expect(coord1.activeSheet == .hostedAgent)
+        #expect(controller1.pendingNotificationRoute == nil)
+
+        // 3. Locked deferral -> unlock drains .approval (active non-expired local approval)
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let activeChallenge = ApprovalChallenge(
+            challengeID: "ap-route-live",
+            sessionID: targetSession.id,
+            toolCallID: "tc-route",
+            toolName: "shell",
+            consequenceHeadline: "Run test suite",
+            commandPreview: "swift test",
+            cwd: "/workspace",
+            riskTier: .low,
+            sandboxKind: .seatbeltOrLandlock,
+            argsBlake3: "abcd",
+            issuedAtMs: nowMs,
+            expiresAtMs: nowMs + 120_000,
+            minHoldMs: 0,
+            macHex: "0123"
+        )
+        coord1.pendingApproval = activeChallenge
+        coord1.isApprovalMinimized = true
+        coord1.activeSheet = nil
+        controller1.handleScenePhaseChange(.background)
+        controller1.handleNotificationRoute(.approval)
+        await controller1.unlockApp(scenePhase: .active)
+        #expect(coord1.isApprovalMinimized == false)
+        #expect(coord1.activeSheet == .approval)
+
+        // 4. Unlocked .approval fallback to hostedAgent when local approval is expired & hosted approval is pending
+        let expiredChallenge = ApprovalChallenge(
+            challengeID: "ap-route-expired",
+            sessionID: targetSession.id,
+            toolCallID: "tc-route-exp",
+            toolName: "shell",
+            consequenceHeadline: "Expired action",
+            commandPreview: "ls",
+            cwd: "/workspace",
+            riskTier: .low,
+            sandboxKind: .seatbeltOrLandlock,
+            argsBlake3: "abcd",
+            issuedAtMs: nowMs - 200_000,
+            expiresAtMs: nowMs - 10_000,
+            minHoldMs: 0,
+            macHex: "0123"
+        )
+        coord1.pendingApproval = expiredChallenge
+        coord1.isApprovalMinimized = true
+        coord1.activeSheet = nil
+        coord1.hostedAgentStore().applyQAPreviewState(
+            agent: HostedAgent(id: "ag-route", name: "Atlas", state: .ready, kind: "agent", health: .healthy),
+            approvals: [
+                HostedAgentApproval(id: "hap-1", tool: "shell", effect: "execute", summary: "Run check", state: .pending)
+            ],
+            connection: .ready
+        )
+        controller1.handleNotificationRoute(.approval)
+        #expect(coord1.activeSheet == .hostedAgent)
+
+        // 5. Unlocked .approval when local approval is expired & hosted approvals empty -> clears minimized flag
+        coord1.hostedAgentStore().applyQAPreviewState(
+            agent: HostedAgent(id: "ag-route", name: "Atlas", state: .ready, kind: "agent", health: .healthy),
+            approvals: [],
+            connection: .ready
+        )
+        coord1.activeSheet = nil
+        coord1.isApprovalMinimized = true
+        controller1.handleNotificationRoute(.approval)
+        #expect(coord1.isApprovalMinimized == false)
+        #expect(coord1.activeSheet == nil)
+
+        // 6. Locked deferral -> unlock drains .appUpdate
+        controller1.handleScenePhaseChange(.background)
+        controller1.handleNotificationRoute(.appUpdate)
+        #expect(controller1.pendingNotificationRoute == .appUpdate)
+        await controller1.unlockApp(scenePhase: .active)
+        #expect(coord1.activeSheet == .settings)
+        #expect(controller1.pendingNotificationRoute == nil)
+
+        // 7. Background turn completion task path (natural completion + early foreground cancel)
+        let bgCoord = makeCoordinator()
+        bgCoord.lockWithFaceID = false
+        let bgController = ZDRAppSessionController(
+            coordinator: bgCoord,
+            intentRouter: ZDRIntentRouter(),
+            overlayPresenter: { _, _ in },
+            processArgumentsProvider: { ["ZDRApp"] }
+        )
+        bgCoord.isGenerating = true
+        bgController.handleScenePhaseChange(.background)
+        try? await Task.sleep(for: .milliseconds(60))
+        bgCoord.isGenerating = false
+        // Wait past one 500ms monitor check so completion branch flushes vault writes and ends background task
+        try? await Task.sleep(for: .milliseconds(620))
+
+        // Early cancel when returning to foreground while still generating
+        bgCoord.isGenerating = true
+        bgController.handleScenePhaseChange(.background)
+        try? await Task.sleep(for: .milliseconds(40))
+        bgController.handleScenePhaseChange(.active)
+        bgCoord.isGenerating = false
+        try? await Task.sleep(for: .milliseconds(30))
+    }
+
+    @Test @MainActor func build16NotificationRouterCategoriesAndRouteDispatch() {
+        let categories = HostedAgentNotificationRouter.allNotificationCategories()
+        let ids = Set(categories.map(\.identifier))
+        #expect(ids.contains(LocalHostedAgentNotifier.approvalCategory))
+        #expect(ids.contains(LocalHostedAgentNotifier.runCategory))
+        #expect(ids.contains(ZDRNotificationCategory.reply))
+        #expect(ids.contains(ZDRNotificationCategory.image))
+        #expect(ids.contains(ZDRNotificationCategory.approval))
+        #expect(ids.contains(ZDRNotificationCategory.update))
+        #expect(categories.count == 6)
+
+        let approvalCat = categories.first { $0.identifier == LocalHostedAgentNotifier.approvalCategory }
+        #expect(approvalCat?.actions.map(\.identifier) == [
+            HostedAgentNotificationAction.allow,
+            HostedAgentNotificationAction.deny
+        ])
+        let runCat = categories.first { $0.identifier == LocalHostedAgentNotifier.runCategory }
+        #expect(runCat?.actions.map(\.identifier) == [HostedAgentNotificationAction.open])
+
+        let router = HostedAgentNotificationRouter()
+        let center = NotificationCenter()
+
+        final class RouteRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _routes: [ZDRNotificationRoute] = []
+            private var _openCount = 0
+            private var _decisionCount = 0
+
+            func recordRoute(_ route: ZDRNotificationRoute) { lock.withLock { _routes.append(route) } }
+            func recordOpen() { lock.withLock { _openCount += 1 } }
+            func recordDecision() { lock.withLock { _decisionCount += 1 } }
+            var routes: [ZDRNotificationRoute] { lock.withLock { _routes } }
+            var openCount: Int { lock.withLock { _openCount } }
+            var decisionCount: Int { lock.withLock { _decisionCount } }
+        }
+
+        let recorder = RouteRecorder()
+        let routeObs = center.addObserver(forName: HostedAgentNotificationRouter.routeNotification, object: nil, queue: nil) { note in
+            if let route = note.userInfo?[HostedAgentNotificationRouter.routeKey] as? ZDRNotificationRoute {
+                recorder.recordRoute(route)
+            }
+        }
+        let openObs = center.addObserver(forName: HostedAgentNotificationAction.openAgentNotification, object: nil, queue: nil) { _ in
+            recorder.recordOpen()
+        }
+        let decisionObs = center.addObserver(forName: HostedAgentNotificationAction.decisionNotification, object: nil, queue: nil) { _ in
+            recorder.recordDecision()
+        }
+        defer {
+            center.removeObserver(routeObs)
+            center.removeObserver(openObs)
+            center.removeObserver(decisionObs)
+        }
+
+        // Locked: routes posted for session, approval, appUpdate, hostedAgent; zero decisions; openAgent only for hostedAgent
+        router.isAppLockedProvider = { true }
+        router.handleNotificationResponse(
+            actionIdentifier: UNNotificationDefaultActionIdentifier,
+            userInfo: [
+                ZDRNotificationCategory.routeKey: "session",
+                ZDRNotificationCategory.sessionIDKey: "sess-42"
+            ],
+            notificationCenter: center
+        )
+        router.handleNotificationResponse(
+            actionIdentifier: HostedAgentNotificationAction.allow,
+            userInfo: [
+                ZDRNotificationCategory.routeKey: "approval",
+                HostedAgentNotificationAction.approvalIDKey: "ap-locked"
+            ],
+            notificationCenter: center
+        )
+        router.handleNotificationResponse(
+            actionIdentifier: UNNotificationDefaultActionIdentifier,
+            userInfo: [ZDRNotificationCategory.routeKey: "app_update"],
+            notificationCenter: center
+        )
+        router.handleNotificationResponse(
+            actionIdentifier: UNNotificationDefaultActionIdentifier,
+            userInfo: [ZDRNotificationCategory.routeKey: "hosted_agent"],
+            notificationCenter: center
+        )
+        #expect(recorder.decisionCount == 0)
+        #expect(recorder.openCount == 1)
+        #expect(recorder.routes == [.session(id: "sess-42"), .approval, .appUpdate, .hostedAgent])
+
+        // Unlocked: routes posted for session, approval, appUpdate, hostedAgent
+        router.isAppLockedProvider = { false }
+        router.handleNotificationResponse(
+            actionIdentifier: UNNotificationDefaultActionIdentifier,
+            userInfo: [
+                ZDRNotificationCategory.routeKey: "session",
+                ZDRNotificationCategory.sessionIDKey: "sess-99"
+            ],
+            notificationCenter: center
+        )
+        router.handleNotificationResponse(
+            actionIdentifier: UNNotificationDefaultActionIdentifier,
+            userInfo: [ZDRNotificationCategory.routeKey: "approval"],
+            notificationCenter: center
+        )
+        router.handleNotificationResponse(
+            actionIdentifier: UNNotificationDefaultActionIdentifier,
+            userInfo: [ZDRNotificationCategory.routeKey: "app_update"],
+            notificationCenter: center
+        )
+        router.handleNotificationResponse(
+            actionIdentifier: UNNotificationDefaultActionIdentifier,
+            userInfo: [ZDRNotificationCategory.routeKey: "hosted_agent"],
+            notificationCenter: center
+        )
+        #expect(recorder.openCount == 2)
+        #expect(recorder.routes.suffix(4) == [.session(id: "sess-99"), .approval, .appUpdate, .hostedAgent])
+    }
+
+    @Test @MainActor func build16RootAgentViewVoiceDictationUpdateBannerPlanFeedbackAndAttachments() async {
+        #if canImport(UIKit)
+        struct Build16IsolatedHost: View {
+            @Bindable var coordinator: HarnessCoordinator
+            let canvasState: RootCanvasUIState
+            @FocusState private var focused: Bool
+
+            var body: some View {
+                VStack(spacing: 0) {
+                    IsolatedConversationStreamView(
+                        coordinator: coordinator,
+                        canvasState: canvasState,
+                        isComposerFocused: $focused,
+                        initialIsNearBottom: true
+                    )
+                    IsolatedComposerBarView(
+                        coordinator: coordinator,
+                        canvasState: canvasState,
+                        isComposerFocused: $focused,
+                        onOpenDeviceLogin: {},
+                        onOpenTargetSwitcher: {}
+                    )
+                }
+            }
+        }
+
+        // 1. Upgraded voice dictation: listening + multi-line scrollable preview + fixed language + settings error
+        let voiceCoord = makeCoordinator(scene: .canvasEmpty)
+        voiceCoord.setVoiceLanguage(.fixed("it-IT"))
+        voiceCoord.isDictating = true
+        voiceCoord.isDictationPaused = false
+        voiceCoord.dictationAudioLevel = 0.72
+        voiceCoord.dictationElapsedSeconds = 68
+        voiceCoord.composerDraft = Array(repeating: "Verify end-to-end encrypted relay failover.", count: 8).joined(separator: " ")
+        voiceCoord.dictationError = ZDRVoiceDictationError.microphonePermissionDenied.localizedDescription
+        voiceCoord.dictationErrorRequiresSettings = true
+
+        let voiceUI = RootCanvasUIState(hasMessages: false, hasComposerDraft: true)
+        renderInLiveWindow(
+            Build16IsolatedHost(coordinator: voiceCoord, canvasState: voiceUI),
+            size: CGSize(width: 393, height: 1100),
+            colorScheme: .dark
+        )
+        renderInLiveWindow(
+            Build16IsolatedHost(coordinator: voiceCoord, canvasState: voiceUI),
+            size: CGSize(width: 393, height: 1100),
+            colorScheme: .light,
+            dynamicTypeSize: .accessibility2
+        )
+
+        // 2. Paused dictation + non-settings dictation error + automatic language
+        voiceCoord.setVoiceLanguage(.automatic)
+        voiceCoord.isDictating = false
+        voiceCoord.isDictationPaused = true
+        voiceCoord.dictationElapsedSeconds = 125
+        voiceCoord.dictationError = ZDRVoiceDictationError.audioSessionFailed.localizedDescription
+        voiceCoord.dictationErrorRequiresSettings = false
+        renderInLiveWindow(
+            Build16IsolatedHost(coordinator: voiceCoord, canvasState: voiceUI),
+            size: CGSize(width: 393, height: 1100),
+            colorScheme: .dark
+        )
+
+        // 3. Soft .updateRecommended banner (with graceEndsAt deadline AND without graceEndsAt)
+        let updateManifest = ZDRAppReleaseManifest(
+            latestVersion: "1.4.2",
+            latestBuild: 48,
+            releaseNotes: "Stability and voice improvements."
+        )
+        let bannerCoord = makeCoordinator(scene: .canvasEmpty)
+        bannerCoord.appUpdateStatus = .updateRecommended(
+            manifest: updateManifest,
+            graceEndsAt: Date().addingTimeInterval(3600 * 24),
+            updateURL: ZDRAppReleasePolicy.defaultUpdateURL
+        )
+        bannerCoord.isUpdateBannerDismissed = false
+        let bannerUI = RootCanvasUIState(hasMessages: false, hasComposerDraft: false)
+        renderInLiveWindow(
+            Build16IsolatedHost(coordinator: bannerCoord, canvasState: bannerUI),
+            size: CGSize(width: 393, height: 1100),
+            colorScheme: .dark
+        )
+        renderInLiveWindow(
+            Build16IsolatedHost(coordinator: bannerCoord, canvasState: bannerUI),
+            size: CGSize(width: 393, height: 1100),
+            colorScheme: .light,
+            dynamicTypeSize: .accessibility2
+        )
+
+        bannerCoord.appUpdateStatus = .updateRecommended(
+            manifest: updateManifest,
+            graceEndsAt: nil,
+            updateURL: ZDRAppReleasePolicy.defaultUpdateURL
+        )
+        renderInLiveWindow(
+            Build16IsolatedHost(coordinator: bannerCoord, canvasState: bannerUI),
+            size: CGSize(width: 393, height: 1100),
+            colorScheme: .light
+        )
+
+        // 4. Plan "Request changes" feedback banner + composer draft + resetTransientOverlays clears flag
+        let planCoord = makeCoordinator(scene: .canvasAgentPlan)
+        planCoord.composerDraft = "Split step 2 into separate read and write checks."
+        let planUI = RootCanvasUIState(hasMessages: true, hasComposerDraft: true)
+        planUI.isDraftingPlanFeedback = true
+        renderInLiveWindow(
+            Build16IsolatedHost(coordinator: planCoord, canvasState: planUI),
+            size: CGSize(width: 393, height: 1200),
+            colorScheme: .dark
+        )
+        planCoord.composerDraft = ""
+        renderInLiveWindow(
+            Build16IsolatedHost(coordinator: planCoord, canvasState: planUI),
+            size: CGSize(width: 393, height: 1200),
+            colorScheme: .light,
+            dynamicTypeSize: .accessibility2
+        )
+        planUI.resetTransientOverlays()
+        #expect(planUI.isDraftingPlanFeedback == false)
+
+        // 5. File-only send (empty draft + pending attachment) + undecodable pending photo fallback + append mic button
+        let attachCoord = makeCoordinator(scene: .canvasEmpty)
+        attachCoord.composerDraft = ""
+        attachCoord.addAttachment(name: "architecture.md", textContent: "# Architecture")
+        attachCoord.addPhoto(filename: "corrupt-upload.jpg", jpegData: Data([0x01, 0x02, 0x03, 0x04]))
+        attachCoord.addPhoto(filename: "valid-upload.jpg", jpegData: makeSampleJPEGData())
+        let attachUI = RootCanvasUIState(hasMessages: false, hasComposerDraft: false)
+        renderInLiveWindow(
+            Build16IsolatedHost(coordinator: attachCoord, canvasState: attachUI),
+            size: CGSize(width: 393, height: 1100),
+            colorScheme: .dark
+        )
+
+        // 6. Offline paired harness + non-empty draft -> disabled Send button (not mic) + photo save Settings actionURL banner
+        let offlineCoord = makeCoordinator(scene: .canvasAgentPlan)
+        offlineCoord.connectionState = .disconnected
+        offlineCoord.composerDraft = "Run git status once reconnected"
+        let deniedPhotoBanner = RootAgentView.bannerError(forPhotoSaveResult: .permissionDenied)
+        #expect(deniedPhotoBanner?.actionURL != nil)
+        offlineCoord.bannerError = deniedPhotoBanner
+        let offlineUI = RootCanvasUIState(hasMessages: true, hasComposerDraft: true)
+        renderInLiveWindow(
+            Build16IsolatedHost(coordinator: offlineCoord, canvasState: offlineUI),
+            size: CGSize(width: 393, height: 1100),
+            colorScheme: .light
+        )
+
+        // 7. ConversationRowActionHandler saveGeneratedImage Bool return + copyGeneratedImage + empty photo import
+        await RootAgentView.importPickedPhotoItems([], into: attachCoord)
+        var selectionHaptics = 0
+        let savedHandler = ConversationRowActionHandler(
+            coordinator: attachCoord,
+            canvasState: attachUI,
+            onSelectionHaptic: { selectionHaptics += 1 },
+            photoSaver: { _ in .saved }
+        )
+        let png = makeSamplePNGData()
+        let didSave = await savedHandler.saveGeneratedImage(png)
+        #expect(didSave == true)
+        savedHandler.copyGeneratedImage(png)
+        #expect(selectionHaptics == 1)
+
+        let deniedHandler = ConversationRowActionHandler(
+            coordinator: attachCoord,
+            canvasState: attachUI,
+            photoSaver: { _ in .permissionDenied }
+        )
+        let deniedSave = await deniedHandler.saveGeneratedImage(png)
+        #expect(deniedSave == false)
+        #expect(attachCoord.bannerError?.actionURL != nil)
+
+        // 8. Minimized approval floating overlay: non-expired vs expired
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let approvalOverlayCoord = makeCoordinator(scene: .canvasAgentPlan)
+        approvalOverlayCoord.isApprovalMinimized = true
+        approvalOverlayCoord.pendingApproval = ApprovalChallenge(
+            challengeID: "ap-min-live",
+            sessionID: "s-1",
+            toolCallID: "tc-1",
+            toolName: "shell",
+            consequenceHeadline: "Run tests",
+            commandPreview: "swift test",
+            cwd: "/workspace",
+            riskTier: .low,
+            sandboxKind: .seatbeltOrLandlock,
+            argsBlake3: "abcd",
+            issuedAtMs: nowMs,
+            expiresAtMs: nowMs + 60_000,
+            minHoldMs: 0,
+            macHex: "1234"
+        )
+        renderInLiveWindow(
+            Build16IsolatedHost(coordinator: approvalOverlayCoord, canvasState: RootCanvasUIState(hasMessages: true)),
+            size: CGSize(width: 393, height: 1100),
+            colorScheme: .dark
+        )
+        approvalOverlayCoord.pendingApproval = ApprovalChallenge(
+            challengeID: "ap-min-exp",
+            sessionID: "s-1",
+            toolCallID: "tc-2",
+            toolName: "shell",
+            consequenceHeadline: "Expired",
+            commandPreview: "ls",
+            cwd: "/workspace",
+            riskTier: .low,
+            sandboxKind: .seatbeltOrLandlock,
+            argsBlake3: "abcd",
+            issuedAtMs: nowMs - 120_000,
+            expiresAtMs: nowMs - 5_000,
+            minHoldMs: 0,
+            macHex: "1234"
+        )
+        renderInLiveWindow(
+            Build16IsolatedHost(coordinator: approvalOverlayCoord, canvasState: RootCanvasUIState(hasMessages: true)),
+            size: CGSize(width: 393, height: 1100),
+            colorScheme: .light
+        )
+        #endif
+    }
+
+    @Test @MainActor func build16ImageLightboxJPEGPNGGeneratingNilImageAndDragClamp() async {
+        let jpeg = makeSampleJPEGData()
+        let png = makeSamplePNGData()
+
+        let jpegPayload = LightboxImagePayload(
+            id: "img-jpeg",
+            prompt: "Morning light on basalt",
+            styleLabel: "Photo",
+            imageData: jpeg,
+            messageID: "m-1",
+            imageItemID: "i-1"
+        )
+        let pngPayload = LightboxImagePayload(
+            id: "img-png",
+            prompt: "Minimal ink sketch",
+            styleLabel: "Sketch",
+            imageData: png,
+            messageID: "m-2",
+            imageItemID: "i-2"
+        )
+        let corruptPayload = LightboxImagePayload(
+            id: "img-corrupt",
+            prompt: "Corrupt",
+            styleLabel: "Picture",
+            imageData: Data([0xDE, 0xAD, 0xBE, 0xEF]),
+            messageID: nil,
+            imageItemID: nil
+        )
+
+        #expect(jpegPayload.isJPEG == true)
+        #expect(pngPayload.isJPEG == false)
+        #expect(ZDRTransferableImage(pngData: jpeg, caption: "J", format: jpegPayload.isJPEG ? .jpeg : .png).contentType == .jpeg)
+        #expect(ZDRTransferableImage(pngData: png, caption: "P", format: pngPayload.isJPEG ? .jpeg : .png).contentType == .png)
+
+        // Live drag clamping while zoomed with containerSize vs nil containerSize vs unzoomed
+        let vm = LightboxViewModel(photoSaver: { _ in .permissionDenied })
+        let box = CGSize(width: 393, height: 852)
+        vm.handleMagnifyEnded(2.5, containerSize: box)
+        vm.handleDragChanged(CGSize(width: 2000, height: -2000), containerSize: box)
+        let maxW = (box.width * (vm.transform.effectiveScale - 1)) / 2
+        let maxH = (box.height * (vm.transform.effectiveScale - 1)) / 2
+        #expect(abs(vm.transform.liveDragOffset.width) <= maxW + 0.5)
+        #expect(abs(vm.transform.liveDragOffset.height) <= maxH + 0.5)
+
+        vm.handleDragChanged(CGSize(width: 40, height: 25), containerSize: nil)
+        #expect(vm.transform.liveDragOffset == CGSize(width: 40, height: 25))
+
+        vm.handleMagnifyEnded(0.4, containerSize: box)
+        vm.handleDragChanged(CGSize(width: 10, height: -50), containerSize: box)
+        #expect(vm.transform.liveDragOffset == .zero)
+        vm.handleDragChanged(CGSize(width: 10, height: 60), containerSize: box)
+        #expect(vm.transform.liveDragOffset == CGSize(width: 0, height: 60))
+
+        // Permission denied sets saveErrorRequiresSettings; dismissError resets it
+        await vm.saveToPhotos(imageData: png)
+        #expect(vm.saveErrorRequiresSettings == true)
+        vm.dismissError()
+        #expect(vm.saveErrorRequiresSettings == false)
+        #expect(vm.saveState == .idle)
+
+        // Failed save leaves saveErrorRequiresSettings == false
+        let failVM = LightboxViewModel(photoSaver: { _ in .failed })
+        await failVM.saveToPhotos(imageData: png)
+        #expect(failVM.saveErrorRequiresSettings == false)
+
+        // Initial permission-denied error infers saveErrorRequiresSettings
+        let initDeniedVM = LightboxViewModel(
+            initialSaveState: .error("Allow photo library access in Settings to save pictures.")
+        )
+        #expect(initDeniedVM.saveErrorRequiresSettings == true)
+
+        #if canImport(UIKit)
+        // Render JPEG payload with isGenerating == true + Settings error notice
+        renderInLiveWindow(
+            ImageLightboxView(
+                payload: jpegPayload,
+                isGenerating: true,
+                onRegenerate: {},
+                initialSaveState: .error("Allow photo library access in Settings to save pictures.")
+            ),
+            colorScheme: .dark
+        )
+        // Render PNG payload with non-settings error notice
+        renderInLiveWindow(
+            ImageLightboxView(
+                payload: pngPayload,
+                isGenerating: false,
+                onRegenerate: {},
+                initialSaveState: .error("Could not save picture to Photos.")
+            ),
+            colorScheme: .light
+        )
+        // Render undecodable payload (uiImage == nil -> disabled Save & Copy + fallback UI)
+        renderInLiveWindow(
+            ImageLightboxView(payload: corruptPayload, isGenerating: false),
+            colorScheme: .dark
+        )
+        #endif
+    }
+
+    @Test @MainActor func build16HostedAgentDictationReasoningRetryAndDeniedNotifications() async {
+        // 1. HostedAgentVoiceDictationController direct lifecycle tests
+        let store = HostedAgentStore(transport: CoverageMockHostedAgentTransport())
+        store.applyQAPreviewState(
+            agent: HostedAgent(id: "ag-voice", name: "Atlas", state: .ready, kind: "agent", conversationID: "c-1", health: .healthy),
+            conversationID: "c-1",
+            connection: .ready
+        )
+        store.draft = "Prefix"
+
+        let engine = CoverageMockVoiceDictationEngine()
+        let controller = HostedAgentVoiceDictationController(engine: engine)
+        #expect(!controller.isDictating)
+
+        // Toggle -> start -> stream started, audioLevel, partial, final, stopped
+        controller.toggle(into: store)
+        #expect(controller.isDictating)
+        try? await Task.sleep(for: .milliseconds(20))
+        await engine.emit(.started)
+        await engine.emit(.audioLevel(0.65))
+        await engine.emit(.partialTranscript("check build"))
+        await engine.emit(.finalTranscript("check build 16."))
+        await engine.emit(.stopped)
+        await engine.finish()
+        try? await Task.sleep(for: .milliseconds(40))
+        #expect(!controller.isDictating)
+        #expect(controller.audioLevel == 0)
+        #expect(store.draft.contains("check build 16."))
+
+        // Toggle start then toggle stop mid-stream
+        store.draft = ""
+        controller.toggle(into: store)
+        try? await Task.sleep(for: .milliseconds(20))
+        await engine.emit(.partialTranscript("mid stream note"))
+        try? await Task.sleep(for: .milliseconds(20))
+        controller.toggle(into: store)
+        try? await Task.sleep(for: .milliseconds(40))
+        #expect(!controller.isDictating)
+        #expect(await engine.stopCallCount >= 1)
+        #expect(store.draft.contains("mid stream note"))
+
+        // Cancel while dictating
+        controller.start(into: store)
+        try? await Task.sleep(for: .milliseconds(20))
+        controller.cancel()
+        try? await Task.sleep(for: .milliseconds(40))
+        #expect(!controller.isDictating)
+        #expect(await engine.cancelCallCount >= 1)
+        // Idempotent cancel when idle
+        controller.cancel()
+
+        // Permission-denied error -> errorRequiresSettings == true
+        await engine.setErrorToThrow(ZDRVoiceDictationError.microphonePermissionDenied)
+        controller.start(into: store)
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(controller.errorMessage != nil)
+        #expect(controller.errorRequiresSettings == true)
+
+        // General error -> errorRequiresSettings == false
+        await engine.setErrorToThrow(ZDRVoiceDictationError.audioSessionFailed)
+        controller.start(into: store)
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(controller.errorMessage != nil)
+        #expect(controller.errorRequiresSettings == false)
+
+        // Cancelled error -> clears errorMessage
+        await engine.setErrorToThrow(ZDRVoiceDictationError.cancelled)
+        controller.start(into: store)
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(controller.errorMessage == nil)
+        #expect(controller.errorRequiresSettings == false)
+
+        #if canImport(UIKit)
+        // 2. Signed-out HostedAgentView with onRequestSignIn ("Sign in" primary CTA) + without
+        let signedOutStore = HostedAgentStore(transport: CoverageMockHostedAgentTransport())
+        signedOutStore.applyQAPreviewState(agent: nil, connection: .signedOut)
+        renderInLiveWindow(
+            HostedAgentSheetView(store: signedOutStore, onRequestSignIn: {}),
+            colorScheme: .dark
+        )
+        renderInLiveWindow(
+            HostedAgentSheetView(store: signedOutStore, onRequestSignIn: {}),
+            colorScheme: .light,
+            dynamicTypeSize: .accessibility2
+        )
+
+        // 3. HostedAgentCreateView rendered via nil-agent transport (idle + working)
+        let nilAgentTransport = CoverageNilAgentTransport()
+        let createStore = HostedAgentStore(transport: nilAgentTransport)
+        createStore.applyQAPreviewState(agent: nil, connection: .ready)
+        renderInLiveWindow(
+            HostedAgentSheetView(store: createStore),
+            size: CGSize(width: 393, height: 1200),
+            colorScheme: .dark,
+            runLoopSeconds: 0.12
+        )
+        await nilAgentTransport.setBlockCreateAgent(true)
+        let createWorkingTask = Task { await createStore.createAgent(name: "Orbit", purpose: "Checks") }
+        await Task.yield()
+        try? await Task.sleep(for: .milliseconds(25))
+        renderInLiveWindow(
+            HostedAgentSheetView(store: createStore),
+            size: CGSize(width: 393, height: 1200),
+            colorScheme: .light,
+            runLoopSeconds: 0.12
+        )
+        await nilAgentTransport.resumeCreateAgent()
+        await createWorkingTask.value
+
+        // 4. Streaming with liveReasoning disclosure (empty liveDraft + non-empty liveDraft)
+        let reasoningTransport = CoverageMockHostedAgentTransport()
+        let reasoningStore = HostedAgentStore(transport: reasoningTransport, notifier: RecordingHostedAgentNotifier())
+        reasoningStore.applyQAPreviewState(
+            agent: HostedAgent(id: "ag-reason", name: "Atlas", state: .ready, kind: "agent", conversationID: "conv-r", health: .healthy),
+            conversationID: "conv-r",
+            messages: [
+                HostedAgentMessage(id: "u-turn", sequence: 1, turnID: "t-1", role: .user, text: "Check latest deployment"),
+                HostedAgentMessage(id: "a-fail-turn", sequence: 2, turnID: "t-1", role: .assistant, text: "Timed out while polling.", state: .failed),
+                HostedAgentMessage(id: "u-prev", sequence: 3, role: .user, text: "Summarize recent changes"),
+                HostedAgentMessage(id: "a-fail-prev", sequence: 4, role: .assistant, text: "", state: .failed)
+            ],
+            connection: .ready
+        )
+
+        await reasoningTransport.prepareManualTurnStream()
+        reasoningStore.draft = "Inspect metrics"
+        let reasoningTask = Task { await reasoningStore.send() }
+        await Task.yield()
+        try? await Task.sleep(for: .milliseconds(25))
+        await reasoningTransport.emitTurnEvent(.reasoning("Checking deployment logs and latency percentiles."))
+        try? await Task.sleep(for: .milliseconds(25))
+        renderInLiveWindow(
+            HostedAgentView(
+                store: reasoningStore,
+                initialSystemNotificationAuth: .denied
+            ),
+            size: CGSize(width: 393, height: 2200),
+            colorScheme: .dark
+        )
+        await reasoningTransport.emitTurnEvent(.text("All metrics are nominal."))
+        try? await Task.sleep(for: .milliseconds(25))
+        renderInLiveWindow(
+            HostedAgentView(
+                store: reasoningStore,
+                initialSystemNotificationAuth: .denied
+            ),
+            size: CGSize(width: 393, height: 2200),
+            colorScheme: .light,
+            dynamicTypeSize: .accessibility2
+        )
+        await reasoningTransport.finishTurnStream()
+        await reasoningTask.value
+
+        // 5. Composer bar with active dictation waveform, settings error notice, and non-settings error notice
+        let dictatingCtrl = HostedAgentVoiceDictationController(engine: engine)
+        dictatingCtrl.isDictating = true
+        dictatingCtrl.audioLevel = 0.55
+        dictatingCtrl.errorMessage = ZDRVoiceDictationError.speechPermissionDenied.localizedDescription
+        dictatingCtrl.errorRequiresSettings = true
+        renderInLiveWindow(
+            HostedAgentView(
+                store: reasoningStore,
+                initialSystemNotificationAuth: .denied,
+                initialDictation: dictatingCtrl
+            ),
+            size: CGSize(width: 393, height: 1000),
+            colorScheme: .dark
+        )
+
+        let errCtrl = HostedAgentVoiceDictationController(engine: engine)
+        errCtrl.isDictating = false
+        errCtrl.errorMessage = ZDRVoiceDictationError.audioSessionFailed.localizedDescription
+        errCtrl.errorRequiresSettings = false
+        renderInLiveWindow(
+            HostedAgentView(
+                store: reasoningStore,
+                initialDictation: errCtrl
+            ),
+            size: CGSize(width: 393, height: 1000),
+            colorScheme: .light
+        )
+        #endif
+    }
+
+    @Test @MainActor func build16AccountHubSignedOutRefreshErrorAuthorizingAndSandboxes() async throws {
+        #if canImport(UIKit)
+        // 1. Signed-out hides Usage and Beta sections
+        let signedOut = makeCoordinator()
+        signedOut.completeOnboarding()
+        signedOut.cloudAuthState = .signedOut
+        renderInLiveWindow(
+            AccountHubSheetView(coordinator: signedOut, onOpenTargets: {}),
+            size: CGSize(width: 393, height: 1400),
+            colorScheme: .dark
+        )
+        renderInLiveWindow(
+            AccountHubSheetView(coordinator: signedOut, onOpenTargets: {}),
+            size: CGSize(width: 393, height: 1400),
+            colorScheme: .light
+        )
+
+        // 2. Refresh error row via failing mock cloud transport (.task calls performRefresh)
+        let failProtoID = "b16-accounthub-fail-\(UUID().uuidString)"
+        ZDRAppMockURLProtocol.register(id: failProtoID) { req in
+            let url = req.url ?? URL(string: "https://api.zdr.sh/v1/account")!
+            let resp = HTTPURLResponse(
+                url: url,
+                statusCode: 404,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (resp, Data("{\"error\":\"not_found\"}".utf8))
+        }
+        defer { ZDRAppMockURLProtocol.unregister(id: failProtoID) }
+
+        let failSession = ZDRAppMockURLProtocol.makeSession(handlerID: failProtoID)
+        let failTransport = try ZDRCloudTransport(apiKey: "zdr_test_b16_fail_0123456789", session: failSession)
+        let suite = "zdr.test.b16.hubfail.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite) ?? .standard
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let failingCoord = HarnessCoordinator(
+            keychain: InMemoryKeychainStorage(),
+            userDefaults: defaults,
+            cloudTransport: failTransport,
+            allowLoopbackForTesting: true
+        )
+        failingCoord.completeOnboarding()
+        failingCoord.cloudAuthState = .signedIn(email: "dev@zdr.sh", accountName: "Dev", balanceEur: 12.00)
+        renderInLiveWindow(
+            NavigationStack { AccountHubView(coordinator: failingCoord, onOpenTargets: {}) },
+            size: CGSize(width: 393, height: 1600),
+            colorScheme: .dark,
+            runLoopSeconds: 0.25
+        )
+
+        // 3. Authorizing state renders Resume sign-in + Copy code + Cancel sign-in (Dark + Light + AX2)
+        let authCoord = makeCoordinator()
+        authCoord.completeOnboarding()
+        authCoord.cloudAuthState = .authorizing(
+            userCode: "B16-CODE",
+            verificationURL: URL(string: "https://zdr.sh/device")!,
+            expiresAt: Date().addingTimeInterval(300)
+        )
+        renderInLiveWindow(
+            AccountHubSheetView(coordinator: authCoord),
+            size: CGSize(width: 393, height: 1500),
+            colorScheme: .dark
+        )
+        renderInLiveWindow(
+            AccountHubSheetView(coordinator: authCoord),
+            size: CGSize(width: 393, height: 1600),
+            colorScheme: .light,
+            dynamicTypeSize: .accessibility2
+        )
+
+        // 4. Signed-in with Cloud sandboxes tap callback
+        var openedTargets = false
+        let qaHub = makeCoordinator(scene: .accountHub)
+        renderInLiveWindow(
+            AccountHubSheetView(coordinator: qaHub, onOpenTargets: { openedTargets = true }),
+            size: CGSize(width: 393, height: 1800),
+            colorScheme: .dark
+        )
+        #expect(!openedTargets)
+        #endif
+    }
+
+    @Test @MainActor func build16SettingsVoiceNotificationsUpdatesGuardsAndModelPicker() async {
+        // 1. Destructive history downgrade helper across all 9 combinations
+        #expect(SettingsSheetView.isDestructiveHistoryDowngrade(from: .encryptedOnDevice, to: .encryptedOnDevice) == false)
+        #expect(SettingsSheetView.isDestructiveHistoryDowngrade(from: .encryptedOnDevice, to: .autoBurn24Hours) == true)
+        #expect(SettingsSheetView.isDestructiveHistoryDowngrade(from: .encryptedOnDevice, to: .ephemeralRAMOnly) == true)
+        #expect(SettingsSheetView.isDestructiveHistoryDowngrade(from: .autoBurn24Hours, to: .encryptedOnDevice) == false)
+        #expect(SettingsSheetView.isDestructiveHistoryDowngrade(from: .autoBurn24Hours, to: .autoBurn24Hours) == false)
+        #expect(SettingsSheetView.isDestructiveHistoryDowngrade(from: .autoBurn24Hours, to: .ephemeralRAMOnly) == true)
+        #expect(SettingsSheetView.isDestructiveHistoryDowngrade(from: .ephemeralRAMOnly, to: .encryptedOnDevice) == false)
+        #expect(SettingsSheetView.isDestructiveHistoryDowngrade(from: .ephemeralRAMOnly, to: .autoBurn24Hours) == false)
+        #expect(SettingsSheetView.isDestructiveHistoryDowngrade(from: .ephemeralRAMOnly, to: .ephemeralRAMOnly) == false)
+
+        // 2. Passcode-unavailable Face ID guard + passcode-available enable + biometric disable gate
+        let guardCoord = makeCoordinator(scene: .settings)
+        guardCoord.lockWithFaceID = false
+        let noPasscodeView = SettingsSheetView(
+            coordinator: guardCoord,
+            biometricGate: CoverageMockBiometricGate(result: .success(true)),
+            canEvaluateDeviceAuthentication: { false }
+        )
+        let blockedBinding = noPasscodeView.biometricToggleBinding(
+            get: { guardCoord.lockWithFaceID },
+            set: { guardCoord.lockWithFaceID = $0 },
+            disableReason: "Confirm disabling Face ID app lock.",
+            requireDevicePasscodeOnEnable: true
+        )
+        blockedBinding.wrappedValue = true
+        #expect(guardCoord.lockWithFaceID == false)
+
+        let passcodeView = SettingsSheetView(
+            coordinator: guardCoord,
+            biometricGate: CoverageMockBiometricGate(result: .success(true)),
+            canEvaluateDeviceAuthentication: { true }
+        )
+        let allowedBinding = passcodeView.biometricToggleBinding(
+            get: { guardCoord.lockWithFaceID },
+            set: { guardCoord.lockWithFaceID = $0 },
+            disableReason: "Confirm disabling Face ID app lock.",
+            requireDevicePasscodeOnEnable: true
+        )
+        allowedBinding.wrappedValue = true
+        #expect(guardCoord.lockWithFaceID == true)
+
+        // Disable through biometric gate (success true, success false, failure)
+        var disabledApplied = false
+        await passcodeView.confirmDisableBiometricSetting(reason: "Disable") {
+            disabledApplied = true
+        }
+        #expect(disabledApplied == true)
+
+        let declineView = SettingsSheetView(
+            coordinator: guardCoord,
+            biometricGate: CoverageMockBiometricGate(result: .success(false))
+        )
+        var declineDisabled = false
+        await declineView.confirmDisableBiometricSetting(reason: "Disable") {
+            declineDisabled = true
+        }
+        #expect(declineDisabled == false)
+
+        let errorView = SettingsSheetView(
+            coordinator: guardCoord,
+            biometricGate: CoverageMockBiometricGate(result: .failure(CoverageBuild16Error.biometricFailed))
+        )
+        var errorDisabled = false
+        await errorView.confirmDisableBiometricSetting(reason: "Disable") {
+            errorDisabled = true
+        }
+        #expect(errorDisabled == false)
+
+        #if canImport(UIKit)
+        // 3. Tall live-window rendering of ALL Settings sections (Voice & Dictation, Notifications, Updates, About)
+        // State A: Notifications enabled + authorized, Voice automatic, Updates "Up to date"
+        let fullCoord = makeCoordinator(scene: .settings)
+        fullCoord.setVoiceLanguage(.automatic)
+        fullCoord.notificationPreferences = ZDRNotificationPreferences(
+            isEnabled: true,
+            notifyOnReplyCompletion: true,
+            notifyOnApprovals: true,
+            notifyOnAppUpdates: true,
+            showBriefPreviews: false
+        )
+        fullCoord.notificationAuthorizationState = .authorized
+        fullCoord.appUpdateStatus = .upToDate
+        renderInLiveWindow(
+            SettingsSheetView(coordinator: fullCoord, initialDidCheckUpdatesUpToDate: true),
+            size: CGSize(width: 393, height: 3600),
+            colorScheme: .dark
+        )
+        renderInLiveWindow(
+            SettingsSheetView(coordinator: fullCoord, initialDidCheckUpdatesUpToDate: true),
+            size: CGSize(width: 393, height: 3600),
+            colorScheme: .light
+        )
+        renderInLiveWindow(
+            SettingsSheetView(coordinator: fullCoord, initialDidCheckUpdatesUpToDate: true),
+            size: CGSize(width: 393, height: 4200),
+            colorScheme: .dark,
+            dynamicTypeSize: .accessibility2
+        )
+
+        // State B: Notifications disabled + system denied ("Open Settings"), Voice fixed known language, Update recommended
+        fullCoord.setVoiceLanguage(.fixed("it-IT"))
+        fullCoord.notificationPreferences.isEnabled = false
+        fullCoord.notificationAuthorizationState = .denied
+        fullCoord.appUpdateStatus = .updateRecommended(
+            manifest: ZDRAppReleaseManifest(latestVersion: "1.4.5", latestBuild: 50),
+            graceEndsAt: Date().addingTimeInterval(3600 * 12),
+            updateURL: ZDRAppReleasePolicy.defaultUpdateURL
+        )
+        fullCoord.lastUpdateCheckError = "Could not verify latest release."
+        renderInLiveWindow(
+            SettingsSheetView(coordinator: fullCoord),
+            size: CGSize(width: 393, height: 3600),
+            colorScheme: .dark
+        )
+        renderInLiveWindow(
+            SettingsSheetView(coordinator: fullCoord),
+            size: CGSize(width: 393, height: 3600),
+            colorScheme: .light,
+            dynamicTypeSize: .accessibility2
+        )
+
+        // State C: Voice fixed unknown locale fallback + isCheckingForUpdates == true
+        fullCoord.setVoiceLanguage(.fixed("eo-001"))
+        fullCoord.appUpdateStatus = .upToDate
+        fullCoord.isCheckingForUpdates = true
+        fullCoord.lastUpdateCheckError = nil
+        renderInLiveWindow(
+            SettingsSheetView(coordinator: fullCoord),
+            size: CGSize(width: 393, height: 3600),
+            colorScheme: .light
+        )
+
+        // 4. CloudModelPickerView inline Reasoning menu (Dark, Light, AX2)
+        renderInLiveWindow(
+            NavigationStack { CloudModelPickerView(coordinator: fullCoord) },
+            size: CGSize(width: 393, height: 2200),
+            colorScheme: .dark
+        )
+        renderInLiveWindow(
+            NavigationStack { CloudModelPickerView(coordinator: fullCoord) },
+            size: CGSize(width: 393, height: 2600),
+            colorScheme: .light,
+            dynamicTypeSize: .accessibility2
+        )
+        #endif
+    }
+
+    @Test @MainActor func build16SandboxesPairingApprovalsChangesSidebarDeviceLoginAndOnboarding() async throws {
+        // 1. CloudSandboxDetailViewModel resize deferral, copy auto-reset, and lifecycle/delete error surfacing
+        let sandboxCoord = makeCoordinator(scene: .cloudSandboxDetail)
+        let boxID = try #require(sandboxCoord.cloudSandboxes.first?.id)
+        let detailVM = CloudSandboxDetailViewModel(coordinator: sandboxCoord, boxID: boxID)
+
+        detailVM.showResizeSheet = true
+        detailVM.queueResizeFromSheet(.l)
+        #expect(detailVM.showResizeSheet == false)
+        #expect(detailVM.deferredResizeTarget == .l)
+        #expect(detailVM.pendingResizeTarget == nil)
+
+        detailVM.handleResizeSheetDismissed()
+        #expect(detailVM.deferredResizeTarget == nil)
+        #expect(detailVM.pendingResizeTarget == .l)
+        // Idempotent when nil
+        detailVM.handleResizeSheetDismissed()
+        #expect(detailVM.pendingResizeTarget == .l)
+
+        detailVM.copyHostname("dev-sandbox-eu.zdr.sh", resetDelay: .milliseconds(20))
+        #expect(detailVM.copiedHostname == true)
+        for _ in 0..<40 where detailVM.copiedHostname {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(detailVM.copiedHostname == false)
+        detailVM.copyHostname("dev-sandbox-eu.zdr.sh", resetDelay: .seconds(5))
+        detailVM.cancelCopyReset()
+
+        // Lifecycle error surfacing from coordinator bannerError using a failing mock transport
+        let failBoxProtoID = "b16-box-fail-\(UUID().uuidString)"
+        ZDRAppMockURLProtocol.register(id: failBoxProtoID) { req in
+            let url = req.url ?? URL(string: "https://api.zdr.sh/v1/boxes/box-fail")!
+            let resp = HTTPURLResponse(
+                url: url,
+                statusCode: 500,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (resp, Data("{\"error\":\"sandbox busy\"}".utf8))
+        }
+        defer { ZDRAppMockURLProtocol.unregister(id: failBoxProtoID) }
+
+        let failBoxTransport = try ZDRCloudTransport(
+            apiKey: "zdr_test_b16_box_0123456789",
+            session: ZDRAppMockURLProtocol.makeSession(handlerID: failBoxProtoID)
+        )
+        let boxSuite = "zdr.test.b16.boxfail.\(UUID().uuidString)"
+        let boxDefaults = UserDefaults(suiteName: boxSuite) ?? .standard
+        defer { boxDefaults.removePersistentDomain(forName: boxSuite) }
+        let failBoxCoord = HarnessCoordinator(
+            keychain: InMemoryKeychainStorage(),
+            userDefaults: boxDefaults,
+            cloudTransport: failBoxTransport,
+            allowLoopbackForTesting: true
+        )
+        let sampleBox = CloudSandboxSummary(
+            id: "box-fail",
+            name: "box-fail",
+            state: "running",
+            hostname: "box-fail.zdr.sh",
+            size: "s",
+            image: "ubuntu",
+            region: "eu-central"
+        )
+        failBoxCoord.cloudSandboxes = [sampleBox]
+        let failDetailVM = CloudSandboxDetailViewModel(coordinator: failBoxCoord, boxID: sampleBox.id)
+        await failDetailVM.triggerLifecycle(action: .stop)
+        #expect(failDetailVM.operationError != nil)
+        let deleted = await failDetailVM.performDelete()
+        #expect(deleted == false)
+        #expect(failDetailVM.operationError != nil)
+
+        // 2. SandboxShellViewModel copy auto-reset
+        let shellVM = SandboxShellViewModel(coordinator: sandboxCoord, boxID: boxID, initialOutput: "ok\n")
+        shellVM.copyOutput(resetDelay: .milliseconds(20))
+        #expect(shellVM.copiedOutput == true)
+        for _ in 0..<40 where shellVM.copiedOutput {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(shellVM.copiedOutput == false)
+        shellVM.cancel()
+
+        // 3. SandboxFileEditorViewModel hasUnsavedChanges + discardChanges + live view rendering
+        let editorVM = SandboxFileEditorViewModel(
+            coordinator: sandboxCoord,
+            boxID: boxID,
+            filePath: "/workspace/main.swift",
+            initialReadResult: CloudSandboxFileReadResult(
+                content: "let v = 1",
+                totalBytes: 9,
+                isTruncated: false,
+                isBinary: false
+            )
+        )
+        #expect(editorVM.hasUnsavedChanges == false)
+        #expect(editorVM.canSave == false)
+        editorVM.content = "let v = 2"
+        #expect(editorVM.hasUnsavedChanges == true)
+        #expect(editorVM.canSave == true)
+        editorVM.showDiscardConfirmation = true
+        editorVM.discardChanges()
+        #expect(editorVM.content == "let v = 1")
+        #expect(editorVM.hasUnsavedChanges == false)
+        #expect(editorVM.showDiscardConfirmation == false)
+
+        // 4. SandboxNetworkViewModel commitPendingEntries
+        let netVM = SandboxNetworkViewModel(
+            coordinator: sandboxCoord,
+            boxID: boxID,
+            initialPolicy: CloudSandboxEgressPolicy(mode: .blockAll, allow: ["github.com"], deny: [])
+        )
+        netVM.newAllowEntry = "  pypi.org  "
+        netVM.newDenyEntry = "  bad.example  "
+        netVM.commitPendingEntries()
+        #expect(netVM.allowEntries.contains("pypi.org"))
+        #expect(netVM.denyEntries.contains("bad.example"))
+        #expect(netVM.newAllowEntry.isEmpty)
+        #expect(netVM.newDenyEntry.isEmpty)
+        // Deduplicates existing entries cleanly
+        netVM.newAllowEntry = "pypi.org"
+        netVM.commitPendingEntries()
+        #expect(netVM.allowEntries.filter { $0 == "pypi.org" }.count == 1)
+
+        // 5. SandboxPortsViewModel copyURL auto-reset + SandboxPortsSubView (Public URL + Open + AX2 + Private only)
+        let publicPort = CloudSandboxPort(port: 8080, url: "https://preview.zdr.sh", access: .public)
+        let privatePort = CloudSandboxPort(port: 6080, url: "https://vnc.zdr.sh", access: .private)
+        let portsVM = SandboxPortsViewModel(coordinator: sandboxCoord, boxID: boxID, initialPorts: [publicPort, privatePort])
+        portsVM.copyURL(for: publicPort, resetDelay: .milliseconds(20))
+        #expect(portsVM.copiedPort == 8080)
+        for _ in 0..<40 where portsVM.copiedPort != nil {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(portsVM.copiedPort == nil)
+        portsVM.cancelCopyReset()
+
+        #if canImport(UIKit)
+        renderInLiveWindow(
+            NavigationStack { SandboxPortsSubView(model: portsVM) },
+            size: CGSize(width: 393, height: 1200),
+            colorScheme: .dark
+        )
+        renderInLiveWindow(
+            NavigationStack { SandboxPortsSubView(model: portsVM) },
+            size: CGSize(width: 393, height: 1400),
+            colorScheme: .light,
+            dynamicTypeSize: .accessibility2
+        )
+
+        editorVM.content = "let v = 3"
+        renderInLiveWindow(
+            NavigationStack { SandboxFileEditorSubView(model: editorVM) },
+            size: CGSize(width: 393, height: 1000),
+            colorScheme: .dark
+        )
+        editorVM.isSaving = true
+        renderInLiveWindow(
+            NavigationStack { SandboxFileEditorSubView(model: editorVM) },
+            size: CGSize(width: 393, height: 1000),
+            colorScheme: .light
+        )
+
+        let newFileVM = SandboxNewFileViewModel(directory: "/workspace") { _, _ in }
+        newFileVM.filename = "notes.md"
+        newFileVM.isSaving = true
+        renderInLiveWindow(SandboxNewFileSheet(model: newFileVM), colorScheme: .dark)
+        #endif
+
+        // 6. PairingSheetView verificationIconName across all peer/harness/name branches
+        let peerDesktop = DiscoveredHarnessPeer(
+            harnessID: "h-desk",
+            harnessIDBase64URL: "aC1kZXNr",
+            fingerprintPrefix8: "11112222",
+            kind: .desktop,
+            displayName: "Studio Mac",
+            serviceName: "studio-mac",
+            endpointDescription: "192.168.1.10:8443"
+        )
+        let peerCLI = DiscoveredHarnessPeer(
+            harnessID: "h-cli",
+            harnessIDBase64URL: "aC1jbGk",
+            fingerprintPrefix8: "33334444",
+            kind: .cli,
+            displayName: "Build Runner",
+            serviceName: "build-runner",
+            endpointDescription: "192.168.1.11:8443"
+        )
+        let pairedDesktop = PairedHarnessStatus(
+            id: "p-desk",
+            displayName: "Workstation",
+            kind: .desktop,
+            isOnline: true,
+            connectionLabel: "LAN"
+        )
+        let pairedCLI = PairedHarnessStatus(
+            id: "p-cli",
+            displayName: "Agent Box",
+            kind: .cli,
+            isOnline: true,
+            connectionLabel: "Relay"
+        )
+        func makePending(id: String, name: String) -> PendingPairingVerification {
+            PendingPairingVerification(
+                harnessID: id,
+                displayName: name,
+                verificationCode: "123 456",
+                connectionLabel: "Local",
+                expiresAt: Date().addingTimeInterval(60)
+            )
+        }
+        #expect(PairingSheetView.verificationIconName(for: makePending(id: "h-desk", name: "Any"), discoveredPeers: [peerDesktop, peerCLI], pairedHarnesses: []) == "desktopcomputer")
+        #expect(PairingSheetView.verificationIconName(for: makePending(id: "h-cli", name: "Any"), discoveredPeers: [peerDesktop, peerCLI], pairedHarnesses: []) == "terminal")
+        #expect(PairingSheetView.verificationIconName(for: makePending(id: "p-desk", name: "Any"), discoveredPeers: [], pairedHarnesses: [pairedDesktop, pairedCLI]) == "desktopcomputer")
+        #expect(PairingSheetView.verificationIconName(for: makePending(id: "p-cli", name: "Any"), discoveredPeers: [], pairedHarnesses: [pairedDesktop, pairedCLI]) == "terminal")
+        #expect(PairingSheetView.verificationIconName(for: makePending(id: "u-1", name: "Ubuntu Linux Server"), discoveredPeers: [], pairedHarnesses: []) == "terminal")
+        #expect(PairingSheetView.verificationIconName(for: makePending(id: "u-2", name: "Mac Studio"), discoveredPeers: [], pairedHarnesses: []) == "desktopcomputer")
+        #expect(PairingSheetView.trimmedClipboardPairingURI(from: { nil }) == nil)
+        #expect(PairingSheetView.trimmedClipboardPairingURI(from: { "   " }) == nil)
+
+        // 7. ApprovalSheetView: Cloud Sandbox hides session rule grant + AX2 vertical stacking
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let lowShellChallenge = ApprovalChallenge(
+            challengeID: "ap-sandbox-rule",
+            sessionID: "s-sb",
+            toolCallID: "tc-sb",
+            toolName: "shell",
+            consequenceHeadline: "List workspace files",
+            commandPreview: "git status",
+            cwd: "/workspace",
+            riskTier: .low,
+            sandboxKind: .seatbeltOrLandlock,
+            argsBlake3: "abcd",
+            issuedAtMs: nowMs,
+            expiresAtMs: nowMs + 90_000,
+            minHoldMs: 0,
+            macHex: "1234"
+        )
+        let sandboxApprovalCoord = makeCoordinator(scene: .cloudSandbox)
+        sandboxApprovalCoord.pendingApproval = lowShellChallenge
+        let sandboxApprovalView = ApprovalSheetView(coordinator: sandboxApprovalCoord)
+        #expect(sandboxApprovalView.allowsToolOnlyRuleGrant(for: lowShellChallenge) == false)
+        #expect(sandboxApprovalView.suggestedCommandPrefixGrant(for: lowShellChallenge) == nil)
+        #expect(sandboxApprovalView.allowsSessionRuleGrant(for: lowShellChallenge) == false)
+
+        let harnessApprovalCoord = makeCoordinator(scene: .approvalStandard)
+        harnessApprovalCoord.pendingApproval = lowShellChallenge
+        let harnessApprovalView = ApprovalSheetView(coordinator: harnessApprovalCoord)
+        #expect(harnessApprovalView.allowsSessionRuleGrant(for: lowShellChallenge) == true)
+
+        #if canImport(UIKit)
+        renderInLiveWindow(
+            ApprovalSheetView(coordinator: harnessApprovalCoord),
+            size: CGSize(width: 393, height: 1400),
+            colorScheme: .dark,
+            dynamicTypeSize: .accessibility2
+        )
+        let destructiveCoord = makeCoordinator(scene: .approvalDestructive)
+        renderInLiveWindow(
+            ApprovalSheetView(coordinator: destructiveCoord),
+            size: CGSize(width: 393, height: 1400),
+            colorScheme: .light,
+            dynamicTypeSize: .accessibility2
+        )
+        renderInLiveWindow(
+            ApprovalSheetView(coordinator: sandboxApprovalCoord),
+            size: CGSize(width: 393, height: 1200),
+            colorScheme: .dark
+        )
+
+        // 8. SessionChangesSheetView: rewind error + rewinding spinner + AX2 stacking
+        let changesCoord = makeCoordinator(scene: .canvasAgentPlan)
+        renderInLiveWindow(
+            SessionChangesSheetView(
+                coordinator: changesCoord,
+                initialIsRewinding: true,
+                initialRewindError: "Could not restore checkpoint right now."
+            ),
+            size: CGSize(width: 393, height: 1500),
+            colorScheme: .dark
+        )
+        renderInLiveWindow(
+            SessionChangesSheetView(
+                coordinator: changesCoord,
+                initialIsRewinding: false,
+                initialRewindError: "Workspace is busy."
+            ),
+            size: CGSize(width: 393, height: 1700),
+            colorScheme: .light,
+            dynamicTypeSize: .accessibility2
+        )
+        #endif
+
+        // 9. SessionSidebarView: isCloudSandboxSession, iconName, deduplicateLocalSessions, rowPreviewSubtitle
+        let cloudSession = ConversationSession(
+            id: "s-cloud",
+            title: "Cloud chat",
+            targetName: "ZDR Cloud",
+            targetIsHarness: false,
+            harnessID: nil
+        )
+        let sandboxSession = ConversationSession(
+            id: "s-box",
+            title: "Sandbox chat",
+            targetName: "dev-sandbox-eu",
+            targetIsHarness: false,
+            harnessID: "box-dev-sandbox-eu"
+        )
+        let desktopSession = ConversationSession(
+            id: "s-desk",
+            title: "Desktop chat",
+            targetName: "Workstation",
+            targetIsHarness: true,
+            harnessID: "p-desk"
+        )
+        let cliSession = ConversationSession(
+            id: "s-cli",
+            title: "CLI chat",
+            targetName: "Agent Box",
+            targetIsHarness: true,
+            harnessID: "p-cli"
+        )
+        #expect(SessionSidebarView.isCloudSandboxSession(cloudSession) == false)
+        #expect(SessionSidebarView.isCloudSandboxSession(sandboxSession) == true)
+        #expect(SessionSidebarView.isCloudSandboxSession(desktopSession) == false)
+
+        #expect(SessionSidebarView.iconName(for: sandboxSession, pairedHarnesses: [pairedDesktop, pairedCLI]) == "cube.fill")
+        #expect(SessionSidebarView.iconName(for: cloudSession, pairedHarnesses: [pairedDesktop, pairedCLI]) == "cloud")
+        #expect(SessionSidebarView.iconName(for: desktopSession, pairedHarnesses: [pairedDesktop, pairedCLI]) == "desktopcomputer")
+        #expect(SessionSidebarView.iconName(for: cliSession, pairedHarnesses: [pairedDesktop, pairedCLI]) == "terminal")
+
+        #expect(SessionSidebarView.rowPreviewSubtitle(for: sandboxSession) == "dev-sandbox-eu")
+        var sandboxWithMsg = sandboxSession
+        sandboxWithMsg.messages = [ChatMessage(role: .user, text: "Check tests")]
+        #expect(SessionSidebarView.rowPreviewSubtitle(for: sandboxWithMsg) == "dev-sandbox-eu · Check tests")
+
+        let allLocal = [cloudSession, sandboxSession, desktopSession]
+        #expect(SessionSidebarView.deduplicateLocalSessions(allLocal, excludingRemoteIDs: []).count == 3)
+        let deduped = SessionSidebarView.deduplicateLocalSessions(allLocal, excludingRemoteIDs: ["s-desk"])
+        #expect(deduped.map(\.id) == ["s-cloud", "s-box"])
+
+        // 10. DeviceLoginFlowController.handleBrowserDismissed keeps .authorizing alive & polls
+        let loginCoord = makeCoordinator()
+        loginCoord.cloudAuthState = .authorizing(
+            userCode: "KEEP-LIVE",
+            verificationURL: URL(string: "https://zdr.sh/device")!,
+            expiresAt: Date().addingTimeInterval(300)
+        )
+        let deviceFlow = DeviceLoginFlowController()
+        deviceFlow.handleBrowserDismissed(coordinator: loginCoord)
+        try? await Task.sleep(for: .milliseconds(30))
+        if case .authorizing(let code, _, _) = loginCoord.cloudAuthState {
+            #expect(code == "KEEP-LIVE")
+        } else {
+            Issue.record("handleBrowserDismissed must not cancel active device login")
+        }
+        deviceFlow.cleanup()
+
+        #if canImport(UIKit)
+        // Expired authorizing code in DeviceLoginSheetView
+        let expiredLoginCoord = makeCoordinator()
+        expiredLoginCoord.cloudAuthState = .authorizing(
+            userCode: "OLD-CODE",
+            verificationURL: URL(string: "https://zdr.sh/device")!,
+            expiresAt: Date().addingTimeInterval(-30)
+        )
+        renderInLiveWindow(DeviceLoginSheetView(coordinator: expiredLoginCoord), colorScheme: .dark)
+        #endif
+
+        // 11. OnboardingFlowController: handleBrowserDismissed, setLockWithFaceID passcode + disable gate, clipboard empty, signed-in re-entry
+        let onbCoord = makeCoordinator()
+        onbCoord.cloudAuthState = .authorizing(
+            userCode: "ONB-LIVE",
+            verificationURL: URL(string: "https://zdr.sh/device")!,
+            expiresAt: Date().addingTimeInterval(300)
+        )
+
+        let noPasscodeFlow = OnboardingFlowController(
+            initialStep: .connect,
+            biometricGate: CoverageMockBiometricGate(result: .success(true)),
+            canEvaluateDevicePasscode: { false }
+        )
+        noPasscodeFlow.handleBrowserDismissed(coordinator: onbCoord)
+        try? await Task.sleep(for: .milliseconds(30))
+        if case .authorizing(let code, _, _) = onbCoord.cloudAuthState {
+            #expect(code == "ONB-LIVE")
+        } else {
+            Issue.record("OnboardingFlowController.handleBrowserDismissed must keep authorizing state alive")
+        }
+
+        // Clipboard empty notice + clearing on edit
+        #expect(noPasscodeFlow.pasteAPIKey(from: { nil }) == false)
+        #expect(noPasscodeFlow.clipboardEmptyNotice == true)
+        noPasscodeFlow.handleAPIKeyEdited()
+        #expect(noPasscodeFlow.clipboardEmptyNotice == false)
+        #expect(noPasscodeFlow.pasteAPIKey(from: { "   " }) == false)
+        #expect(noPasscodeFlow.clipboardEmptyNotice == true)
+
+        // Passcode unavailable prevents enabling Face ID lock and sets neutral info notice
+        onbCoord.lockWithFaceID = false
+        noPasscodeFlow.setLockWithFaceID(true, coordinator: onbCoord)
+        #expect(onbCoord.lockWithFaceID == false)
+        #expect(noPasscodeFlow.faceIDNoticeMessage != nil)
+        #expect(noPasscodeFlow.faceIDNoticeIsError == false)
+        noPasscodeFlow.apiKey = "zdr-invalid-b16"
+        noPasscodeFlow.beginVerifyAPIKey(coordinator: onbCoord)
+        try? await Task.sleep(for: .milliseconds(30))
+        noPasscodeFlow.goToReady()
+        #expect(noPasscodeFlow.step == .ready)
+        noPasscodeFlow.cleanup()
+
+        // Passcode available enables Face ID lock; disabling goes through biometric gate
+        let allowPasscodeFlow = OnboardingFlowController(
+            initialStep: .ready,
+            biometricGate: CoverageMockBiometricGate(result: .success(true)),
+            canEvaluateDevicePasscode: { true }
+        )
+        allowPasscodeFlow.setLockWithFaceID(true, coordinator: onbCoord)
+        #expect(onbCoord.lockWithFaceID == true)
+        #expect(allowPasscodeFlow.faceIDNoticeMessage == nil)
+        allowPasscodeFlow.setLockWithFaceID(false, coordinator: onbCoord)
+        try? await Task.sleep(for: .milliseconds(40))
+        #expect(onbCoord.lockWithFaceID == false)
+        allowPasscodeFlow.cleanup()
+
+        // Biometric decline keeps Face ID enabled
+        onbCoord.lockWithFaceID = true
+        let declineOnbFlow = OnboardingFlowController(
+            initialStep: .ready,
+            biometricGate: CoverageMockBiometricGate(result: .success(false)),
+            canEvaluateDevicePasscode: { true }
+        )
+        let declinedDisable = await declineOnbFlow.confirmDisableFaceIDLock(coordinator: onbCoord)
+        #expect(declinedDisable == false)
+        #expect(onbCoord.lockWithFaceID == true)
+
+        // Biometric throw keeps Face ID enabled & sets error notice
+        let errorOnbFlow = OnboardingFlowController(
+            initialStep: .ready,
+            biometricGate: CoverageMockBiometricGate(result: .failure(CoverageBuild16Error.biometricFailed)),
+            canEvaluateDevicePasscode: { true }
+        )
+        let erroredDisable = await errorOnbFlow.confirmDisableFaceIDLock(coordinator: onbCoord)
+        #expect(erroredDisable == false)
+        #expect(onbCoord.lockWithFaceID == true)
+        #expect(errorOnbFlow.faceIDNoticeMessage != nil)
+        #expect(errorOnbFlow.faceIDNoticeIsError == true)
+
+        #if canImport(UIKit)
+        // Render OnboardingSetupView signed-in re-entry at .connect (with & without nearbyPeers, Dark + Light + AX2)
+        let signedInOnbCoord = makeCoordinator()
+        signedInOnbCoord.cloudAuthState = .signedIn(email: "alessandro@zdr.sh", accountName: "Alessandro", balanceEur: 24.50)
+        signedInOnbCoord.discoveredPeers = [peerDesktop]
+        renderInLiveWindow(
+            OnboardingSetupView(
+                coordinator: signedInOnbCoord,
+                onPairComputer: {},
+                onComplete: {},
+                initialStep: .connect,
+                initialHasAppeared: true
+            ),
+            size: CGSize(width: 393, height: 1200),
+            colorScheme: .dark
+        )
+        renderInLiveWindow(
+            OnboardingSetupView(
+                coordinator: signedInOnbCoord,
+                onPairComputer: {},
+                onComplete: {},
+                initialStep: .connect,
+                initialHasAppeared: true
+            ),
+            size: CGSize(width: 393, height: 1400),
+            colorScheme: .light,
+            dynamicTypeSize: .accessibility2
+        )
+
+        renderInLiveWindow(
+            OnboardingSetupView(
+                coordinator: signedInOnbCoord,
+                onPairComputer: {},
+                onComplete: {},
+                initialStep: .ready,
+                initialHasAppeared: true
+            ),
+            size: CGSize(width: 393, height: 1400),
+            colorScheme: .dark
+        )
+
+        // Expired device code in OnboardingSetupView at .connect
+        renderInLiveWindow(
+            OnboardingSetupView(
+                coordinator: expiredLoginCoord,
+                onPairComputer: {},
+                onComplete: {},
+                initialStep: .connect,
+                initialHasAppeared: true
+            ),
+            size: CGSize(width: 393, height: 1200),
+            colorScheme: .dark
+        )
+
+        // TargetsSheetView.refreshAllTargets on QA + non-QA coordinators
+        let qaTargetsCoord = makeCoordinator(scene: .harnessSwitcher)
+        await TargetsSheetView(coordinator: qaTargetsCoord).refreshAllTargets()
+        let liveTargetsCoord = makeCoordinator()
+        await TargetsSheetView(coordinator: liveTargetsCoord).refreshAllTargets()
+        #endif
+    }
+}
+
+private enum CoverageBuild16Error: LocalizedError {
+    case biometricFailed
+
+    var errorDescription: String? {
+        switch self {
+        case .biometricFailed:
+            return "Biometric check failed."
+        }
+    }
+}
+
+private struct CoverageMockBiometricGate: BiometricAuthenticating {
+    let result: Result<Bool, Error>
+
+    func confirmHighRiskApproval(reason: String) async throws -> Bool {
+        switch result {
+        case .success(let value):
+            return value
+        case .failure(let error):
+            throw error
+        }
+    }
+}
+
+private actor CoverageMockVoiceDictationEngine: ZDRVoiceDictationEngine {
+    nonisolated let isOnDeviceRecognitionAvailable = true
+    private var continuation: AsyncThrowingStream<ZDRVoiceDictationEvent, Error>.Continuation?
+    private var errorToThrow: Error?
+    private(set) var stopCallCount = 0
+    private(set) var cancelCallCount = 0
+
+    func setErrorToThrow(_ error: Error?) {
+        errorToThrow = error
+    }
+
+    nonisolated func startDictation(locale: Locale) -> AsyncThrowingStream<ZDRVoiceDictationEvent, Error> {
+        AsyncThrowingStream { continuation in
+            Task {
+                await self.attach(continuation: continuation)
+            }
+        }
+    }
+
+    private func attach(continuation: AsyncThrowingStream<ZDRVoiceDictationEvent, Error>.Continuation) {
+        if let error = errorToThrow {
+            errorToThrow = nil
+            continuation.finish(throwing: error)
+            return
+        }
+        self.continuation = continuation
+    }
+
+    func emit(_ event: ZDRVoiceDictationEvent) {
+        continuation?.yield(event)
+    }
+
+    func finish() {
+        continuation?.finish()
+        continuation = nil
+    }
+
+    func stopDictation() async {
+        stopCallCount += 1
+        continuation?.finish()
+        continuation = nil
+    }
+
+    func cancelDictation() async {
+        cancelCallCount += 1
+        continuation?.finish()
+        continuation = nil
+    }
+}
+
+private actor CoverageNilAgentTransport: HostedAgentTransport {
+    private var blockCreateAgent = false
+    private var createContinuations: [CheckedContinuation<Void, Never>] = []
+
+    func setBlockCreateAgent(_ block: Bool) {
+        blockCreateAgent = block
+    }
+
+    func resumeCreateAgent() {
+        blockCreateAgent = false
+        let pending = createContinuations
+        createContinuations.removeAll()
+        for cont in pending {
+            cont.resume()
+        }
+    }
+
+    func fetchHome() async throws -> HostedAgentHome {
+        HostedAgentHome(
+            agent: nil,
+            product: HostedAgentProduct(feeEUR: "0.00", allowanceTokens: 1_000_000, period: "month", model: "glm-5.3"),
+            kinds: [HostedAgentKind(id: "agent", name: "Hosted agent")],
+            defaultKind: "agent"
+        )
+    }
+    func createAgent(name: String, purpose: String) async throws -> HostedAgentHome {
+        if blockCreateAgent {
+            await withCheckedContinuation { cont in
+                if blockCreateAgent {
+                    createContinuations.append(cont)
+                } else {
+                    cont.resume()
+                }
+            }
+        }
+        return HostedAgentHome(
+            agent: HostedAgent(id: "ag-new", name: name, purpose: purpose, state: .ready, kind: "agent", health: .healthy),
+            product: HostedAgentProduct(feeEUR: "0.00", allowanceTokens: 1_000_000, period: "month", model: "glm-5.3"),
+            kinds: [HostedAgentKind(id: "agent", name: "Hosted agent")],
+            defaultKind: "agent"
+        )
+    }
+    func bindConversation(agentID: String) async throws -> HostedAgentConversation {
+        HostedAgentConversation(conversationID: "conv-nil")
+    }
+    func fetchRuns(agentID: String) async throws -> HostedAgentRunList {
+        HostedAgentRunList(runs: [], nextBefore: nil)
+    }
+    func fetchTransitions(agentID: String) async throws -> [HostedAgentTransition] { [] }
+    func fetchMessages(conversationID: String, after sequence: Int?) async throws -> HostedAgentMessagePage {
+        HostedAgentMessagePage(messages: [], hasMore: false)
+    }
+    func decideApproval(agentID: String, approvalID: String, decision: HostedAgentApprovalDecision) async throws -> HostedAgentApproval {
+        HostedAgentApproval(id: approvalID, state: .approved)
+    }
+    func setPaused(agentID: String, paused: Bool) async throws -> HostedAgentState { paused ? .paused : .ready }
+    func rebuild(agentID: String, note: String) async throws -> HostedAgentHome {
+        try await fetchHome()
+    }
+    func deleteAgent(agentID: String) async throws {}
+    func turn(
+        agentID: String,
+        conversationID: String,
+        model: String,
+        turnID: String,
+        text: String
+    ) async -> HostedAgentTurnStream {
+        let (stream, continuation) = AsyncThrowingStream<HostedAgentTurnEvent, Error>.makeStream()
+        continuation.finish()
+        return HostedAgentTurnStream(events: stream) { continuation.finish() }
     }
 }
 

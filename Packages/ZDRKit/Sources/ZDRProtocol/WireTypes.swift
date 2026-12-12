@@ -1954,6 +1954,13 @@ public struct ApprovalChallenge: Codable, Sendable, Equatable, Hashable, Identif
         return true
     }
 
+    /// True if session-scoped rule grants are honestly supported for the active target.
+    /// Cloud Sandboxes do not persist session approval rules server-side yet, so this returns `false`.
+    public func allowsSessionRuleGrant(isCloudSandbox: Bool) -> Bool {
+        guard !isCloudSandbox else { return false }
+        return allowsRuleGrant
+    }
+
     public func isExpired(at now: Date = Date()) -> Bool {
         Int64(now.timeIntervalSince1970 * 1000) >= expiresAtMs
     }

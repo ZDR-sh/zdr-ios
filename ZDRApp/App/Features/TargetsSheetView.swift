@@ -20,6 +20,7 @@ struct TargetsSheetView: View {
     @State private var selectionTick = 0
     @State private var showAllModels: Bool
     @State private var isRefreshingSandboxes = false
+    @State private var pendingStopSandbox: CloudSandboxSummary?
     @State private var pendingDeleteSandbox: CloudSandboxSummary?
     @State private var sandboxActionFeedback: String?
 
@@ -90,7 +91,7 @@ struct TargetsSheetView: View {
             .background(groupedListBackground)
             .zdrSoftScrollEdge()
             .refreshable {
-                await coordinator.refreshCloudSandboxes()
+                await refreshAllTargets()
             }
             .navigationTitle("Targets")
             .navigationBarTitleDisplayMode(.inline)
@@ -125,6 +126,26 @@ struct TargetsSheetView: View {
         }
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
+        .confirmationDialog(
+            "Stop sandbox?",
+            isPresented: Binding(
+                get: { pendingStopSandbox != nil },
+                set: { if !$0 { pendingStopSandbox = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: pendingStopSandbox
+        ) { sandbox in
+            Button("Stop \(sandbox.name)", role: .destructive) {
+                pendingStopSandbox = nil
+                selectionTick += 1
+                Task { await coordinator.performCloudSandboxLifecycle(identifier: sandbox.id, action: .stop) }
+            }
+            Button("Cancel", role: .cancel) {
+                pendingStopSandbox = nil
+            }
+        } message: { sandbox in
+            Text("Stopping \(sandbox.name) ends any running processes in the sandbox. Your files on disk are kept.")
+        }
         .confirmationDialog(
             "Delete sandbox?",
             isPresented: Binding(
@@ -236,7 +257,7 @@ struct TargetsSheetView: View {
                 }
             }
         } header: {
-            HStack(spacing: ZDRSpacing.sm) {
+            HStack(spacing: ZDRSpacing.xxs) {
                 sectionHeader("Cloud sandboxes")
                 Spacer(minLength: ZDRSpacing.xs)
                 Button {
@@ -261,6 +282,9 @@ struct TargetsSheetView: View {
                     }
                     .foregroundStyle(ZDRColor.inkSecondary)
                     .textCase(nil)
+                    .padding(.horizontal, ZDRSpacing.xxs)
+                    .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: ZDRSpacing.minTouchTarget)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .disabled(isRefreshingSandboxes)
@@ -279,6 +303,9 @@ struct TargetsSheetView: View {
                         }
                         .foregroundStyle(ZDRColor.positive)
                         .textCase(nil)
+                        .padding(.horizontal, ZDRSpacing.xxs)
+                        .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: ZDRSpacing.minTouchTarget)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("targets.newSandboxButton")
@@ -383,8 +410,8 @@ struct TargetsSheetView: View {
                 Image(systemName: "info.circle")
                     .font(.body)
                     .foregroundStyle(ZDRColor.inkSecondary)
-                    .frame(width: 34, height: 34)
-                    .contentShape(Circle())
+                    .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: ZDRSpacing.minTouchTarget)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("targets.sandboxInfo.\(box.id)")
@@ -423,7 +450,7 @@ struct TargetsSheetView: View {
 
                 Button(role: .destructive) {
                     selectionTick += 1
-                    Task { await coordinator.performCloudSandboxLifecycle(identifier: box.id, action: .stop) }
+                    pendingStopSandbox = box
                 } label: {
                     Label("Stop", systemImage: "stop.circle")
                 }
@@ -462,7 +489,7 @@ struct TargetsSheetView: View {
                 HStack(alignment: .top, spacing: ZDRSpacing.sm) {
                     rowIcon("desktopcomputer")
                         .padding(.top, 2)
-                    Text("Pair your Mac or Linux terminal to run local tasks privately from your iPhone.")
+                    Text("Pair your Mac or Linux terminal to run local tasks privately from this device.")
                         .font(.footnote)
                         .foregroundStyle(ZDRColor.inkSecondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -720,6 +747,20 @@ struct TargetsSheetView: View {
 
     private func performDeleteSandbox(_ box: CloudSandboxSummary) async {
         sandboxActionFeedback = await Self.executeSandboxDelete(box, coordinator: coordinator)
+    }
+
+    @MainActor
+    func refreshAllTargets() async {
+        async let sandboxes: Void = coordinator.refreshCloudSandboxes()
+        async let metadata: Void = coordinator.refreshAccountAndUsage()
+        async let harnesses: Void = refreshPairedHarnessesIfLive()
+        _ = await (sandboxes, metadata, harnesses)
+    }
+
+    @MainActor
+    private func refreshPairedHarnessesIfLive() async {
+        guard !coordinator.isRunningQAScene else { return }
+        await coordinator.reloadPairedHarnesses()
     }
 
     private func reasoningPickerRow(supportedEfforts: [ReasoningEffort]) -> some View {

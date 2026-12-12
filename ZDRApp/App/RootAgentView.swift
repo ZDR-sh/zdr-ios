@@ -285,9 +285,20 @@ struct RootAgentView: View {
             case .createCloudSandbox:
                 CreateCloudSandboxSheetView(coordinator: coordinator)
             case .hostedAgent:
-                HostedAgentSheetView(store: coordinator.hostedAgentStore())
+                HostedAgentSheetView(
+                    store: coordinator.hostedAgentStore(),
+                    onRequestSignIn: {
+                        coordinator.activeSheet = nil
+                        canvasState.showDeviceLogin = true
+                    }
+                )
             case .accountHub:
-                AccountHubSheetView(coordinator: coordinator)
+                AccountHubSheetView(
+                    coordinator: coordinator,
+                    onOpenTargets: {
+                        coordinator.activeSheet = .harnessSwitcher
+                    }
+                )
             }
         }
         .background {
@@ -311,6 +322,7 @@ struct RootAgentView: View {
         .fullScreenCover(item: $canvasState.lightboxImage) { payload in
             ImageLightboxView(
                 payload: payload,
+                isGenerating: coordinator.isGenerating,
                 onRegenerate: (payload.messageID != nil && payload.imageItemID != nil) ? {
                     guard !coordinator.isGenerating,
                           let messageID = payload.messageID,
@@ -785,7 +797,8 @@ struct RootAgentView: View {
             return CanvasBannerError(
                 kind: .general,
                 message: "Allow photo library access in Settings to save pictures.",
-                retryable: true
+                retryable: true,
+                actionURL: URL(string: UIApplication.openSettingsURLString)
             )
         case .failed:
             return CanvasBannerError(
@@ -1317,6 +1330,7 @@ struct IsolatedComposerBarView: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.openURL) private var openURL
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
 
     @Namespace private var composerNamespace
@@ -1332,7 +1346,10 @@ struct IsolatedComposerBarView: View {
     @State private var burnHapticTick = 0
 
     private var matchedSlashCommands: [ZDRSlashCommandItem] {
-        guard !coordinator.isDictating, !coordinator.isEditingMessage else { return [] }
+        guard !coordinator.isDictating,
+              !coordinator.isDictationPaused,
+              !coordinator.isEditingMessage,
+              !canvasState.isDraftingPlanFeedback else { return [] }
         let available = RootAgentView.availableSlashCommands(
             isHarnessTarget: coordinator.activeTarget.isAgentTarget,
             hasMessages: canvasState.hasMessages
@@ -1343,7 +1360,9 @@ struct IsolatedComposerBarView: View {
     private var activeWorkspaceFileQuery: String? {
         guard coordinator.activeTarget.isAgentTarget,
               !coordinator.isDictating,
-              !coordinator.isEditingMessage else {
+              !coordinator.isDictationPaused,
+              !coordinator.isEditingMessage,
+              !canvasState.isDraftingPlanFeedback else {
             return nil
         }
         return ZDRWorkspaceFileMatcher.activeQuery(in: coordinator.composerDraft)
@@ -1358,6 +1377,9 @@ struct IsolatedComposerBarView: View {
     }
 
     private var resolvedComposerPlaceholder: String {
+        if canvasState.isDraftingPlanFeedback {
+            return "Describe plan changes"
+        }
         if dynamicTypeSize.isAccessibilitySize {
             return coordinator.isImageCreationMode ? "Describe picture" : "Message"
         }
@@ -1373,21 +1395,61 @@ struct IsolatedComposerBarView: View {
             }
 
             if let dictationError = coordinator.dictationError, !dictationError.isEmpty {
+                if coordinator.dictationErrorRequiresSettings {
+                    ZDRSectionNotice(
+                        systemImage: "mic.slash",
+                        message: dictationError,
+                        tone: .warning,
+                        actionTitle: "Open Settings",
+                        onAction: {
+                            if let settingsURL = URL(string: UIApplication.openSettingsURLString) {
+                                openURL(settingsURL)
+                            }
+                        },
+                        secondaryActionTitle: "Dismiss",
+                        onSecondaryAction: {
+                            coordinator.dictationError = nil
+                            coordinator.dictationErrorRequiresSettings = false
+                        }
+                    )
+                    .padding(.horizontal, ZDRSpacing.screenMargin)
+                    .accessibilityIdentifier("composer.dictationErrorBanner")
+                    .transition(.opacity)
+                } else {
+                    ZDRSectionNotice(
+                        systemImage: "mic.slash",
+                        message: dictationError,
+                        tone: .warning,
+                        actionTitle: "Dismiss",
+                        onAction: {
+                            coordinator.dictationError = nil
+                            coordinator.dictationErrorRequiresSettings = false
+                        }
+                    )
+                    .padding(.horizontal, ZDRSpacing.screenMargin)
+                    .accessibilityIdentifier("composer.dictationErrorBanner")
+                    .transition(.opacity)
+                }
+            }
+
+            if canvasState.isDraftingPlanFeedback {
                 ZDRSectionNotice(
-                    systemImage: "mic.slash",
-                    message: dictationError,
-                    tone: .warning,
-                    actionTitle: "Dismiss",
+                    systemImage: "list.bullet.clipboard",
+                    message: "Describe the changes you want for the plan.",
+                    tone: .neutral,
+                    actionTitle: "Cancel",
                     onAction: {
-                        coordinator.dictationError = nil
+                        selectionHapticTick += 1
+                        withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+                            canvasState.isDraftingPlanFeedback = false
+                        }
+                        isComposerFocused.wrappedValue = false
                     }
                 )
                 .padding(.horizontal, ZDRSpacing.screenMargin)
-                .accessibilityIdentifier("composer.dictationErrorBanner")
+                .accessibilityIdentifier("composer.planFeedbackBanner")
                 .transition(.opacity)
-            }
-
-            if coordinator.isImageCreationMode {
+            } else if coordinator.isImageCreationMode {
                 GlassEffectContainer(spacing: ZDRSpacing.xs) {
                     HStack(spacing: 0) {
                         imageCreationModePill
@@ -1512,7 +1574,7 @@ struct IsolatedComposerBarView: View {
             hapticsEnabled ? .impact(weight: .heavy, intensity: 0.78) : nil
         }
         .confirmationDialog(
-            "Erase all sessions on this iPhone?",
+            "Erase all sessions on this device?",
             isPresented: $showSlashBurnConfirmation,
             titleVisibility: .visible
         ) {
@@ -1546,16 +1608,16 @@ struct IsolatedComposerBarView: View {
                         } label: {
                             Image(systemName: "xmark")
                                 .font(.caption2.weight(.semibold))
-                                .frame(width: 22, height: 22)
+                                .frame(width: ZDRSpacing.minTouchTarget, height: ZDRSpacing.minTouchTarget)
                                 .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel(Text("Remove \(filename)"))
                     }
                     .foregroundStyle(ZDRColor.inkSecondary)
-                    .padding(.leading, ZDRSpacing.xs)
-                    .padding(.trailing, 4)
-                    .padding(.vertical, 4)
+                    .padding(.leading, ZDRSpacing.sm)
+                    .padding(.trailing, 2)
+                    .frame(minHeight: ZDRSpacing.minTouchTarget)
                     .background(ZDRColor.surface, in: Capsule())
                     .zdrHairlineBorder(in: Capsule())
                 }
@@ -1622,15 +1684,31 @@ struct IsolatedComposerBarView: View {
             )
 
         case .rateLimited, .general:
-            ZDRSectionNotice(
-                systemImage: "exclamationmark.triangle",
-                message: banner.message,
-                tone: banner.kind == .rateLimited ? .warning : .danger,
-                actionTitle: banner.retryable ? "Dismiss" : nil,
-                onAction: {
-                    coordinator.bannerError = nil
-                }
-            )
+            if let actionURL = banner.actionURL {
+                ZDRSectionNotice(
+                    systemImage: "exclamationmark.circle",
+                    message: banner.message,
+                    tone: .warning,
+                    actionTitle: "Open Settings",
+                    onAction: {
+                        openURL(actionURL)
+                    },
+                    secondaryActionTitle: "Dismiss",
+                    onSecondaryAction: {
+                        coordinator.bannerError = nil
+                    }
+                )
+            } else {
+                ZDRSectionNotice(
+                    systemImage: "exclamationmark.triangle",
+                    message: banner.message,
+                    tone: banner.kind == .rateLimited ? .warning : .danger,
+                    actionTitle: banner.retryable ? "Dismiss" : nil,
+                    onAction: {
+                        coordinator.bannerError = nil
+                    }
+                )
+            }
         }
     }
 
@@ -1766,15 +1844,44 @@ struct IsolatedComposerBarView: View {
                                     .font(.system(size: 16, weight: .semibold))
                                     .symbolRenderingMode(.palette)
                                     .foregroundStyle(ZDRColor.primaryActionInk, ZDRColor.primaryActionFill)
-                                    .frame(width: 24, height: 24)
+                                    .frame(width: ZDRSpacing.minTouchTarget, height: ZDRSpacing.minTouchTarget)
                                     .contentShape(Circle())
                             }
                             .buttonStyle(.plain)
-                            .offset(x: 6, y: -6)
+                            .offset(x: 16, y: -16)
                             .accessibilityLabel(Text("Remove \(photo.filename)"))
                         }
-                        .padding(.top, 6)
-                        .padding(.trailing, 6)
+                        .padding(.top, 12)
+                        .padding(.trailing, 12)
+                    } else {
+                        HStack(spacing: 6) {
+                            Image(systemName: "photo.badge.exclamationmark")
+                                .font(.caption)
+                                .foregroundStyle(ZDRColor.warning)
+                                .accessibilityHidden(true)
+                            Text(photo.filename)
+                                .font(ZDRTypography.micro.monospaced())
+                                .lineLimit(1)
+                            Button {
+                                selectionHapticTick += 1
+                                withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+                                    coordinator.removePhoto(id: photo.id)
+                                }
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption2.weight(.semibold))
+                                    .frame(width: ZDRSpacing.minTouchTarget, height: ZDRSpacing.minTouchTarget)
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(Text("Remove \(photo.filename)"))
+                        }
+                        .foregroundStyle(ZDRColor.inkSecondary)
+                        .padding(.leading, ZDRSpacing.sm)
+                        .padding(.trailing, 2)
+                        .frame(minHeight: ZDRSpacing.minTouchTarget)
+                        .background(ZDRColor.surface, in: Capsule())
+                        .zdrHairlineBorder(in: Capsule())
                     }
                 }
             }
@@ -1784,41 +1891,87 @@ struct IsolatedComposerBarView: View {
 
     private var composerRow: some View {
         let isPlanMode = coordinator.activeTarget.isAgentTarget && coordinator.executionMode == .plan
+        let isDictationActive = coordinator.isDictating || coordinator.isDictationPaused
         let hasDraft = !coordinator.composerDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let hasPendingPhotos = !coordinator.isImageCreationMode && !coordinator.pendingPhotos.isEmpty
-        let canSend = (hasDraft || hasPendingPhotos) && (coordinator.isImageCreationMode || !coordinator.isHarnessOffline)
+        let hasPendingAttachments = !coordinator.isImageCreationMode && !coordinator.pendingAttachments.isEmpty
+        let hasContentToSend = canvasState.isDraftingPlanFeedback
+            ? hasDraft
+            : (hasDraft || hasPendingPhotos || hasPendingAttachments)
+        let canSend = hasContentToSend && (
+            canvasState.isDraftingPlanFeedback
+                || coordinator.isImageCreationMode
+                || !coordinator.isHarnessOffline
+        )
         let inputShape = RoundedRectangle(cornerRadius: ZDRRadius.composer, style: .continuous)
 
         return GlassEffectContainer(spacing: 10) {
-            if coordinator.isDictating {
+            if isDictationActive {
                 VStack(alignment: .leading, spacing: ZDRSpacing.xs) {
                     if hasDraft {
-                        Text(coordinator.composerDraft)
-                            .font(ZDRTypography.prose)
-                            .foregroundStyle(ZDRColor.inkPrimary)
-                            .lineLimit(3)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, ZDRSpacing.md)
-                            .padding(.vertical, ZDRSpacing.xs)
-                            .background(ZDRColor.surface, in: inputShape)
-                            .zdrHairlineBorder(in: inputShape)
-                            .accessibilityIdentifier("composer.dictationPreview")
+                        DictationTranscriptPreview(
+                            text: coordinator.composerDraft,
+                            shape: inputShape
+                        )
                     }
 
-                    LiveDictationWaveformLeaf(coordinator: coordinator) {
-                        stopHapticTick += 1
-                        coordinator.stopVoiceDictation()
-                    }
+                    LiveDictationWaveformLeaf(
+                        coordinator: coordinator,
+                        canSend: hasDraft && (
+                            canvasState.isDraftingPlanFeedback
+                                || coordinator.isImageCreationMode
+                                || !coordinator.isHarnessOffline
+                        ),
+                        onTogglePause: {
+                            selectionHapticTick += 1
+                            if coordinator.isDictationPaused {
+                                coordinator.resumeVoiceDictation()
+                            } else {
+                                coordinator.pauseVoiceDictation()
+                            }
+                        },
+                        onDiscard: {
+                            selectionHapticTick += 1
+                            coordinator.cancelVoiceDictation()
+                        },
+                        onSend: {
+                            sendHapticTick += 1
+                            isComposerFocused.wrappedValue = false
+                            if canvasState.isDraftingPlanFeedback {
+                                Task {
+                                    if coordinator.isDictating || coordinator.isDictationPaused {
+                                        coordinator.stopVoiceDictation()
+                                    }
+                                    let feedback = coordinator.composerDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    guard !feedback.isEmpty else { return }
+                                    coordinator.composerDraft = ""
+                                    withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+                                        canvasState.isDraftingPlanFeedback = false
+                                    }
+                                    canvasState.requestScrollToBottom()
+                                    await coordinator.reviewActivePlan(decision: .requestChanges, feedback: feedback)
+                                }
+                            } else {
+                                canvasState.requestScrollToBottom()
+                                Task { await coordinator.sendDictatedDraft() }
+                            }
+                        },
+                        onStop: {
+                            stopHapticTick += 1
+                            coordinator.stopVoiceDictation()
+                        }
+                    )
                     .glassEffectID("composerAction", in: composerNamespace)
                     .zdrGlassTransition(.materialize, reduceMotion: reduceMotion)
                     .accessibilityIdentifier("composer.voiceWaveform")
                 }
                 .padding(.horizontal, ZDRSpacing.screenMargin)
             } else {
+                let showAppendMic = !coordinator.isGenerating && hasContentToSend
                 HStack(alignment: .bottom, spacing: 10) {
                     composerAttachMenu
 
-                    HStack(alignment: .bottom, spacing: ZDRSpacing.xs) {
+                    HStack(alignment: .bottom, spacing: 2) {
                         TextField(
                             resolvedComposerPlaceholder,
                             text: $coordinator.composerDraft,
@@ -1832,23 +1985,41 @@ struct IsolatedComposerBarView: View {
                         .focused(isComposerFocused)
                         .padding(.vertical, 10)
                         .accessibilityIdentifier("composer.textField")
+
+                        if showAppendMic {
+                            Button {
+                                selectionHapticTick += 1
+                                isComposerFocused.wrappedValue = false
+                                coordinator.toggleVoiceDictation()
+                            } label: {
+                                Image(systemName: "mic")
+                                    .font(.system(size: 16, weight: .medium))
+                                    .foregroundStyle(ZDRColor.inkSecondary)
+                                    .frame(width: ZDRSpacing.minTouchTarget, height: ZDRSpacing.minTouchTarget)
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("composer.appendMicButton")
+                            .accessibilityLabel(Text("Dictate more"))
+                        }
                     }
-                    .padding(.horizontal, ZDRSpacing.md)
+                    .padding(.leading, ZDRSpacing.md)
+                    .padding(.trailing, showAppendMic ? 4 : ZDRSpacing.md)
                     .frame(minHeight: ZDRSpacing.minTouchTarget)
                     .background(ZDRColor.surface.opacity(0.78), in: inputShape)
                     .zdrGlassChrome(
                         in: inputShape,
                         interactive: false,
-                        borderColor: isPlanMode ? ZDRColor.brandAccent.opacity(0.75) : nil
+                        borderColor: (isPlanMode || canvasState.isDraftingPlanFeedback) ? ZDRColor.brandAccent.opacity(0.75) : nil
                     )
 
-                    composerActionButton(canSend: canSend)
+                    composerActionButton(hasContentToSend: hasContentToSend, canSend: canSend)
                         .animation(ZDRMotion.snappy(reduceMotion: reduceMotion), value: coordinator.isGenerating)
                 }
                 .padding(.horizontal, ZDRSpacing.screenMargin)
             }
         }
-        .animation(ZDRMotion.morph(reduceMotion: reduceMotion), value: coordinator.isDictating)
+        .animation(ZDRMotion.morph(reduceMotion: reduceMotion), value: isDictationActive)
     }
 
     private var composerAttachMenu: some View {
@@ -1856,6 +2027,7 @@ struct IsolatedComposerBarView: View {
             Button {
                 selectionHapticTick += 1
                 withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+                    canvasState.isDraftingPlanFeedback = false
                     coordinator.isImageCreationMode.toggle()
                 }
                 if coordinator.isImageCreationMode {
@@ -1868,19 +2040,31 @@ struct IsolatedComposerBarView: View {
                 )
             }
 
-            Button {
-                selectionHapticTick += 1
-                isComposerFocused.wrappedValue = false
-                isPickingPhotos = true
-            } label: {
-                Label("Attach photo", systemImage: "photo")
+            if !coordinator.isImageCreationMode {
+                Button {
+                    selectionHapticTick += 1
+                    isComposerFocused.wrappedValue = false
+                    isPickingPhotos = true
+                } label: {
+                    Label("Attach photo", systemImage: "photo")
+                }
+
+                Button {
+                    isComposerFocused.wrappedValue = false
+                    isImportingFile = true
+                } label: {
+                    Label("Attach file", systemImage: "paperclip")
+                }
             }
 
-            Button {
-                isComposerFocused.wrappedValue = false
-                isImportingFile = true
-            } label: {
-                Label("Attach file", systemImage: "paperclip")
+            if canvasState.hasMessages {
+                Button {
+                    selectionHapticTick += 1
+                    isComposerFocused.wrappedValue = false
+                    canvasState.requestFindInConversation()
+                } label: {
+                    Label("Find in chat", systemImage: "magnifyingglass")
+                }
             }
 
             if coordinator.activeTarget.isAgentTarget {
@@ -1937,7 +2121,7 @@ struct IsolatedComposerBarView: View {
     }
 
     @ViewBuilder
-    private func composerActionButton(canSend: Bool) -> some View {
+    private func composerActionButton(hasContentToSend: Bool, canSend: Bool) -> some View {
         if coordinator.isGenerating {
             Button {
                 stopHapticTick += 1
@@ -1955,15 +2139,28 @@ struct IsolatedComposerBarView: View {
             .contentTransition(.symbolEffect(.replace))
             .accessibilityIdentifier("composer.actionButton")
             .accessibilityLabel(Text("Stop generating"))
-        } else if canSend {
+        } else if hasContentToSend {
             Button {
-                if !coordinator.isImageCreationMode,
-                   !coordinator.isEditingMessage,
-                   let directCommand = RootAgentView.resolveDirectSlashCommand(
-                       for: coordinator.composerDraft,
-                       isHarnessTarget: coordinator.activeTarget.isAgentTarget,
-                       hasMessages: canvasState.hasMessages
-                   ) {
+                if canvasState.isDraftingPlanFeedback {
+                    let feedback = coordinator.composerDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !feedback.isEmpty else { return }
+                    sendHapticTick += 1
+                    isComposerFocused.wrappedValue = false
+                    coordinator.composerDraft = ""
+                    withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+                        canvasState.isDraftingPlanFeedback = false
+                    }
+                    canvasState.requestScrollToBottom()
+                    Task {
+                        await coordinator.reviewActivePlan(decision: .requestChanges, feedback: feedback)
+                    }
+                } else if !coordinator.isImageCreationMode,
+                          !coordinator.isEditingMessage,
+                          let directCommand = RootAgentView.resolveDirectSlashCommand(
+                              for: coordinator.composerDraft,
+                              isHarnessTarget: coordinator.activeTarget.isAgentTarget,
+                              hasMessages: canvasState.hasMessages
+                          ) {
                     selectionHapticTick += 1
                     let keepFocus = withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
                         RootAgentView.executeSlashCommand(
@@ -1994,10 +2191,18 @@ struct IsolatedComposerBarView: View {
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
+            .disabled(!canSend)
+            .opacity(canSend ? 1.0 : 0.35)
             .glassEffectID("composerAction", in: composerNamespace)
             .contentTransition(.symbolEffect(.replace))
             .accessibilityIdentifier("composer.actionButton")
-            .accessibilityLabel(Text(coordinator.isImageCreationMode ? "Create image" : "Send message"))
+            .accessibilityLabel(
+                Text(
+                    canvasState.isDraftingPlanFeedback
+                        ? "Send plan feedback"
+                        : (coordinator.isImageCreationMode ? "Create image" : "Send message")
+                )
+            )
         } else {
             Button {
                 selectionHapticTick += 1
@@ -2020,18 +2225,85 @@ struct IsolatedComposerBarView: View {
     }
 }
 
+// MARK: - Scrollable Live Dictation Transcript Preview
+
+private struct DictationTranscriptPreview: View {
+    let text: String
+    let shape: RoundedRectangle
+
+    @State private var measuredHeight: CGFloat = 44
+
+    var body: some View {
+        let clampedHeight = min(max(measuredHeight, 40), 160)
+        ScrollViewReader { proxy in
+            ScrollView(.vertical, showsIndicators: measuredHeight > 160) {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(text)
+                        .font(ZDRTypography.prose)
+                        .foregroundStyle(ZDRColor.inkPrimary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Color.clear
+                        .frame(height: 1)
+                        .id("dictation-preview-bottom")
+                }
+                .padding(.horizontal, ZDRSpacing.md)
+                .padding(.vertical, ZDRSpacing.xs)
+                .onGeometryChange(for: CGFloat.self) { geo in
+                    geo.size.height
+                } action: { newHeight in
+                    if abs(newHeight - measuredHeight) > 0.5 {
+                        measuredHeight = newHeight
+                    }
+                }
+            }
+            .defaultScrollAnchor(.bottom)
+            .scrollBounceBehavior(.basedOnSize)
+            .frame(height: clampedHeight)
+            .background(ZDRColor.surface, in: shape)
+            .zdrHairlineBorder(in: shape)
+            .onChange(of: text) { _, _ in
+                proxy.scrollTo("dictation-preview-bottom", anchor: .bottom)
+            }
+            .accessibilityIdentifier("composer.dictationPreview")
+        }
+    }
+}
+
 // MARK: - Isolated 40 Hz Voice Dictation Waveform Leaf (`P1.4`)
 
-/// Confines 40 Hz `coordinator.dictationAudioLevel` updates to the waveform leaf so
-/// `IsolatedComposerBarView` never re-renders buttons, pills, or attachments while dictating.
+/// Confines 40 Hz `coordinator.dictationAudioLevel` and 1 Hz `dictationElapsedSeconds` updates
+/// to the waveform leaf so `IsolatedComposerBarView` never re-renders buttons, pills, or attachments.
 private struct LiveDictationWaveformLeaf: View {
     let coordinator: HarnessCoordinator
+    let canSend: Bool
+    let onTogglePause: () -> Void
+    let onDiscard: () -> Void
+    let onSend: () -> Void
     let onStop: () -> Void
 
     var body: some View {
+        let languageOptions: [(id: String, title: String, isSelected: Bool)] = [
+            ("auto", "Automatic", coordinator.voiceLanguageSelection == .automatic)
+        ] + coordinator.availableVoiceLanguages.map { option in
+            (option.id, option.displayName, coordinator.voiceLanguageSelection == .fixed(option.id))
+        }
+
         ZDRVoiceWaveformView(
             audioLevel: coordinator.dictationAudioLevel,
             isListening: coordinator.isDictating,
+            isPaused: coordinator.isDictationPaused,
+            elapsedSeconds: coordinator.dictationElapsedSeconds,
+            languageBadge: coordinator.voiceLanguageBadgeLabel,
+            languageOptions: languageOptions,
+            onSelectLanguage: { id in
+                coordinator.setVoiceLanguage(id == "auto" ? .automatic : .fixed(id))
+            },
+            canSend: canSend,
+            onTogglePause: onTogglePause,
+            onDiscard: onDiscard,
+            onSend: onSend,
             onStop: onStop
         )
     }
@@ -2134,6 +2406,7 @@ struct IsolatedConversationStreamView: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.openURL) private var openURL
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
 
     @FocusState private var isFindFieldFocused: Bool
@@ -2204,6 +2477,32 @@ struct IsolatedConversationStreamView: View {
                 .transition(.opacity)
             }
 
+            if case .updateRecommended(let manifest, let graceEndsAt, let updateURL) = coordinator.appUpdateStatus,
+               !coordinator.isUpdateBannerDismissed {
+                ZDRSectionNotice(
+                    systemImage: "arrow.down.circle",
+                    message: Self.updateRecommendedBannerMessage(
+                        manifest: manifest,
+                        graceEndsAt: graceEndsAt
+                    ),
+                    tone: graceEndsAt != nil ? .warning : .neutral,
+                    actionTitle: "Update",
+                    onAction: {
+                        openURL(updateURL)
+                    },
+                    secondaryActionTitle: "Later",
+                    onSecondaryAction: {
+                        selectionHapticTick += 1
+                        coordinator.isUpdateBannerDismissed = true
+                    }
+                )
+                .padding(.horizontal, ZDRSpacing.screenMargin)
+                .padding(.top, ZDRSpacing.xs)
+                .padding(.bottom, ZDRSpacing.xxs)
+                .accessibilityIdentifier("canvas.updateRecommendedBanner")
+                .transition(.opacity)
+            }
+
             if coordinator.activeTarget.isAgentTarget {
                 IsolatedAgentControlChromeView(
                     coordinator: coordinator,
@@ -2250,11 +2549,17 @@ struct IsolatedConversationStreamView: View {
             }
 
             if hasPlanOrTodos {
-                IsolatedPlanTasksStripView(coordinator: coordinator)
-                    .padding(.horizontal, ZDRSpacing.screenMargin)
-                    .padding(.top, ZDRSpacing.xxs)
-                    .padding(.bottom, ZDRSpacing.xs)
-                    .transition(.opacity)
+                IsolatedPlanTasksStripView(
+                    coordinator: coordinator,
+                    canvasState: canvasState,
+                    onFocusComposer: {
+                        isComposerFocused.wrappedValue = true
+                    }
+                )
+                .padding(.horizontal, ZDRSpacing.screenMargin)
+                .padding(.top, ZDRSpacing.xxs)
+                .padding(.bottom, ZDRSpacing.xs)
+                .transition(.opacity)
             }
         }
         .animation(ZDRMotion.snappy(reduceMotion: reduceMotion), value: isEmpty)
@@ -2297,16 +2602,11 @@ struct IsolatedConversationStreamView: View {
             isFindFieldFocused = true
         }
         .onChange(of: coordinator.messages.count) { _, _ in
-            if canvasState.findState.isPresented {
-                if coordinator.messages.isEmpty {
-                    isFindFieldFocused = false
-                    cachedSearchableMessages = []
-                    canvasState.findState.closeAndWipe()
-                } else {
-                    let snapshot = buildSearchableMessages()
-                    cachedSearchableMessages = snapshot
-                    canvasState.findState.recomputeMatches(in: snapshot)
-                }
+            recomputeFindMatchesIfPresented()
+        }
+        .onChange(of: coordinator.isGenerating) { _, nowGenerating in
+            if !nowGenerating {
+                recomputeFindMatchesIfPresented()
             }
         }
         .sensoryFeedback(trigger: sendHapticTick) {
@@ -2366,6 +2666,30 @@ struct IsolatedConversationStreamView: View {
                 scrollPosition.scrollTo(edge: .bottom)
             }
         }
+    }
+
+    private func recomputeFindMatchesIfPresented() {
+        guard canvasState.findState.isPresented else { return }
+        if coordinator.messages.isEmpty {
+            isFindFieldFocused = false
+            cachedSearchableMessages = []
+            canvasState.findState.closeAndWipe()
+        } else {
+            let snapshot = buildSearchableMessages()
+            cachedSearchableMessages = snapshot
+            canvasState.findState.recomputeMatches(in: snapshot)
+        }
+    }
+
+    private static func updateRecommendedBannerMessage(
+        manifest: ZDRAppReleaseManifest,
+        graceEndsAt: Date?
+    ) -> String {
+        if let graceEndsAt {
+            let deadline = graceEndsAt.formatted(date: .abbreviated, time: .shortened)
+            return "ZDR.sh \(manifest.latestVersion) is available. Update by \(deadline)."
+        }
+        return "ZDR.sh \(manifest.latestVersion) is available."
     }
 
     private func buildSearchableMessages() -> [ZDRSearchableMessage] {
@@ -2614,10 +2938,23 @@ struct ConversationRowActionHandler {
         }
     }
 
-    func saveGeneratedImage(_ data: Data) async {
+    @discardableResult
+    func saveGeneratedImage(_ data: Data) async -> Bool {
         let result = await photoSaver(data)
         if let error = RootAgentView.bannerError(forPhotoSaveResult: result) {
             coordinator.bannerError = error
+        }
+        return result == .saved
+    }
+
+    func copyGeneratedImage(_ data: Data) {
+        let image = ZDRDecodedImageCache.shared.image(
+            forKey: "copy-gen-\(data.hashValue)",
+            data: data,
+            bucket: .full
+        ) ?? UIImage(data: data)
+        if ImageLightboxView.copyPNGToPasteboard(uiImage: image, fallbackData: data) {
+            onSelectionHaptic()
         }
     }
 
@@ -2736,9 +3073,13 @@ private struct ConversationMessageRowView: View, Equatable {
                                     errorMessage: item.errorMessage,
                                     createdAt: item.createdAt,
                                     onTapImage: { actions.tapGeneratedImage(item, messageID: message.id) },
-                                    onSave: {
+                                    onSaveAsync: {
+                                        guard let data = item.pngData else { return false }
+                                        return await actions.saveGeneratedImage(data)
+                                    },
+                                    onCopy: {
                                         guard let data = item.pngData else { return }
-                                        Task { await actions.saveGeneratedImage(data) }
+                                        actions.copyGeneratedImage(data)
                                     },
                                     onRegenerate: canEditUserMessage ? {
                                         actions.regenerateGeneratedImage(messageID: message.id, imageID: item.id)
@@ -3001,9 +3342,13 @@ private struct LiveStreamingMessageRow: View {
                             errorMessage: item.errorMessage,
                             createdAt: item.createdAt,
                             onTapImage: { actions.tapGeneratedImage(item, messageID: message.id) },
-                            onSave: {
+                            onSaveAsync: {
+                                guard let data = item.pngData else { return false }
+                                return await actions.saveGeneratedImage(data)
+                            },
+                            onCopy: {
                                 guard let data = item.pngData else { return }
-                                Task { await actions.saveGeneratedImage(data) }
+                                actions.copyGeneratedImage(data)
                             },
                             onRegenerate: nil
                         )
@@ -3128,6 +3473,10 @@ private struct IsolatedAgentControlChromeView: View {
 /// and `IsolatedComposerBarView` never subscribe to live plan or task mutations.
 private struct IsolatedPlanTasksStripView: View {
     let coordinator: HarnessCoordinator
+    let canvasState: RootCanvasUIState
+    let onFocusComposer: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let plan = coordinator.activePlan
@@ -3140,14 +3489,25 @@ private struct IsolatedPlanTasksStripView: View {
             awaitingApproval: awaitingApproval,
             isActive: coordinator.isGenerating,
             onApprove: awaitingApproval ? {
+                canvasState.isDraftingPlanFeedback = false
                 Task { await coordinator.reviewActivePlan(decision: .approveAndBuild) }
             } : nil,
             onRequestChanges: awaitingApproval ? {
-                Task { await coordinator.reviewActivePlan(decision: .requestChanges) }
+                coordinator.cancelEditingMessage()
+                coordinator.isImageCreationMode = false
+                withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+                    canvasState.isDraftingPlanFeedback = true
+                }
+                onFocusComposer()
             } : nil
         )
         .frame(maxWidth: ZDRSpacing.proseMaxWidth)
         .frame(maxWidth: .infinity)
+        .onChange(of: awaitingApproval) { _, stillAwaiting in
+            if !stillAwaiting && canvasState.isDraftingPlanFeedback {
+                canvasState.isDraftingPlanFeedback = false
+            }
+        }
     }
 }
 
@@ -3189,11 +3549,29 @@ private struct StreamFloatingOverlayView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isScrollOrbPulseBright = false
 
-    private var showMinimizedApproval: Bool {
+    private var hasMinimizedApprovalCandidate: Bool {
         coordinator.pendingApproval != nil && coordinator.isApprovalMinimized
     }
 
+    private func isMinimizedApprovalVisible(at now: Date) -> Bool {
+        guard let pending = coordinator.pendingApproval, coordinator.isApprovalMinimized else {
+            return false
+        }
+        return !pending.isExpired(at: now)
+    }
+
     var body: some View {
+        if hasMinimizedApprovalCandidate {
+            TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                overlayRow(showMinimizedApproval: isMinimizedApprovalVisible(at: context.date))
+            }
+        } else {
+            overlayRow(showMinimizedApproval: false)
+        }
+    }
+
+    @ViewBuilder
+    private func overlayRow(showMinimizedApproval: Bool) -> some View {
         if showMinimizedApproval || showScrollToBottomOrb {
             GlassEffectContainer(spacing: ZDRSpacing.sm) {
                 HStack(spacing: ZDRSpacing.xs) {
@@ -3868,6 +4246,7 @@ final class RootCanvasUIState {
     var sidebarDrag = RootSidebarGestureState()
     var showDeviceLogin = false
     var showSessionChanges = false
+    var isDraftingPlanFeedback = false
     var expandedDiff: ExpandedDiffPayload?
     var lightboxImage: LightboxImagePayload?
     var pendingExternalURL: ValidatedExternalURL?
@@ -4061,6 +4440,7 @@ final class RootCanvasUIState {
         cancelCopyReset()
         copiedMessageID = nil
         showSessionChanges = false
+        isDraftingPlanFeedback = false
         expandedDiff = nil
         lightboxImage = nil
         pendingExternalURL = nil

@@ -34,7 +34,11 @@ public final class HostedAgentStore {
     public private(set) var isWorkingOnAgent = false
     public private(set) var lastError: String?
     public private(set) var notificationsAuthorized = false
+    public private(set) var isAuthorizingApprovalIDs: Set<String> = []
     public private(set) var resolvingApprovalIDs: Set<String> = []
+
+    @ObservationIgnored public var onTurnCompleted: (@MainActor @Sendable (_ agentName: String, _ turnID: String) -> Void)?
+    @ObservationIgnored public var onApprovalRequested: (@MainActor @Sendable (_ agentName: String, _ approval: HostedAgentApproval) -> Void)?
 
     /// Live assistant text for the active turn. Deltas land here, never in
     /// `messages`, so a 60 Hz stream does not invalidate settled rows.
@@ -50,9 +54,17 @@ public final class HostedAgentStore {
     public var draft = ""
     public var notificationsEnabled = false {
         didSet {
+            guard !suppressNotificationAuthorizationRequest else { return }
             guard notificationsEnabled, !oldValue else { return }
             Task { await requestNotificationAuthorization() }
         }
+    }
+
+    internal func syncNotificationsEnabled(_ enabled: Bool, authorized: Bool) {
+        suppressNotificationAuthorizationRequest = true
+        defer { suppressNotificationAuthorizationRequest = false }
+        notificationsAuthorized = authorized
+        notificationsEnabled = enabled
     }
 
     // MARK: Dependencies
@@ -88,6 +100,7 @@ public final class HostedAgentStore {
     @ObservationIgnored private var lastMessageSequence: Int?
     @ObservationIgnored private var notifiedApprovalIDs: Set<String> = []
     @ObservationIgnored private var notifiedRunIDs: Set<String> = []
+    @ObservationIgnored private var suppressNotificationAuthorizationRequest = false
     /// Set when the turn ended on the platform's own error frame; the row is
     /// settled as failed and the surface says why.
     @ObservationIgnored private var turnFailure: String?
@@ -166,6 +179,19 @@ public final class HostedAgentStore {
         await refreshAll()
     }
 
+    /// Refreshes the hosted agent surface on reopen when idle so stale data and
+    /// prior transient errors recover automatically without canceling active streams.
+    public func refreshIfIdle() async {
+        guard !isLoading, !isSending, !isStreaming, !isStopping, !isWorkingOnAgent else {
+            return
+        }
+        if !isStarted {
+            await start()
+        } else {
+            await refreshAll()
+        }
+    }
+
     /// Cancels all active tasks and wipes all hosted agent state for Burn / sign-out.
     public func resetForBurn() {
         burnGeneration &+= 1
@@ -189,6 +215,7 @@ public final class HostedAgentStore {
         lastMessageSequence = nil
         notifiedApprovalIDs.removeAll()
         notifiedRunIDs.removeAll()
+        isAuthorizingApprovalIDs.removeAll()
         resolvingApprovalIDs.removeAll()
         isLoading = false
         isSending = false
@@ -283,6 +310,7 @@ public final class HostedAgentStore {
                 messages = []
                 runs = []
                 approvals = []
+                transitions = []
                 conversationID = nil
                 lastMessageSequence = nil
                 connection = .idle
@@ -357,6 +385,7 @@ public final class HostedAgentStore {
             defaultKind = home.defaultKind
             agent = home.agent
             if home.agent == nil {
+                transitions = []
                 connection = .idle
             }
         } catch {
@@ -529,6 +558,9 @@ public final class HostedAgentStore {
         }
         liveDraft = ""
         liveReasoning = ""
+        if state == .completed && !settledText.isEmpty {
+            onTurnCompleted?(agent?.name ?? "Hosted agent", turnID)
+        }
     }
 
     // MARK: Create and lifecycle
@@ -591,6 +623,7 @@ public final class HostedAgentStore {
             messages = []
             runs = []
             approvals = []
+            transitions = []
             conversationID = nil
             lastMessageSequence = nil
             connection = .idle
@@ -601,17 +634,22 @@ public final class HostedAgentStore {
 
     public func resolve(_ approval: HostedAgentApproval, decision: HostedAgentApprovalDecision) async {
         guard let agent else { return }
-        guard !resolvingApprovalIDs.contains(approval.id) else { return }
-        resolvingApprovalIDs.insert(approval.id)
-        defer { resolvingApprovalIDs.remove(approval.id) }
+        guard !resolvingApprovalIDs.contains(approval.id),
+              !isAuthorizingApprovalIDs.contains(approval.id) else { return }
 
         if decision != .deny, let approvalAuthorizer {
+            isAuthorizingApprovalIDs.insert(approval.id)
             let authorized = await approvalAuthorizer(approval)
+            isAuthorizingApprovalIDs.remove(approval.id)
             guard authorized else {
                 lastError = "Confirmation was cancelled. The action was not approved."
                 return
             }
         }
+
+        guard !resolvingApprovalIDs.contains(approval.id) else { return }
+        resolvingApprovalIDs.insert(approval.id)
+        defer { resolvingApprovalIDs.remove(approval.id) }
 
         lastError = nil
         do {
@@ -748,6 +786,7 @@ public final class HostedAgentStore {
 
         case .approval(let approval):
             applyApproval(approval)
+            onApprovalRequested?(agent?.name ?? "Hosted agent", approval)
             await postApprovalNotificationIfNeeded(approval)
 
         case .approvalResolved(let approval):

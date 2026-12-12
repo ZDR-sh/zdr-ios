@@ -11,7 +11,15 @@ struct ApprovalSheetView: View {
     @Bindable var coordinator: HarnessCoordinator
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
+
+    private var isCloudSandbox: Bool {
+        if case .cloudSandbox = coordinator.activeTarget {
+            return true
+        }
+        return false
+    }
 
     @State private var copiedCommand = false
     @State private var copyResetTask: Task<Void, Never>?
@@ -90,8 +98,20 @@ struct ApprovalSheetView: View {
             }
         }
         .onChange(of: coordinator.approvalState) { oldState, newState in
-            if newState == .pending && (oldState == .authenticating || oldState == .submitting) {
-                holdResetToken += 1
+            switch newState {
+            case .pending:
+                if oldState == .authenticating || oldState == .submitting {
+                    holdResetToken += 1
+                    if let errorMessage = coordinator.approvalErrorMessage, !errorMessage.isEmpty {
+                        denyHapticTick += 1
+                    }
+                }
+            case .approved:
+                allowHapticTick += 1
+            case .denied:
+                denyHapticTick += 1
+            case .authenticating, .submitting, .expired:
+                break
             }
         }
         .sensoryFeedback(trigger: warningHapticTick) {
@@ -307,21 +327,38 @@ struct ApprovalSheetView: View {
             Divider().overlay(ZDRColor.hairline).padding(.leading, ZDRSpacing.sm)
             metadataRow(label: "Sandbox", value: challenge.sandboxKind.displayName, monospaced: false)
             Divider().overlay(ZDRColor.hairline).padding(.leading, ZDRSpacing.sm)
-            HStack(spacing: ZDRSpacing.sm) {
-                Text("Expires")
-                    .font(ZDRTypography.metadata)
-                    .foregroundStyle(ZDRColor.inkSecondary)
-                    .frame(width: 84, alignment: .leading)
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Expires")
+                        .font(ZDRTypography.micro)
+                        .foregroundStyle(ZDRColor.inkSecondary)
 
-                ApprovalExpiryCountdownLeaf(
-                    challenge: challenge,
-                    isPaused: !isPendingInteraction,
-                    formatRemaining: formatRemaining
-                )
-                .frame(maxWidth: .infinity, alignment: .trailing)
+                    ApprovalExpiryCountdownLeaf(
+                        challenge: challenge,
+                        isPaused: !isPendingInteraction,
+                        formatRemaining: formatRemaining
+                    )
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, ZDRSpacing.sm)
+                .padding(.vertical, ZDRSpacing.sm)
+            } else {
+                HStack(spacing: ZDRSpacing.sm) {
+                    Text("Expires")
+                        .font(ZDRTypography.metadata)
+                        .foregroundStyle(ZDRColor.inkSecondary)
+                        .frame(width: 84, alignment: .leading)
+
+                    ApprovalExpiryCountdownLeaf(
+                        challenge: challenge,
+                        isPaused: !isPendingInteraction,
+                        formatRemaining: formatRemaining
+                    )
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                }
+                .padding(.horizontal, ZDRSpacing.sm)
+                .padding(.vertical, ZDRSpacing.sm)
             }
-            .padding(.horizontal, ZDRSpacing.sm)
-            .padding(.vertical, ZDRSpacing.sm)
         }
         .background(ZDRColor.surface, in: shape)
         .zdrHairlineBorder(in: shape)
@@ -421,98 +458,136 @@ struct ApprovalSheetView: View {
 
         GlassEffectContainer(spacing: ZDRSpacing.sm) {
             if challenge.riskTier >= .high || holdMs > 0 {
-                HStack(spacing: ZDRSpacing.sm) {
-                    Button {
-                        denyHapticTick += 1
-                        Task { await coordinator.resolvePendingApproval(decision: .deny) }
-                    } label: {
-                        Text("Deny")
-                            .font(ZDRTypography.control)
-                            .frame(minWidth: 88, minHeight: 52)
-                    }
-                    .zdrSecondaryGlassButton()
-                    .disabled(isBusy)
-                    .accessibilityIdentifier("approval.denyButton")
+                let denyButton = Button {
+                    Task { await coordinator.resolvePendingApproval(decision: .deny) }
+                } label: {
+                    Text("Deny")
+                        .font(ZDRTypography.control)
+                        .frame(
+                            minWidth: dynamicTypeSize.isAccessibilitySize ? nil : 88,
+                            maxWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : nil,
+                            minHeight: 52
+                        )
+                }
+                .zdrSecondaryGlassButton()
+                .disabled(isBusy)
+                .accessibilityIdentifier("approval.denyButton")
 
-                    HoldToConfirmCapsule(
-                        title: (challenge.riskTier == .critical || coordinator.requireBiometricsForHighRisk)
-                            ? "Verify and hold"
-                            : "Hold to allow",
-                        holdingTitle: "Keep holding",
-                        completedTitle: "Allowed",
-                        holdDurationMs: max(holdMs, 900),
-                        clockHeadroomMs: 60,
-                        isDestructive: true,
-                        isDisabled: isBusy,
-                        systemImage: (challenge.riskTier == .critical || coordinator.requireBiometricsForHighRisk) ? "faceid" : nil,
-                        resetTrigger: holdResetToken
-                    ) {
-                        Task {
-                            await coordinator.resolvePendingApproval(decision: .allowOnce)
-                        }
+                let holdButton = HoldToConfirmCapsule(
+                    title: (challenge.riskTier == .critical || coordinator.requireBiometricsForHighRisk)
+                        ? "Verify and hold"
+                        : "Hold to allow",
+                    holdingTitle: "Keep holding",
+                    completedTitle: "Allowed",
+                    holdDurationMs: max(holdMs, 900),
+                    clockHeadroomMs: 60,
+                    isDestructive: true,
+                    isDisabled: isBusy,
+                    systemImage: (challenge.riskTier == .critical || coordinator.requireBiometricsForHighRisk) ? "faceid" : nil,
+                    resetTrigger: holdResetToken
+                ) {
+                    Task {
+                        await coordinator.resolvePendingApproval(decision: .allowOnce)
                     }
-                    .frame(maxWidth: .infinity)
-                    .accessibilityIdentifier("approval.holdToAllowButton")
+                }
+                .frame(maxWidth: .infinity)
+                .accessibilityIdentifier("approval.holdToAllowButton")
+
+                if dynamicTypeSize.isAccessibilitySize {
+                    VStack(spacing: ZDRSpacing.xs) {
+                        holdButton
+                        denyButton
+                    }
+                } else {
+                    HStack(spacing: ZDRSpacing.sm) {
+                        denyButton
+                        holdButton
+                    }
                 }
             } else {
-                HStack(spacing: ZDRSpacing.sm) {
-                    Button {
-                        denyHapticTick += 1
-                        Task { await coordinator.resolvePendingApproval(decision: .deny) }
-                    } label: {
-                        Text("Deny")
-                            .font(ZDRTypography.control)
-                            .frame(maxWidth: .infinity, minHeight: 50)
-                    }
-                    .zdrSecondaryGlassButton()
-                    .disabled(isBusy)
-                    .accessibilityIdentifier("approval.denyButton")
+                let denyButton = Button {
+                    Task { await coordinator.resolvePendingApproval(decision: .deny) }
+                } label: {
+                    Text("Deny")
+                        .font(ZDRTypography.control)
+                        .frame(maxWidth: .infinity, minHeight: 50)
+                }
+                .zdrSecondaryGlassButton()
+                .disabled(isBusy)
+                .accessibilityIdentifier("approval.denyButton")
 
-                    Button {
-                        allowHapticTick += 1
-                        Task { await coordinator.resolvePendingApproval(decision: .allowOnce) }
-                    } label: {
-                        Text(isBusy ? "Submitting" : "Allow once")
-                            .font(ZDRTypography.control)
-                            .frame(maxWidth: .infinity, minHeight: 50)
-                    }
-                    .zdrPrimaryGlassButton()
-                    .disabled(isBusy)
-                    .accessibilityIdentifier("approval.allowOnceButton")
+                let allowOnceButton = Button {
+                    Task { await coordinator.resolvePendingApproval(decision: .allowOnce) }
+                } label: {
+                    Text(isBusy ? "Submitting" : "Allow once")
+                        .font(ZDRTypography.control)
+                        .frame(maxWidth: .infinity, minHeight: 50)
+                }
+                .zdrPrimaryGlassButton()
+                .disabled(isBusy)
+                .accessibilityIdentifier("approval.allowOnceButton")
 
-                    if allowsSessionRuleGrant(for: challenge) {
-                        let safePrefix = suggestedCommandPrefixGrant(for: challenge)
-                        Menu {
-                            if allowsToolOnlyRuleGrant(for: challenge) {
-                                Button {
-                                    allowHapticTick += 1
-                                    grantSessionRule(.toolOnly(toolName: challenge.toolName))
-                                } label: {
-                                    Label("Allow \(challenge.toolName) for this session", systemImage: "checkmark.circle")
-                                }
-                            }
-                            if let safePrefix {
-                                Button {
-                                    allowHapticTick += 1
-                                    grantSessionRule(.commandPrefix(prefix: safePrefix))
-                                } label: {
-                                    Label("Allow \"\(safePrefix)\" for this session", systemImage: "terminal")
-                                }
-                            }
-                        } label: {
-                            Image(systemName: "ellipsis")
-                                .font(.body.weight(.medium))
-                                .foregroundStyle(ZDRColor.inkPrimary)
-                                .frame(width: 50, height: 50)
-                                .contentShape(Circle())
+                if dynamicTypeSize.isAccessibilitySize {
+                    VStack(spacing: ZDRSpacing.xs) {
+                        allowOnceButton
+                        denyButton
+                        if allowsSessionRuleGrant(for: challenge) {
+                            sessionRuleMenu(for: challenge, isBusy: isBusy, expandedLabel: true)
                         }
-                        .zdrGlassChrome(in: Circle(), interactive: true)
-                        .disabled(isBusy)
-                        .accessibilityLabel(Text("More approval options"))
+                    }
+                } else {
+                    HStack(spacing: ZDRSpacing.sm) {
+                        denyButton
+                        allowOnceButton
+                        if allowsSessionRuleGrant(for: challenge) {
+                            sessionRuleMenu(for: challenge, isBusy: isBusy, expandedLabel: false)
+                        }
                     }
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private func sessionRuleMenu(
+        for challenge: ApprovalChallenge,
+        isBusy: Bool,
+        expandedLabel: Bool
+    ) -> some View {
+        let safePrefix = suggestedCommandPrefixGrant(for: challenge)
+        Menu {
+            if allowsToolOnlyRuleGrant(for: challenge) {
+                Button {
+                    grantSessionRule(.toolOnly(toolName: challenge.toolName))
+                } label: {
+                    Label("Allow \(challenge.toolName) for this session", systemImage: "checkmark.circle")
+                }
+            }
+            if let safePrefix {
+                Button {
+                    grantSessionRule(.commandPrefix(prefix: safePrefix))
+                } label: {
+                    Label("Allow \"\(safePrefix)\" for this session", systemImage: "terminal")
+                }
+            }
+        } label: {
+            if expandedLabel {
+                Label("More approval options", systemImage: "ellipsis.circle")
+                    .font(ZDRTypography.control)
+                    .foregroundStyle(ZDRColor.inkPrimary)
+                    .frame(maxWidth: .infinity, minHeight: 50)
+                    .contentShape(Capsule())
+            } else {
+                Image(systemName: "ellipsis")
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(ZDRColor.inkPrimary)
+                    .frame(width: 50, height: 50)
+                    .contentShape(Circle())
+            }
+        }
+        .modifier(SessionRuleMenuChromeModifier(expandedLabel: expandedLabel))
+        .disabled(isBusy)
+        .accessibilityLabel(Text("More approval options"))
     }
 
     nonisolated static func isShellTool(_ toolName: String) -> Bool {
@@ -526,12 +601,13 @@ struct ApprovalSheetView: View {
     }
 
     func allowsToolOnlyRuleGrant(for challenge: ApprovalChallenge) -> Bool {
-        guard challenge.allowsRuleGrant, challenge.riskTier < .high else { return false }
+        guard challenge.allowsSessionRuleGrant(isCloudSandbox: isCloudSandbox),
+              challenge.riskTier < .high else { return false }
         return !ApprovalRuleGrant.isForbiddenToolOnlyName(challenge.toolName)
     }
 
     func suggestedCommandPrefixGrant(for challenge: ApprovalChallenge) -> String? {
-        guard challenge.allowsRuleGrant,
+        guard challenge.allowsSessionRuleGrant(isCloudSandbox: isCloudSandbox),
               challenge.riskTier < .high,
               Self.isShellTool(challenge.toolName) else {
             return nil
@@ -540,7 +616,8 @@ struct ApprovalSheetView: View {
     }
 
     func allowsSessionRuleGrant(for challenge: ApprovalChallenge) -> Bool {
-        allowsToolOnlyRuleGrant(for: challenge) || suggestedCommandPrefixGrant(for: challenge) != nil
+        guard challenge.allowsSessionRuleGrant(isCloudSandbox: isCloudSandbox) else { return false }
+        return allowsToolOnlyRuleGrant(for: challenge) || suggestedCommandPrefixGrant(for: challenge) != nil
     }
 
     func grantSessionRule(_ grant: ApprovalRuleGrant) {
@@ -584,6 +661,18 @@ struct ApprovalSheetView: View {
     }
 }
 
+private struct SessionRuleMenuChromeModifier: ViewModifier {
+    let expandedLabel: Bool
+
+    func body(content: Content) -> some View {
+        if expandedLabel {
+            content.zdrGlassChrome(in: Capsule(), interactive: true)
+        } else {
+            content.zdrGlassChrome(in: Circle(), interactive: true)
+        }
+    }
+}
+
 /// Isolated 1 Hz countdown leaf (`P1.5`) so ticking expiry seconds never re-renders
 /// `ApprovalSheetView`'s `ScrollView`, `GlassEffectContainer`, or `HoldToConfirmCapsule`.
 private struct ApprovalExpiryCountdownLeaf: View {
@@ -591,6 +680,7 @@ private struct ApprovalExpiryCountdownLeaf: View {
     let isPaused: Bool
     let formatRemaining: (Int) -> String
 
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
@@ -599,7 +689,8 @@ private struct ApprovalExpiryCountdownLeaf: View {
             Text(formatRemaining(remaining))
                 .font(ZDRTypography.metadata.monospacedDigit())
                 .foregroundStyle(remaining <= 60 ? ZDRColor.warning : ZDRColor.inkPrimary)
-                .lineLimit(1)
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                .fixedSize(horizontal: false, vertical: dynamicTypeSize.isAccessibilitySize)
         }
     }
 }
