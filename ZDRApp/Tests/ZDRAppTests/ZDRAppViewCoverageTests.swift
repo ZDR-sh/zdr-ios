@@ -4318,7 +4318,9 @@ struct ZDRAppViewCoverageTests {
             messages: [
                 HostedAgentMessage(id: "m-notice", role: .notice, text: "Agent started."),
                 HostedAgentMessage(id: "m-fail-1", role: .assistant, text: "Turn interrupted.", state: .failed),
-                HostedAgentMessage(id: "m-fail-2", role: .assistant, text: "", state: .failed)
+                HostedAgentMessage(id: "m-fail-2", role: .assistant, text: "", state: .failed),
+                HostedAgentMessage(id: "m-stop-1", role: .assistant, text: "Partial work before stop.", state: .stopped),
+                HostedAgentMessage(id: "m-stop-2", role: .assistant, text: "", state: .stopped)
             ],
             runs: [
                 HostedAgentRun(id: "r-zero", startedAt: "2026-12-09T09:14:00Z", state: .running, toolCalls: 0)

@@ -132,6 +132,7 @@ struct UITextComplianceTests {
         #expect(!src.contains("StatusPillBadge"))
         #expect(!src.contains("accountAvatar("))
         #expect(!src.contains("ZDRMonogramAvatar"))
+        #expect(!src.contains("person.crop.circle"))
 
         let targetsFile = repoRoot.appendingPathComponent(
             "ZDRApp/App/Features/TargetsSheetView.swift"
@@ -204,6 +205,46 @@ struct UITextComplianceTests {
             }
         }
 
+        // Build 14 Account Hub, Hosted Agent, and Notification Router compliance guards
+        let accountHubURL = repoRoot.appendingPathComponent("ZDRApp/App/Features/AccountHubView.swift")
+        let accountHubSrc = try String(contentsOf: accountHubURL, encoding: .utf8)
+        #expect(accountHubSrc.contains(".listStyle(.insetGrouped)"))
+        #expect(!accountHubSrc.contains("ZDRSettingIcon("))
+        #expect(!accountHubSrc.contains(".glassEffect"))
+        #expect(!accountHubSrc.contains(".zdrGlassChrome"))
+        #expect(!accountHubSrc.contains(".buttonStyle(.glass"))
+        #expect(!accountHubSrc.lowercased().contains("microvm"))
+        #expect(!accountHubSrc.contains("\"Top up\""))
+        #expect(!accountHubSrc.contains("app/billing"))
+        #expect(!accountHubSrc.contains("Open the full dashboard"))
+        #expect(!accountHubSrc.contains("https://zdr.sh/app"))
+        #expect(!accountHubSrc.contains("This iPhone"))
+        #expect(!accountHubSrc.contains("your iPhone"))
+
+        let hostedAgentURL = repoRoot.appendingPathComponent("ZDRApp/App/Features/HostedAgentSheetView.swift")
+        let hostedAgentSrc = try String(contentsOf: hostedAgentURL, encoding: .utf8)
+        #expect(hostedAgentSrc.contains(".listStyle(.insetGrouped)"))
+        #expect(!hostedAgentSrc.contains("ZDRSettingIcon("))
+        #expect(!hostedAgentSrc.contains(".glassEffect"))
+        #expect(!hostedAgentSrc.contains(".zdrGlassChrome"))
+        #expect(!hostedAgentSrc.contains(".buttonStyle(.glass"))
+        #expect(!hostedAgentSrc.lowercased().contains("microvm"))
+        #expect(!hostedAgentSrc.lowercased().contains("hermes"))
+        #expect(!hostedAgentSrc.contains("\"Top up\""))
+        #expect(!hostedAgentSrc.contains("app/billing"))
+        #expect(!hostedAgentSrc.contains("ISO8601DateFormatter()"))
+        #expect(!hostedAgentSrc.contains("Alerts on this iPhone"))
+        #expect(hostedAgentSrc.contains("EditorialMarkdownView("))
+        #expect(hostedAgentSrc.contains("HostedAgentDateParsing.parse"))
+
+        let notifRouterURL = repoRoot.appendingPathComponent("ZDRApp/App/HostedAgentNotificationRouter.swift")
+        let notifRouterSrc = try String(contentsOf: notifRouterURL, encoding: .utf8)
+        #expect(!notifRouterSrc.contains("registerForRemoteNotifications"))
+        #expect(!notifRouterSrc.contains("didRegisterForRemoteNotifications"))
+        #expect(!notifRouterSrc.contains("zdr.agent.pushToken"))
+        #expect(!notifRouterSrc.contains("UserDefaults.standard.set("))
+        #expect(notifRouterSrc.contains("isAppLockedProvider"))
+
         #expect(CloudModelPickerView.compactContextLabel(1_048_576) == "1M")
         #expect(CloudModelPickerView.compactContextLabel(262_144) == "262k")
     }
@@ -265,6 +306,22 @@ struct UITextComplianceTests {
                 strings.append(approval.consequenceHeadline)
                 strings.append(approval.riskTier.displayName)
                 strings.append(approval.sandboxKind.displayName)
+            }
+            if scene == .hostedAgent {
+                let agentStore = coordinator.hostedAgentStore()
+                strings.append(agentStore.statusSummary)
+                if let agent = agentStore.agent {
+                    strings.append(agent.name)
+                    strings.append(agent.purpose)
+                    strings.append(agent.state.displayName)
+                    strings.append(agent.health.displayName)
+                }
+                for msg in agentStore.messages {
+                    strings.append(msg.text)
+                }
+                for approval in agentStore.approvals {
+                    strings.append(approval.summary)
+                }
             }
 
             for s in strings {
@@ -386,13 +443,22 @@ struct UITextComplianceTests {
         #expect(byType["NSPrivacyAccessedAPICategoryUserDefaults"]?.contains("CA92.1") == true)
         #expect(byType["NSPrivacyAccessedAPICategoryFileTimestamp"]?.contains("C617.1") == true)
 
-        // 3. Build number verification in project.pbxproj: the bundle version
-        // is the build this report names, and it must be the one every target
-        // carries (a target left behind ships a build the store rejects).
+        // 3. Build 15 version verification in project.pbxproj, lock-screen router guard & zero remote push registration without entitlement
         let pbxprojURL = repoRoot.appendingPathComponent("ZDRApp.xcodeproj/project.pbxproj")
         let pbxproj = try String(contentsOf: pbxprojURL, encoding: .utf8)
-        #expect(pbxproj.contains("CURRENT_PROJECT_VERSION = 14;"))
-        #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 13;"))
+        #expect(pbxproj.contains("CURRENT_PROJECT_VERSION = 15;"))
+        #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 14;"))
+
+        let appEntrySrc = try String(contentsOf: repoRoot.appendingPathComponent("ZDRApp/App/ZDRApp.swift"), encoding: .utf8)
+        #expect(appEntrySrc.contains("HostedAgentNotificationRouter.shared.isAppLockedProvider"))
+
+        for file in collectFiles(under: repoRoot.appendingPathComponent("ZDRApp/App"), pathExtension: "swift") {
+            let source = try String(contentsOf: file, encoding: .utf8)
+            #expect(
+                !source.contains("registerForRemoteNotifications"),
+                "Unexpected remote notification registration without push entitlement in \(file.lastPathComponent)"
+            )
+        }
 
         // 4. AppIntents metadata copy hygiene + App Store ITMS-90626 Siri compliance
         let intentTexts: [String] = [

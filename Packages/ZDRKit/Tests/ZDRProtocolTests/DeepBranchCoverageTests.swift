@@ -884,7 +884,8 @@ struct DeepBranchCoverageTests {
             reconnectBackoffSeconds: [0.05, 0.05],
             reconnectJitterFraction: 0.15,
             autoReconnectEnabled: true,
-            maxReconnectAttempts: 2
+            maxReconnectAttempts: 2,
+            happyEyeballsHeadStartSeconds: 30.0
         )
 
         try await transport.connect()

@@ -11,11 +11,8 @@ import XCTest
 /// Screenshots are written to the runner's temporary directory, one per screen,
 /// named `ios-<screen>.png`, so the host can collect them with a glob.
 final class ZDRAppLiveUITests: XCTestCase {
-    private var app: XCUIApplication!
-
     override func setUpWithError() throws {
         continueAfterFailure = false
-        app = XCUIApplication()
     }
 
     private var key: String? {
@@ -24,6 +21,7 @@ final class ZDRAppLiveUITests: XCTestCase {
     }
 
     /// The screenshot of the current screen, filed under its name on the host.
+    @MainActor
     private func shoot(_ screen: String) {
         let image = XCUIScreen.main.screenshot()
         let attachment = XCTAttachment(screenshot: image)
@@ -40,6 +38,7 @@ final class ZDRAppLiveUITests: XCTestCase {
         guard let key else {
             throw XCTSkip("ZDR_TEST_API_KEY is not set: start the platform and pass a key")
         }
+        let app = XCUIApplication()
         let environment = ProcessInfo.processInfo.environment
         app.launchEnvironment["ZDR_APP_ORIGIN"] = environment["ZDR_APP_ORIGIN"] ?? "http://localhost:5173"
         app.launchEnvironment["ZDR_API_ORIGIN"] = environment["ZDR_API_ORIGIN"] ?? "http://api.localhost:8080"
@@ -119,9 +118,9 @@ final class ZDRAppLiveUITests: XCTestCase {
         }
         shoot("agent")
         // Let the lifecycle settle, then photograph it.
-        if let status = app.staticTexts["agent.statusLabel"].firstMatch as XCUIElement? {
+        let status = app.staticTexts["agent.statusLabel"].firstMatch
+        if status.waitForExistence(timeout: 1) {
             let ready = NSPredicate(format: "label CONTAINS[c] 'Ready' OR label CONTAINS[c] 'Running'")
-            _ = status.waitForExistence(timeout: 1)
             expectation(for: ready, evaluatedWith: status)
             waitForExpectations(timeout: 120)
         }

@@ -655,16 +655,20 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
     private let appOrigin: URL
     private let apiOrigin: URL
 
-    /// The configured API origin, so other platform clients (the hosted agent
-    /// surface) speak to the same deployment without a second configuration.
+    /// The configured API origin (`https://api.zdr.sh`), serving `/v1/*` routes.
     public nonisolated var origin: URL { apiOrigin }
 
-    /// The app origin: the host that serves `/api/*` (the account, chat, agent
-    /// and vault routes). It is not the API origin — `/v1/*` lives there, and a
-    /// request for `/api/agents` on the API host is a 404. A platform client
-    /// that speaks the account API takes this one.
+    /// The app origin (`https://zdr.sh`): the host that serves `/api/*` (the
+    /// account, chat, agent and vault routes). It is not the API origin;
+    /// `/v1/*` lives on `origin`, and `/api/agents` on `origin` answers 404.
     public nonisolated var accountOrigin: URL { appOrigin }
+
+    /// Alias for `accountOrigin` preserved for source compatibility.
+    public nonisolated var webAppOrigin: URL { appOrigin }
+
     private let allowLoopbackForTesting: Bool
+
+    internal nonisolated var allowsLoopbackForTesting: Bool { allowLoopbackForTesting }
     private var apiKey: String?
     private let projectSlug: String?
     private var _session: URLSession?
