@@ -419,6 +419,7 @@ struct OnboardingSetupView: View {
     @FocusState private var isAPIKeyFocused: Bool
     @State private var flow: OnboardingFlowController
     @State private var keyboardScrollTask: Task<Void, Never>?
+    @State private var apiKeyFocusTask: Task<Void, Never>?
 
     init(
         coordinator: HarnessCoordinator,
@@ -534,8 +535,10 @@ struct OnboardingSetupView: View {
                     }
                     .zdrSoftScrollEdge()
                     .scrollDismissesKeyboard(.interactively)
-                    .safeAreaInset(edge: .bottom, spacing: 0) {
-                        bottomActionBar
+                    .safeAreaBar(edge: .bottom, spacing: 0) {
+                        if flow.step != .connect {
+                            bottomActionBar
+                        }
                     }
                     .onChange(of: flow.showInlineAPIKey) { _, isExpanded in
                         guard isExpanded else { return }
@@ -557,6 +560,8 @@ struct OnboardingSetupView: View {
         .onDisappear {
             keyboardScrollTask?.cancel()
             keyboardScrollTask = nil
+            apiKeyFocusTask?.cancel()
+            apiKeyFocusTask = nil
             isAPIKeyFocused = false
             flow.cleanup()
         }
@@ -572,6 +577,8 @@ struct OnboardingSetupView: View {
         }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .background {
+                apiKeyFocusTask?.cancel()
+                apiKeyFocusTask = nil
                 isAPIKeyFocused = false
             }
             flow.handleScenePhaseChange(newPhase)
@@ -591,6 +598,8 @@ struct OnboardingSetupView: View {
             HStack(spacing: ZDRSpacing.xs) {
                 if flow.step != .welcome {
                     Button {
+                        apiKeyFocusTask?.cancel()
+                        apiKeyFocusTask = nil
                         isAPIKeyFocused = false
                         withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
                             flow.goBack(coordinator: coordinator)
@@ -1016,6 +1025,8 @@ struct OnboardingSetupView: View {
 
         return VStack(spacing: ZDRSpacing.sm) {
             Button {
+                apiKeyFocusTask?.cancel()
+                apiKeyFocusTask = nil
                 isAPIKeyFocused = false
                 flow.beginDeviceLogin(coordinator: coordinator)
             } label: {
@@ -1046,11 +1057,17 @@ struct OnboardingSetupView: View {
             // Inline API key disclosure card (zero nested sheet pileups)
             VStack(alignment: .leading, spacing: 0) {
                 Button {
+                    apiKeyFocusTask?.cancel()
+                    apiKeyFocusTask = nil
                     withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
                         flow.toggleInlineAPIKey()
                     }
                     if flow.showInlineAPIKey {
-                        isAPIKeyFocused = true
+                        apiKeyFocusTask = Task { @MainActor in
+                            await Task.yield()
+                            guard !Task.isCancelled, flow.showInlineAPIKey else { return }
+                            isAPIKeyFocused = true
+                        }
                     } else {
                         isAPIKeyFocused = false
                     }
@@ -1551,11 +1568,8 @@ struct OnboardingSetupView: View {
 
     private func scheduleScrollToVerifyAPIKey(using scrollProxy: ScrollViewProxy) {
         keyboardScrollTask?.cancel()
-        withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
-            scrollProxy.scrollTo("onboarding.verifyAPIKeyAnchor", anchor: .bottom)
-        }
         keyboardScrollTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(260))
+            await Task.yield()
             guard !Task.isCancelled else { return }
             withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
                 scrollProxy.scrollTo("onboarding.verifyAPIKeyAnchor", anchor: .bottom)
@@ -1569,60 +1583,50 @@ struct OnboardingSetupView: View {
     private var bottomActionBar: some View {
         switch flow.step {
         case .welcome:
-            VStack(spacing: 0) {
-                ZDRHairlineDivider()
-
-                VStack(spacing: ZDRSpacing.xs) {
-                    Button {
-                        withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
-                            flow.goToConnect()
-                        }
-                    } label: {
-                        Text("Get started")
-                            .font(ZDRTypography.control)
-                            .frame(maxWidth: .infinity, minHeight: 50)
+            VStack(spacing: ZDRSpacing.xs) {
+                Button {
+                    withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+                        flow.goToConnect()
                     }
-                    .zdrPrimaryGlassButton()
-                    .accessibilityIdentifier("onboarding.getStartedButton")
-
-                    Button {
-                        flow.skipToApp(coordinator: coordinator, onComplete: onComplete)
-                    } label: {
-                        Text("Skip for now")
-                            .font(ZDRTypography.metadata.weight(.medium))
-                            .foregroundStyle(ZDRColor.inkSecondary)
-                            .frame(maxWidth: .infinity, minHeight: ZDRSpacing.minTouchTarget)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(ZDRPressScaleButtonStyle())
-                    .accessibilityIdentifier("onboarding.skipForNowButton")
+                } label: {
+                    Text("Get started")
+                        .font(ZDRTypography.control)
+                        .frame(maxWidth: .infinity, minHeight: 50)
                 }
-                .padding(.horizontal, ZDRSpacing.screenMargin)
-                .padding(.top, ZDRSpacing.sm)
-                .padding(.bottom, ZDRSpacing.xs)
+                .zdrPrimaryGlassButton()
+                .accessibilityIdentifier("onboarding.getStartedButton")
+
+                Button {
+                    flow.skipToApp(coordinator: coordinator, onComplete: onComplete)
+                } label: {
+                    Text("Skip for now")
+                        .font(ZDRTypography.metadata.weight(.medium))
+                        .foregroundStyle(ZDRColor.inkSecondary)
+                        .frame(maxWidth: .infinity, minHeight: ZDRSpacing.minTouchTarget)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(ZDRPressScaleButtonStyle())
+                .accessibilityIdentifier("onboarding.skipForNowButton")
             }
-            .background(ZDRColor.canvas.ignoresSafeArea(edges: .bottom))
+            .padding(.horizontal, ZDRSpacing.screenMargin)
+            .padding(.top, ZDRSpacing.sm)
+            .padding(.bottom, ZDRSpacing.xs)
 
         case .connect:
             EmptyView()
 
         case .ready:
-            VStack(spacing: 0) {
-                ZDRHairlineDivider()
-
-                Button {
-                    flow.finishSetup(onComplete: onComplete)
-                } label: {
-                    Text("Start chatting")
-                        .font(ZDRTypography.control)
-                        .frame(maxWidth: .infinity, minHeight: 50)
-                }
-                .zdrPrimaryGlassButton()
-                .accessibilityIdentifier("onboarding.startChattingButton")
-                .padding(.horizontal, ZDRSpacing.screenMargin)
-                .padding(.vertical, ZDRSpacing.sm)
+            Button {
+                flow.finishSetup(onComplete: onComplete)
+            } label: {
+                Text("Start chatting")
+                    .font(ZDRTypography.control)
+                    .frame(maxWidth: .infinity, minHeight: 50)
             }
-            .background(ZDRColor.canvas.ignoresSafeArea(edges: .bottom))
+            .zdrPrimaryGlassButton()
+            .accessibilityIdentifier("onboarding.startChattingButton")
+            .padding(.horizontal, ZDRSpacing.screenMargin)
+            .padding(.vertical, ZDRSpacing.sm)
         }
     }
 }

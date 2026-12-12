@@ -70,6 +70,16 @@
                ReferencedContainer = "container:Packages/ZDRKit">
             </BuildableReference>
          </TestableReference>
+         <TestableReference
+            skipped = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "ZDRDesignSystemTests"
+               BuildableName = "ZDRDesignSystemTests"
+               BlueprintName = "ZDRDesignSystemTests"
+               ReferencedContainer = "container:Packages/ZDRKit">
+            </BuildableReference>
+         </TestableReference>
       </Testables>
    </TestAction>
    <LaunchAction

@@ -4772,7 +4772,8 @@ struct ZDRAppViewCoverageTests {
         let approvalCat = categories.first { $0.identifier == LocalHostedAgentNotifier.approvalCategory }
         #expect(approvalCat?.actions.map(\.identifier) == [
             HostedAgentNotificationAction.allow,
-            HostedAgentNotificationAction.deny
+            HostedAgentNotificationAction.deny,
+            HostedAgentNotificationAction.open
         ])
         let runCat = categories.first { $0.identifier == LocalHostedAgentNotifier.runCategory }
         #expect(runCat?.actions.map(\.identifier) == [HostedAgentNotificationAction.open])

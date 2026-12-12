@@ -92,6 +92,63 @@ public enum ZDRNotificationCategory: Sendable {
     internal static let routeAppUpdate = "app_update"
 }
 
+/// Single canonical registry of all 6 local notification categories used by ZDR.sh so
+/// `SystemZDRNotificationDeliverer` and `LocalHostedAgentNotifier` never overwrite each other.
+public enum ZDRNotificationCategoryRegistry: Sendable {
+    public static func allCategories() -> Set<UNNotificationCategory> {
+        let allow = UNNotificationAction(
+            identifier: HostedAgentNotificationAction.allow,
+            title: "Allow once"
+        )
+        let deny = UNNotificationAction(
+            identifier: HostedAgentNotificationAction.deny,
+            title: "Deny",
+            options: [.destructive]
+        )
+        let open = UNNotificationAction(
+            identifier: HostedAgentNotificationAction.open,
+            title: "Open agent"
+        )
+        let hostedApproval = UNNotificationCategory(
+            identifier: LocalHostedAgentNotifier.approvalCategory,
+            actions: [allow, deny, open],
+            intentIdentifiers: [],
+            options: []
+        )
+        let hostedRun = UNNotificationCategory(
+            identifier: LocalHostedAgentNotifier.runCategory,
+            actions: [open],
+            intentIdentifiers: [],
+            options: []
+        )
+        let reply = UNNotificationCategory(
+            identifier: ZDRNotificationCategory.reply,
+            actions: [],
+            intentIdentifiers: [],
+            options: []
+        )
+        let image = UNNotificationCategory(
+            identifier: ZDRNotificationCategory.image,
+            actions: [],
+            intentIdentifiers: [],
+            options: []
+        )
+        let approval = UNNotificationCategory(
+            identifier: ZDRNotificationCategory.approval,
+            actions: [],
+            intentIdentifiers: [],
+            options: []
+        )
+        let update = UNNotificationCategory(
+            identifier: ZDRNotificationCategory.update,
+            actions: [],
+            intentIdentifiers: [],
+            options: []
+        )
+        return [hostedApproval, hostedRun, reply, image, approval, update]
+    }
+}
+
 public enum ZDRNotificationRoute: Sendable, Equatable {
     case session(id: String)
     case hostedAgent
@@ -432,31 +489,7 @@ public final class SystemZDRNotificationDeliverer: ZDRNotificationDelivering, @u
     }
 
     internal static func makeCategories() -> Set<UNNotificationCategory> {
-        let reply = UNNotificationCategory(
-            identifier: ZDRNotificationCategory.reply,
-            actions: [],
-            intentIdentifiers: [],
-            options: []
-        )
-        let image = UNNotificationCategory(
-            identifier: ZDRNotificationCategory.image,
-            actions: [],
-            intentIdentifiers: [],
-            options: []
-        )
-        let approval = UNNotificationCategory(
-            identifier: ZDRNotificationCategory.approval,
-            actions: [],
-            intentIdentifiers: [],
-            options: []
-        )
-        let update = UNNotificationCategory(
-            identifier: ZDRNotificationCategory.update,
-            actions: [],
-            intentIdentifiers: [],
-            options: []
-        )
-        return [reply, image, approval, update]
+        ZDRNotificationCategoryRegistry.allCategories()
     }
 
     public func authorizationStatus() async -> ZDRNotificationAuthorizationState {
@@ -489,7 +522,7 @@ public final class SystemZDRNotificationDeliverer: ZDRNotificationDelivering, @u
         content.categoryIdentifier = payload.categoryIdentifier
         content.threadIdentifier = payload.threadIdentifier
         content.userInfo = payload.userInfo
-        content.interruptionLevel = payload.isTimeSensitive ? .timeSensitive : .active
+        content.interruptionLevel = .active
 
         let request = UNNotificationRequest(
             identifier: payload.identifier,

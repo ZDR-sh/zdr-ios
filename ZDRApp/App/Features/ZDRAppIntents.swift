@@ -1,6 +1,7 @@
 import AppIntents
 import Foundation
 import Observation
+import UserNotifications
 import ZDRCrypto
 import ZDRDesignSystem
 import ZDRProtocol
@@ -28,9 +29,11 @@ final class ZDRIntentRouter {
     private(set) var pendingAction: ZDRAppIntentAction?
     weak var attachedCoordinator: HarnessCoordinator?
 
+    #if DEBUG
     /// Test seam allowing deterministic verification of `BurnZDRVaultIntent` confirmation & burn paths.
     var burnConfirmationOverride: (@MainActor () async throws -> Void)?
     var customBurnHandler: (@MainActor () async throws -> Void)?
+    #endif
 
     init() {}
 
@@ -65,9 +68,13 @@ final class ZDRIntentRouter {
             coordinator.isImageCreationMode = false
             coordinator.startNewSession()
             let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                await coordinator.sendPrompt(trimmed)
+            guard !trimmed.isEmpty else { return }
+            let requiresCloudAuth = coordinator.activeTarget == .zdrCloud && !coordinator.isCloudSignedIn
+            if coordinator.shouldPresentOnboarding || requiresCloudAuth {
+                coordinator.composerDraft = trimmed
+                return
             }
+            await coordinator.sendPrompt(trimmed)
 
         case .createPicture(let prompt):
             coordinator.activeSheet = nil
@@ -75,6 +82,10 @@ final class ZDRIntentRouter {
             coordinator.isImageCreationMode = true
             if let trimmed = prompt?.trimmingCharacters(in: .whitespacesAndNewlines),
                !trimmed.isEmpty {
+                if coordinator.shouldPresentOnboarding {
+                    coordinator.composerDraft = trimmed
+                    return
+                }
                 await coordinator.generateImage(prompt: trimmed)
             }
 
@@ -91,15 +102,35 @@ final class ZDRIntentRouter {
         URLCache.shared.removeAllCachedResponses()
     }
 
+    static func purgeZDRCookies(in storage: HTTPCookieStorage = .shared) {
+        guard let cookies = storage.cookies else { return }
+        for cookie in cookies {
+            let domain = cookie.domain.lowercased()
+            let trimmed = domain.hasPrefix(".") ? String(domain.dropFirst()) : domain
+            if trimmed == "zdr.sh" || trimmed.hasSuffix(".zdr.sh") {
+                storage.deleteCookie(cookie)
+            }
+        }
+    }
+
+    static func clearLocalNotificationsIfSupported() {
+        guard Bundle.main.bundleURL.pathExtension == "app" else { return }
+        let center = UNUserNotificationCenter.current()
+        center.removeAllDeliveredNotifications()
+        center.removeAllPendingNotificationRequests()
+    }
+
     func performVaultBurn(
         keychain: any KeychainStorage = SystemKeychainStorage(),
         vaultDirectoryURL: URL? = nil
     ) async throws {
+        #if DEBUG
         if let customBurnHandler {
             try await customBurnHandler()
             Self.wipeVolatileCaches()
             return
         }
+        #endif
         if let coordinator = attachedCoordinator {
             coordinator.activeSheet = nil
             await coordinator.burnAllSessions()
@@ -113,6 +144,8 @@ final class ZDRIntentRouter {
         )
         let burnService = VaultBurnService(vault: vault, keychain: keychain)
         try await burnService.burnLocalSessions()
+        Self.clearLocalNotificationsIfSupported()
+        Self.purgeZDRCookies(in: .shared)
         Self.wipeVolatileCaches()
     }
 }
@@ -122,7 +155,7 @@ final class ZDRIntentRouter {
 struct NewPrivateChatIntent: AppIntent {
     static let title: LocalizedStringResource = "New Private Chat"
     static let description = IntentDescription(
-        "Open ZDR to a fresh private conversation with zero data retention."
+        "Open ZDR.sh to a fresh private conversation with zero data retention."
     )
     static let openAppWhenRun: Bool = true
 
@@ -136,9 +169,9 @@ struct NewPrivateChatIntent: AppIntent {
 }
 
 struct AskZDRIntent: AppIntent {
-    static let title: LocalizedStringResource = "Ask ZDR"
+    static let title: LocalizedStringResource = "Ask ZDR.sh"
     static let description = IntentDescription(
-        "Open ZDR and send a prompt in a new private conversation."
+        "Open ZDR.sh and send a prompt in a new private conversation."
     )
     static let openAppWhenRun: Bool = true
 
@@ -162,7 +195,7 @@ struct AskZDRIntent: AppIntent {
             return .result(dialog: "Opening a new private chat.")
         }
         ZDRIntentRouter.shared.enqueue(.ask(prompt: trimmed))
-        return .result(dialog: "Sending your prompt to ZDR.")
+        return .result(dialog: "Sending your prompt to ZDR.sh.")
     }
 }
 
@@ -190,7 +223,7 @@ struct CreateZDRPictureIntent: AppIntent {
         if normalized != nil {
             return .result(dialog: "Creating your picture with ZDR.sh.")
         }
-        return .result(dialog: "Open ZDR.sh in picture creation mode.")
+        return .result(dialog: "Opening ZDR.sh in picture creation mode.")
     }
 }
 
@@ -205,22 +238,31 @@ struct BurnZDRVaultIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult & ProvidesDialog {
+        #if DEBUG
         if let override = ZDRIntentRouter.shared.burnConfirmationOverride {
             try await override()
         } else {
-            try await requestConfirmation(
-                actionName: .custom(
-                    acceptLabel: "Burn History",
-                    acceptAlternatives: ["Erase", "Burn"],
-                    denyLabel: "Cancel",
-                    denyAlternatives: ["Keep"],
-                    destructive: true
-                ),
-                dialog: "Erase all local conversations on this device? This cannot be undone."
-            )
+            try await requestBurnConfirmation()
         }
+        #else
+        try await requestBurnConfirmation()
+        #endif
         try await ZDRIntentRouter.shared.performVaultBurn()
         return .result(dialog: "Erased all local conversations on this device.")
+    }
+
+    @MainActor
+    private func requestBurnConfirmation() async throws {
+        try await requestConfirmation(
+            actionName: .custom(
+                acceptLabel: "Burn History",
+                acceptAlternatives: ["Erase", "Burn"],
+                denyLabel: "Cancel",
+                denyAlternatives: ["Keep"],
+                destructive: true
+            ),
+            dialog: "Erase all local conversations on this device? This cannot be undone."
+        )
     }
 }
 
@@ -244,7 +286,7 @@ struct ZDRAppShortcuts: AppShortcutsProvider {
             phrases: [
                 "Ask \(.applicationName)"
             ],
-            shortTitle: "Ask ZDR",
+            shortTitle: "Ask ZDR.sh",
             systemImageName: "sparkles"
         )
         AppShortcut(

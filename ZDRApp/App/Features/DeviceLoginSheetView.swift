@@ -150,10 +150,13 @@ struct DeviceLoginSheetView: View {
     @Bindable var coordinator: HarnessCoordinator
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
     @State private var flow: DeviceLoginFlowController
     @State private var showManualAPIKey = false
+    @State private var remainingAuthSeconds: Int?
+    @State private var syncedExpiresAt: Date?
 
     init(
         coordinator: HarnessCoordinator,
@@ -179,31 +182,54 @@ struct DeviceLoginSheetView: View {
         return nil
     }
 
+    private var authorizingExpiresAt: Date? {
+        if case .authorizing(_, _, let expiresAt) = coordinator.cloudAuthState {
+            return expiresAt
+        }
+        return nil
+    }
+
+    private var countdownTaskKey: String {
+        guard scenePhase == .active, let expiresAt = authorizingExpiresAt else {
+            return "inactive"
+        }
+        return "active-\(expiresAt.timeIntervalSinceReferenceDate)"
+    }
+
+    private func currentRemainingSeconds(until expiresAt: Date) -> Int {
+        if let remainingAuthSeconds, syncedExpiresAt == expiresAt {
+            return remainingAuthSeconds
+        }
+        return Self.remainingSeconds(until: expiresAt, at: Date())
+    }
+
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(spacing: ZDRSpacing.xl) {
-                    Spacer(minLength: ZDRSpacing.lg)
-
-                    ZDRWordmark(size: .regular)
-
-                    switch coordinator.cloudAuthState {
-                    case .signedOut:
-                        VStack(spacing: ZDRSpacing.sm) {
-                            Text("Sign in with your ZDR.sh account")
-                                .font(ZDRTypography.sheetTitle)
-                                .foregroundStyle(ZDRColor.inkPrimary)
-                                .multilineTextAlignment(.center)
-                            Text("Confirm sign-in in your browser to receive a dedicated device key stored in this device's Keychain.")
-                                .font(ZDRTypography.metadata)
-                                .foregroundStyle(ZDRColor.inkSecondary)
-                                .multilineTextAlignment(.center)
+            GeometryReader { proxy in
+                ScrollView {
+                    VStack(spacing: ZDRSpacing.xl) {
+                        if !dynamicTypeSize.isAccessibilitySize {
+                            Spacer(minLength: ZDRSpacing.md)
                         }
-                        .padding(.horizontal, ZDRSpacing.md)
 
-                    case .authorizing(let userCode, _, let expiresAt):
-                        TimelineView(.animation(minimumInterval: 1.0, paused: scenePhase != .active)) { context in
-                            let remaining = Self.remainingSeconds(until: expiresAt, at: context.date)
+                        ZDRWordmark(size: .regular)
+
+                        switch coordinator.cloudAuthState {
+                        case .signedOut:
+                            VStack(spacing: ZDRSpacing.sm) {
+                                Text("Sign in with your ZDR.sh account")
+                                    .font(ZDRTypography.sheetTitle)
+                                    .foregroundStyle(ZDRColor.inkPrimary)
+                                    .multilineTextAlignment(.center)
+                                Text("Confirm sign-in in your browser to receive a dedicated device key stored in this device's Keychain.")
+                                    .font(ZDRTypography.metadata)
+                                    .foregroundStyle(ZDRColor.inkSecondary)
+                                    .multilineTextAlignment(.center)
+                            }
+                            .padding(.horizontal, ZDRSpacing.md)
+
+                        case .authorizing(let userCode, _, let expiresAt):
+                            let remaining = currentRemainingSeconds(until: expiresAt)
                             VStack(spacing: ZDRSpacing.md) {
                                 VerificationCodeDisplay(
                                     code: userCode,
@@ -230,39 +256,45 @@ struct DeviceLoginSheetView: View {
                                     }
                                 }
                             }
+
+                        case .signedIn(let email, _, _):
+                            VStack(spacing: ZDRSpacing.xs) {
+                                Image(systemName: "checkmark.shield.fill")
+                                    .font(.system(size: 40))
+                                    .foregroundStyle(ZDRColor.positive)
+                                Text("Signed in")
+                                    .font(ZDRTypography.sheetTitle)
+                                    .foregroundStyle(ZDRColor.inkPrimary)
+                                Text(email)
+                                    .font(ZDRTypography.metadata)
+                                    .foregroundStyle(ZDRColor.inkSecondary)
+                            }
                         }
 
-                    case .signedIn(let email, _, _):
-                        VStack(spacing: ZDRSpacing.xs) {
-                            Image(systemName: "checkmark.shield.fill")
-                                .font(.system(size: 40))
-                                .foregroundStyle(ZDRColor.positive)
-                            Text("Signed in")
-                                .font(ZDRTypography.sheetTitle)
-                                .foregroundStyle(ZDRColor.inkPrimary)
-                            Text(email)
-                                .font(ZDRTypography.metadata)
-                                .foregroundStyle(ZDRColor.inkSecondary)
+                        if let displayedErrorMessage {
+                            ZDRSectionNotice(
+                                systemImage: "exclamationmark.triangle.fill",
+                                message: displayedErrorMessage,
+                                tone: .danger
+                            )
+                            .accessibilityIdentifier("deviceLogin.errorNotice")
+                        }
+
+                        if !dynamicTypeSize.isAccessibilitySize {
+                            Spacer(minLength: ZDRSpacing.md)
                         }
                     }
-
-                    if let displayedErrorMessage {
-                        ZDRSectionNotice(
-                            systemImage: "exclamationmark.triangle.fill",
-                            message: displayedErrorMessage,
-                            tone: .danger
-                        )
-                        .accessibilityIdentifier("deviceLogin.errorNotice")
-                    }
-
-                    Spacer(minLength: ZDRSpacing.lg)
+                    .padding(.horizontal, ZDRSpacing.screenMargin)
+                    .padding(.vertical, dynamicTypeSize.isAccessibilitySize ? ZDRSpacing.lg : 0)
+                    .frame(
+                        maxWidth: .infinity,
+                        minHeight: proxy.size.height,
+                        alignment: dynamicTypeSize.isAccessibilitySize ? .top : .center
+                    )
                 }
-                .padding(.horizontal, ZDRSpacing.screenMargin)
-                .frame(maxWidth: .infinity)
-                .containerRelativeFrame(.vertical, alignment: .center)
+                .scrollDismissesKeyboard(.interactively)
+                .zdrSoftScrollEdge()
             }
-            .scrollDismissesKeyboard(.interactively)
-            .zdrSoftScrollEdge()
             .background(ZDRColor.rail)
             .navigationTitle("Sign in")
             .navigationBarTitleDisplayMode(.inline)
@@ -308,46 +340,44 @@ struct DeviceLoginSheetView: View {
                         .disabled(flow.isStarting)
                         .accessibilityIdentifier("deviceLogin.manualKeyButton")
                     } else if case let .authorizing(userCode, verificationURL, expiresAt) = coordinator.cloudAuthState {
-                        TimelineView(.animation(minimumInterval: 1.0, paused: scenePhase != .active)) { context in
-                            let remaining = Self.remainingSeconds(until: expiresAt, at: context.date)
-                            if remaining <= 0 {
-                                Button {
-                                    flow.startSignInTask(coordinator: coordinator)
-                                } label: {
-                                    HStack(spacing: ZDRSpacing.xs) {
-                                        if flow.isStarting {
-                                            ProgressView()
-                                                .controlSize(.small)
-                                                .tint(ZDRColor.primaryActionInk)
-                                        }
-                                        Text(flow.isStarting ? "Starting sign-in" : "Request new code")
-                                            .font(ZDRTypography.control)
+                        let remaining = currentRemainingSeconds(until: expiresAt)
+                        if remaining <= 0 {
+                            Button {
+                                flow.startSignInTask(coordinator: coordinator)
+                            } label: {
+                                HStack(spacing: ZDRSpacing.xs) {
+                                    if flow.isStarting {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                            .tint(ZDRColor.primaryActionInk)
                                     }
-                                    .frame(maxWidth: .infinity, minHeight: 50)
+                                    Text(flow.isStarting ? "Starting sign-in" : "Request new code")
+                                        .font(ZDRTypography.control)
                                 }
-                                .zdrPrimaryGlassButton()
-                                .disabled(flow.isStarting)
-                                .accessibilityIdentifier("deviceLogin.requestNewCodeButton")
-                            } else {
-                                Button {
-                                    flow.copyAndOpenBrowser(
-                                        userCode: userCode,
-                                        verificationURL: verificationURL,
-                                        coordinator: coordinator
-                                    )
-                                } label: {
-                                    HStack(spacing: ZDRSpacing.xs) {
-                                        Image(systemName: flow.copiedCode ? "checkmark" : "doc.on.doc")
-                                            .font(.footnote.weight(.medium))
-                                            .contentTransition(.symbolEffect(.replace))
-                                        Text(flow.copiedCode ? "Code copied, opening browser" : "Copy code and open browser")
-                                            .font(ZDRTypography.control)
-                                    }
-                                    .frame(maxWidth: .infinity, minHeight: 50)
-                                }
-                                .zdrPrimaryGlassButton()
-                                .accessibilityIdentifier("deviceLogin.copyAndOpenButton")
+                                .frame(maxWidth: .infinity, minHeight: 50)
                             }
+                            .zdrPrimaryGlassButton()
+                            .disabled(flow.isStarting)
+                            .accessibilityIdentifier("deviceLogin.requestNewCodeButton")
+                        } else {
+                            Button {
+                                flow.copyAndOpenBrowser(
+                                    userCode: userCode,
+                                    verificationURL: verificationURL,
+                                    coordinator: coordinator
+                                )
+                            } label: {
+                                HStack(spacing: ZDRSpacing.xs) {
+                                    Image(systemName: flow.copiedCode ? "checkmark" : "doc.on.doc")
+                                        .font(.footnote.weight(.medium))
+                                        .contentTransition(.symbolEffect(.replace))
+                                    Text(flow.copiedCode ? "Code copied, opening browser" : "Copy code and open browser")
+                                        .font(ZDRTypography.control)
+                                }
+                                .frame(maxWidth: .infinity, minHeight: 50)
+                            }
+                            .zdrPrimaryGlassButton()
+                            .accessibilityIdentifier("deviceLogin.copyAndOpenButton")
                         }
 
                         Button {
@@ -373,6 +403,20 @@ struct DeviceLoginSheetView: View {
                 }
                 .padding(.horizontal, ZDRSpacing.screenMargin)
                 .padding(.vertical, ZDRSpacing.sm)
+            }
+            .task(id: countdownTaskKey) {
+                guard scenePhase == .active, let expiresAt = authorizingExpiresAt else {
+                    return
+                }
+                syncedExpiresAt = expiresAt
+                var remaining = Self.remainingSeconds(until: expiresAt, at: Date())
+                remainingAuthSeconds = remaining
+                while remaining > 0 && !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(1))
+                    guard !Task.isCancelled else { return }
+                    remaining = Self.remainingSeconds(until: expiresAt, at: Date())
+                    remainingAuthSeconds = remaining
+                }
             }
             .onChange(of: coordinator.cloudAuthState) { _, state in
                 flow.scheduleAutoDismissIfSignedIn(state: state) {

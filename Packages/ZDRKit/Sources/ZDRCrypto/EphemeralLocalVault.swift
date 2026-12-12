@@ -113,10 +113,17 @@ public actor EphemeralLocalVault {
     }
 
     /// Switches storage mode. Moving back to `.ephemeralInMemory` immediately burns on-disk data and keys.
+    /// Moving from `.ephemeralInMemory` to `.encryptedOnDevice` zeroizes and clears in-memory records.
     public func setMode(_ newMode: ZDRStorageMode) throws {
         guard newMode != mode else { return }
         if newMode == .ephemeralInMemory {
             try burnOnDiskVaultOnly()
+        } else if mode == .ephemeralInMemory && newMode == .encryptedOnDevice {
+            for key in Array(memoryRecords.keys) {
+                if var value = memoryRecords.removeValue(forKey: key) {
+                    zeroize(&value)
+                }
+            }
         }
         mode = newMode
     }
@@ -381,12 +388,17 @@ public actor EphemeralLocalVault {
             return
         }
         let hasRemainingV1 = items.contains { url in
-            guard url.pathExtension == Self.fileExtension,
-                  let handle = try? FileHandle(forReadingFrom: url) else {
+            guard url.pathExtension == Self.fileExtension else {
                 return false
             }
+            guard let handle = try? FileHandle(forReadingFrom: url) else {
+                // Transient read failure: treat as possibly still v1 so legacy key is never deleted prematurely.
+                return true
+            }
             defer { try? handle.close() }
-            let prefix = (try? handle.read(upToCount: Self.v2Magic.count)) ?? Data()
+            guard let prefix = try? handle.read(upToCount: Self.v2Magic.count) else {
+                return true
+            }
             return prefix != Self.v2Magic
         }
         if !hasRemainingV1 {
@@ -529,8 +541,12 @@ public actor EphemeralLocalVault {
     private func burnOnDiskVaultOnly() throws {
         cachedKEMKey = nil
         directoryProtected = false
-        // Cryptographic erasure FIRST: destroy ML-KEM-768 blobs, tier lock, and legacy v1 key
-        // BEFORE removing any files from disk.
+        // Cryptographic erasure FIRST: delete tier lock BEFORE ML-KEM-768 key blobs so a partial
+        // failure can never leave a dangling tier marker that bricks the vault with `.hardwareKeyUnavailable`.
+        try keychain.delete(
+            service: ZDRKeychainService.localVault,
+            account: ZDRVaultKeychainAccount.mlkem768Tier
+        )
         try keychain.delete(
             service: ZDRKeychainService.localVault,
             account: ZDRVaultKeychainAccount.mlkem768SecureEnclaveBlob
@@ -538,10 +554,6 @@ public actor EphemeralLocalVault {
         try keychain.delete(
             service: ZDRKeychainService.localVault,
             account: ZDRVaultKeychainAccount.mlkem768SoftwareIC
-        )
-        try keychain.delete(
-            service: ZDRKeychainService.localVault,
-            account: ZDRVaultKeychainAccount.mlkem768Tier
         )
         try keychain.delete(
             service: ZDRKeychainService.localVault,
@@ -555,9 +567,10 @@ public actor EphemeralLocalVault {
     }
 
     private func ensureProtectedDirectory() throws {
-        guard !directoryProtected else {
+        if directoryProtected && fileManager.fileExists(atPath: vaultDirectoryURL.path) {
             return
         }
+        directoryProtected = false
         if !fileManager.fileExists(atPath: vaultDirectoryURL.path) {
             try fileManager.createDirectory(
                 at: vaultDirectoryURL,

@@ -2,6 +2,7 @@ import ImageIO
 import Observation
 import PhotosUI
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 import ZDRCrypto
 import ZDRDesignSystem
@@ -32,6 +33,7 @@ struct RootAgentView: View {
     private let initialIsNearBottom: Bool
     @State private var canvasState: RootCanvasUIState
     @State private var sidebarDetentHapticTick = 0
+    @State private var containerWidth: CGFloat = 393
 
     init(
         coordinator: HarnessCoordinator,
@@ -133,142 +135,153 @@ struct RootAgentView: View {
     }
 
     var body: some View {
-        GeometryReader { geometry in
-            let sidebarWidth = min(geometry.size.width * 0.85, 348)
-            let progress = sidebarProgress(for: sidebarWidth)
+        let sidebarWidth = min(max(containerWidth, 240) * 0.85, 348)
+        let progress = sidebarProgress(for: sidebarWidth)
 
-            ZStack(alignment: .leading) {
-                mainCanvasContent
-                    .offset(x: reduceMotion ? 0 : progress * min(sidebarWidth * 0.22, 68))
-                    .allowsHitTesting(!isSidebarOpen && !isShowingOnboarding)
-                    .accessibilityHidden(isSidebarOpen || isShowingOnboarding)
-                    .simultaneousGesture(
-                        DragGesture(minimumDistance: 14, coordinateSpace: .global)
-                            .onChanged { value in
-                                if canvasState.sidebarDrag.updateEdgeOpenDrag(
-                                    isSidebarOpen: isSidebarOpen,
-                                    hasActiveSheet: coordinator.activeSheet != nil || isShowingOnboarding,
-                                    startX: value.startLocation.x,
-                                    translation: value.translation,
+        ZStack(alignment: .leading) {
+            mainCanvasContent
+                .offset(x: reduceMotion ? 0 : progress * min(sidebarWidth * 0.22, 68))
+                .allowsHitTesting(!isSidebarOpen && !isShowingOnboarding)
+                .accessibilityHidden(isSidebarOpen || isShowingOnboarding)
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 14, coordinateSpace: .global)
+                        .onChanged { value in
+                            if canvasState.sidebarDrag.updateEdgeOpenDrag(
+                                isSidebarOpen: isSidebarOpen,
+                                hasActiveSheet: coordinator.activeSheet != nil || isShowingOnboarding,
+                                startX: value.startLocation.x,
+                                translation: value.translation,
+                                width: sidebarWidth
+                            ) {
+                                isComposerFocused = false
+                            }
+                        }
+                        .onEnded { value in
+                            withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+                                if canvasState.finishEdgeOpenDrag(
+                                    on: coordinator,
+                                    translationX: value.translation.width,
+                                    predictedX: value.predictedEndTranslation.width,
                                     width: sidebarWidth
                                 ) {
                                     isComposerFocused = false
+                                    sidebarDetentHapticTick += 1
                                 }
                             }
-                            .onEnded { value in
-                                withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
-                                    if canvasState.finishEdgeOpenDrag(
-                                        on: coordinator,
-                                        translationX: value.translation.width,
-                                        predictedX: value.predictedEndTranslation.width,
-                                        width: sidebarWidth
-                                    ) {
-                                        isComposerFocused = false
-                                        sidebarDetentHapticTick += 1
-                                    }
-                                }
-                            }
-                    )
-
-                // Dimmed depth scrim over canvas while sidebar is open or dragging
-                if progress > 0.001 {
-                    let scrimMaxOpacity = colorScheme == .dark ? 0.62 : 0.28
-                    Color.black
-                        .opacity(scrimMaxOpacity * Double(progress))
-                        .ignoresSafeArea()
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            closeSidebar()
                         }
-                        .gesture(sidebarCloseDragGesture(sidebarWidth: sidebarWidth))
-                        .accessibilityLabel(Text("Close sessions sidebar"))
-                        .accessibilityAddTraits(.isButton)
-                }
+                )
 
-                // Full-height curated Slide-Over Sessions Sidebar
-                if isSidebarOpen || progress > 0.001 {
-                    SessionSidebarView(
-                        coordinator: coordinator,
-                        onClose: { closeSidebar() },
-                        onSelectSession: { session in
-                            closeSidebar { coordinator.openSession(session) }
-                        },
-                        onSelectRemoteSession: { summary in
-                            closeSidebar {
-                                Task { await coordinator.openRemoteSession(summary) }
-                            }
-                        },
-                        onNewSession: {
-                            closeSidebar { coordinator.startNewSession() }
-                        },
-                        onOpenSettings: {
-                            withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
-                                canvasState.openSettingsFromSidebar(on: coordinator)
-                            }
-                        },
-                        onOpenSignIn: {
-                            closeSidebar()
-                            canvasState.showDeviceLogin = true
-                        },
-                        onOpenAgent: {
-                            isComposerFocused = false
-                            canvasState.sidebarDrag.reset()
-                            coordinator.activeSheet = .hostedAgent
-                        },
-                        onCloseDragChanged: { translationX in
-                            canvasState.sidebarDrag.updateCloseDrag(
-                                isSidebarOpen: isSidebarOpen,
-                                translationX: translationX,
-                                width: sidebarWidth
-                            )
-                        },
-                        onCloseDragEnded: { translationX, predictedX in
-                            finishCloseDrag(
-                                translationX: translationX,
-                                predictedX: predictedX,
-                                width: sidebarWidth
-                            )
-                        }
-                    )
-                    .frame(width: sidebarWidth)
-                    .offset(x: -sidebarWidth * (1 - progress))
-                    .shadow(color: Color.black.opacity(0.22 * Double(progress)), radius: 20, x: 4, y: 0)
-                }
-
-                // Seamless First-Run Onboarding Setup Flow (dissolves cleanly into live canvas;
-                // never blocks PrivacyOverlayWindow at UIWindow.Level.alert + 1)
-                if isShowingOnboarding {
-                    OnboardingSetupView(
-                        coordinator: coordinator,
-                        onPairComputer: {
-                            isComposerFocused = false
-                            coordinator.beginPairingSheet()
-                        },
-                        onComplete: {
-                            withAnimation(ZDRMotion.smooth(reduceMotion: reduceMotion)) {
-                                coordinator.completeOnboarding()
-                            }
-                        }
-                    )
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .transition(
-                        reduceMotion
-                            ? .opacity
-                            : .opacity.combined(with: .scale(scale: 0.985))
-                    )
-                    .zIndex(10)
-                }
+            // Dimmed depth scrim over canvas while sidebar is open or dragging
+            if progress > 0.001 {
+                let scrimMaxOpacity = colorScheme == .dark ? 0.62 : 0.28
+                Color.black
+                    .opacity(scrimMaxOpacity * Double(progress))
+                    .ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        closeSidebar()
+                    }
+                    .gesture(sidebarCloseDragGesture(sidebarWidth: sidebarWidth))
+                    .accessibilityLabel(Text("Close sessions sidebar"))
+                    .accessibilityAddTraits(.isButton)
             }
-            .animation(
-                canvasState.sidebarDrag.isDragging ? nil : ZDRMotion.snappy(reduceMotion: reduceMotion),
-                value: isSidebarOpen
-            )
-            .animation(
-                ZDRMotion.smooth(reduceMotion: reduceMotion),
-                value: isShowingOnboarding
-            )
+
+            // Full-height curated Slide-Over Sessions Sidebar
+            if isSidebarOpen || progress > 0.001 {
+                SessionSidebarView(
+                    coordinator: coordinator,
+                    onClose: { closeSidebar() },
+                    onSelectSession: { session in
+                        closeSidebar { coordinator.openSession(session) }
+                    },
+                    onSelectRemoteSession: { summary in
+                        closeSidebar {
+                            Task { await coordinator.openRemoteSession(summary) }
+                        }
+                    },
+                    onNewSession: {
+                        closeSidebar { coordinator.startNewSession() }
+                    },
+                    onOpenSettings: {
+                        withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+                            canvasState.openSettingsFromSidebar(on: coordinator)
+                        }
+                    },
+                    onOpenSignIn: {
+                        closeSidebar()
+                        canvasState.showDeviceLogin = true
+                    },
+                    onOpenAgent: {
+                        isComposerFocused = false
+                        canvasState.sidebarDrag.reset()
+                        coordinator.activeSheet = .hostedAgent
+                    },
+                    onCloseDragChanged: { translationX in
+                        canvasState.sidebarDrag.updateCloseDrag(
+                            isSidebarOpen: isSidebarOpen,
+                            translationX: translationX,
+                            width: sidebarWidth
+                        )
+                    },
+                    onCloseDragEnded: { translationX, predictedX in
+                        finishCloseDrag(
+                            translationX: translationX,
+                            predictedX: predictedX,
+                            width: sidebarWidth
+                        )
+                    }
+                )
+                .frame(width: sidebarWidth)
+                .offset(x: -sidebarWidth * (1 - progress))
+                .shadow(color: Color.black.opacity(0.22 * Double(progress)), radius: 20, x: 4, y: 0)
+            }
+
+            // Seamless First-Run Onboarding Setup Flow (dissolves cleanly into live canvas;
+            // never blocks PrivacyOverlayWindow at UIWindow.Level.alert + 1)
+            if isShowingOnboarding {
+                OnboardingSetupView(
+                    coordinator: coordinator,
+                    onPairComputer: {
+                        isComposerFocused = false
+                        coordinator.beginPairingSheet()
+                    },
+                    onComplete: {
+                        withAnimation(ZDRMotion.smooth(reduceMotion: reduceMotion)) {
+                            coordinator.completeOnboarding()
+                        }
+                    }
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .transition(
+                    reduceMotion
+                        ? .opacity
+                        : .opacity.combined(with: .scale(scale: 0.985))
+                )
+                .zIndex(10)
+            }
         }
-        .sheet(item: modalSheetBinding) { sheet in
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { newWidth in
+            if newWidth > 0 && abs(newWidth - containerWidth) > 0.5 {
+                containerWidth = newWidth
+            }
+        }
+        .animation(
+            canvasState.sidebarDrag.isDragging ? nil : ZDRMotion.snappy(reduceMotion: reduceMotion),
+            value: isSidebarOpen
+        )
+        .animation(
+            ZDRMotion.smooth(reduceMotion: reduceMotion),
+            value: isShowingOnboarding
+        )
+        .sheet(
+            item: modalSheetBinding,
+            onDismiss: {
+                canvasState.flushPendingSheetTransitionAfterDismiss(on: coordinator)
+            }
+        ) { sheet in
             switch sheet {
             case .harnessSwitcher:
                 TargetsSheetView(coordinator: coordinator)
@@ -288,15 +301,14 @@ struct RootAgentView: View {
                 HostedAgentSheetView(
                     store: coordinator.hostedAgentStore(),
                     onRequestSignIn: {
-                        coordinator.activeSheet = nil
-                        canvasState.showDeviceLogin = true
+                        canvasState.queueDeviceLoginAfterSheetDismiss(on: coordinator)
                     }
                 )
             case .accountHub:
                 AccountHubSheetView(
                     coordinator: coordinator,
                     onOpenTargets: {
-                        coordinator.activeSheet = .harnessSwitcher
+                        canvasState.queueActiveSheetTransition(to: .harnessSwitcher, on: coordinator)
                     }
                 )
             }
@@ -608,11 +620,45 @@ struct RootAgentView: View {
         }
     }
 
+    nonisolated static var supportedAttachmentContentTypes: [UTType] {
+        var types: [UTType] = [
+            .pdf,
+            .plainText,
+            .sourceCode,
+            .json,
+            .yaml,
+            .commaSeparatedText,
+            .rtf,
+            .html,
+            .image,
+            .data
+        ]
+        if let docx = UTType(filenameExtension: "docx") {
+            types.insert(docx, at: 1)
+        }
+        return types
+    }
+
     @MainActor
     static func addPickedPhotos(rawDataItems: [Data], into coordinator: HarnessCoordinator) {
-        for (offset, rawData) in rawDataItems.enumerated() {
+        var hitLimit = false
+        for rawData in rawDataItems {
+            if coordinator.pendingPhotos.count >= 4 {
+                hitLimit = true
+                break
+            }
             let jpegData = encodePickedPhotoJPEG(rawData)
-            coordinator.addPhoto(filename: "photo-\(offset + 1).jpg", jpegData: jpegData)
+            let filename = ZDRDeviceAttachmentExtractor.uniquePhotoFilename(
+                existingNames: coordinator.pendingPhotos.map(\.filename)
+            )
+            coordinator.addPhoto(filename: filename, jpegData: jpegData)
+        }
+        if hitLimit {
+            coordinator.bannerError = CanvasBannerError(
+                kind: .general,
+                message: "You can attach up to 4 photos per message.",
+                retryable: true
+            )
         }
     }
 
@@ -671,6 +717,14 @@ struct RootAgentView: View {
         return smallestEncoded ?? rawData
     }
 
+    /// Downscales and JPEG-encodes raw image bytes off `@MainActor` and returns a ready payload.
+    nonisolated static func prepareAttachedPhoto(
+        from rawData: Data,
+        filename: String? = nil
+    ) -> (filename: String?, jpegData: Data) {
+        (filename: filename, jpegData: encodePickedPhotoJPEG(rawData))
+    }
+
     /// Loads picked photos and downscales/JPEG-encodes them off `@MainActor` (`P1.1`).
     @MainActor
     static func importPickedPhotoItems(
@@ -681,12 +735,35 @@ struct RootAgentView: View {
         let originSessionID = coordinator.activeSessionID
         var rawPayloads: [Data] = []
         rawPayloads.reserveCapacity(items.count)
+        var failedCount = 0
         for item in items {
-            if let rawData = try? await item.loadTransferable(type: Data.self) {
-                rawPayloads.append(rawData)
+            do {
+                if let rawData = try await item.loadTransferable(type: Data.self), !rawData.isEmpty {
+                    rawPayloads.append(rawData)
+                } else {
+                    failedCount += 1
+                }
+            } catch {
+                failedCount += 1
             }
         }
         await addPickedPhotosOffMainActor(rawPayloads, originSessionID: originSessionID, into: coordinator)
+        guard coordinator.activeSessionID == originSessionID else { return }
+        if failedCount > 0 {
+            if rawPayloads.isEmpty {
+                coordinator.bannerError = CanvasBannerError(
+                    kind: .general,
+                    message: "Could not load the selected photo.",
+                    retryable: true
+                )
+            } else if coordinator.bannerError == nil {
+                coordinator.bannerError = CanvasBannerError(
+                    kind: .general,
+                    message: "Some selected photos could not be loaded.",
+                    retryable: true
+                )
+            }
+        }
     }
 
     @MainActor
@@ -700,20 +777,36 @@ struct RootAgentView: View {
             rawPayloads.map { encodePickedPhotoJPEG($0) }
         }.value
         guard coordinator.activeSessionID == originSessionID else { return }
-        for (offset, jpegData) in encodedPhotos.enumerated() {
-            coordinator.addPhoto(filename: "photo-\(offset + 1).jpg", jpegData: jpegData)
+        var hitLimit = false
+        for jpegData in encodedPhotos {
+            if coordinator.pendingPhotos.count >= 4 {
+                hitLimit = true
+                break
+            }
+            let filename = ZDRDeviceAttachmentExtractor.uniquePhotoFilename(
+                existingNames: coordinator.pendingPhotos.map(\.filename)
+            )
+            coordinator.addPhoto(filename: filename, jpegData: jpegData)
+        }
+        if hitLimit {
+            coordinator.bannerError = CanvasBannerError(
+                kind: .general,
+                message: "You can attach up to 4 photos per message.",
+                retryable: true
+            )
         }
     }
 
     @MainActor
     static func handleFileImporterResult(
         _ result: Result<[URL], any Error>,
-        into coordinator: HarnessCoordinator
+        into coordinator: HarnessCoordinator,
+        canvasState: RootCanvasUIState? = nil
     ) {
         switch result {
         case .success(let urls):
             Task { @MainActor in
-                await importAttachedFilesAsync(from: urls, into: coordinator)
+                await importAttachedFilesAsync(from: urls, into: coordinator, canvasState: canvasState)
             }
         case .failure:
             coordinator.bannerError = CanvasBannerError(
@@ -735,57 +828,140 @@ struct RootAgentView: View {
         }
     }
 
-    /// Reads security-scoped attachment URLs off `@MainActor` and applies validated results on `@MainActor` (`P1.1`).
+    private enum PreparedImportedFile: Sendable {
+        case text(
+            suggestedName: String,
+            content: String,
+            wasTruncated: Bool,
+            ocrPageCount: Int
+        )
+        case photo(suggestedName: String, jpegData: Data)
+        case failure(ZDRDeviceAttachmentExtractionResult)
+    }
+
+    /// Reads security-scoped and iCloud-coordinated attachment URLs off `@MainActor`
+    /// using `ZDRDeviceAttachmentExtractor` (PDF + Vision OCR, DOCX, RTF, HTML, images, text)
+    /// and applies validated results on `@MainActor`.
     @MainActor
-    static func importAttachedFilesAsync(from urls: [URL], into coordinator: HarnessCoordinator) async {
+    static func importAttachedFilesAsync(
+        from urls: [URL],
+        into coordinator: HarnessCoordinator,
+        canvasState: RootCanvasUIState? = nil
+    ) async {
         let originSessionID = coordinator.activeSessionID
-        let maxFileBytes = maxAttachmentFileSizeBytes
         let maxTextBytes = maxAttachmentTextBytes
 
-        let results: [(name: String, outcome: FileAttachmentReadResult)] = await Task.detached(priority: .userInitiated) {
-            var collected: [(name: String, outcome: FileAttachmentReadResult)] = []
+        let prepared: [PreparedImportedFile] = await Task.detached(priority: .userInitiated) {
+            var collected: [PreparedImportedFile] = []
             collected.reserveCapacity(urls.count)
             for url in urls {
                 let name = url.lastPathComponent
                 guard !name.isEmpty else { continue }
-                let outcome = readValidatedTextAttachment(
+                let outcome = ZDRDeviceAttachmentExtractor.extract(
                     from: url,
-                    maxFileSizeBytes: maxFileBytes,
                     maxTextBytes: maxTextBytes
                 )
-                collected.append((name: name, outcome: outcome))
+                switch outcome {
+                case let .text(content, wasTruncated, _, ocrPageCount):
+                    collected.append(
+                        .text(
+                            suggestedName: name,
+                            content: content,
+                            wasTruncated: wasTruncated,
+                            ocrPageCount: ocrPageCount
+                        )
+                    )
+                case let .image(data, suggestedFilename):
+                    let preparedPhoto = prepareAttachedPhoto(from: data, filename: suggestedFilename)
+                    collected.append(
+                        .photo(
+                            suggestedName: preparedPhoto.filename ?? name,
+                            jpegData: preparedPhoto.jpegData
+                        )
+                    )
+                case let failure:
+                    collected.append(.failure(failure))
+                }
             }
             return collected
         }.value
 
         guard coordinator.activeSessionID == originSessionID else { return }
-        applyAttachedFileResults(results, into: coordinator)
+        applyPreparedImportedFiles(prepared, into: coordinator, canvasState: canvasState)
     }
 
     @MainActor
-    private static func applyAttachedFileResults(
-        _ results: [(name: String, outcome: FileAttachmentReadResult)],
-        into coordinator: HarnessCoordinator
+    private static func applyPreparedImportedFiles(
+        _ prepared: [PreparedImportedFile],
+        into coordinator: HarnessCoordinator,
+        canvasState: RootCanvasUIState?
     ) {
-        var firstRejection: FileAttachmentReadResult?
+        var firstErrorMessage: String?
+        var infoNotice: String?
         var importedAny = false
 
-        for item in results {
-            switch item.outcome {
-            case .text(let content):
-                coordinator.addAttachment(name: item.name, textContent: content)
+        for item in prepared {
+            switch item {
+            case let .text(suggestedName, content, wasTruncated, ocrPageCount):
+                if coordinator.pendingAttachments.count >= 8 {
+                    if firstErrorMessage == nil {
+                        firstErrorMessage = "You can attach up to 8 files per message."
+                    }
+                    continue
+                }
+                let uniqueName = ZDRDeviceAttachmentExtractor.disambiguatedFilename(
+                    suggestedName,
+                    existingNames: coordinator.pendingAttachments
+                )
+                coordinator.addAttachment(name: uniqueName, textContent: content)
                 importedAny = true
-            case let rejection:
-                if firstRejection == nil {
-                    firstRejection = rejection
+                if infoNotice == nil {
+                    if ocrPageCount > 0 && wasTruncated {
+                        let pageWord = ocrPageCount == 1 ? "page" : "pages"
+                        infoNotice = "Extracted text from \(ocrPageCount) scanned \(pageWord) in \(uniqueName) (trimmed to 48 KB)."
+                    } else if ocrPageCount > 0 {
+                        let pageWord = ocrPageCount == 1 ? "page" : "pages"
+                        infoNotice = "Extracted text from \(ocrPageCount) scanned \(pageWord) in \(uniqueName)."
+                    } else if wasTruncated {
+                        infoNotice = "Attached \(uniqueName) (trimmed to 48 KB)."
+                    }
+                }
+
+            case let .photo(suggestedName, jpegData):
+                if coordinator.pendingPhotos.count >= 4 {
+                    if firstErrorMessage == nil {
+                        firstErrorMessage = "You can attach up to 4 photos per message."
+                    }
+                    continue
+                }
+                let uniquePhotoName = ZDRDeviceAttachmentExtractor.uniquePhotoFilename(
+                    preferredName: suggestedName,
+                    existingNames: coordinator.pendingPhotos.map(\.filename)
+                )
+                coordinator.addPhoto(filename: uniquePhotoName, jpegData: jpegData)
+                importedAny = true
+
+            case let .failure(failure):
+                if firstErrorMessage == nil {
+                    firstErrorMessage = ZDRDeviceAttachmentExtractor.failureMessage(for: failure)
                 }
             }
         }
 
-        if let rejection = firstRejection {
-            coordinator.bannerError = bannerError(forAttachmentRejection: rejection)
+        if let errorMessage = firstErrorMessage {
+            coordinator.bannerError = CanvasBannerError(
+                kind: .general,
+                message: errorMessage,
+                retryable: true
+            )
         } else if importedAny, coordinator.bannerError?.kind == .general {
             coordinator.bannerError = nil
+        }
+
+        if let infoNotice {
+            canvasState?.attachmentNotice = infoNotice
+        } else if importedAny {
+            canvasState?.attachmentNotice = nil
         }
     }
 
@@ -828,19 +1004,67 @@ struct RootAgentView: View {
 
     @MainActor
     static func importAttachedFiles(from urls: [URL], into coordinator: HarnessCoordinator) {
+        let richExtensions: Set<String> = [
+            "pdf", "docx", "rtf", "html", "htm",
+            "png", "jpg", "jpeg", "heic", "heif", "webp", "gif", "bmp", "tif", "tiff"
+        ]
         var firstRejection: FileAttachmentReadResult?
+        var firstErrorMessage: String?
         var importedAny = false
 
         for url in urls {
             let name = url.lastPathComponent
             guard !name.isEmpty else { continue }
+
+            if richExtensions.contains(url.pathExtension.lowercased()) {
+                switch ZDRDeviceAttachmentExtractor.extract(
+                    from: url,
+                    maxTextBytes: maxAttachmentTextBytes
+                ) {
+                case let .text(content, _, _, _):
+                    if coordinator.pendingAttachments.count >= 8 {
+                        firstErrorMessage = firstErrorMessage ?? "You can attach up to 8 files per message."
+                        continue
+                    }
+                    let uniqueName = ZDRDeviceAttachmentExtractor.disambiguatedFilename(
+                        name,
+                        existingNames: coordinator.pendingAttachments
+                    )
+                    coordinator.addAttachment(name: uniqueName, textContent: content)
+                    importedAny = true
+                case let .image(data, suggestedFilename):
+                    if coordinator.pendingPhotos.count >= 4 {
+                        firstErrorMessage = firstErrorMessage ?? "You can attach up to 4 photos per message."
+                        continue
+                    }
+                    let prepared = prepareAttachedPhoto(from: data, filename: suggestedFilename)
+                    let uniquePhotoName = ZDRDeviceAttachmentExtractor.uniquePhotoFilename(
+                        preferredName: prepared.filename ?? name,
+                        existingNames: coordinator.pendingPhotos.map(\.filename)
+                    )
+                    coordinator.addPhoto(filename: uniquePhotoName, jpegData: prepared.jpegData)
+                    importedAny = true
+                case let failure:
+                    firstErrorMessage = firstErrorMessage ?? ZDRDeviceAttachmentExtractor.failureMessage(for: failure)
+                }
+                continue
+            }
+
             switch readValidatedTextAttachment(
                 from: url,
                 maxFileSizeBytes: maxAttachmentFileSizeBytes,
                 maxTextBytes: maxAttachmentTextBytes
             ) {
             case .text(let content):
-                coordinator.addAttachment(name: name, textContent: content)
+                if coordinator.pendingAttachments.count >= 8 {
+                    firstErrorMessage = firstErrorMessage ?? "You can attach up to 8 files per message."
+                    continue
+                }
+                let uniqueName = ZDRDeviceAttachmentExtractor.disambiguatedFilename(
+                    name,
+                    existingNames: coordinator.pendingAttachments
+                )
+                coordinator.addAttachment(name: uniqueName, textContent: content)
                 importedAny = true
             case let rejection:
                 if firstRejection == nil {
@@ -849,7 +1073,13 @@ struct RootAgentView: View {
             }
         }
 
-        if let rejection = firstRejection {
+        if let errorMessage = firstErrorMessage {
+            coordinator.bannerError = CanvasBannerError(
+                kind: .general,
+                message: errorMessage,
+                retryable: true
+            )
+        } else if let rejection = firstRejection {
             coordinator.bannerError = bannerError(forAttachmentRejection: rejection)
         } else if importedAny, coordinator.bannerError?.kind == .general {
             coordinator.bannerError = nil
@@ -929,17 +1159,7 @@ struct RootAgentView: View {
     }
 
     nonisolated static func decodeBoundedUTF8(_ data: Data, wasPossiblyTruncated: Bool) -> String? {
-        if let text = String(data: data, encoding: .utf8) {
-            return text
-        }
-        guard wasPossiblyTruncated else { return nil }
-        for trim in 1...min(3, data.count) {
-            let sliced = data.dropLast(trim)
-            if !sliced.isEmpty, let text = String(data: sliced, encoding: .utf8) {
-                return text
-            }
-        }
-        return nil
+        ZDRDeviceAttachmentExtractor.decodeBoundedUTF8(data, wasPossiblyTruncated: wasPossiblyTruncated)
     }
 
     static func readBoundedUTF8Text(from url: URL, maxBytes: Int) -> String? {
@@ -1336,6 +1556,7 @@ struct IsolatedComposerBarView: View {
     @Namespace private var composerNamespace
     @State private var isImportingFile = false
     @State private var isPickingPhotos = false
+    @State private var isTakingPhoto = false
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
     @State private var showSlashBurnConfirmation = false
     @State private var workspaceFileQueryTask: Task<Void, Never>?
@@ -1384,6 +1605,16 @@ struct IsolatedComposerBarView: View {
             return coordinator.isImageCreationMode ? "Describe picture" : "Message"
         }
         return coordinator.composerPlaceholder
+    }
+
+    private var showTextOnlyVisionWarning: Bool {
+        guard !coordinator.isImageCreationMode,
+              !coordinator.pendingPhotos.isEmpty,
+              case .zdrCloud = coordinator.activeTarget,
+              let activeModel = coordinator.activeModelInfo else {
+            return false
+        }
+        return !activeModel.supportsVisionInput
     }
 
     var body: some View {
@@ -1469,6 +1700,37 @@ struct IsolatedComposerBarView: View {
                 .transition(.opacity)
             }
 
+            if showTextOnlyVisionWarning {
+                ZDRSectionNotice(
+                    systemImage: "eye.slash",
+                    message: "Selected model is text-only. Switch models to analyze photos.",
+                    tone: .warning,
+                    actionTitle: "Switch",
+                    onAction: {
+                        selectionHapticTick += 1
+                        onOpenTargetSwitcher()
+                    }
+                )
+                .padding(.horizontal, ZDRSpacing.screenMargin)
+                .accessibilityIdentifier("composer.textOnlyVisionWarning")
+                .transition(.opacity)
+            }
+
+            if let attachmentNotice = canvasState.attachmentNotice, !attachmentNotice.isEmpty {
+                ZDRSectionNotice(
+                    systemImage: "doc.text",
+                    message: attachmentNotice,
+                    tone: .neutral,
+                    actionTitle: "Dismiss",
+                    onAction: {
+                        canvasState.attachmentNotice = nil
+                    }
+                )
+                .padding(.horizontal, ZDRSpacing.screenMargin)
+                .accessibilityIdentifier("composer.attachmentInfoNotice")
+                .transition(.opacity)
+            }
+
             if !coordinator.pendingPhotos.isEmpty {
                 pendingPhotosStrip
                     .transition(.opacity)
@@ -1543,7 +1805,7 @@ struct IsolatedComposerBarView: View {
         .photosPicker(
             isPresented: $isPickingPhotos,
             selection: $selectedPhotoItems,
-            maxSelectionCount: 4,
+            maxSelectionCount: max(1, 4 - coordinator.pendingPhotos.count),
             matching: .images
         )
         .onChange(of: selectedPhotoItems) { _, items in
@@ -1554,12 +1816,40 @@ struct IsolatedComposerBarView: View {
                 await RootAgentView.importPickedPhotoItems(picked, into: coordinator)
             }
         }
+        .onChange(of: canvasState.pendingFileImporterToken) { _, _ in
+            isComposerFocused.wrappedValue = false
+            isImportingFile = true
+        }
         .fileImporter(
             isPresented: $isImportingFile,
-            allowedContentTypes: [.item],
+            allowedContentTypes: RootAgentView.supportedAttachmentContentTypes,
             allowsMultipleSelection: true
         ) { result in
-            RootAgentView.handleFileImporterResult(result, into: coordinator)
+            RootAgentView.handleFileImporterResult(result, into: coordinator, canvasState: canvasState)
+        }
+        .fullScreenCover(isPresented: $isTakingPhoto) {
+            ZDRCameraCaptureSheet(
+                onCaptureJPEGData: { jpegData in
+                    isTakingPhoto = false
+                    guard coordinator.pendingPhotos.count < 4 else {
+                        coordinator.bannerError = CanvasBannerError(
+                            kind: .general,
+                            message: "You can attach up to 4 photos per message.",
+                            retryable: true
+                        )
+                        return
+                    }
+                    let filename = ZDRDeviceAttachmentExtractor.uniquePhotoFilename(
+                        preferredName: "camera-photo.jpg",
+                        existingNames: coordinator.pendingPhotos.map(\.filename)
+                    )
+                    coordinator.addPhoto(filename: filename, jpegData: jpegData)
+                },
+                onCancel: {
+                    isTakingPhoto = false
+                }
+            )
+            .ignoresSafeArea()
         }
         .sensoryFeedback(trigger: sendHapticTick) {
             hapticsEnabled ? .impact(weight: .light, intensity: 0.65) : nil
@@ -1817,71 +2107,14 @@ struct IsolatedComposerBarView: View {
     }
 
     private var pendingPhotosStrip: some View {
-        let thumbShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-        return ScrollView(.horizontal, showsIndicators: false) {
+        ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: ZDRSpacing.xs) {
                 ForEach(coordinator.pendingPhotos) { photo in
-                    if let uiImage = ZDRDecodedImageCache.shared.image(
-                        forKey: photo.id,
-                        data: photo.jpegData,
-                        bucket: .thumb144
-                    ) {
-                        ZStack(alignment: .topTrailing) {
-                            Image(uiImage: uiImage)
-                                .resizable()
-                                .scaledToFill()
-                                .frame(width: 48, height: 48)
-                                .clipShape(thumbShape)
-                                .zdrHairlineBorder(in: thumbShape)
-
-                            Button {
-                                selectionHapticTick += 1
-                                withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
-                                    coordinator.removePhoto(id: photo.id)
-                                }
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .font(.system(size: 16, weight: .semibold))
-                                    .symbolRenderingMode(.palette)
-                                    .foregroundStyle(ZDRColor.primaryActionInk, ZDRColor.primaryActionFill)
-                                    .frame(width: ZDRSpacing.minTouchTarget, height: ZDRSpacing.minTouchTarget)
-                                    .contentShape(Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .offset(x: 16, y: -16)
-                            .accessibilityLabel(Text("Remove \(photo.filename)"))
+                    PendingPhotoThumbnailView(photo: photo) {
+                        selectionHapticTick += 1
+                        withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+                            coordinator.removePhoto(id: photo.id)
                         }
-                        .padding(.top, 12)
-                        .padding(.trailing, 12)
-                    } else {
-                        HStack(spacing: 6) {
-                            Image(systemName: "photo.badge.exclamationmark")
-                                .font(.caption)
-                                .foregroundStyle(ZDRColor.warning)
-                                .accessibilityHidden(true)
-                            Text(photo.filename)
-                                .font(ZDRTypography.micro.monospaced())
-                                .lineLimit(1)
-                            Button {
-                                selectionHapticTick += 1
-                                withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
-                                    coordinator.removePhoto(id: photo.id)
-                                }
-                            } label: {
-                                Image(systemName: "xmark")
-                                    .font(.caption2.weight(.semibold))
-                                    .frame(width: ZDRSpacing.minTouchTarget, height: ZDRSpacing.minTouchTarget)
-                                    .contentShape(Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(Text("Remove \(photo.filename)"))
-                        }
-                        .foregroundStyle(ZDRColor.inkSecondary)
-                        .padding(.leading, ZDRSpacing.sm)
-                        .padding(.trailing, 2)
-                        .frame(minHeight: ZDRSpacing.minTouchTarget)
-                        .background(ZDRColor.surface, in: Capsule())
-                        .zdrHairlineBorder(in: Capsule())
                     }
                 }
             }
@@ -1952,7 +2185,7 @@ struct IsolatedComposerBarView: View {
                                     await coordinator.reviewActivePlan(decision: .requestChanges, feedback: feedback)
                                 }
                             } else {
-                                canvasState.requestScrollToBottom()
+                                canvasState.attachmentNotice = nil
                                 Task { await coordinator.sendDictatedDraft() }
                             }
                         },
@@ -2041,10 +2274,36 @@ struct IsolatedComposerBarView: View {
             }
 
             if !coordinator.isImageCreationMode {
+                if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                    Button {
+                        selectionHapticTick += 1
+                        isComposerFocused.wrappedValue = false
+                        if coordinator.pendingPhotos.count >= 4 {
+                            coordinator.bannerError = CanvasBannerError(
+                                kind: .general,
+                                message: "You can attach up to 4 photos per message.",
+                                retryable: true
+                            )
+                        } else {
+                            isTakingPhoto = true
+                        }
+                    } label: {
+                        Label("Take photo", systemImage: "camera")
+                    }
+                }
+
                 Button {
                     selectionHapticTick += 1
                     isComposerFocused.wrappedValue = false
-                    isPickingPhotos = true
+                    if coordinator.pendingPhotos.count >= 4 {
+                        coordinator.bannerError = CanvasBannerError(
+                            kind: .general,
+                            message: "You can attach up to 4 photos per message.",
+                            retryable: true
+                        )
+                    } else {
+                        isPickingPhotos = true
+                    }
                 } label: {
                     Label("Attach photo", systemImage: "photo")
                 }
@@ -2104,6 +2363,7 @@ struct IsolatedComposerBarView: View {
                 Button(role: .destructive) {
                     coordinator.clearAttachments()
                     coordinator.clearPhotos()
+                    canvasState.attachmentNotice = nil
                 } label: {
                     Label("Clear attachments", systemImage: "trash")
                 }
@@ -2179,7 +2439,7 @@ struct IsolatedComposerBarView: View {
                 } else {
                     sendHapticTick += 1
                     isComposerFocused.wrappedValue = false
-                    canvasState.requestScrollToBottom()
+                    canvasState.attachmentNotice = nil
                     Task { await coordinator.sendDraft() }
                 }
             } label: {
@@ -2225,6 +2485,189 @@ struct IsolatedComposerBarView: View {
     }
 }
 
+// MARK: - Async Pending Photo Thumbnail & Camera Capture Sheet
+
+private struct PendingPhotoThumbnailView: View {
+    let photo: AttachedPhotoItem
+    let onRemove: () -> Void
+
+    @State private var uiImage: UIImage?
+    @State private var isDecoding: Bool
+
+    init(photo: AttachedPhotoItem, onRemove: @escaping () -> Void) {
+        self.photo = photo
+        self.onRemove = onRemove
+        let cached = ZDRDecodedImageCache.shared.cachedImage(
+            forKey: photo.id,
+            data: photo.jpegData,
+            bucket: .thumb144
+        )
+        _uiImage = State(initialValue: cached)
+        _isDecoding = State(initialValue: cached == nil && !photo.jpegData.isEmpty)
+    }
+
+    var body: some View {
+        let thumbShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+
+        Group {
+            if let uiImage {
+                ZStack(alignment: .topTrailing) {
+                    Image(uiImage: uiImage)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 48, height: 48)
+                        .clipShape(thumbShape)
+                        .zdrHairlineBorder(in: thumbShape)
+
+                    removeOverlayButton
+                }
+                .padding(.top, 12)
+                .padding(.trailing, 12)
+            } else if isDecoding {
+                ZStack(alignment: .topTrailing) {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(ZDRColor.surface)
+                        .frame(width: 48, height: 48)
+                        .overlay {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(ZDRColor.inkTertiary)
+                        }
+                        .zdrHairlineBorder(in: thumbShape)
+
+                    removeOverlayButton
+                }
+                .padding(.top, 12)
+                .padding(.trailing, 12)
+            } else {
+                HStack(spacing: 6) {
+                    Image(systemName: "photo.badge.exclamationmark")
+                        .font(.caption)
+                        .foregroundStyle(ZDRColor.warning)
+                        .accessibilityHidden(true)
+                    Text(photo.filename)
+                        .font(ZDRTypography.micro.monospaced())
+                        .lineLimit(1)
+                    Button(action: onRemove) {
+                        Image(systemName: "xmark")
+                            .font(.caption2.weight(.semibold))
+                            .frame(width: ZDRSpacing.minTouchTarget, height: ZDRSpacing.minTouchTarget)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(Text("Remove \(photo.filename)"))
+                }
+                .foregroundStyle(ZDRColor.inkSecondary)
+                .padding(.leading, ZDRSpacing.sm)
+                .padding(.trailing, 2)
+                .frame(minHeight: ZDRSpacing.minTouchTarget)
+                .background(ZDRColor.surface, in: Capsule())
+                .zdrHairlineBorder(in: Capsule())
+            }
+        }
+        .task(id: photo.id) {
+            if let cached = ZDRDecodedImageCache.shared.cachedImage(
+                forKey: photo.id,
+                data: photo.jpegData,
+                bucket: .thumb144
+            ) {
+                uiImage = cached
+                isDecoding = false
+                return
+            }
+            guard !photo.jpegData.isEmpty else {
+                uiImage = nil
+                isDecoding = false
+                return
+            }
+            isDecoding = true
+            let decoded = await ZDRDecodedImageCache.shared.loadImageAsync(
+                forKey: photo.id,
+                data: photo.jpegData,
+                bucket: .thumb144
+            )
+            guard !Task.isCancelled else { return }
+            uiImage = decoded
+            isDecoding = false
+        }
+    }
+
+    private var removeOverlayButton: some View {
+        Button(action: onRemove) {
+            Image(systemName: "xmark.circle.fill")
+                .font(.system(size: 16, weight: .semibold))
+                .symbolRenderingMode(.palette)
+                .foregroundStyle(ZDRColor.primaryActionInk, ZDRColor.primaryActionFill)
+                .frame(width: ZDRSpacing.minTouchTarget, height: ZDRSpacing.minTouchTarget)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .offset(x: 16, y: -16)
+        .accessibilityLabel(Text("Remove \(photo.filename)"))
+    }
+}
+
+struct ZDRCameraCaptureSheet: UIViewControllerRepresentable {
+    let onCaptureJPEGData: @MainActor @Sendable (Data) -> Void
+    let onCancel: @MainActor @Sendable () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onCaptureJPEGData: onCaptureJPEGData, onCancel: onCancel)
+    }
+
+    func makeUIViewController(context: Context) -> UIImagePickerController {
+        let picker = UIImagePickerController()
+        picker.sourceType = .camera
+        picker.cameraCaptureMode = .photo
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIImagePickerController, context: Context) {}
+
+    @MainActor
+    final class Coordinator: NSObject, UINavigationControllerDelegate, UIImagePickerControllerDelegate {
+        private let onCaptureJPEGData: @MainActor @Sendable (Data) -> Void
+        private let onCancel: @MainActor @Sendable () -> Void
+
+        init(
+            onCaptureJPEGData: @escaping @MainActor @Sendable (Data) -> Void,
+            onCancel: @escaping @MainActor @Sendable () -> Void
+        ) {
+            self.onCaptureJPEGData = onCaptureJPEGData
+            self.onCancel = onCancel
+        }
+
+        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+            onCancel()
+        }
+
+        func imagePickerController(
+            _ picker: UIImagePickerController,
+            didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]
+        ) {
+            let capturedImage = (info[.editedImage] as? UIImage) ?? (info[.originalImage] as? UIImage)
+            guard let capturedImage else {
+                onCancel()
+                return
+            }
+            let deliver = onCaptureJPEGData
+            let cancel = onCancel
+            Task.detached(priority: .userInitiated) {
+                let rawJPEG = capturedImage.jpegData(compressionQuality: 0.85)
+                let bounded = rawJPEG.map { RootAgentView.encodePickedPhotoJPEG($0) }
+                await MainActor.run {
+                    if let bounded, !bounded.isEmpty {
+                        deliver(bounded)
+                    } else {
+                        cancel()
+                    }
+                }
+            }
+        }
+    }
+}
+
 // MARK: - Scrollable Live Dictation Transcript Preview
 
 private struct DictationTranscriptPreview: View {
@@ -2258,7 +2701,7 @@ private struct DictationTranscriptPreview: View {
                     }
                 }
             }
-            .defaultScrollAnchor(.bottom)
+            .defaultScrollAnchor(.bottom, for: .initialOffset)
             .scrollBounceBehavior(.basedOnSize)
             .frame(height: clampedHeight)
             .background(ZDRColor.surface, in: shape)
@@ -2378,18 +2821,30 @@ struct ZDRSessionMarkdownTransferable: Transferable, Sendable {
 /// never invalidate `IsolatedConversationStreamView.body`.
 @MainActor
 final class StreamScrollTracker {
+    static let autoFollowMinInterval: Duration = .milliseconds(75)
+
     var latestMetrics: StreamScrollMetrics = .zero
     var autoFollow: StreamAutoFollowState
     var hapticTracker = StreamHapticMilestoneTracker()
+    var lastAutoFollowScrollAt: ContinuousClock.Instant?
 
     init(isAutoFollowing: Bool = true) {
         self.autoFollow = StreamAutoFollowState(isAutoFollowing: isAutoFollowing)
+    }
+
+    func shouldPerformThrottledAutoFollow(now: ContinuousClock.Instant = .now) -> Bool {
+        if let last = lastAutoFollowScrollAt, now - last < Self.autoFollowMinInterval {
+            return false
+        }
+        lastAutoFollowScrollAt = now
+        return true
     }
 
     func resetForSessionSwitch() {
         autoFollow.resetForSessionSwitch()
         latestMetrics = .zero
         hapticTracker.reset()
+        lastAutoFollowScrollAt = nil
     }
 }
 
@@ -2410,7 +2865,6 @@ struct IsolatedConversationStreamView: View {
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
 
     @FocusState private var isFindFieldFocused: Bool
-    @State private var scrollPosition = ScrollPosition(edge: .bottom)
     @State private var scrollTracker: StreamScrollTracker
     @State private var showScrollToBottomOrb: Bool
     @State private var baselineMessageIDs: Set<String> = []
@@ -2516,21 +2970,26 @@ struct IsolatedConversationStreamView: View {
             }
 
             ZStack {
-                if isEmpty {
-                    IsolatedEmptyCanvasView(
-                        coordinator: coordinator,
-                        canvasState: canvasState,
-                        isComposerFocused: isComposerFocused,
-                        onSendHaptic: { sendHapticTick += 1 },
-                        onSelectionHaptic: { selectionHapticTick += 1 }
-                    )
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .transition(.opacity)
-                } else {
-                    conversationScrollView
-                        .id(coordinator.activeSessionID)
+                conversationScrollView
+                    .id(coordinator.activeSessionID)
+                    .opacity(isEmpty ? 0 : 1)
+                    .allowsHitTesting(!isEmpty)
+                    .accessibilityHidden(isEmpty)
+
+                Group {
+                    if isEmpty {
+                        IsolatedEmptyCanvasView(
+                            coordinator: coordinator,
+                            canvasState: canvasState,
+                            isComposerFocused: isComposerFocused,
+                            onSendHaptic: { sendHapticTick += 1 },
+                            onSelectionHaptic: { selectionHapticTick += 1 }
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .transition(.opacity)
+                    }
                 }
+                .animation(ZDRMotion.snappy(reduceMotion: reduceMotion), value: isEmpty)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .overlay(alignment: .bottom) {
@@ -2543,7 +3002,7 @@ struct IsolatedConversationStreamView: View {
                     },
                     onScrollToBottom: {
                         selectionHapticTick += 1
-                        scrollToBottom(duration: nil)
+                        canvasState.requestScrollToBottom()
                     }
                 )
             }
@@ -2562,7 +3021,6 @@ struct IsolatedConversationStreamView: View {
                 .transition(.opacity)
             }
         }
-        .animation(ZDRMotion.snappy(reduceMotion: reduceMotion), value: isEmpty)
         .animation(ZDRMotion.snappy(reduceMotion: reduceMotion), value: hasPlanOrTodos)
         .onAppear {
             baselineMessageIDs = Set(coordinator.messages.map(\.id))
@@ -2585,10 +3043,6 @@ struct IsolatedConversationStreamView: View {
             syncOrbVisibility(scrollTracker.autoFollow.showScrollToBottomOrb, animated: false)
             cachedSearchableMessages = []
             baselineMessageIDs = Set(coordinator.messages.map(\.id))
-            scrollPosition.scrollTo(edge: .bottom)
-        }
-        .onChange(of: canvasState.scrollToBottomToken) { _, _ in
-            scrollToBottom(duration: nil)
         }
         .onChange(of: canvasState.pendingFindOpenToken) { _, _ in
             guard !coordinator.messages.isEmpty else { return }
@@ -2652,19 +3106,13 @@ struct IsolatedConversationStreamView: View {
         }
     }
 
-    private func scrollToBottom(duration: TimeInterval?) {
-        scrollTracker.autoFollow.pinToBottom()
-        syncOrbVisibility(false, animated: true)
-        if reduceMotion {
-            scrollPosition.scrollTo(edge: .bottom)
-        } else if let duration {
-            withAnimation(.easeOut(duration: duration)) {
-                scrollPosition.scrollTo(edge: .bottom)
+    private func scrollToBottomAnchor(using scrollProxy: ScrollViewProxy, animated: Bool) {
+        if animated {
+            withAnimation(ZDRMotion.smooth(reduceMotion: false)) {
+                scrollProxy.scrollTo("stream-bottom-anchor", anchor: .bottom)
             }
         } else {
-            withAnimation(ZDRMotion.smooth(reduceMotion: false)) {
-                scrollPosition.scrollTo(edge: .bottom)
-            }
+            scrollProxy.scrollTo("stream-bottom-anchor", anchor: .bottom)
         }
     }
 
@@ -2708,6 +3156,7 @@ struct IsolatedConversationStreamView: View {
         let messages = coordinator.messages
         let lastMessage = messages.last
         let isStreamingLast = lastMessage?.isStreaming == true
+        let hasStreamingAssistantRow = messages.contains(where: { $0.role == .assistant && $0.isStreaming })
         let hasLiveImageGenerating = lastMessage?.generatedImages.contains(where: \.isGenerating) == true
         let hasMessageLiveReasoningBox = lastMessage.map {
             $0.role == .assistant && $0.isStreaming && $0.text.isEmpty && !($0.reasoning?.isEmpty ?? true)
@@ -2717,6 +3166,7 @@ struct IsolatedConversationStreamView: View {
         let matchedIDSet: Set<String> = isFindPresented ? Set(canvasState.findState.matchedMessageIDs) : []
         let activeFindQuery = isFindPresented ? canvasState.findState.query : ""
         let copiedMessageID = canvasState.copiedMessageID
+        let allDeviceActionStates = canvasState.deviceActionStates
         let editingMessageID = coordinator.editingUserMessageID
         let isGeneratingNow = coordinator.isGenerating
         let selectedModelID = coordinator.selectedModelID
@@ -2736,7 +3186,6 @@ struct IsolatedConversationStreamView: View {
             }
         }
 
-        let nowForEntrance = Date()
         let rowActions = ConversationRowActionHandler(
             coordinator: coordinator,
             canvasState: canvasState,
@@ -2753,12 +3202,12 @@ struct IsolatedConversationStreamView: View {
                         let rowHighlightQuery: String? = (isFindPresented && matchedIDSet.contains(message.id))
                             ? activeFindQuery
                             : nil
-                        let animateEntrance = !message.isStreaming
+                        let animateEntrance = message.role == .user
                             && !baselineMessageIDs.contains(message.id)
-                            && nowForEntrance.timeIntervalSince(message.timestamp) < 2.0
 
                         if message.role == .assistant && message.isStreaming {
                             LiveStreamingMessageRow(
+                                coordinator: coordinator,
                                 message: message,
                                 draft: coordinator.streamingDraft,
                                 actions: rowActions,
@@ -2774,6 +3223,10 @@ struct IsolatedConversationStreamView: View {
                                 for: message.modelID ?? selectedModelID,
                                 catalogByID: modelsByID
                             )
+                            let rowPrefix = "\(message.id)::"
+                            let rowActionStates: [String: ZDRDeviceActionCardState] = allDeviceActionStates.isEmpty
+                                ? [:]
+                                : allDeviceActionStates.filter { $0.key.hasPrefix(rowPrefix) }
                             ConversationMessageRowView(
                                 message: message,
                                 actions: rowActions,
@@ -2784,6 +3237,7 @@ struct IsolatedConversationStreamView: View {
                                 canRegenerate: !isGeneratingNow && precedingPromptFlags[index],
                                 canEditUserMessage: !isGeneratingNow,
                                 modelLabel: modelLabel,
+                                deviceActionStates: rowActionStates,
                                 animateEntrance: animateEntrance,
                                 reduceMotion: reduceMotion
                             )
@@ -2792,22 +3246,22 @@ struct IsolatedConversationStreamView: View {
                         }
                     }
 
-                    if isGeneratingNow && !hasLiveImageGenerating && !hasMessageLiveReasoningBox {
+                    if isGeneratingNow && !hasStreamingAssistantRow && !hasLiveImageGenerating && !hasMessageLiveReasoningBox {
                         LiveThinkingContainerView(coordinator: coordinator)
                             .id("thinking-row")
                     }
 
                     Color.clear
-                        .frame(height: ZDRSpacing.md)
+                        .frame(height: 64)
                         .id("stream-bottom-anchor")
                 }
+                .scrollTargetLayout()
                 .frame(maxWidth: ZDRSpacing.proseMaxWidth, alignment: .leading)
                 .padding(.horizontal, ZDRSpacing.screenMargin)
                 .padding(.top, ZDRSpacing.sm)
                 .frame(maxWidth: .infinity)
             }
-            .defaultScrollAnchor(.bottom)
-            .scrollPosition($scrollPosition)
+            .defaultScrollAnchor(.bottom, for: .initialOffset)
             .zdrSoftScrollEdge()
             .scrollDismissesKeyboard(.interactively)
             .onChange(of: activeFindMatchID) { _, matchID in
@@ -2820,6 +3274,12 @@ struct IsolatedConversationStreamView: View {
                         scrollProxy.scrollTo(matchID, anchor: .center)
                     }
                 }
+            }
+            .onChange(of: canvasState.scrollToBottomToken) { _, _ in
+                scrollTracker.autoFollow.pinToBottom()
+                scrollTracker.lastAutoFollowScrollAt = .now
+                syncOrbVisibility(false, animated: true)
+                scrollToBottomAnchor(using: scrollProxy, animated: !reduceMotion)
             }
             .onScrollPhaseChange { _, newPhase in
                 scrollTracker.autoFollow.handleScrollPhaseChange(
@@ -2838,21 +3298,34 @@ struct IsolatedConversationStreamView: View {
                     isStreaming: isStreamingLast || coordinator.isGenerating
                 )
                 syncOrbVisibility(scrollTracker.autoFollow.showScrollToBottomOrb, animated: true)
-                if shouldFollow {
-                    if reduceMotion {
-                        scrollPosition.scrollTo(edge: .bottom)
-                    } else {
-                        withAnimation(.easeOut(duration: 0.16)) {
-                            scrollPosition.scrollTo(edge: .bottom)
-                        }
-                    }
+                if shouldFollow && scrollTracker.shouldPerformThrottledAutoFollow() {
+                    scrollProxy.scrollTo("stream-bottom-anchor", anchor: .bottom)
                 }
             }
             .onChange(of: messages.count) { oldCount, newCount in
-                if newCount > oldCount && messages.last?.role == .user {
-                    scrollToBottom(duration: nil)
+                guard newCount > oldCount else { return }
+                let appendedUserOrStartedReply = messages.suffix(2).contains(where: { $0.role == .user })
+                    || coordinator.isGenerating
+                if appendedUserOrStartedReply {
+                    scrollTracker.autoFollow.pinToBottom()
+                    scrollTracker.lastAutoFollowScrollAt = .now
+                    syncOrbVisibility(false, animated: true)
+                    let sessionAtTrigger = coordinator.activeSessionID
+                    let shouldAnimate = !reduceMotion
+                    Task { @MainActor in
+                        await Task.yield()
+                        guard coordinator.activeSessionID == sessionAtTrigger else { return }
+                        scrollToBottomAnchor(using: scrollProxy, animated: shouldAnimate)
+                    }
                 } else if scrollTracker.autoFollow.isAutoFollowing {
-                    scrollToBottom(duration: 0.18)
+                    scrollTracker.lastAutoFollowScrollAt = .now
+                    let sessionAtTrigger = coordinator.activeSessionID
+                    let shouldAnimate = !reduceMotion
+                    Task { @MainActor in
+                        await Task.yield()
+                        guard coordinator.activeSessionID == sessionAtTrigger else { return }
+                        scrollToBottomAnchor(using: scrollProxy, animated: shouldAnimate)
+                    }
                 }
             }
             .onChange(of: coordinator.isGenerating) { _, nowGenerating in
@@ -2963,6 +3436,11 @@ struct ConversationRowActionHandler {
         canvasState.requestScrollToBottom()
         Task { await coordinator.regenerateImage(messageID: messageID, imageID: imageID) }
     }
+
+    func triggerDeviceAction(_ proposal: ZDRDeviceActionProposal, messageID: String) {
+        onSelectionHaptic()
+        canvasState.performDeviceAction(proposal, messageID: messageID)
+    }
 }
 
 // MARK: - Equatable Settled Message Row Leaf (`P0.1`, `P0.2`, `P0.3`)
@@ -2979,10 +3457,12 @@ private struct ConversationMessageRowView: View, Equatable {
     let canRegenerate: Bool
     let canEditUserMessage: Bool
     let modelLabel: String
+    let deviceActionStates: [String: ZDRDeviceActionCardState]
     let animateEntrance: Bool
     let reduceMotion: Bool
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.openURL) private var openURL
 
     nonisolated static func == (lhs: ConversationMessageRowView, rhs: ConversationMessageRowView) -> Bool {
         lhs.message == rhs.message
@@ -2993,6 +3473,7 @@ private struct ConversationMessageRowView: View, Equatable {
             && lhs.canRegenerate == rhs.canRegenerate
             && lhs.canEditUserMessage == rhs.canEditUserMessage
             && lhs.modelLabel == rhs.modelLabel
+            && lhs.deviceActionStates == rhs.deviceActionStates
             && lhs.animateEntrance == rhs.animateEntrance
             && lhs.reduceMotion == rhs.reduceMotion
     }
@@ -3089,9 +3570,16 @@ private struct ConversationMessageRowView: View, Equatable {
                         }
                     }
 
-                    if !message.text.isEmpty {
+                    let parsedActions = ZDRDeviceActionParser.extract(
+                        from: message.text,
+                        isStreaming: false
+                    )
+                    let cleanedMarkdown = parsedActions.cleanedMarkdown
+                    let sharePayloadText = cleanedMarkdown.isEmpty ? message.text : cleanedMarkdown
+
+                    if !cleanedMarkdown.isEmpty {
                         EditorialMarkdownView(
-                            markdown: message.text,
+                            markdown: cleanedMarkdown,
                             isStreaming: false,
                             onCopyCode: { SafePasteboard.copySensitive($0) },
                             onOpenSafeURL: { actions.openSafeURL($0) }
@@ -3103,7 +3591,7 @@ private struct ConversationMessageRowView: View, Equatable {
                             }
 
                             ShareLink(
-                                item: ZDRRedactedTextTransferable(rawText: message.text, coordinator: actions.coordinator),
+                                item: ZDRRedactedTextTransferable(rawText: sharePayloadText, coordinator: actions.coordinator),
                                 preview: SharePreview("Response")
                             ) {
                                 Label("Share response", systemImage: "square.and.arrow.up")
@@ -3117,8 +3605,37 @@ private struct ConversationMessageRowView: View, Equatable {
                         }
                     }
 
-                    if !message.text.isEmpty {
-                        assistantActionRow
+                    if !parsedActions.actions.isEmpty {
+                        VStack(alignment: .leading, spacing: ZDRSpacing.xs) {
+                            ForEach(parsedActions.actions) { proposal in
+                                let stateKey = RootCanvasUIState.deviceActionStateKey(
+                                    messageID: message.id,
+                                    proposalID: proposal.id
+                                )
+                                let cardState = deviceActionStates[stateKey] ?? .idle
+                                ZDRDeviceActionCard(
+                                    systemImage: ZDRDeviceActionPresentation.systemImage(for: proposal.kind),
+                                    title: proposal.title,
+                                    subtitle: ZDRDeviceActionPresentation.subtitle(for: proposal),
+                                    notes: proposal.notes,
+                                    actionTitle: ZDRDeviceActionPresentation.actionTitle(for: proposal.kind),
+                                    state: cardState,
+                                    onAction: {
+                                        actions.triggerDeviceAction(proposal, messageID: message.id)
+                                    },
+                                    onOpenSettings: {
+                                        if let settingsURL = URL(string: UIApplication.openSettingsURLString) {
+                                            openURL(settingsURL)
+                                        }
+                                    }
+                                )
+                                .accessibilityIdentifier("message.deviceActionCard.\(proposal.id)")
+                            }
+                        }
+                    }
+
+                    if !cleanedMarkdown.isEmpty || !parsedActions.actions.isEmpty {
+                        assistantActionRow(shareText: sharePayloadText)
                     }
                 }
                 .zdrMessageEntrance(isUserMessage: false, shouldAnimateEntrance: animateEntrance)
@@ -3159,12 +3676,13 @@ private struct ConversationMessageRowView: View, Equatable {
         .accessibilityIdentifier("message.findMatchBadge")
     }
 
-    private var assistantActionRow: some View {
+    private func assistantActionRow(shareText: String) -> some View {
         let metadataView = HStack(spacing: 5) {
             Text(modelLabel)
                 .font(ZDRTypography.micro)
                 .foregroundStyle(ZDRColor.inkTertiary)
                 .lineLimit(1)
+                .truncationMode(.tail)
 
             if let duration = message.formattedResponseDuration {
                 Text("·")
@@ -3182,44 +3700,26 @@ private struct ConversationMessageRowView: View, Equatable {
             }
         }
 
-        let actionsView = HStack(spacing: ZDRSpacing.sm) {
+        let actionsView = HStack(spacing: 0) {
             Button { actions.copyAssistantMessage(message) } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
-                        .font(.caption)
-                        .contentTransition(.symbolEffect(.replace))
-                    if !dynamicTypeSize.isAccessibilitySize {
-                        Text(isCopied ? "Copied" : "Copy")
-                            .font(ZDRTypography.micro)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-                }
-                .foregroundStyle(isCopied ? ZDRColor.positive : ZDRColor.inkTertiary)
-                .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: ZDRSpacing.minTouchTarget, alignment: .leading)
-                .fixedSize(horizontal: true, vertical: false)
-                .contentShape(Rectangle())
+                Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                    .font(.subheadline)
+                    .contentTransition(.symbolEffect(.replace))
+                    .foregroundStyle(isCopied ? ZDRColor.positive : ZDRColor.inkTertiary)
+                    .frame(width: ZDRSpacing.minTouchTarget, height: ZDRSpacing.minTouchTarget)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("message.copyButton")
-            .accessibilityLabel(Text(isCopied ? "Copied response" : "Copy response"))
+            .accessibilityLabel(Text(isCopied ? "Copied" : "Copy response"))
 
             if canRegenerate {
                 Button { actions.regenerateAssistant(id: message.id) } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.caption)
-                        if !dynamicTypeSize.isAccessibilitySize {
-                            Text("Regenerate")
-                                .font(ZDRTypography.micro)
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
-                        }
-                    }
-                    .foregroundStyle(ZDRColor.inkTertiary)
-                    .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: ZDRSpacing.minTouchTarget, alignment: .leading)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .contentShape(Rectangle())
+                    Image(systemName: "arrow.clockwise")
+                        .font(.subheadline)
+                        .foregroundStyle(ZDRColor.inkTertiary)
+                        .frame(width: ZDRSpacing.minTouchTarget, height: ZDRSpacing.minTouchTarget)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("message.regenerateButton")
@@ -3227,23 +3727,14 @@ private struct ConversationMessageRowView: View, Equatable {
             }
 
             ShareLink(
-                item: ZDRRedactedTextTransferable(rawText: message.text, coordinator: actions.coordinator),
+                item: ZDRRedactedTextTransferable(rawText: shareText, coordinator: actions.coordinator),
                 preview: SharePreview("Response")
             ) {
-                HStack(spacing: 4) {
-                    Image(systemName: "square.and.arrow.up")
-                        .font(.caption)
-                    if !dynamicTypeSize.isAccessibilitySize {
-                        Text("Share")
-                            .font(ZDRTypography.micro)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-                }
-                .foregroundStyle(ZDRColor.inkTertiary)
-                .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: ZDRSpacing.minTouchTarget, alignment: .leading)
-                .fixedSize(horizontal: true, vertical: false)
-                .contentShape(Rectangle())
+                Image(systemName: "square.and.arrow.up")
+                    .font(.subheadline)
+                    .foregroundStyle(ZDRColor.inkTertiary)
+                    .frame(width: ZDRSpacing.minTouchTarget, height: ZDRSpacing.minTouchTarget)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("message.shareButton")
@@ -3252,7 +3743,7 @@ private struct ConversationMessageRowView: View, Equatable {
 
         return Group {
             if dynamicTypeSize.isAccessibilitySize {
-                VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: ZDRSpacing.xxs) {
                     metadataView
                         .padding(.top, ZDRSpacing.xxs)
                     actionsView
@@ -3260,18 +3751,13 @@ private struct ConversationMessageRowView: View, Equatable {
             } else {
                 HStack(spacing: ZDRSpacing.xs) {
                     metadataView
-                        .layoutPriority(0)
-                    Text("·")
-                        .font(ZDRTypography.micro)
-                        .foregroundStyle(ZDRColor.inkTertiary)
-                        .accessibilityHidden(true)
-                    actionsView
                         .layoutPriority(1)
+                    Spacer(minLength: ZDRSpacing.xs)
+                    actionsView
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.top, -ZDRSpacing.xxs)
     }
 }
 
@@ -3280,6 +3766,7 @@ private struct ConversationMessageRowView: View, Equatable {
 /// Observes `StreamingDraftStore` in complete isolation so 120 Hz token deltas never
 /// invalidate settled historical `ConversationMessageRowView` rows.
 private struct LiveStreamingMessageRow: View {
+    let coordinator: HarnessCoordinator
     let message: ChatMessage
     let draft: StreamingDraftStore
     let actions: ConversationRowActionHandler
@@ -3290,14 +3777,24 @@ private struct LiveStreamingMessageRow: View {
     var body: some View {
         let draftMatches = draft.messageID == message.id
         let liveText = (draftMatches && !draft.text.isEmpty) ? draft.text : message.text
+        let parsedLive = ZDRDeviceActionParser.extract(from: liveText, isStreaming: true)
+        let visibleMarkdown = parsedLive.cleanedMarkdown
         let liveReasoning = (draftMatches && !draft.reasoning.isEmpty) ? draft.reasoning : (message.reasoning ?? "")
         let liveWordCount = (draftMatches && !draft.reasoning.isEmpty)
             ? draft.reasoningWordCount
             : message.reasoningWordCount
         let liveDuration: Int? = message.reasoningDurationSeconds
             ?? ((draftMatches && draft.thinkingElapsedSeconds > 0) ? draft.thinkingElapsedSeconds : nil)
+        let isVisiblyEmpty = visibleMarkdown.isEmpty
+            && liveReasoning.isEmpty
+            && message.toolCalls.isEmpty
+            && message.generatedImages.isEmpty
 
         VStack(alignment: .leading, spacing: ZDRSpacing.sm) {
+            if isVisiblyEmpty {
+                IsolatedThinkingRowView(coordinator: coordinator)
+            }
+
             if !liveReasoning.isEmpty {
                 ZDRReasoningDisclosure(
                     durationSeconds: liveDuration,
@@ -3356,10 +3853,11 @@ private struct LiveStreamingMessageRow: View {
                 }
             }
 
-            if !liveText.isEmpty {
+            if !visibleMarkdown.isEmpty {
                 EditorialMarkdownView(
-                    markdown: liveText,
+                    markdown: visibleMarkdown,
                     isStreaming: true,
+                    streamID: "main-\(message.id)",
                     onCopyCode: { SafePasteboard.copySensitive($0) },
                     onOpenSafeURL: { actions.openSafeURL($0) }
                 )
@@ -3528,7 +4026,6 @@ private struct IsolatedThinkingRowView: View {
                 status: verb,
                 elapsedSeconds: coordinator.thinkingElapsedSeconds
             )
-            .padding(.top, -ZDRSpacing.sm)
             .transition(.opacity)
             .animation(ZDRMotion.snappy(reduceMotion: reduceMotion), value: verb)
         }
@@ -3987,7 +4484,6 @@ private struct IsolatedEmptyCanvasView: View {
                     } else {
                         onSendHaptic()
                         isComposerFocused.wrappedValue = false
-                        canvasState.requestScrollToBottom()
                         Task { await coordinator.sendPrompt(card.prompt) }
                     }
                 } label: {
@@ -4259,6 +4755,12 @@ final class RootCanvasUIState {
     var findState = ZDRConversationFindState()
     var pendingFindOpenToken: UInt64 = 0
     var pendingFindQuery: String = ""
+    var pendingFileImporterToken: UInt64 = 0
+    var attachmentNotice: String?
+    var deviceActionStates: [String: ZDRDeviceActionCardState] = [:]
+    var pendingDeviceLoginAfterSheetDismiss = false
+    var pendingNextActiveSheet: ActiveCoordinatorSheet?
+    private let deviceActionExecutor: any ZDRDeviceActionPerforming
     private var copyFeedbackResetTask: Task<Void, Never>?
 
     init(
@@ -4268,7 +4770,8 @@ final class RootCanvasUIState {
         hasMessages: Bool = false,
         hasComposerDraft: Bool = false,
         hasSessionChanges: Bool = false,
-        hasLaunched: Bool = true
+        hasLaunched: Bool = true,
+        deviceActionExecutor: any ZDRDeviceActionPerforming = EventKitDeviceActionExecutor.shared
     ) {
         self.expandedDiff = expandedDiff
         self.lightboxImage = lightboxImage
@@ -4277,6 +4780,7 @@ final class RootCanvasUIState {
         self.hasComposerDraft = hasComposerDraft
         self.hasSessionChanges = hasSessionChanges
         self.hasLaunched = hasLaunched
+        self.deviceActionExecutor = deviceActionExecutor
     }
 
     func markLaunched() {
@@ -4310,6 +4814,80 @@ final class RootCanvasUIState {
     func requestFindInConversation(initialQuery: String = "") {
         pendingFindQuery = initialQuery
         pendingFindOpenToken &+= 1
+    }
+
+    func requestOpenFileImporter() {
+        pendingFileImporterToken &+= 1
+    }
+
+    nonisolated static func deviceActionStateKey(messageID: String, proposalID: String) -> String {
+        "\(messageID)::\(proposalID)"
+    }
+
+    func deviceActionState(messageID: String, proposalID: String) -> ZDRDeviceActionCardState {
+        deviceActionStates[Self.deviceActionStateKey(messageID: messageID, proposalID: proposalID)] ?? .idle
+    }
+
+    func performDeviceAction(_ proposal: ZDRDeviceActionProposal, messageID: String) {
+        if proposal.kind == .attachFile {
+            requestOpenFileImporter()
+            return
+        }
+        let key = Self.deviceActionStateKey(messageID: messageID, proposalID: proposal.id)
+        let existing = deviceActionStates[key] ?? .idle
+        if case .working = existing { return }
+        if case .completed = existing { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.executeDeviceAction(proposal, messageID: messageID)
+        }
+    }
+
+    func executeDeviceAction(_ proposal: ZDRDeviceActionProposal, messageID: String) async {
+        if proposal.kind == .attachFile {
+            requestOpenFileImporter()
+            return
+        }
+        let key = Self.deviceActionStateKey(messageID: messageID, proposalID: proposal.id)
+        let existing = deviceActionStates[key] ?? .idle
+        if case .working = existing { return }
+        if case .completed = existing { return }
+        deviceActionStates[key] = .working
+        let outcome = await deviceActionExecutor.execute(proposal)
+        deviceActionStates[key] = outcome
+    }
+
+    func queueDeviceLoginAfterSheetDismiss(on coordinator: HarnessCoordinator) {
+        if Self.modalSheet(from: coordinator.activeSheet) != nil {
+            pendingNextActiveSheet = nil
+            pendingDeviceLoginAfterSheetDismiss = true
+            coordinator.activeSheet = nil
+        } else {
+            showDeviceLogin = true
+        }
+    }
+
+    func queueActiveSheetTransition(
+        to nextSheet: ActiveCoordinatorSheet,
+        on coordinator: HarnessCoordinator
+    ) {
+        if Self.modalSheet(from: coordinator.activeSheet) != nil {
+            pendingDeviceLoginAfterSheetDismiss = false
+            pendingNextActiveSheet = nextSheet
+            coordinator.activeSheet = nil
+        } else {
+            coordinator.activeSheet = nextSheet
+        }
+    }
+
+    func flushPendingSheetTransitionAfterDismiss(on coordinator: HarnessCoordinator) {
+        if pendingDeviceLoginAfterSheetDismiss {
+            pendingDeviceLoginAfterSheetDismiss = false
+            showDeviceLogin = true
+        } else if let nextSheet = pendingNextActiveSheet {
+            pendingNextActiveSheet = nil
+            coordinator.activeSheet = nextSheet
+        }
     }
 
     static func modalSheet(from activeSheet: ActiveCoordinatorSheet?) -> ActiveCoordinatorSheet? {
@@ -4419,7 +4997,9 @@ final class RootCanvasUIState {
     }
 
     func copyMessageText(_ message: ChatMessage, resetDelay: Duration = .seconds(1.5)) {
-        SafePasteboard.copySensitive(message.text)
+        let parsed = ZDRDeviceActionParser.extract(from: message.text, isStreaming: false)
+        let copyText = parsed.cleanedMarkdown.isEmpty ? message.text : parsed.cleanedMarkdown
+        SafePasteboard.copySensitive(copyText)
         copiedMessageID = message.id
         copyFeedbackResetTask?.cancel()
         copyFeedbackResetTask = Task { @MainActor [weak self] in
@@ -4445,6 +5025,8 @@ final class RootCanvasUIState {
         lightboxImage = nil
         pendingExternalURL = nil
         pendingFindQuery = ""
+        attachmentNotice = nil
+        deviceActionStates.removeAll()
         findState.closeAndWipe()
     }
 }

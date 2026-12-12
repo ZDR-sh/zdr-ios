@@ -56,8 +56,19 @@ public struct CloudToolCallAccumulator: Sendable, Equatable {
 public struct ZDRSSEParser: Sendable {
     public static let maxLineBytes = 2 * 1024 * 1024 // 2 MiB
 
+    public struct SSEStreamError: Sendable, Equatable {
+        public let code: String?
+        public let message: String
+
+        public init(code: String?, message: String) {
+            self.code = code
+            self.message = message
+        }
+    }
+
     public let maxLineBytes: Int
     public private(set) var droppedOversizedLineCount: Int = 0
+    public private(set) var streamError: SSEStreamError?
 
     private var buffer = Data()
     private var discardingOversizedLine = false
@@ -212,8 +223,41 @@ public struct ZDRSSEParser: Sendable {
             }
         }
 
+        struct SSEErrorDTO: Decodable {
+            let code: String?
+            let type: String?
+            let message: String?
+
+            private enum CodingKeys: String, CodingKey {
+                case code
+                case type
+                case message
+            }
+
+            init(from decoder: Decoder) throws {
+                if let single = try? decoder.singleValueContainer(),
+                   let str = try? single.decode(String.self) {
+                    self.code = nil
+                    self.type = nil
+                    self.message = str
+                    return
+                }
+                let c = try decoder.container(keyedBy: CodingKeys.self)
+                if let strCode = try? c.decodeIfPresent(String.self, forKey: .code) {
+                    self.code = strCode
+                } else if let intCode = try? c.decodeIfPresent(Int.self, forKey: .code) {
+                    self.code = String(intCode)
+                } else {
+                    self.code = nil
+                }
+                self.type = try c.decodeIfPresent(String.self, forKey: .type)
+                self.message = try c.decodeIfPresent(String.self, forKey: .message)
+            }
+        }
+
         let choices: [Choice]?
         let usage: Usage?
+        let error: SSEErrorDTO?
     }
 
     private mutating func processLine(_ rawLine: Data, into emitted: inout [StreamChunk]) -> Bool {
@@ -246,7 +290,10 @@ public struct ZDRSSEParser: Sendable {
             return true
         }
 
-        let parsed = Self.parsePayloadData(payloadSlice)
+        let (parsed, parsedError) = Self.parsePayloadDataDetailed(payloadSlice)
+        if let parsedError, streamError == nil {
+            streamError = parsedError
+        }
         for chunk in parsed {
             toolCallAccumulator.ingest(chunk)
         }
@@ -285,9 +332,27 @@ public struct ZDRSSEParser: Sendable {
 
     /// Directly parses a UTF-8 JSON `data:` payload slice without `Data -> String -> Data` round-trips.
     public static func parsePayloadData(_ dataSlice: Data.SubSequence) -> [StreamChunk] {
+        parsePayloadDataDetailed(dataSlice).chunks
+    }
+
+    internal static func parsePayloadDataDetailed(
+        _ dataSlice: Data.SubSequence
+    ) -> (chunks: [StreamChunk], error: SSEStreamError?) {
         let data = Data(dataSlice)
         guard let decoded = sseDecoderLock.withLock({ try? $0.decode(SSEChatPayload.self, from: data) }) else {
-            return []
+            return ([], nil)
+        }
+
+        var sseError: SSEStreamError?
+        if let err = decoded.error {
+            let rawMessage = err.message?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let rawCode = err.code ?? err.type
+            if !rawMessage.isEmpty || (rawCode?.isEmpty == false) {
+                let message = rawMessage.isEmpty
+                    ? "The stream ended with an unexpected server error."
+                    : SecretScanner.redact(rawMessage).redacted
+                sseError = SSEStreamError(code: rawCode, message: message)
+            }
         }
 
         var chunks: [StreamChunk] = []
@@ -362,7 +427,7 @@ public struct ZDRSSEParser: Sendable {
             )
         }
 
-        return chunks
+        return (chunks, sseError)
     }
 }
 
@@ -682,6 +747,11 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
     private var inFlightModelsTask: Task<[ZdrModelInfo], Error>?
     private var cachedSandboxImages: (images: [CloudSandboxImage], expiresAt: ContinuousClock.Instant)?
     private var inFlightSandboxImagesTask: Task<[CloudSandboxImage], Error>?
+    private var execJobPollBaseDelayMs: Int = 250
+
+    internal func setExecJobPollBaseDelayForTesting(_ ms: Int) {
+        execJobPollBaseDelayMs = max(0, ms)
+    }
 
     internal var sessionConfigurationForTesting: URLSessionConfiguration {
         resolvedSession().configuration
@@ -1145,6 +1215,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
     }
 
     public func fetchModels() async throws -> [ZdrModelInfo] {
+        try Task.checkCancellation()
         guard let key = apiKey, !key.isEmpty else {
             return ZDRModelCatalog.builtinModels
         }
@@ -1153,7 +1224,11 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
             return cached.models
         }
         if let existingTask = inFlightModelsTask {
-            return try await existingTask.value
+            return try await withTaskCancellationHandler {
+                let result = try await existingTask.value
+                try Task.checkCancellation()
+                return result
+            } onCancel: {}
         }
 
         let task = Task<[ZdrModelInfo], Error> {
@@ -1165,7 +1240,13 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
                 inFlightModelsTask = nil
             }
         }
-        return try await task.value
+        return try await withTaskCancellationHandler {
+            let result = try await task.value
+            try Task.checkCancellation()
+            return result
+        } onCancel: {
+            task.cancel()
+        }
     }
 
     private func performFetchModels(apiKey key: String) async throws -> [ZdrModelInfo] {
@@ -1177,6 +1258,8 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         let response: URLResponse
         do {
             (data, response) = try await performDataRequest(req)
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             return ZDRModelCatalog.builtinModels
         }
@@ -1807,12 +1890,18 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         }
         var result = try decoder.decode(CloudSandboxExecResult.self, from: data)
 
-        // Bug #2 fix: poll `{"job": "<id>"}` until command finishes instead of dropping >50s commands.
+        // Bug #2 fix: poll `{"job": "<id>"}` with bounded stepped backoff until command finishes.
         var polls = 0
         let maxJobPolls = 20
+        let baseDelayMs = execJobPollBaseDelayMs
         while result.running, let jobID = result.jobID, !jobID.isEmpty, polls < maxJobPolls {
             try Task.checkCancellation()
             polls += 1
+            if baseDelayMs > 0 {
+                let delayMs = min(baseDelayMs * polls, 1_000)
+                try await Task.sleep(for: .milliseconds(delayMs))
+                try Task.checkCancellation()
+            }
             var pollReq = makeAuthorizedRequest(url: url, method: "POST", apiKey: key, isWrite: false)
             pollReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
             pollReq.httpBody = try encoder.encode(ExecJobPollBody(job: jobID))
@@ -1825,6 +1914,19 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
                 throw mapSimpleHTTPStatus(pollHTTP.statusCode, headers: pollHTTP, data: pollData)
             }
             result = try decoder.decode(CloudSandboxExecResult.self, from: pollData)
+        }
+        if result.running {
+            result = CloudSandboxExecResult(
+                stdout: result.stdout,
+                stderr: result.stderr.isEmpty ? "Command is still running after polling timed out." : result.stderr,
+                exitCode: result.exitCode == 0 ? 124 : result.exitCode,
+                running: true,
+                jobID: result.jobID,
+                timedOut: true,
+                durationMs: result.durationMs,
+                stdoutTruncated: result.stdoutTruncated,
+                stderrTruncated: result.stderrTruncated
+            )
         }
         return result
     }
@@ -2975,6 +3077,8 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
             var parser = ZDRSSEParser()
             var ttftMs: UInt64?
             var totalOutputTokens: UInt64 = 0
+            var sawDone = false
+            var sawFinishReason = false
 
             func emit(_ chunk: StreamChunk) {
                 if ttftMs == nil {
@@ -2983,6 +3087,9 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
                 }
                 if case .usage(let u) = chunk {
                     totalOutputTokens = u.outputTokens
+                }
+                if case .finish = chunk {
+                    sawFinishReason = true
                 }
                 continuation.yield(.chunk(chunk))
             }
@@ -2993,14 +3100,27 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
                 for chunk in parsedChunks {
                     emit(chunk)
                 }
+                if let sseError = parser.streamError {
+                    throw Self.mapMidStreamError(sseError)
+                }
                 if reachedDone {
+                    sawDone = true
                     break
                 }
             }
 
-            let (flushedChunks, _) = parser.flush()
+            let (flushedChunks, flushedDone) = parser.flush()
             for chunk in flushedChunks {
                 emit(chunk)
+            }
+            if let sseError = parser.streamError {
+                throw Self.mapMidStreamError(sseError)
+            }
+            if flushedDone {
+                sawDone = true
+            }
+            guard sawDone || sawFinishReason else {
+                throw ZDRTransportError.networkFailure("Connection closed before the response finished.")
             }
 
             let elapsedDuration = ContinuousClock.now - startedAt
@@ -3474,6 +3594,28 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         }
     }
 
+    internal nonisolated static func mapMidStreamError(_ error: ZDRSSEParser.SSEStreamError) -> ZDRTransportError {
+        let lowerCode = (error.code ?? "").lowercased()
+        let lowerMessage = error.message.lowercased()
+        if lowerCode.contains("zdr_unavailable") || lowerMessage.contains("zdr_unavailable") {
+            return .zdrRouteUnavailable
+        }
+        if lowerCode.contains("context") || lowerMessage.contains("context_length") || lowerMessage.contains("context window") {
+            return .contextWindowExceeded
+        }
+        if lowerCode.contains("rate_limit") || lowerMessage.contains("rate limit") {
+            return .rateLimited(retryAfterSeconds: 2)
+        }
+        if lowerCode.contains("insufficient") || lowerMessage.contains("insufficient balance") {
+            return .insufficientBalance
+        }
+        let cleaned = error.message.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.isEmpty {
+            return .serverError(statusCode: 200)
+        }
+        return .commandRejected(code: error.code ?? "stream_error", message: cleaned)
+    }
+
     // MARK: - Private Request Helpers
 
     private struct EncodableChatBody: Encodable {
@@ -3537,9 +3679,18 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
             let function: FunctionSpec
         }
 
+        struct StreamOptionsDTO: Encodable {
+            let includeUsage: Bool
+
+            private enum CodingKeys: String, CodingKey {
+                case includeUsage = "include_usage"
+            }
+        }
+
         let model: String
         let messages: [MessageDTO]
         let stream: Bool
+        let streamOptions: StreamOptionsDTO
         let maxTokens: Int
         let reasoningEffort: String?
         let tools: [ToolDefinitionDTO]?
@@ -3548,6 +3699,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
             case model
             case messages
             case stream
+            case streamOptions = "stream_options"
             case maxTokens = "max_tokens"
             case reasoningEffort = "reasoning_effort"
             case tools
@@ -3606,6 +3758,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
             model: chatRequest.model,
             messages: encodedMessages,
             stream: true,
+            streamOptions: .init(includeUsage: true),
             maxTokens: chatRequest.maxTokens,
             reasoningEffort: chatRequest.effort == .off ? nil : chatRequest.effort.rawValue,
             tools: encodedTools

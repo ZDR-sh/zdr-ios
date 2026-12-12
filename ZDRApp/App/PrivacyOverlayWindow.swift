@@ -1,3 +1,4 @@
+import LocalAuthentication
 import SwiftUI
 #if canImport(UIKit)
 import UIKit
@@ -33,6 +34,10 @@ final class PrivacyOverlayWindowController {
 
     var isOverlayInteractive: Bool {
         overlayWindow?.isUserInteractionEnabled ?? false
+    }
+
+    var isOverlayKeyWindow: Bool {
+        overlayWindow?.isKeyWindow ?? false
     }
     #endif
 
@@ -90,6 +95,8 @@ final class PrivacyOverlayWindowController {
             overlayWindow.isHidden = false
             if stealKeyWindow {
                 overlayWindow.makeKeyAndVisible()
+            } else if overlayWindow.isKeyWindow {
+                restorePrimaryKeyWindow(in: overlayWindow.windowScene)
             }
         } else if let scene = activeWindowScene() {
             let window = UIWindow(windowScene: scene)
@@ -127,9 +134,49 @@ final class PrivacyOverlayWindowController {
     #endif
 }
 
+struct UnlockBiometryPresentation: Equatable, Sendable {
+    let title: String
+    let systemImage: String
+
+    static func presentation(for biometryType: LABiometryType) -> UnlockBiometryPresentation {
+        switch biometryType {
+        case .faceID:
+            return UnlockBiometryPresentation(title: "Unlock with Face ID", systemImage: "faceid")
+        case .touchID:
+            return UnlockBiometryPresentation(title: "Unlock with Touch ID", systemImage: "touchid")
+        case .opticID:
+            return UnlockBiometryPresentation(title: "Unlock with Optic ID", systemImage: "opticid")
+        case .none:
+            return UnlockBiometryPresentation(title: "Unlock ZDR.sh", systemImage: "lock.open.fill")
+        @unknown default:
+            return UnlockBiometryPresentation(title: "Unlock ZDR.sh", systemImage: "lock.open.fill")
+        }
+    }
+
+    static func current() -> UnlockBiometryPresentation {
+        let context = LAContext()
+        var authError: NSError?
+        guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &authError) else {
+            return presentation(for: .none)
+        }
+        return presentation(for: context.biometryType)
+    }
+}
+
 struct PrivacyOverlayContainerView: View {
     let mode: PrivacyOverlayMode
     let onUnlock: @MainActor () -> Void
+    private let unlockPresentation: UnlockBiometryPresentation
+
+    init(
+        mode: PrivacyOverlayMode,
+        unlockPresentation: UnlockBiometryPresentation = UnlockBiometryPresentation.current(),
+        onUnlock: @escaping @MainActor () -> Void
+    ) {
+        self.mode = mode
+        self.unlockPresentation = unlockPresentation
+        self.onUnlock = onUnlock
+    }
 
     var body: some View {
         switch mode {
@@ -155,7 +202,7 @@ struct PrivacyOverlayContainerView: View {
                     Button {
                         onUnlock()
                     } label: {
-                        Label("Unlock with Face ID", systemImage: "faceid")
+                        Label(unlockPresentation.title, systemImage: unlockPresentation.systemImage)
                             .font(ZDRTypography.control)
                             .frame(minHeight: ZDRSpacing.minTouchTarget)
                             .padding(.horizontal, ZDRSpacing.lg)

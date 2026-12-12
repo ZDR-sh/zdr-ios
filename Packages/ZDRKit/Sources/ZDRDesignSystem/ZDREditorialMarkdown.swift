@@ -12,28 +12,33 @@ import SwiftUI
 public struct EditorialMarkdownView: View, Equatable {
     public let markdown: String
     public let isStreaming: Bool
+    public let streamID: String?
     public let onCopyCode: ((String) -> Void)?
     public let onOpenSafeURL: ((URL) -> Void)?
 
     public init(
         markdown: String,
         isStreaming: Bool = false,
+        streamID: String? = nil,
         onCopyCode: ((String) -> Void)? = nil,
         onOpenSafeURL: ((URL) -> Void)? = nil
     ) {
         self.markdown = markdown
         self.isStreaming = isStreaming
+        self.streamID = streamID
         self.onCopyCode = onCopyCode
         self.onOpenSafeURL = onOpenSafeURL
     }
 
     public nonisolated static func == (lhs: EditorialMarkdownView, rhs: EditorialMarkdownView) -> Bool {
-        lhs.markdown == rhs.markdown && lhs.isStreaming == rhs.isStreaming
+        lhs.markdown == rhs.markdown
+            && lhs.isStreaming == rhs.isStreaming
+            && lhs.streamID == rhs.streamID
     }
 
     public var body: some View {
         let (blocks, hasOpenCodeFence): ([MarkdownBlock], Bool) = isStreaming
-            ? ZDRMarkdownCache.shared.streamingBlocks(for: markdown)
+            ? ZDRMarkdownCache.shared.streamingBlocks(for: markdown, streamID: streamID)
             : (ZDRMarkdownCache.shared.blocks(for: markdown), false)
         let trailingBlockID = Self.streamingBlockID(for: blocks, isStreaming: isStreaming)
 
@@ -44,6 +49,7 @@ public struct EditorialMarkdownView: View, Equatable {
                     block: block,
                     isStreamingBlock: isTrailingStreaming,
                     deferSyntaxHighlighting: isTrailingStreaming && hasOpenCodeFence,
+                    streamID: streamID,
                     onCopyCode: onCopyCode
                 )
                 .equatable()
@@ -207,6 +213,7 @@ private struct MarkdownBlockRow: View, Equatable {
     let block: MarkdownBlock
     let isStreamingBlock: Bool
     let deferSyntaxHighlighting: Bool
+    let streamID: String?
     let onCopyCode: ((String) -> Void)?
 
     @ScaledMetric(relativeTo: .body) private var bulletSize: CGFloat = 5
@@ -215,6 +222,7 @@ private struct MarkdownBlockRow: View, Equatable {
         lhs.block == rhs.block
             && lhs.isStreamingBlock == rhs.isStreamingBlock
             && lhs.deferSyntaxHighlighting == rhs.deferSyntaxHighlighting
+            && lhs.streamID == rhs.streamID
     }
 
     var body: some View {
@@ -237,7 +245,8 @@ private struct MarkdownBlockRow: View, Equatable {
                 text,
                 baseFontKey: fontKey,
                 baseFont: headingFont,
-                cacheResult: !isStreamingBlock
+                cacheResult: !isStreamingBlock,
+                streamID: streamID
             )
             inlineBlockText(attributed, isStreaming: isStreamingBlock)
                 .font(headingFont)
@@ -251,7 +260,8 @@ private struct MarkdownBlockRow: View, Equatable {
                 text,
                 baseFontKey: "prose",
                 baseFont: ZDRTypography.prose,
-                cacheResult: !isStreamingBlock
+                cacheResult: !isStreamingBlock,
+                streamID: streamID
             )
             inlineBlockText(attributed, isStreaming: isStreamingBlock)
                 .font(ZDRTypography.prose)
@@ -271,7 +281,8 @@ private struct MarkdownBlockRow: View, Equatable {
                         item.text,
                         baseFontKey: "prose",
                         baseFont: ZDRTypography.prose,
-                        cacheResult: !isItemStreaming
+                        cacheResult: !isItemStreaming,
+                        streamID: streamID
                     )
                     HStack(alignment: .firstTextBaseline, spacing: ZDRSpacing.xs) {
                         unorderedBulletMarker(depth: item.depth)
@@ -299,7 +310,8 @@ private struct MarkdownBlockRow: View, Equatable {
                         item.text,
                         baseFontKey: "prose",
                         baseFont: ZDRTypography.prose,
-                        cacheResult: !isItemStreaming
+                        cacheResult: !isItemStreaming,
+                        streamID: streamID
                     )
                     HStack(alignment: .firstTextBaseline, spacing: ZDRSpacing.xs) {
                         Text("\(item.ordinal).")
@@ -329,7 +341,8 @@ private struct MarkdownBlockRow: View, Equatable {
                         item.text,
                         baseFontKey: "prose",
                         baseFont: ZDRTypography.prose,
-                        cacheResult: !isItemStreaming
+                        cacheResult: !isItemStreaming,
+                        streamID: streamID
                     )
                     HStack(alignment: .firstTextBaseline, spacing: ZDRSpacing.xs) {
                         Image(systemName: item.isChecked ? "checkmark.circle.fill" : "circle")
@@ -352,7 +365,8 @@ private struct MarkdownBlockRow: View, Equatable {
                 text,
                 baseFontKey: "prose",
                 baseFont: ZDRTypography.prose,
-                cacheResult: !isStreamingBlock
+                cacheResult: !isStreamingBlock,
+                streamID: streamID
             )
             inlineBlockText(attributed, isStreaming: isStreamingBlock)
                 .font(ZDRTypography.prose)
@@ -495,6 +509,10 @@ public final class ZDRTextCacheKey: NSObject, @unchecked Sendable {
 public final class ZDRMarkdownCache: @unchecked Sendable {
     public static let shared = ZDRMarkdownCache()
 
+    /// Maximum concurrent volatile streaming caches retained before LRU eviction.
+    public static let maxConcurrentStreamingSlots: Int = 4
+    private static let defaultStreamID: String = "default"
+
     private final class Box<Value>: NSObject {
         let value: Value
         init(_ value: Value) {
@@ -508,17 +526,14 @@ public final class ZDRMarkdownCache: @unchecked Sendable {
         var lastFullMarkdown: String = ""
         var lastFullBlocks: [MarkdownBlock] = []
         var lastHasOpenCodeFence: Bool = false
-
-        var isEmpty: Bool {
-            settledPrefix.isEmpty && settledBlocks.isEmpty && lastFullMarkdown.isEmpty && lastFullBlocks.isEmpty
-        }
+        var lastAccessSequence: UInt64 = 0
     }
 
     private struct VolatileInlineSlot {
         var raw: String = ""
         var baseFontKey: String = ""
         var attributed: AttributedString = AttributedString()
-        var isPopulated: Bool = false
+        var lastAccessSequence: UInt64 = 0
     }
 
     private let blockCache = NSCache<ZDRTextCacheKey, Box<[MarkdownBlock]>>()
@@ -528,8 +543,9 @@ public final class ZDRMarkdownCache: @unchecked Sendable {
     private let diffCache = NSCache<ZDRTextCacheKey, Box<ParsedDiff>>()
 
     private let volatileLock = NSLock()
-    private var streamingState = VolatileStreamingState()
-    private var volatileInline = VolatileInlineSlot()
+    private var streamingStates: [String: VolatileStreamingState] = [:]
+    private var volatileInlineSlots: [String: VolatileInlineSlot] = [:]
+    private var streamingAccessClock: UInt64 = 0
 
     public init(countLimit: Int = 256, totalCostLimit: Int = 8 * 1024 * 1024) {
         blockCache.countLimit = countLimit
@@ -542,6 +558,35 @@ public final class ZDRMarkdownCache: @unchecked Sendable {
         linesCache.totalCostLimit = totalCostLimit
         diffCache.countLimit = max(64, countLimit / 2)
         diffCache.totalCostLimit = totalCostLimit
+    }
+
+    private static func normalizedStreamID(_ streamID: String?) -> String {
+        guard let streamID, !streamID.isEmpty else { return defaultStreamID }
+        return streamID
+    }
+
+    private func evictStreamingLRUIfNeeded(keeping activeKey: String) {
+        while streamingStates.count > Self.maxConcurrentStreamingSlots {
+            guard let victim = streamingStates
+                .filter({ $0.key != activeKey })
+                .min(by: { $0.value.lastAccessSequence < $1.value.lastAccessSequence })?.key
+            else {
+                break
+            }
+            streamingStates.removeValue(forKey: victim)
+        }
+    }
+
+    private func evictInlineLRUIfNeeded(keeping activeKey: String) {
+        while volatileInlineSlots.count > Self.maxConcurrentStreamingSlots {
+            guard let victim = volatileInlineSlots
+                .filter({ $0.key != activeKey })
+                .min(by: { $0.value.lastAccessSequence < $1.value.lastAccessSequence })?.key
+            else {
+                break
+            }
+            volatileInlineSlots.removeValue(forKey: victim)
+        }
     }
 
     public func blocks(for markdown: String) -> [MarkdownBlock] {
@@ -566,29 +611,44 @@ public final class ZDRMarkdownCache: @unchecked Sendable {
 
     /// Incrementally parses live streaming markdown without inserting transient prefixes
     /// into the shared `blockCache`, keeping settled historical messages resident in RAM.
-    public func streamingBlocks(for markdown: String) -> (blocks: [MarkdownBlock], hasOpenCodeFence: Bool) {
+    /// Keyed per `streamID` (bounded LRU of 4 slots) so concurrent streams never evict each other.
+    public func streamingBlocks(
+        for markdown: String,
+        streamID: String? = nil
+    ) -> (blocks: [MarkdownBlock], hasOpenCodeFence: Bool) {
         guard !markdown.isEmpty else {
             return ([], false)
         }
 
+        let resolvedStreamID = Self.normalizedStreamID(streamID)
+
         volatileLock.lock()
-        if streamingState.lastFullMarkdown == markdown {
-            let result = (streamingState.lastFullBlocks, streamingState.lastHasOpenCodeFence)
+        if var existing = streamingStates[resolvedStreamID], existing.lastFullMarkdown == markdown {
+            streamingAccessClock &+= 1
+            existing.lastAccessSequence = streamingAccessClock
+            streamingStates[resolvedStreamID] = existing
+            let result = (existing.lastFullBlocks, existing.lastHasOpenCodeFence)
             volatileLock.unlock()
             return result
         }
-        let cachedPrefix = streamingState.settledPrefix
-        let cachedPrefixBlocks = streamingState.settledBlocks
+        let existingState = streamingStates[resolvedStreamID]
+        let cachedPrefix = existingState?.settledPrefix ?? ""
+        let cachedPrefixBlocks = existingState?.settledBlocks ?? []
         volatileLock.unlock()
 
         if markdown.utf8.count > EditorialMarkdownParser.maxParsedBytes {
             let fallback = EditorialMarkdownParser.parse(markdown)
             volatileLock.lock()
-            streamingState.settledPrefix = ""
-            streamingState.settledBlocks = []
-            streamingState.lastFullMarkdown = markdown
-            streamingState.lastFullBlocks = fallback
-            streamingState.lastHasOpenCodeFence = false
+            streamingAccessClock &+= 1
+            streamingStates[resolvedStreamID] = VolatileStreamingState(
+                settledPrefix: "",
+                settledBlocks: [],
+                lastFullMarkdown: markdown,
+                lastFullBlocks: fallback,
+                lastHasOpenCodeFence: false,
+                lastAccessSequence: streamingAccessClock
+            )
+            evictStreamingLRUIfNeeded(keeping: resolvedStreamID)
             volatileLock.unlock()
             return (fallback, false)
         }
@@ -620,11 +680,16 @@ public final class ZDRMarkdownCache: @unchecked Sendable {
         combined.append(contentsOf: tailBlocks)
 
         volatileLock.lock()
-        streamingState.settledPrefix = split.settledPrefix
-        streamingState.settledBlocks = prefixBlocks
-        streamingState.lastFullMarkdown = markdown
-        streamingState.lastFullBlocks = combined
-        streamingState.lastHasOpenCodeFence = split.hasOpenCodeFence
+        streamingAccessClock &+= 1
+        streamingStates[resolvedStreamID] = VolatileStreamingState(
+            settledPrefix: split.settledPrefix,
+            settledBlocks: prefixBlocks,
+            lastFullMarkdown: markdown,
+            lastFullBlocks: combined,
+            lastHasOpenCodeFence: split.hasOpenCodeFence,
+            lastAccessSequence: streamingAccessClock
+        )
+        evictStreamingLRUIfNeeded(keeping: resolvedStreamID)
         volatileLock.unlock()
 
         return (combined, split.hasOpenCodeFence)
@@ -634,16 +699,21 @@ public final class ZDRMarkdownCache: @unchecked Sendable {
         _ raw: String,
         baseFontKey: String,
         baseFont: Font = ZDRTypography.prose,
-        cacheResult: Bool = true
+        cacheResult: Bool = true,
+        streamID: String? = nil
     ) -> AttributedString {
         guard !raw.isEmpty else { return AttributedString() }
         if !cacheResult {
+            let resolvedStreamID = Self.normalizedStreamID(streamID)
             volatileLock.lock()
-            if volatileInline.isPopulated
-                && volatileInline.baseFontKey == baseFontKey
-                && volatileInline.raw == raw
+            if var slot = volatileInlineSlots[resolvedStreamID],
+               slot.baseFontKey == baseFontKey,
+               slot.raw == raw
             {
-                let hit = volatileInline.attributed
+                streamingAccessClock &+= 1
+                slot.lastAccessSequence = streamingAccessClock
+                volatileInlineSlots[resolvedStreamID] = slot
+                let hit = slot.attributed
                 volatileLock.unlock()
                 return hit
             }
@@ -651,10 +721,14 @@ public final class ZDRMarkdownCache: @unchecked Sendable {
 
             let parsed = EditorialMarkdownView.parseInlineAttributed(raw, baseFont: baseFont)
             volatileLock.lock()
-            volatileInline.raw = raw
-            volatileInline.baseFontKey = baseFontKey
-            volatileInline.attributed = parsed
-            volatileInline.isPopulated = true
+            streamingAccessClock &+= 1
+            volatileInlineSlots[resolvedStreamID] = VolatileInlineSlot(
+                raw: raw,
+                baseFontKey: baseFontKey,
+                attributed: parsed,
+                lastAccessSequence: streamingAccessClock
+            )
+            evictInlineLRUIfNeeded(keeping: resolvedStreamID)
             volatileLock.unlock()
             return parsed
         }
@@ -682,12 +756,8 @@ public final class ZDRMarkdownCache: @unchecked Sendable {
         colorScheme: ColorScheme = .dark,
         isHighContrast: Bool = false
     ) -> AttributedString {
-        let key = syntaxCacheKey(
-            code: code,
-            language: language,
-            colorScheme: colorScheme,
-            isHighContrast: isHighContrast
-        )
+        _ = (colorScheme, isHighContrast)
+        let key = syntaxCacheKey(code: code, language: language)
         if let cached = highlightCache.object(forKey: key) {
             return cached.value
         }
@@ -702,12 +772,8 @@ public final class ZDRMarkdownCache: @unchecked Sendable {
         colorScheme: ColorScheme = .dark,
         isHighContrast: Bool = false
     ) -> AttributedString? {
-        let key = syntaxCacheKey(
-            code: code,
-            language: language,
-            colorScheme: colorScheme,
-            isHighContrast: isHighContrast
-        )
+        _ = (colorScheme, isHighContrast)
+        let key = syntaxCacheKey(code: code, language: language)
         return highlightCache.object(forKey: key)?.value
     }
 
@@ -717,21 +783,12 @@ public final class ZDRMarkdownCache: @unchecked Sendable {
         colorScheme: ColorScheme = .dark,
         isHighContrast: Bool = false
     ) -> [AttributedString] {
-        let key = syntaxCacheKey(
-            code: code,
-            language: language,
-            colorScheme: colorScheme,
-            isHighContrast: isHighContrast
-        )
+        _ = (colorScheme, isHighContrast)
+        let key = syntaxCacheKey(code: code, language: language)
         if let cached = linesCache.object(forKey: key) {
             return cached.value
         }
-        let full = highlightedCode(
-            code,
-            language: language,
-            colorScheme: colorScheme,
-            isHighContrast: isHighContrast
-        )
+        let full = highlightedCode(code, language: language)
         let lines = CodeSyntaxHighlighter.splitLines(full)
         linesCache.setObject(Box(lines), forKey: key, cost: max(1, code.utf8.count * 2))
         return lines
@@ -743,12 +800,8 @@ public final class ZDRMarkdownCache: @unchecked Sendable {
         colorScheme: ColorScheme = .dark,
         isHighContrast: Bool = false
     ) -> [AttributedString]? {
-        let key = syntaxCacheKey(
-            code: code,
-            language: language,
-            colorScheme: colorScheme,
-            isHighContrast: isHighContrast
-        )
+        _ = (colorScheme, isHighContrast)
+        let key = syntaxCacheKey(code: code, language: language)
         return linesCache.object(forKey: key)?.value
     }
 
@@ -784,15 +837,36 @@ public final class ZDRMarkdownCache: @unchecked Sendable {
         diffCache.removeAllObjects()
 
         volatileLock.lock()
-        streamingState = VolatileStreamingState()
-        volatileInline = VolatileInlineSlot()
+        streamingStates.removeAll()
+        volatileInlineSlots.removeAll()
+        streamingAccessClock = 0
         volatileLock.unlock()
     }
 
     internal var hasVolatileStreamingState: Bool {
         volatileLock.lock()
         defer { volatileLock.unlock() }
-        return !streamingState.isEmpty || volatileInline.isPopulated
+        return !streamingStates.isEmpty || !volatileInlineSlots.isEmpty
+    }
+
+    internal var activeStreamingSlotCount: Int {
+        volatileLock.lock()
+        defer { volatileLock.unlock() }
+        return streamingStates.count
+    }
+
+    internal func cachedStreamingPrefix(forStreamID streamID: String? = nil) -> String? {
+        let resolvedStreamID = Self.normalizedStreamID(streamID)
+        volatileLock.lock()
+        defer { volatileLock.unlock() }
+        return streamingStates[resolvedStreamID]?.settledPrefix
+    }
+
+    internal func cachedStreamingMarkdown(forStreamID streamID: String? = nil) -> String? {
+        let resolvedStreamID = Self.normalizedStreamID(streamID)
+        volatileLock.lock()
+        defer { volatileLock.unlock() }
+        return streamingStates[resolvedStreamID]?.lastFullMarkdown
     }
 
     private func blockCacheKey(for markdown: String) -> ZDRTextCacheKey {
@@ -815,15 +889,15 @@ public final class ZDRMarkdownCache: @unchecked Sendable {
         return ZDRTextCacheKey(text: raw, variant: variant, secondaryTag: baseFontKey)
     }
 
+    /// `CodeSyntaxHighlighter` emits adaptive dynamic `ZDRColor` tokens that resolve
+    /// light, dark, and high-contrast variants natively at draw time, so caching strictly
+    /// by `(code, normalizedLanguage)` eliminates 4x redundant cache entries.
     private func syntaxCacheKey(
         code: String,
-        language: String?,
-        colorScheme: ColorScheme,
-        isHighContrast: Bool
+        language: String?
     ) -> ZDRTextCacheKey {
         let lang = language?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-        let variant = (colorScheme == .dark ? 1 : 0) | (isHighContrast ? 2 : 0)
-        return ZDRTextCacheKey(text: code, variant: variant, secondaryTag: lang)
+        return ZDRTextCacheKey(text: code, variant: 0, secondaryTag: lang)
     }
 }
 
@@ -1504,8 +1578,6 @@ public struct CodeBlockWell: View {
     public let onCopy: ((String) -> Void)?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
     @ScaledMetric(relativeTo: .caption2) private var gutterDigitWidth: CGFloat = 8
@@ -1570,12 +1642,7 @@ public struct CodeBlockWell: View {
         if deferSyntaxHighlighting {
             return CodeSyntaxHighlighter.plainLines(code: code)
         }
-        return ZDRMarkdownCache.shared.highlightedLines(
-            code,
-            language: language,
-            colorScheme: colorScheme,
-            isHighContrast: contrast == .increased
-        )
+        return ZDRMarkdownCache.shared.highlightedLines(code, language: language)
     }
 
     private var resolvedFullCode: AttributedString {
@@ -1584,12 +1651,7 @@ public struct CodeBlockWell: View {
             plain.foregroundColor = ZDRColor.inkPrimary
             return plain
         }
-        return ZDRMarkdownCache.shared.highlightedCode(
-            code,
-            language: language,
-            colorScheme: colorScheme,
-            isHighContrast: contrast == .increased
-        )
+        return ZDRMarkdownCache.shared.highlightedCode(code, language: language)
     }
 
     public var body: some View {
@@ -1744,6 +1806,10 @@ public struct CodeBlockWell: View {
         }
     }
 
+    /// Maximum line count rendered eagerly in a regular `VStack` before deferring to
+    /// `LazyVStack` (wrapped mode only; never nested inside horizontal `ScrollView`).
+    public nonisolated static let eagerStackLineLimit: Int = 80
+
     @ViewBuilder
     private func codeLinesStack(
         lines: [AttributedString],
@@ -1751,7 +1817,7 @@ public struct CodeBlockWell: View {
         gutterWidth: CGFloat,
         wrap: Bool
     ) -> some View {
-        if lines.count > 40 {
+        if wrap && lines.count > Self.eagerStackLineLimit {
             LazyVStack(alignment: .leading, spacing: 3) {
                 codeLineRows(lines: lines, showGutter: showGutter, gutterWidth: gutterWidth, wrap: wrap)
             }
@@ -1870,41 +1936,6 @@ public struct CodeBlockWell: View {
         result.languageIdentifier = "zxx"
         return result
     }
-
-    /// Converts leading ASCII spaces/tabs on wrapped code lines into non-breaking spaces
-    /// (`\u{00A0}`) strictly for display so CoreText never breaks right after leading
-    /// indentation and leaves an orphan blank visual line beside the gutter number.
-    /// Interior spaces remain breakable and the raw copied `code` string is never altered.
-    public nonisolated static func wrapPreservingIndentation(_ line: AttributedString) -> AttributedString {
-        let chars = line.characters
-        guard !chars.isEmpty else {
-            return AttributedString(" ")
-        }
-        var firstNonIndent = chars.startIndex
-        var replacement = ""
-        while firstNonIndent < chars.endIndex {
-            let ch = chars[firstNonIndent]
-            if ch == " " {
-                replacement.append("\u{00A0}")
-                firstNonIndent = chars.index(after: firstNonIndent)
-            } else if ch == "\t" {
-                replacement.append("\u{00A0}\u{00A0}\u{00A0}\u{00A0}")
-                firstNonIndent = chars.index(after: firstNonIndent)
-            } else {
-                break
-            }
-        }
-        guard firstNonIndent > chars.startIndex else {
-            return line
-        }
-        var result = line
-        let prefixAttributes = line[chars.startIndex..<firstNonIndent].runs.first?.attributes ?? AttributeContainer()
-        result.replaceSubrange(
-            chars.startIndex..<firstNonIndent,
-            with: AttributedString(replacement, attributes: prefixAttributes)
-        )
-        return result
-    }
 }
 
 // MARK: - Full-Screen Code Viewer Sheet
@@ -1916,8 +1947,6 @@ public struct FullScreenCodeViewerSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
     @ScaledMetric(relativeTo: .caption2) private var gutterDigitWidth: CGFloat = 8
@@ -1959,12 +1988,7 @@ public struct FullScreenCodeViewerSheet: View {
     }
 
     public var body: some View {
-        let lines = ZDRMarkdownCache.shared.highlightedLines(
-            code,
-            language: language,
-            colorScheme: colorScheme,
-            isHighContrast: contrast == .increased
-        )
+        let lines = ZDRMarkdownCache.shared.highlightedLines(code, language: language)
         let digitCount = max(2, String(lines.count).count)
         let gutterWidth = CGFloat(digitCount) * gutterDigitWidth + 10
 

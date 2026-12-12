@@ -140,7 +140,24 @@ public final class HostedAgentStore {
     }
 
     public var statusSummary: String {
+        switch connection {
+        case .signedOut:
+            return "Sign in to connect"
+        case .offline:
+            return "Offline"
+        case .reconnecting:
+            return "Reconnecting"
+        case .failed(let reason, _):
+            return reason
+        case .streaming:
+            return "Your agent is answering"
+        case .connecting, .ready, .idle:
+            break
+        }
         if let agent {
+            if agent.health == .notAnswering {
+                return "Needs attention"
+            }
             switch agent.state {
             case .ready:
                 return pendingApprovals.isEmpty ? "Ready" : "Waiting for your approval"
@@ -154,14 +171,10 @@ public final class HostedAgentStore {
             }
         }
         switch connection {
-        case .signedOut: return "Sign in to connect"
         case .connecting: return "Connecting"
         case .ready: return "Connected"
-        case .streaming: return "Your agent is answering"
-        case .reconnecting: return "Reconnecting"
-        case .offline: return "Offline"
-        case .failed(let reason, _): return reason
         case .idle: return "No agent yet"
+        default: return connection.displayName
         }
     }
 
@@ -272,7 +285,11 @@ public final class HostedAgentStore {
         isStopping = true
         defer { isStopping = false }
         let (stream, task) = activeTasks.withLock { ($0.turnStream, $0.turnTask) }
-        stream?.cancel()
+        if let stream {
+            stream.cancel()
+        } else {
+            task?.cancel()
+        }
         await task?.value
     }
 
@@ -300,10 +317,20 @@ public final class HostedAgentStore {
                 home = try await transport.fetchHome()
             }
             guard burnGeneration == generation else { return }
+            let previousAgentID = self.agent?.id
             product = home.product
             kinds = home.kinds
             defaultKind = home.defaultKind
             agent = home.agent
+            if let newAgent = home.agent,
+               let previousAgentID,
+               previousAgentID != newAgent.id {
+                conversationID = nil
+                messages = []
+                lastMessageSequence = nil
+                approvals = []
+                notifiedApprovalIDs.removeAll()
+            }
 
             guard let agent = home.agent else {
                 stopLifecyclePolling()
@@ -365,7 +392,9 @@ public final class HostedAgentStore {
                 }
                 guard !Task.isCancelled, self.burnGeneration == generation else { break }
                 await self.pollLifecycleOnce(generation: generation)
-                if self.burnGeneration != generation || self.agent?.state.isProvisioning != true {
+                if self.burnGeneration != generation
+                    || self.connection == .signedOut
+                    || self.agent?.state.isProvisioning != true {
                     break
                 }
             }
@@ -377,17 +406,37 @@ public final class HostedAgentStore {
     }
 
     private func pollLifecycleOnce(generation: UInt64) async {
+        let previousState = agent?.state
         do {
             let home = try await transport.fetchHome()
             guard burnGeneration == generation else { return }
+            let previousAgentID = self.agent?.id
             product = home.product
             kinds = home.kinds
             defaultKind = home.defaultKind
             agent = home.agent
+            if let newAgent = home.agent,
+               let previousAgentID,
+               previousAgentID != newAgent.id {
+                conversationID = nil
+                messages = []
+                lastMessageSequence = nil
+                approvals = []
+                notifiedApprovalIDs.removeAll()
+            }
             if home.agent == nil {
                 transitions = []
                 connection = .idle
+                stopLifecyclePolling()
+            } else if previousState != .ready, home.agent?.state == .ready {
+                stopLifecyclePolling()
+                await refreshAll()
             }
+        } catch let error as HostedAgentError where error.kind == .notSignedIn
+            || (error.kind == .forbidden && error.code == "account_suspended") {
+            guard burnGeneration == generation else { return }
+            stopLifecyclePolling()
+            applyConnectionError(error)
         } catch {
             // Transient poll failure leaves the last confirmed state visible.
         }
@@ -453,7 +502,9 @@ public final class HostedAgentStore {
         }
 
         do {
+            try Task.checkCancellation()
             let conversation = try await bindConversation(agent: agent)
+            try Task.checkCancellation()
             guard burnGeneration == generation else { return }
             let model = product?.model ?? "hermes"
             let stream = await transport.turn(
@@ -463,17 +514,25 @@ public final class HostedAgentStore {
                 turnID: turnID,
                 text: text
             )
+            if Task.isCancelled {
+                stream.cancel()
+                throw CancellationError()
+            }
             guard burnGeneration == generation else {
                 stream.cancel()
                 return
             }
             activeTasks.withLock { $0.turnStream = stream }
 
+            var sawDoneEvent = false
             for try await event in stream.events {
                 try Task.checkCancellation()
                 guard burnGeneration == generation else {
                     stream.cancel()
                     return
+                }
+                if case .done = event {
+                    sawDoneEvent = true
                 }
                 await apply(event, agentID: agentID)
             }
@@ -482,14 +541,14 @@ public final class HostedAgentStore {
             if let turnFailure {
                 finishAssistantTurn(id: assistantID, turnID: turnID, state: .failed)
                 connection = .failed(turnFailure, nil)
-            } else if isStopping {
+            } else if isStopping && !sawDoneEvent {
                 finishAssistantTurn(id: assistantID, turnID: turnID, state: .stopped)
                 connection = .ready
             } else {
                 finishAssistantTurn(id: assistantID, turnID: turnID, state: .completed)
                 connection = .ready
             }
-            await refreshRuns(agentID: agentID)
+            await refreshRuns(agentID: agentID, generation: generation)
         } catch is CancellationError {
             guard burnGeneration == generation else { return }
             // The customer's Stop: the partial answer stays marked stopped,
@@ -526,7 +585,11 @@ public final class HostedAgentStore {
             do {
                 let conversation = try await bindConversation(agent: agent)
                 guard burnGeneration == generation else { return }
-                try await loadHistory(conversationID: conversation, dropLocalRowsOnSuccess: true)
+                try await loadHistory(
+                    conversationID: conversation,
+                    dropLocalRowsOnSuccess: true,
+                    maxAttempts: 1
+                )
                 guard burnGeneration == generation else { return }
                 connection = .ready
                 return
@@ -566,58 +629,102 @@ public final class HostedAgentStore {
     // MARK: Create and lifecycle
 
     public func createAgent(name: String, purpose: String) async {
+        let generation = burnGeneration
         isWorkingOnAgent = true
         lastError = nil
-        defer { isWorkingOnAgent = false }
+        defer {
+            if burnGeneration == generation {
+                isWorkingOnAgent = false
+            }
+        }
         do {
             let home = try await transport.createAgent(name: name, purpose: purpose)
+            guard burnGeneration == generation else { return }
+            let previousAgentID = self.agent?.id
             product = home.product
             kinds = home.kinds
             defaultKind = home.defaultKind
             agent = home.agent
+            if let newAgent = home.agent,
+               let previousAgentID,
+               previousAgentID != newAgent.id {
+                conversationID = nil
+                messages = []
+                lastMessageSequence = nil
+                approvals = []
+                notifiedApprovalIDs.removeAll()
+            }
             connection = .ready
             await reloadConversationIfNeeded()
+            guard burnGeneration == generation else { return }
             startLifecyclePollingIfNeeded()
         } catch {
+            guard burnGeneration == generation else { return }
             applyConnectionError(error)
         }
     }
 
     public func setPaused(_ paused: Bool) async {
         guard let agent else { return }
+        let generation = burnGeneration
         isWorkingOnAgent = true
-        defer { isWorkingOnAgent = false }
+        defer {
+            if burnGeneration == generation {
+                isWorkingOnAgent = false
+            }
+        }
         do {
             let state = try await transport.setPaused(agentID: agent.id, paused: paused)
+            guard burnGeneration == generation else { return }
             self.agent?.state = state
         } catch {
+            guard burnGeneration == generation else { return }
             applyConnectionError(error)
         }
     }
 
     public func rebuild(note: String = "") async {
         guard let agent else { return }
+        let generation = burnGeneration
         isWorkingOnAgent = true
-        defer { isWorkingOnAgent = false }
+        defer {
+            if burnGeneration == generation {
+                isWorkingOnAgent = false
+            }
+        }
         do {
             let home = try await transport.rebuild(agentID: agent.id, note: note)
+            guard burnGeneration == generation else { return }
             product = home.product
             kinds = home.kinds
             defaultKind = home.defaultKind
             self.agent = home.agent
+            conversationID = nil
+            messages = []
+            lastMessageSequence = nil
+            approvals = []
+            notifiedApprovalIDs.removeAll()
             await reloadConversationIfNeeded()
+            guard burnGeneration == generation else { return }
             startLifecyclePollingIfNeeded()
         } catch {
+            guard burnGeneration == generation else { return }
             applyConnectionError(error)
         }
     }
 
     public func deleteAgent() async {
         guard let agent else { return }
+        let generation = burnGeneration
         isWorkingOnAgent = true
-        defer { isWorkingOnAgent = false }
+        defer {
+            if burnGeneration == generation {
+                isWorkingOnAgent = false
+            }
+        }
         do {
             try await transport.deleteAgent(agentID: agent.id)
+            guard burnGeneration == generation else { return }
             stopLifecyclePolling()
             self.agent = nil
             messages = []
@@ -626,8 +733,10 @@ public final class HostedAgentStore {
             transitions = []
             conversationID = nil
             lastMessageSequence = nil
+            notifiedApprovalIDs.removeAll()
             connection = .idle
         } catch {
+            guard burnGeneration == generation else { return }
             applyConnectionError(error)
         }
     }
@@ -636,10 +745,12 @@ public final class HostedAgentStore {
         guard let agent else { return }
         guard !resolvingApprovalIDs.contains(approval.id),
               !isAuthorizingApprovalIDs.contains(approval.id) else { return }
+        let generation = burnGeneration
 
         if decision != .deny, let approvalAuthorizer {
             isAuthorizingApprovalIDs.insert(approval.id)
             let authorized = await approvalAuthorizer(approval)
+            guard burnGeneration == generation else { return }
             isAuthorizingApprovalIDs.remove(approval.id)
             guard authorized else {
                 lastError = "Confirmation was cancelled. The action was not approved."
@@ -647,9 +758,13 @@ public final class HostedAgentStore {
             }
         }
 
-        guard !resolvingApprovalIDs.contains(approval.id) else { return }
+        guard burnGeneration == generation, !resolvingApprovalIDs.contains(approval.id) else { return }
         resolvingApprovalIDs.insert(approval.id)
-        defer { resolvingApprovalIDs.remove(approval.id) }
+        defer {
+            if burnGeneration == generation {
+                resolvingApprovalIDs.remove(approval.id)
+            }
+        }
 
         lastError = nil
         do {
@@ -658,15 +773,19 @@ public final class HostedAgentStore {
                 approvalID: approval.id,
                 decision: decision
             )
+            guard burnGeneration == generation else { return }
             applyApproval(resolved)
             notifiedApprovalIDs.insert(resolved.id)
         } catch {
+            guard burnGeneration == generation else { return }
             lastError = (error as? HostedAgentError)?.errorDescription ?? error.localizedDescription
         }
     }
 
     public func requestNotificationAuthorization() async {
         let granted = await notifier.requestAuthorization()
+        suppressNotificationAuthorizationRequest = true
+        defer { suppressNotificationAuthorizationRequest = false }
         notificationsAuthorized = granted
         if notificationsEnabled != granted {
             notificationsEnabled = granted
@@ -682,22 +801,31 @@ public final class HostedAgentStore {
         if let conversationID, !conversationID.isEmpty {
             return conversationID
         }
+        let generation = burnGeneration
         let bound = try await transport.bindConversation(agentID: agent.id)
-        conversationID = bound.conversationID
-        if self.agent?.conversationID == nil {
-            self.agent?.conversationID = bound.conversationID
+        if burnGeneration == generation {
+            conversationID = bound.conversationID
+            if self.agent?.conversationID == nil {
+                self.agent?.conversationID = bound.conversationID
+            }
         }
         return bound.conversationID
     }
 
     private func reloadConversationIfNeeded() async {
         guard let agent else { return }
+        let generation = burnGeneration
         do {
             let conversation = try await bindConversation(agent: agent)
+            guard burnGeneration == generation else { return }
             try await loadHistory(conversationID: conversation)
-            runs = try await transport.fetchRuns(agentID: agent.id).runs
+            guard burnGeneration == generation else { return }
+            let fetchedRuns = try await transport.fetchRuns(agentID: agent.id).runs
+            guard burnGeneration == generation else { return }
+            runs = fetchedRuns
             connection = .ready
         } catch {
+            guard burnGeneration == generation else { return }
             applyConnectionError(error)
         }
     }
@@ -705,34 +833,59 @@ public final class HostedAgentStore {
     /// Reads the transcript from the conversation store, from the last message
     /// the surface holds. The cursor is the same `?after=` the console uses, so
     /// a reconnect costs one page and never re-renders what is on screen.
-    private func loadHistory(conversationID: String, dropLocalRowsOnSuccess: Bool = false) async throws {
-        let fetchCursor: Int? = dropLocalRowsOnSuccess
+    private func loadHistory(
+        conversationID: String,
+        dropLocalRowsOnSuccess: Bool = false,
+        maxAttempts: Int = 5
+    ) async throws {
+        let generation = burnGeneration
+        let allowedAttempts = max(1, maxAttempts)
+        var fetchCursor: Int? = dropLocalRowsOnSuccess
             ? messages.filter { !$0.id.hasPrefix("local-") }.map(\.sequence).filter { $0 > 0 }.max()
             : lastMessageSequence
-        var attempt = 0
-        while true {
-            do {
-                let page = try await transport.fetchMessages(
-                    conversationID: conversationID,
-                    after: fetchCursor
-                )
-                if dropLocalRowsOnSuccess {
-                    messages.removeAll { $0.id.hasPrefix("local-") }
-                    lastMessageSequence = messages.map(\.sequence).filter { $0 > 0 }.max()
+        var didDropLocalRows = false
+        let maxPages = 5
+
+        for _ in 0..<maxPages {
+            guard burnGeneration == generation else { return }
+            var attempt = 0
+            let page: HostedAgentMessagePage
+            while true {
+                do {
+                    page = try await transport.fetchMessages(
+                        conversationID: conversationID,
+                        after: fetchCursor
+                    )
+                    break
+                } catch let error as HostedAgentError where error.isRetryable {
+                    attempt += 1
+                    guard attempt < allowedAttempts, !Task.isCancelled, burnGeneration == generation else {
+                        throw error
+                    }
+                    let seconds = min(15.0, pow(2.0, Double(attempt - 1)))
+                    connection = .reconnecting(
+                        attempt: attempt,
+                        retryInSeconds: Int(seconds.rounded())
+                    )
+                    try await sleep(seconds)
                 }
-                merge(messages: page.messages)
-                connection = .ready
-                return
-            } catch let error as HostedAgentError where error.isRetryable {
-                attempt += 1
-                guard attempt <= 4, !Task.isCancelled else { throw error }
-                let seconds = min(15.0, pow(2.0, Double(attempt - 1)))
-                connection = .reconnecting(
-                    attempt: attempt,
-                    retryInSeconds: Int(seconds.rounded())
-                )
-                try await sleep(seconds)
             }
+            guard burnGeneration == generation else { return }
+            if dropLocalRowsOnSuccess && !didDropLocalRows {
+                didDropLocalRows = true
+                messages.removeAll { $0.id.hasPrefix("local-") }
+                lastMessageSequence = messages.map(\.sequence).filter { $0 > 0 }.max()
+            }
+            let previousCursor = fetchCursor
+            merge(messages: page.messages)
+            let nextCursor = page.messages.map(\.sequence).filter { $0 > 0 }.max() ?? lastMessageSequence
+            if !page.hasMore || page.messages.isEmpty || nextCursor == previousCursor {
+                break
+            }
+            fetchCursor = nextCursor
+        }
+        if burnGeneration == generation {
+            connection = .ready
         }
     }
 
@@ -760,10 +913,13 @@ public final class HostedAgentStore {
         }
     }
 
-    private func refreshRuns(agentID: String) async {
+    private func refreshRuns(agentID: String, generation: UInt64) async {
         do {
-            runs = try await transport.fetchRuns(agentID: agentID).runs
-            transitions = try await transport.fetchTransitions(agentID: agentID)
+            let fetchedRuns = try await transport.fetchRuns(agentID: agentID).runs
+            let fetchedTransitions = try await transport.fetchTransitions(agentID: agentID)
+            guard burnGeneration == generation else { return }
+            runs = fetchedRuns
+            transitions = fetchedTransitions
         } catch {
             // A run list that cannot be read is not a reason to fail the turn;
             // the next refresh reads it again.

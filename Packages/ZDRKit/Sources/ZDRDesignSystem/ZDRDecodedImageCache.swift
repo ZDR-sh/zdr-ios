@@ -119,6 +119,27 @@ public final class ZDRDecodedImageCache: @unchecked Sendable {
         return cache.object(forKey: key)?.image
     }
 
+    /// Returns a cached decoded `UIImage` for `(id, data, bucket)` in O(1) without decoding on miss.
+    /// Supports both stable-ID keys and fingerprint keys when `id` is empty.
+    public func cachedImage(
+        forKey id: String,
+        data: Data,
+        bucket: ZDRImagePixelBucket = .full
+    ) -> UIImage? {
+        guard !data.isEmpty else { return nil }
+        let fp = Self.fastFingerprint(for: data)
+        let key = Self.storageKey(forID: id, data: data, fingerprint: fp, bucket: bucket)
+        lock.lock()
+        defer { lock.unlock() }
+        guard let existing = cache.object(forKey: key),
+              existing.byteCount == data.count,
+              existing.fingerprint == fp
+        else {
+            return nil
+        }
+        return existing.image
+    }
+
     /// Returns a cached decoded `UIImage` for `(id, bucket)` in O(1), or decodes and
     /// downsamples via `CGImageSourceCreateThumbnailAtIndex` on miss and stores bounded by bitmap cost.
     public func image(

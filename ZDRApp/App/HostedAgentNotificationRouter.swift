@@ -21,62 +21,13 @@ final class HostedAgentNotificationRouter: NSObject, UNUserNotificationCenterDel
     var isAppLockedProvider: (@MainActor () -> Bool)?
 
     static func allNotificationCategories() -> Set<UNNotificationCategory> {
-        let allow = UNNotificationAction(
-            identifier: HostedAgentNotificationAction.allow,
-            title: "Allow once"
-        )
-        let deny = UNNotificationAction(
-            identifier: HostedAgentNotificationAction.deny,
-            title: "Deny",
-            options: [.destructive]
-        )
-        let open = UNNotificationAction(
-            identifier: HostedAgentNotificationAction.open,
-            title: "Open agent"
-        )
-        let hostedApproval = UNNotificationCategory(
-            identifier: LocalHostedAgentNotifier.approvalCategory,
-            actions: [allow, deny],
-            intentIdentifiers: [],
-            options: []
-        )
-        let hostedRun = UNNotificationCategory(
-            identifier: LocalHostedAgentNotifier.runCategory,
-            actions: [open],
-            intentIdentifiers: [],
-            options: []
-        )
-        let reply = UNNotificationCategory(
-            identifier: ZDRNotificationCategory.reply,
-            actions: [],
-            intentIdentifiers: [],
-            options: []
-        )
-        let image = UNNotificationCategory(
-            identifier: ZDRNotificationCategory.image,
-            actions: [],
-            intentIdentifiers: [],
-            options: []
-        )
-        let approval = UNNotificationCategory(
-            identifier: ZDRNotificationCategory.approval,
-            actions: [],
-            intentIdentifiers: [],
-            options: []
-        )
-        let update = UNNotificationCategory(
-            identifier: ZDRNotificationCategory.update,
-            actions: [],
-            intentIdentifiers: [],
-            options: []
-        )
-        return [hostedApproval, hostedRun, reply, image, approval, update]
+        ZDRNotificationCategoryRegistry.allCategories()
     }
 
     func install() {
-        LocalHostedAgentNotifier.registerCategories()
-        UNUserNotificationCenter.current().setNotificationCategories(Self.allNotificationCategories())
-        UNUserNotificationCenter.current().delegate = self
+        let center = UNUserNotificationCenter.current()
+        center.setNotificationCategories(Self.allNotificationCategories())
+        center.delegate = self
     }
 
     func userNotificationCenter(

@@ -184,27 +184,6 @@ struct EdgeCaseAndFuzzTests {
         #expect(directFrontier.maxReachableHead >= 6.0)
     }
 
-    @Test func streamingDeltaSegmenterHandlesGapBetweenSettledAndActiveChunk() {
-        var seg = StreamingDeltaSegmenter(initialLength: 4, isStreaming: true, now: 1.0)
-        // Commit second chunk after expiry so first chunk settles to 4 and second starts at 4
-        seg.commitRange(upTo: 8, at: 1.05)
-        seg.pruneExpired(at: 1.18) // chunk 0..4 expires -> settledLength = 4, chunk 4..8 stays
-        // Shrink below settled? No, test segments with settled == 2 via fresh chunk past settled
-        let segments = seg.segments(totalLength: 10)
-        #expect(segments == [
-            .settled(0..<4),
-            .revealing(4..<8, appearedAt: 1.05),
-            .pendingTail(8..<10)
-        ])
-
-        // Construct a scenario with a gap between settled and chunkStart by ingesting shrink then commit
-        var gapSeg = StreamingDeltaSegmenter(initialLength: 10, isStreaming: true, now: 0.0)
-        _ = gapSeg.ingest(newLength: 15, isStreaming: true, reduceMotion: false, now: 0.05)
-        // First chunk (0..<10) expires at 0.20, leaving 10..<15; next shrink clamps settledLength to 8 if total shrinks
-        _ = gapSeg.ingest(newLength: 12, isStreaming: true, reduceMotion: false, now: 0.06)
-        #expect(gapSeg.segments(totalLength: 12).count >= 1)
-    }
-
     @Test @MainActor func displayDriverAndRevealControllerStopOnCatchupAndDeinitWithoutRetainCycles() {
         // 1. Display driver stops cleanly and produces zero ticks after stop
         var ticks = 0
@@ -259,47 +238,7 @@ struct EdgeCaseAndFuzzTests {
 
     // MARK: - 2. CodeBlockWell Indentation Wrapping (AX2 P2 Fix)
 
-    @Test @MainActor func codeBlockWellWrapPreservingIndentationProtectsLeadingIndentAndRawCode() {
-        // Empty line preserves blank line height
-        let empty = CodeBlockWell.wrapPreservingIndentation(AttributedString(""))
-        #expect(String(empty.characters) == " ")
-
-        // Unindented line returns verbatim
-        let plain = CodeSyntaxHighlighter.highlight(code: "let value = 42", language: "swift")
-        let wrappedPlain = CodeBlockWell.wrapPreservingIndentation(plain)
-        #expect(wrappedPlain == plain)
-
-        // 4-space indented Swift line converts ONLY leading spaces to NBSP, keeps interior spaces breakable & colors intact
-        let rawLine = "    scheduleReconnect(after: exponentialBackoff(attempt))"
-        let highlighted = CodeSyntaxHighlighter.highlight(code: rawLine, language: "swift")
-        let wrapped = CodeBlockWell.wrapPreservingIndentation(highlighted)
-        let wrappedString = String(wrapped.characters)
-
-        #expect(wrappedString.hasPrefix("\u{00A0}\u{00A0}\u{00A0}\u{00A0}scheduleReconnect"))
-        #expect(wrappedString.contains("after: exponentialBackoff"))
-        #expect(!wrappedString.contains("\u{00A0}exponentialBackoff"))
-        #expect(wrappedString.count == rawLine.count)
-
-        // Verify syntax highlighting color on `scheduleReconnect` survived intact
-        let fnRange = wrapped.range(of: "scheduleReconnect")
-        #expect(fnRange != nil)
-        if let fnRange {
-            #expect(wrapped[fnRange].foregroundColor == ZDRColor.codeFunction)
-        }
-
-        // Tab indentation converts to 4 non-breaking spaces while keeping keyword color
-        let tabbed = CodeSyntaxHighlighter.highlight(code: "\treturn result", language: "swift")
-        let wrappedTab = CodeBlockWell.wrapPreservingIndentation(tabbed)
-        #expect(String(wrappedTab.characters) == "\u{00A0}\u{00A0}\u{00A0}\u{00A0}return result")
-        if let kwRange = wrappedTab.range(of: "return") {
-            #expect(wrappedTab[kwRange].foregroundColor == ZDRColor.codeKeyword)
-        }
-
-        // Whitespace-only line converts all leading spaces cleanly
-        let spacesOnly = CodeBlockWell.wrapPreservingIndentation(AttributedString("   "))
-        #expect(String(spacesOnly.characters) == "\u{00A0}\u{00A0}\u{00A0}")
-
-        // Raw code passed to CodeBlockWell is never mutated by display wrapping
+    @Test @MainActor func codeBlockWellRawCodeIsNeverMutatedByDisplayWrapping() {
         let rawCode = "func connect() {\n    scheduleReconnect(after: 1.5)\n}"
         var copiedValue: String?
         let well = CodeBlockWell(language: "swift", code: rawCode) { copied in
@@ -633,7 +572,7 @@ struct EdgeCaseAndFuzzTests {
                 case let .codeBlock(lang, code):
                     let lines = CodeSyntaxHighlighter.highlightLines(code: code, language: lang)
                     for line in lines {
-                        _ = CodeBlockWell.wrapPreservingIndentation(line)
+                        _ = CodeBlockWell.extractWrappedIndentation(line)
                     }
                 case let .table(table):
                     for row in table.rows {
@@ -943,9 +882,9 @@ struct EdgeCaseAndFuzzTests {
         holdController.reset()
         capsule.performDragChanged(translation: .zero, reduceMotionOverride: false)
         #expect(holdController.isHolding)
-        try? await Task.sleep(for: .milliseconds(20))
         capsule.performDragEnded(reduceMotionOverride: false)
         #expect(!holdController.isHolding)
+        #expect(holdController.showEarlyReleaseHint)
 
         holdController.reset()
         capsule.performAccessibleDelayedCommit(reduceMotionOverride: false)

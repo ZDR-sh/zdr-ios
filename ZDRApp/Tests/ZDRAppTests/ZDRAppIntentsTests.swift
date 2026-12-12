@@ -90,6 +90,7 @@ struct ZDRAppIntentsTests {
         defer { NotificationCenter.default.removeObserver(observer) }
 
         let coord = makeCoordinator()
+        coord.completeOnboarding()
         coord.activeSheet = .settings
         coord.isImageCreationMode = true
         let initialSessionID = coord.activeSessionID
@@ -161,6 +162,57 @@ struct ZDRAppIntentsTests {
         #expect(ZDRMarkdownCache.shared.cachedHighlightedLines("let token = \"burn-me\"", language: "swift") == nil)
 
         #expect(collector.actions.count >= 5)
+    }
+
+    @Test @MainActor func build17IntentsPreservePromptDuringOnboardingSignedOutAndColdLaunchGate() async {
+        let router = ZDRIntentRouter()
+
+        // 1. Fresh coordinator with onboarding pending preserves prompt in composerDraft instead of sending
+        let onboardingCoord = makeCoordinator()
+        #expect(onboardingCoord.shouldPresentOnboarding == true)
+        onboardingCoord.cloudAuthState = .signedIn(email: "test@zdr.sh", accountName: "Test", balanceEur: 10.0)
+        await router.execute(.ask(prompt: "  Draft during onboarding  "), with: onboardingCoord)
+        #expect(onboardingCoord.composerDraft == "Draft during onboarding")
+        #expect(onboardingCoord.messages.isEmpty)
+
+        await router.execute(.createPicture(prompt: "  Paper crane at dawn  "), with: onboardingCoord)
+        #expect(onboardingCoord.isImageCreationMode == true)
+        #expect(onboardingCoord.composerDraft == "Paper crane at dawn")
+        #expect(onboardingCoord.messages.isEmpty)
+
+        // 2. Onboarding complete but signed out on ZDR Cloud preserves prompt in composerDraft without erroring
+        let signedOutCoord = makeCoordinator()
+        signedOutCoord.completeOnboarding()
+        signedOutCoord.cloudAuthState = .signedOut
+        signedOutCoord.activeTarget = .zdrCloud
+        await router.execute(.ask(prompt: "Summarize this PDF"), with: signedOutCoord)
+        #expect(signedOutCoord.composerDraft == "Summarize this PDF")
+        #expect(signedOutCoord.messages.isEmpty)
+
+        // 3. Cold-launch bootstrap gating: unlocked controller with hasBootstrapped == false defers intent until bootstrap completes
+        let coldCoord = makeCoordinator()
+        coldCoord.completeOnboarding()
+        coldCoord.lockWithFaceID = false
+        let coldRouter = ZDRIntentRouter()
+        let coldController = ZDRAppSessionController(
+            coordinator: coldCoord,
+            intentRouter: coldRouter,
+            overlayPresenter: { _, _ in },
+            processArgumentsProvider: { ["ZDRApp"] }
+        )
+        #expect(coldController.isAppLocked == false)
+        #expect(coldController.hasBootstrapped == false)
+
+        coldRouter.enqueue(.createPicture(prompt: nil))
+        await coldController.drainPendingIntentIfUnlocked()
+        #expect(coldRouter.pendingAction == .createPicture(prompt: nil))
+        #expect(coldCoord.isImageCreationMode == false)
+
+        await coldController.bootstrapIfUnlocked()
+        #expect(coldController.hasBootstrapped == true)
+        await coldController.drainPendingIntentIfUnlocked()
+        #expect(coldRouter.pendingAction == nil)
+        #expect(coldCoord.isImageCreationMode == true)
     }
 
     @Test @MainActor func burnZDRVaultIntentConfirmationAndExecutionPaths() async throws {
@@ -331,13 +383,17 @@ struct ZDRAppIntentsTests {
         controller2.handleScenePhaseChange(.background)
         #expect(controller2.isAppLocked == true)
         controller2.handleScenePhaseChange(.active)
-        try? await Task.sleep(for: .milliseconds(30))
+        for _ in 0..<100 where controller2.isAppLocked {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
         #expect(controller2.isAppLocked == false)
 
         // Active when unlocked drains pending intent
         successRouter.enqueue(.newPrivateChat)
         controller2.handleScenePhaseChange(.active)
-        try? await Task.sleep(for: .milliseconds(30))
+        for _ in 0..<100 where successRouter.pendingAction != nil {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
         #expect(successRouter.pendingAction == nil)
 
         // ZDRAppSessionController wires coordinator.onVaultBurned -> wipes ZDRMarkdownCache with zero RAM residue

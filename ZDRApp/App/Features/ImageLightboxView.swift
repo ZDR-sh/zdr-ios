@@ -311,7 +311,6 @@ struct ImageLightboxView: View {
     let payload: LightboxImagePayload
     let isGenerating: Bool
     let onRegenerate: (() -> Void)?
-    private let decodedImage: UIImage?
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
@@ -319,6 +318,8 @@ struct ImageLightboxView: View {
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
 
     @State private var model: LightboxViewModel
+    @State private var decodedImage: UIImage?
+    @State private var isDecodingImage: Bool
 
     enum PhotoSaveState: Equatable {
         case idle
@@ -340,11 +341,13 @@ struct ImageLightboxView: View {
         self.payload = payload
         self.isGenerating = isGenerating
         self.onRegenerate = onRegenerate
-        self.decodedImage = ZDRDecodedImageCache.shared.image(
+        let cached = ZDRDecodedImageCache.shared.cachedImage(
             forKey: payload.id,
             data: payload.imageData,
             bucket: .full
         )
+        _decodedImage = State(initialValue: cached)
+        _isDecodingImage = State(initialValue: cached == nil && !payload.imageData.isEmpty)
         _model = State(
             initialValue: LightboxViewModel(
                 photoSaver: photoSaver,
@@ -387,6 +390,11 @@ struct ImageLightboxView: View {
                         }
                 }
                 .ignoresSafeArea()
+            } else if isDecodingImage {
+                ProgressView()
+                    .controlSize(.regular)
+                    .tint(ZDRColor.inkSecondary)
+                    .accessibilityLabel(Text("Loading picture"))
             } else {
                 VStack(spacing: ZDRSpacing.xs) {
                     Image(systemName: "photo")
@@ -447,6 +455,31 @@ struct ImageLightboxView: View {
         }
         .sensoryFeedback(trigger: model.selectionHapticTick) {
             hapticsEnabled ? .selection : nil
+        }
+        .task(id: payload.id) {
+            if let cached = ZDRDecodedImageCache.shared.cachedImage(
+                forKey: payload.id,
+                data: payload.imageData,
+                bucket: .full
+            ) {
+                decodedImage = cached
+                isDecodingImage = false
+                return
+            }
+            guard !payload.imageData.isEmpty else {
+                decodedImage = nil
+                isDecodingImage = false
+                return
+            }
+            isDecodingImage = true
+            let loaded = await ZDRDecodedImageCache.shared.loadImageAsync(
+                forKey: payload.id,
+                data: payload.imageData,
+                bucket: .full
+            )
+            guard !Task.isCancelled else { return }
+            decodedImage = loaded
+            isDecodingImage = false
         }
         .onDisappear {
             model.cancelFeedbackReset()

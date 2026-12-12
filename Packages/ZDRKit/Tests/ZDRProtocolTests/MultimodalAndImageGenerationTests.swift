@@ -290,7 +290,9 @@ struct MultimodalAndImageGenerationTests {
         let rawBody = try #require(capturedBody.value)
         let bodyObj = try #require(try JSONSerialization.jsonObject(with: rawBody) as? [String: Any])
         let wireMsgs = try #require(bodyObj["messages"] as? [[String: Any]])
-        let parts = try #require(wireMsgs[0]["content"] as? [[String: Any]])
+        #expect(wireMsgs.first?["role"] as? String == "system")
+        let userWireMsg = try #require(wireMsgs.first(where: { $0["role"] as? String == "user" }))
+        let parts = try #require(userWireMsg["content"] as? [[String: Any]])
         #expect(parts.count == 2)
         #expect(parts[0]["text"] as? String == "Describe this structure")
         let imgURL = (parts[1]["image_url"] as? [String: Any])?["url"] as? String

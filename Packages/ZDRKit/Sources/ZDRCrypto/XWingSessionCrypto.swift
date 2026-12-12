@@ -651,9 +651,12 @@ public struct XWingClientHandshake: Sendable {
             throw ZDRCryptoError.authenticationFailed
         }
 
-        let confirmC = HandshakeCanonical.clientConfirmMAC(confirmKey: confirmKey, transcriptHash: th)
+        var confirmC = HandshakeCanonical.clientConfirmMAC(confirmKey: confirmKey, transcriptHash: th)
+        defer { zeroize(&confirmC) }
 
         var session = XWingSession(role: .client, epochKeys: epoch0, now: now)
+        zeroize(&epoch0.keyC2S)
+        zeroize(&epoch0.keyS2C)
         let finishedFrame = try session.seal(frameType: .clientFinished, plaintext: confirmC, now: now)
         return (session, finishedFrame)
     }
@@ -791,6 +794,8 @@ public enum XWingServerHandshake: Sendable {
         )
 
         let session = XWingSession(role: .harness, epochKeys: epoch0, now: now)
+        zeroize(&epoch0.keyC2S)
+        zeroize(&epoch0.keyS2C)
         let pending = XWingServerPendingSession(session: session, expectedConfirmC: expectedConfirmC)
         return (serverHello, pending)
     }

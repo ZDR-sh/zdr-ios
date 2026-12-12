@@ -101,6 +101,13 @@ struct UITextComplianceTests {
         let componentsSrc = try String(contentsOf: componentsFile, encoding: .utf8)
         #expect(!componentsSrc.contains(".glassEffect"))
         #expect(!componentsSrc.contains(".zdrGlassChrome"))
+
+        let deviceActionCardFile = repoRoot.appendingPathComponent(
+            "Packages/ZDRKit/Sources/ZDRDesignSystem/ZDRDeviceActionCard.swift"
+        )
+        let deviceActionCardSrc = try String(contentsOf: deviceActionCardFile, encoding: .utf8)
+        #expect(!deviceActionCardSrc.contains(".glassEffect"))
+        #expect(!deviceActionCardSrc.contains(".zdrGlassChrome"))
     }
 
     @Test func cloudBoardSurfacesAreGone() throws {
@@ -469,11 +476,40 @@ struct UITextComplianceTests {
         #expect(byType["NSPrivacyAccessedAPICategoryUserDefaults"]?.contains("CA92.1") == true)
         #expect(byType["NSPrivacyAccessedAPICategoryFileTimestamp"]?.contains("C617.1") == true)
 
-        // 3. Build 16 version verification in project.pbxproj, lock-screen router guard & zero remote push registration without entitlement
+        // 3. Build 17 version verification in project.pbxproj, scheme test coverage, Required Reason API ban,
+        // lock-screen router guard & zero remote push registration without entitlement
         let pbxprojURL = repoRoot.appendingPathComponent("ZDRApp.xcodeproj/project.pbxproj")
         let pbxproj = try String(contentsOf: pbxprojURL, encoding: .utf8)
-        #expect(pbxproj.contains("CURRENT_PROJECT_VERSION = 16;"))
-        #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 15;"))
+        #expect(pbxproj.contains("CURRENT_PROJECT_VERSION = 17;"))
+        #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 16;"))
+
+        let schemeURL = repoRoot.appendingPathComponent(
+            "ZDRApp.xcodeproj/xcshareddata/xcschemes/ZDRApp.xcscheme"
+        )
+        let schemeXML = try String(contentsOf: schemeURL, encoding: .utf8)
+        #expect(schemeXML.contains("BlueprintName = \"ZDRCryptoTests\""))
+        #expect(schemeXML.contains("BlueprintName = \"ZDRProtocolTests\""))
+        #expect(schemeXML.contains("BlueprintName = \"ZDRDesignSystemTests\""))
+        #expect(schemeXML.contains("BlueprintName = \"ZDRAppTests\""))
+        #expect(schemeXML.contains("BlueprintName = \"ZDRAppUITests\""))
+
+        let shippingSwiftRoots = [
+            repoRoot.appendingPathComponent("Packages/ZDRKit/Sources"),
+            repoRoot.appendingPathComponent("ZDRApp/App")
+        ]
+        for root in shippingSwiftRoots {
+            for file in collectFiles(under: root, pathExtension: "swift") {
+                let source = try String(contentsOf: file, encoding: .utf8)
+                #expect(
+                    !source.contains("UITextInputMode.activeInputModes"),
+                    "Unnecessary Required-Reason API UITextInputMode.activeInputModes found in \(file.lastPathComponent)"
+                )
+                #expect(
+                    !source.contains("ProcessInfo.processInfo.systemUptime"),
+                    "Unnecessary Required-Reason API ProcessInfo.processInfo.systemUptime found in \(file.lastPathComponent)"
+                )
+            }
+        }
 
         let appEntrySrc = try String(contentsOf: repoRoot.appendingPathComponent("ZDRApp/App/ZDRApp.swift"), encoding: .utf8)
         #expect(appEntrySrc.contains("HostedAgentNotificationRouter.shared.isAppLockedProvider"))
@@ -533,7 +569,9 @@ struct UITextComplianceTests {
             "NSLocalNetworkUsageDescription",
             "NSPhotoLibraryAddUsageDescription",
             "NSSpeechRecognitionUsageDescription",
-            "NSMicrophoneUsageDescription"
+            "NSMicrophoneUsageDescription",
+            "NSRemindersFullAccessUsageDescription",
+            "NSCalendarsWriteOnlyAccessUsageDescription"
         ]
         let placeholderTokens = ["todo", "tbd", "placeholder", "lorem", "insert description", "fixme"]
         for key in requiredUsageKeys {
@@ -608,6 +646,21 @@ struct UITextComplianceTests {
         #expect(rootAgentSrc.contains("resourceValues(forKeys:"))
         #expect(rootAgentSrc.contains("FileHandle(forReadingFrom:"))
         #expect(!rootAgentSrc.contains("Data(contentsOf:"))
+
+        // 10. Build 17 on-device attachment extractor & write-only EventKit action executor compliance
+        let extractorURL = repoRoot.appendingPathComponent("ZDRApp/App/Features/ZDRDeviceAttachmentExtractor.swift")
+        let extractorSrc = try String(contentsOf: extractorURL, encoding: .utf8)
+        #expect(extractorSrc.contains("NSFileCoordinator"))
+        #expect(extractorSrc.contains("startAccessingSecurityScopedResource"))
+        #expect(extractorSrc.contains("stopAccessingSecurityScopedResource"))
+        #expect(extractorSrc.contains("FileHandle(forReadingFrom:"))
+        #expect(!extractorSrc.contains("Data(contentsOf:"))
+
+        let actionExecutorURL = repoRoot.appendingPathComponent("ZDRApp/App/Features/ZDRDeviceActionExecutor.swift")
+        let actionExecutorSrc = try String(contentsOf: actionExecutorURL, encoding: .utf8)
+        #expect(actionExecutorSrc.contains("requestFullAccessToReminders()"))
+        #expect(actionExecutorSrc.contains("requestWriteOnlyAccessToEvents()"))
+        #expect(!actionExecutorSrc.contains("requestFullAccessToEvents"))
     }
 
     // MARK: - Helpers

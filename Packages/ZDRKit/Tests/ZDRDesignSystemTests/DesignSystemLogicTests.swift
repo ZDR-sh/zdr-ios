@@ -188,87 +188,6 @@ struct DesignSystemLogicTests {
         #expect(expiredDelay == 0.016)
     }
 
-    @Test func streamingDeltaSegmenterCoversFullLifecycle() {
-        // 1. Short initial streaming block animates immediately
-        var seg = StreamingDeltaSegmenter(initialLength: 12, isStreaming: true, now: 100.0)
-        #expect(seg.settledLength == 0)
-        #expect(seg.committedLength == 12)
-        #expect(seg.hasActiveReveal)
-        #expect(seg.shouldAnimate(totalLength: 12, isStreaming: true, reduceMotion: false))
-        #expect(!seg.shouldAnimate(totalLength: 12, isStreaming: true, reduceMotion: true))
-
-        // 2. Rapid arrival within 8.3ms schedules coalescing
-        let d1 = seg.ingest(newLength: 18, isStreaming: true, reduceMotion: false, now: 100.003)
-        if case let .scheduleCoalesce(delay) = d1 {
-            #expect(delay >= 0.004)
-        } else {
-            Issue.record("Expected scheduleCoalesce decision, got \(d1)")
-        }
-        // Segments show active revealing chunk plus pending tail
-        let segsWithTail = seg.segments(totalLength: 18)
-        #expect(segsWithTail == [
-            .revealing(0..<12, appearedAt: 100.0),
-            .pendingTail(12..<18)
-        ])
-
-        // 3. Arrival after coalesce interval commits new chunk
-        let d2 = seg.ingest(newLength: 24, isStreaming: true, reduceMotion: false, now: 100.020)
-        #expect(d2 == .committed)
-        #expect(seg.activeChunks.count == 2)
-
-        // 4. Shrinking length (e.g. closing **bold** delimiters) clamps cleanly without flicker
-        let d3 = seg.ingest(newLength: 20, isStreaming: true, reduceMotion: false, now: 100.025)
-        #expect(d3 == .noChange)
-        #expect(seg.committedLength == 20)
-        #expect(seg.activeChunks.last?.endOffset == 20)
-
-        // Shrink past second chunk removes it entirely
-        let d4 = seg.ingest(newLength: 10, isStreaming: true, reduceMotion: false, now: 100.026)
-        #expect(d4 == .noChange)
-        #expect(seg.activeChunks.count == 1)
-        #expect(seg.activeChunks[0].endOffset == 10)
-
-        // 5. Commit pending when tail exists, then prune expired
-        seg.commitPending(totalLength: 15, reduceMotion: false, now: 100.200)
-        // First chunk (at 100.0) expired after 0.16s -> settledLength becomes 10
-        #expect(seg.settledLength == 10)
-        #expect(seg.activeChunks == [StreamingRevealChunk(startOffset: 10, endOffset: 15, appearedAt: 100.200)])
-
-        // Commit pending with no new tail only prunes
-        seg.commitPending(totalLength: 15, reduceMotion: false, now: 100.400)
-        #expect(seg.settledLength == 15)
-        #expect(!seg.hasActiveReveal)
-
-        // Commit pending under reduceMotion settles immediately
-        _ = seg.ingest(newLength: 22, isStreaming: true, reduceMotion: false, now: 100.500)
-        seg.commitPending(totalLength: 25, reduceMotion: true, now: 100.505)
-        #expect(seg.settledLength == 25)
-        #expect(seg.activeChunks.isEmpty)
-
-        // Ingest when not streaming settles all
-        let d5 = seg.ingest(newLength: 30, isStreaming: false, reduceMotion: false, now: 100.600)
-        #expect(d5 == .settledAll)
-        #expect(seg.settledLength == 30)
-
-        // Long initial block mounts already settled (no history flash)
-        let longSeg = StreamingDeltaSegmenter(initialLength: 120, isStreaming: true, now: 10.0)
-        #expect(longSeg.settledLength == 120)
-        #expect(longSeg.activeChunks.isEmpty)
-        #expect(longSeg.segments(totalLength: 0).isEmpty)
-        #expect(longSeg.segments(totalLength: 120) == [.settled(0..<120)])
-
-        // Gap between settled and chunk still produces contiguous settled range
-        var gapSeg = StreamingDeltaSegmenter(initialLength: 5, isStreaming: false, now: 0)
-        gapSeg.commitRange(upTo: 5, at: 1.0) // no-op since already committed
-        gapSeg.commitRange(upTo: 10, at: 1.0)
-        let gapResult = gapSeg.segments(totalLength: 12)
-        #expect(gapResult == [
-            .settled(0..<5),
-            .revealing(5..<10, appearedAt: 1.0),
-            .pendingTail(10..<12)
-        ])
-    }
-
     @Test @MainActor func proMotionDisplayDriverStartsTicksAndStopsCleanly() {
         var receivedTimestamps: [TimeInterval] = []
         let driver = ZDRProMotionDisplayDriver { ts in
@@ -522,7 +441,8 @@ struct DesignSystemLogicTests {
         #expect(cache.cachedHighlightedCode(code, language: "swift", colorScheme: .dark, isHighContrast: false) == nil)
         let darkHi = cache.highlightedCode(code, language: "swift", colorScheme: .dark, isHighContrast: false)
         #expect(cache.cachedHighlightedCode(code, language: "swift", colorScheme: .dark, isHighContrast: false) == darkHi)
-        #expect(cache.cachedHighlightedCode(code, language: "swift", colorScheme: .light, isHighContrast: true) == nil)
+        // Adaptive ZDRColor tokens share a single cache entry across color schemes & contrast modes
+        #expect(cache.cachedHighlightedCode(code, language: "swift", colorScheme: .light, isHighContrast: true) == darkHi)
 
         let lightLines = cache.highlightedLines(code, language: "swift", colorScheme: .light, isHighContrast: true)
         #expect(lightLines.count == 2)
@@ -742,17 +662,9 @@ struct DesignSystemLogicTests {
         #expect((sweepSamples.max() ?? 0) > 0.92)
         #expect(ZDRThinkingShimmerMath.glyphOpacity(index: 0, totalCount: 8, time: -0.4, reduceMotion: false) >= 0.52)
 
-        // Reasoning viewport throttle & edge-fade steps
+        // Reasoning viewport throttle
         #expect(!ZDRReasoningViewportMath.shouldAutoScroll(now: 10.05, lastScrollAt: 10.0))
         #expect(ZDRReasoningViewportMath.shouldAutoScroll(now: 10.14, lastScrollAt: 10.0))
-        let alphas = ZDRReasoningViewportMath.edgeFadeAlphas(steps: 12)
-        #expect(alphas.count == 12)
-        #expect(abs((alphas.first ?? 0) - 0.96) < 1e-6)
-        #expect(abs(alphas.last ?? 1) < 1e-6)
-        for idx in 1..<alphas.count {
-            #expect(alphas[idx] < alphas[idx - 1])
-        }
-        #expect(ZDRReasoningViewportMath.edgeFadeAlphas(steps: 1).count == 2)
     }
 
     @Test func launchRevealAndPressScaleButtonStyleRespectReduceMotion() {
@@ -1066,11 +978,6 @@ struct DesignSystemLogicTests {
         #expect(transferable.caption == "Quiet studio")
         let exported = try await transferable.exported(as: .png)
         #expect(exported == sampleData)
-    }
-
-    @Test func concentricShapeGeneratesNonEmptyPath() {
-        let path = ZDRConcentricShape().path(in: CGRect(x: 0, y: 0, width: 120, height: 48))
-        #expect(!path.isEmpty)
     }
 
     // MARK: - Stateful Controllers (Transient Feedback, HoldToConfirm, StreamingReveal)

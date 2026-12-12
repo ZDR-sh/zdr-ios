@@ -1142,8 +1142,10 @@ struct Build16VoiceNotificationsReleaseAndFixesTests {
         #expect(snap.registerCalls == 1)
         #expect(snap.categories.contains(ZDRNotificationCategory.reply))
         #expect(snap.categories.contains(ZDRNotificationCategory.approval))
+        #expect(snap.categories.contains(LocalHostedAgentNotifier.approvalCategory))
+        #expect(snap.categories.contains(LocalHostedAgentNotifier.runCategory))
         #expect(snap.requests[0].content.interruptionLevel == .active)
-        #expect(snap.requests[1].content.interruptionLevel == .timeSensitive)
+        #expect(snap.requests[1].content.interruptionLevel == .active)
 
         // Burn wipe removes pending & delivered
         await deliverer.removeAllDeliveredAndPending()
@@ -1703,7 +1705,9 @@ struct Build16VoiceNotificationsReleaseAndFixesTests {
         let regenBody = try #require(capturedBodies.get().last)
         let regenJSON = try #require(try JSONSerialization.jsonObject(with: regenBody) as? [String: Any])
         let regenWireMsgs = try #require(regenJSON["messages"] as? [[String: Any]])
-        let regenParts = try #require(regenWireMsgs.first?["content"] as? [[String: Any]])
+        #expect(regenWireMsgs.first?["role"] as? String == "system")
+        let regenUserMsg = try #require(regenWireMsgs.first(where: { $0["role"] as? String == "user" }))
+        let regenParts = try #require(regenUserMsg["content"] as? [[String: Any]])
         let regenImgURL = (regenParts.last?["image_url"] as? [String: Any])?["url"] as? String
         #expect(regenImgURL?.hasPrefix("data:image/jpeg;base64,") == true)
 

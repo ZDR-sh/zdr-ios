@@ -344,16 +344,29 @@ public final class ZDRHTTPAppReleaseFetcher: ZDRAppReleaseFetching, @unchecked S
 
     private let manifestURL: URL
     private let session: URLSession
+    private let ownsSession: Bool
 
     public init(
         manifestURL: URL = ZDRAppReleasePolicy.defaultManifestURL,
         session: URLSession? = nil
     ) {
         self.manifestURL = manifestURL
-        self.session = session ?? ZDRURLSessionFactory.makeEphemeralTLS13Session(
-            timeoutIntervalForRequest: Self.requestTimeoutSeconds,
-            timeoutIntervalForResource: Self.requestTimeoutSeconds
-        )
+        if let session {
+            self.session = session
+            self.ownsSession = false
+        } else {
+            self.session = ZDRURLSessionFactory.makeEphemeralTLS13Session(
+                timeoutIntervalForRequest: Self.requestTimeoutSeconds,
+                timeoutIntervalForResource: Self.requestTimeoutSeconds
+            )
+            self.ownsSession = true
+        }
+    }
+
+    deinit {
+        if ownsSession {
+            session.invalidateAndCancel()
+        }
     }
 
     internal var usesHardenedEphemeralSession: Bool {

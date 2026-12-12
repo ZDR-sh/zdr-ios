@@ -153,37 +153,30 @@ struct PairingSheetView: View {
                     .padding(.top, ZDRSpacing.md)
 
                 VStack(spacing: ZDRSpacing.xs) {
-                    HStack(spacing: 6) {
-                        Text("Run")
+                    let commandText = Text("zdr remote pair")
+                        .font(.callout.monospaced())
+                        .foregroundStyle(ZDRColor.inkPrimary)
+                    let copyIconText = Text(Image(systemName: copiedPairCommand ? "checkmark" : "doc.on.doc"))
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(copiedPairCommand ? ZDRColor.positive : ZDRColor.inkTertiary)
+
+                    Button {
+                        selectionHapticTick += 1
+                        copyPairCommand()
+                    } label: {
+                        Text("Run \(commandText) on your computer \(copyIconText)")
                             .font(ZDRTypography.metadata)
                             .foregroundStyle(ZDRColor.inkSecondary)
-
-                        Button {
-                            selectionHapticTick += 1
-                            copyPairCommand()
-                        } label: {
-                            HStack(spacing: 5) {
-                                Text("zdr remote pair")
-                                    .font(ZDRTypography.metadata.monospaced())
-                                    .foregroundStyle(ZDRColor.inkPrimary)
-                                Image(systemName: copiedPairCommand ? "checkmark" : "doc.on.doc")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(copiedPairCommand ? ZDRColor.positive : ZDRColor.inkTertiary)
-                                    .contentTransition(.symbolEffect(.replace))
-                            }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(ZDRColor.codeWell, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                            .zdrHairlineBorder(in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                        }
-                        .buttonStyle(ZDRPressScaleButtonStyle())
-                        .accessibilityIdentifier("pairing.copyCommandButton")
-                        .accessibilityLabel(Text(copiedPairCommand ? "Copied zdr remote pair" : "Copy zdr remote pair command"))
-
-                        Text("on your computer")
-                            .font(ZDRTypography.metadata)
-                            .foregroundStyle(ZDRColor.inkSecondary)
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, ZDRSpacing.sm)
+                            .padding(.vertical, ZDRSpacing.xxs)
+                            .frame(minHeight: ZDRSpacing.minTouchTarget)
+                            .contentShape(Rectangle())
                     }
+                    .buttonStyle(ZDRPressScaleButtonStyle())
+                    .accessibilityIdentifier("pairing.copyCommandButton")
+                    .accessibilityLabel(Text(copiedPairCommand ? "Copied zdr remote pair" : "Copy zdr remote pair command"))
 
                     Text("ZDR Desktop: Settings, Remote")
                         .font(ZDRTypography.micro)
@@ -839,6 +832,7 @@ private struct PairingVerificationBodyView: View {
     let coordinator: HarnessCoordinator
     let pending: PendingPairingVerification
 
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var isExpired: Bool
 
     init(coordinator: HarnessCoordinator, pending: PendingPairingVerification) {
@@ -848,62 +842,73 @@ private struct PairingVerificationBodyView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: ZDRSpacing.xl) {
-                Spacer(minLength: ZDRSpacing.lg)
+        GeometryReader { proxy in
+            ScrollView {
+                VStack(spacing: ZDRSpacing.xl) {
+                    if !dynamicTypeSize.isAccessibilitySize {
+                        Spacer(minLength: ZDRSpacing.md)
+                    }
 
-                VStack(spacing: ZDRSpacing.xs) {
-                    Image(
-                        systemName: PairingSheetView.verificationIconName(
-                            for: pending,
-                            discoveredPeers: coordinator.discoveredPeers,
-                            pairedHarnesses: coordinator.pairedHarnesses
+                    VStack(spacing: ZDRSpacing.xs) {
+                        Image(
+                            systemName: PairingSheetView.verificationIconName(
+                                for: pending,
+                                discoveredPeers: coordinator.discoveredPeers,
+                                pairedHarnesses: coordinator.pairedHarnesses
+                            )
                         )
-                    )
-                    .font(.largeTitle.weight(.regular))
-                    .foregroundStyle(ZDRColor.inkPrimary)
-                    .accessibilityHidden(true)
-
-                    Text(pending.displayName)
-                        .font(ZDRTypography.sheetTitle)
+                        .font(.largeTitle.weight(.regular))
                         .foregroundStyle(ZDRColor.inkPrimary)
+                        .accessibilityHidden(true)
 
-                    StatusPillBadge(
-                        systemImage: "lock.shield.fill",
-                        label: pending.connectionLabel,
-                        tone: .positive
-                    )
+                        Text(pending.displayName)
+                            .font(ZDRTypography.sheetTitle)
+                            .foregroundStyle(ZDRColor.inkPrimary)
+                            .multilineTextAlignment(.center)
+
+                        StatusPillBadge(
+                            systemImage: "lock.shield.fill",
+                            label: pending.connectionLabel,
+                            tone: .positive
+                        )
+                    }
+
+                    VStack(spacing: ZDRSpacing.xs) {
+                        VerificationCodeDisplay(
+                            code: pending.verificationCode,
+                            caption: "Confirm on both devices that this code matches."
+                        )
+                        .accessibilityIdentifier("pairing.verificationCode")
+
+                        PairingCountdownLabelLeaf(
+                            expiresAt: pending.expiresAt,
+                            isExpired: isExpired
+                        )
+                    }
+
+                    if isExpired {
+                        ZDRSectionNotice(
+                            systemImage: "clock.badge.exclamationmark",
+                            message: "This pairing code expired. Start a fresh pairing code on your computer.",
+                            tone: .warning
+                        )
+                        .accessibilityIdentifier("pairing.expiredNotice")
+                    }
+
+                    if !dynamicTypeSize.isAccessibilitySize {
+                        Spacer(minLength: ZDRSpacing.md)
+                    }
                 }
-
-                VStack(spacing: ZDRSpacing.xs) {
-                    VerificationCodeDisplay(
-                        code: pending.verificationCode,
-                        caption: "Confirm on both devices that this code matches."
-                    )
-                    .accessibilityIdentifier("pairing.verificationCode")
-
-                    PairingCountdownLabelLeaf(
-                        expiresAt: pending.expiresAt,
-                        isExpired: isExpired
-                    )
-                }
-
-                if isExpired {
-                    ZDRSectionNotice(
-                        systemImage: "clock.badge.exclamationmark",
-                        message: "This pairing code expired. Start a fresh pairing code on your computer.",
-                        tone: .warning
-                    )
-                    .accessibilityIdentifier("pairing.expiredNotice")
-                }
-
-                Spacer(minLength: ZDRSpacing.lg)
+                .padding(.horizontal, ZDRSpacing.screenMargin)
+                .padding(.vertical, dynamicTypeSize.isAccessibilitySize ? ZDRSpacing.lg : 0)
+                .frame(
+                    maxWidth: .infinity,
+                    minHeight: proxy.size.height,
+                    alignment: dynamicTypeSize.isAccessibilitySize ? .top : .center
+                )
             }
-            .padding(.horizontal, ZDRSpacing.screenMargin)
-            .frame(maxWidth: .infinity)
-            .containerRelativeFrame(.vertical, alignment: .center)
+            .zdrSoftScrollEdge()
         }
-        .zdrSoftScrollEdge()
         .safeAreaBar(edge: .bottom, spacing: 0) {
             VStack(spacing: ZDRSpacing.xs) {
                 if isExpired {

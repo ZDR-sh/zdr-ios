@@ -85,17 +85,6 @@ public extension View {
     }
 }
 
-// MARK: - Concentric Geometry
-
-/// Concentric shape honoring iOS 26 nested container corner geometry.
-public struct ZDRConcentricShape: Shape {
-    public init() {}
-
-    public func path(in rect: CGRect) -> Path {
-        ConcentricRectangle(corners: .concentric, isUniform: true).path(in: rect)
-    }
-}
-
 // MARK: - Native Glass Button Styles
 
 public extension View {

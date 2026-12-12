@@ -377,7 +377,8 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
     private var probeTask: Task<Void, Never>?
     private var resumeTask: Task<Void, Never>?
     private var reconnectWakeupContinuation: CheckedContinuation<Bool, Never>?
-    private var pendingPongContinuation: CheckedContinuation<Bool, Never>?
+    private var nextPongWaiterID: UInt64 = 0
+    private var pendingPongWaiters: [UInt64: CheckedContinuation<Bool, Never>] = [:]
     private var pongCount: UInt64 = 0
     private var pendingReplies: [String: CheckedContinuation<ServerEvent, Error>] = [:]
     private var durableEventDedup = DurableEventDedupRingBuffer(capacity: RemotePQCHarnessTransport.maxSeenEventKeys)
@@ -445,7 +446,9 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
         reconnectTask?.cancel()
         probeTask?.cancel()
         resumeTask?.cancel()
-        pendingPongContinuation?.resume(returning: false)
+        for (_, cont) in pendingPongWaiters {
+            cont.resume(returning: false)
+        }
         reconnectWakeupContinuation?.resume(returning: false)
         for (_, cont) in pendingReplies {
             cont.resume(throwing: ZDRTransportError.notConnected)
@@ -592,7 +595,7 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
         resumeTask?.cancel()
         resumeTask = nil
         cancelReconnectWaiter()
-        resolvePendingPong(received: false)
+        resolveAllPendingPongs(received: false)
 
         receiveTask?.cancel()
         receiveTask = nil
@@ -709,7 +712,7 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
         resumeTask?.cancel()
         resumeTask = nil
         cancelReconnectWaiter()
-        resolvePendingPong(received: false)
+        resolveAllPendingPongs(received: false)
 
         let identity = try await identityStore.loadOrCreateIdentity()
         let revokeMsg = try RevokePairingMessage.createSigned(
@@ -782,14 +785,21 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
         }
 
         // Otherwise send an immediate short-timeout keepalive probe to verify the active socket.
-        let probeTimeout = min(keepalivePongTimeoutSeconds, 4.0)
-        probeTask?.cancel()
-        probeTask = Task { [weak self] in
-            _ = await self?.performKeepaliveProbe(
-                link: link,
-                generation: generation,
-                pongTimeoutSeconds: probeTimeout
-            )
+        // Single-flight probe so rapid path flaps never cancel an active keepalive waiter.
+        if probeTask == nil {
+            let probeTimeout = min(keepalivePongTimeoutSeconds, 4.0)
+            probeTask = Task { [weak self] in
+                defer {
+                    Task { [weak self] in
+                        await self?.clearProbeTask(forGeneration: generation)
+                    }
+                }
+                _ = await self?.performKeepaliveProbe(
+                    link: link,
+                    generation: generation,
+                    pongTimeoutSeconds: probeTimeout
+                )
+            }
         }
     }
 
@@ -1296,7 +1306,7 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
         case .keepalivePong:
             pongCount &+= 1
             lastPongAt = Date()
-            resolvePendingPong(received: true)
+            resolveAllPendingPongs(received: true)
 
         case .sessionClose:
             throw ZDRTransportError.notConnected
@@ -1396,11 +1406,13 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
         if pongCount > baselinePongCount {
             return true
         }
+        nextPongWaiterID &+= 1
+        let waiterID = nextPongWaiterID
         let timeoutNs = UInt64(max(0.01, timeoutSeconds) * 1_000_000_000)
         let timerTask = Task { [weak self] in
             do {
                 try await Task.sleep(nanoseconds: timeoutNs)
-                await self?.resolvePendingPong(received: false)
+                await self?.resolvePongWaiter(id: waiterID, received: false)
             } catch {}
         }
         let received = await withTaskCancellationHandler {
@@ -1409,20 +1421,32 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
                     continuation.resume(returning: self.pongCount > baselinePongCount)
                     return
                 }
-                self.pendingPongContinuation?.resume(returning: false)
-                self.pendingPongContinuation = continuation
+                self.pendingPongWaiters[waiterID] = continuation
             }
         } onCancel: {
-            Task { await self.resolvePendingPong(received: false) }
+            Task { await self.resolvePongWaiter(id: waiterID, received: false) }
         }
         timerTask.cancel()
         return received
     }
 
-    private func resolvePendingPong(received: Bool) {
-        if let cont = pendingPongContinuation {
-            pendingPongContinuation = nil
+    private func resolvePongWaiter(id waiterID: UInt64, received: Bool) {
+        if let cont = pendingPongWaiters.removeValue(forKey: waiterID) {
             cont.resume(returning: received)
+        }
+    }
+
+    private func resolveAllPendingPongs(received: Bool) {
+        let waiters = pendingPongWaiters
+        pendingPongWaiters.removeAll()
+        for (_, cont) in waiters {
+            cont.resume(returning: received)
+        }
+    }
+
+    private func clearProbeTask(forGeneration generation: UInt64) {
+        if generation == linkGeneration {
+            probeTask = nil
         }
     }
 
@@ -1432,7 +1456,7 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
         }
         // Advance generation synchronously BEFORE any await so concurrent receive/keepalive tasks exit quietly.
         linkGeneration &+= 1
-        resolvePendingPong(received: false)
+        resolveAllPendingPongs(received: false)
 
         receiveTask?.cancel()
         receiveTask = nil

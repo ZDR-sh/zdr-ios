@@ -1,5 +1,8 @@
 import Observation
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 import ZDRCrypto
 import ZDRDesignSystem
 import ZDRProtocol
@@ -2116,7 +2119,7 @@ struct SandboxTelemetrySubView: View {
                         .listRowBackground(groupedRowBackground)
                 } else {
                     ScrollView(.horizontal, showsIndicators: true) {
-                        LazyVStack(alignment: .leading, spacing: 3) {
+                        VStack(alignment: .leading, spacing: 3) {
                             ForEach(Array(filtered.enumerated()), id: \.offset) { _, line in
                                 Text(line)
                                     .font(ZDRTypography.codeBlock)
@@ -2234,7 +2237,12 @@ final class SandboxDesktopPreviewViewModel {
     let coordinator: HarnessCoordinator
     let boxID: String
 
-    var pngData: Data?
+    var pngData: Data? {
+        didSet {
+            pngVersion &+= 1
+        }
+    }
+    private(set) var pngVersion: UInt64 = 0
     var isLoading: Bool = false
     var errorMessage: String?
     var lightboxPayload: LightboxImagePayload?
@@ -2243,6 +2251,7 @@ final class SandboxDesktopPreviewViewModel {
         self.coordinator = coordinator
         self.boxID = boxID
         self.pngData = initialPNGData
+        self.pngVersion = initialPNGData == nil ? 0 : 1
     }
 
     func openZoomLightbox() {
@@ -2273,6 +2282,10 @@ final class SandboxDesktopPreviewViewModel {
 struct SandboxDesktopPreviewSubView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var model: SandboxDesktopPreviewViewModel
+    #if canImport(UIKit)
+    @State private var decodedImage: UIImage?
+    #endif
+    @State private var isDecodingPreview = false
 
     init(model: SandboxDesktopPreviewViewModel) {
         _model = State(initialValue: model)
@@ -2305,14 +2318,10 @@ struct SandboxDesktopPreviewSubView: View {
                     )
                 }
 
-                if model.isLoading && model.pngData == nil {
+                #if canImport(UIKit)
+                if (model.isLoading && decodedImage == nil) || (model.pngData != nil && decodedImage == nil && isDecodingPreview) {
                     ProgressView("Capturing desktop preview...").padding(.vertical, ZDRSpacing.xl)
-                } else if let pngData = model.pngData,
-                          let image = ZDRDecodedImageCache.shared.image(
-                              forKey: "sandbox-desktop-\(model.boxID)",
-                              data: pngData,
-                              bucket: .card768
-                          ) {
+                } else if let image = decodedImage {
                     Button { model.openZoomLightbox() } label: {
                         Image(uiImage: image)
                             .resizable()
@@ -2333,6 +2342,13 @@ struct SandboxDesktopPreviewSubView: View {
                         description: Text("Refresh to capture the current desktop screen.")
                     )
                 }
+                #else
+                ContentUnavailableView(
+                    "No preview available",
+                    systemImage: "macwindow",
+                    description: Text("Refresh to capture the current desktop screen.")
+                )
+                #endif
             }
             .padding(ZDRSpacing.screenMargin)
         }
@@ -2353,6 +2369,24 @@ struct SandboxDesktopPreviewSubView: View {
             if model.pngData == nil {
                 await model.refreshScreenshot()
             }
+        }
+        .task(id: model.pngVersion) {
+            #if canImport(UIKit)
+            guard let pngData = model.pngData, !pngData.isEmpty else {
+                decodedImage = nil
+                isDecodingPreview = false
+                return
+            }
+            isDecodingPreview = true
+            let image = await ZDRDecodedImageCache.shared.loadImageAsync(
+                forKey: "sandbox-desktop-\(model.boxID)",
+                data: pngData,
+                bucket: .card768
+            )
+            guard !Task.isCancelled else { return }
+            decodedImage = image
+            isDecodingPreview = false
+            #endif
         }
     }
 }

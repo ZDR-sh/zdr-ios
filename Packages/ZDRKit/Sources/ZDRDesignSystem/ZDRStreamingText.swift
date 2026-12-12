@@ -265,186 +265,6 @@ public struct StreamingGlyphCursor: Equatable, Sendable {
     }
 }
 
-// MARK: - Pure Coalescing & Segmenting State Machine (Backwards-Compatible)
-
-/// Pure state machine managing settled ranges, 120 Hz sub-phrase arrival clusters,
-/// Markdown delimiter shrinking clamps, and deterministic segmentation.
-public struct StreamingDeltaSegmenter: Equatable, Sendable {
-    public enum UpdateDecision: Equatable, Sendable {
-        case noChange
-        case committed
-        case scheduleCoalesce(delay: TimeInterval)
-        case settledAll
-    }
-
-    public enum Segment: Equatable, Sendable {
-        case settled(Range<Int>)
-        case revealing(Range<Int>, appearedAt: TimeInterval)
-        case pendingTail(Range<Int>)
-    }
-
-    public private(set) var settledLength: Int
-    public private(set) var committedLength: Int
-    public private(set) var activeChunks: [StreamingRevealChunk]
-    public private(set) var lastCommitTime: TimeInterval
-    public let coalesceInterval: TimeInterval
-    public let revealDuration: TimeInterval
-
-    public init(
-        initialLength: Int,
-        isStreaming: Bool,
-        now: TimeInterval,
-        coalesceInterval: TimeInterval = StreamingRevealTimeline.proMotionFrameInterval,
-        revealDuration: TimeInterval = StreamingRevealTimeline.defaultRevealDuration
-    ) {
-        let safeCount = max(0, initialLength)
-        self.coalesceInterval = max(0.004, coalesceInterval)
-        self.revealDuration = max(0.016, revealDuration)
-
-        let shouldRevealInitial = isStreaming
-            && safeCount > 0
-            && safeCount <= StreamingRevealTimeline.maxInitialRevealCount
-
-        if shouldRevealInitial {
-            self.settledLength = 0
-            self.committedLength = safeCount
-            self.activeChunks = [
-                StreamingRevealChunk(startOffset: 0, endOffset: safeCount, appearedAt: now)
-            ]
-            self.lastCommitTime = now
-        } else {
-            self.settledLength = safeCount
-            self.committedLength = safeCount
-            self.activeChunks = []
-            self.lastCommitTime = 0
-        }
-    }
-
-    public var hasActiveReveal: Bool {
-        !activeChunks.isEmpty
-    }
-
-    public func shouldAnimate(totalLength: Int, isStreaming: Bool, reduceMotion: Bool) -> Bool {
-        guard !reduceMotion else { return false }
-        return !activeChunks.isEmpty || (isStreaming && committedLength < totalLength)
-    }
-
-    @discardableResult
-    public mutating func ingest(
-        newLength: Int,
-        isStreaming: Bool,
-        reduceMotion: Bool,
-        now: TimeInterval
-    ) -> UpdateDecision {
-        let safeLength = max(0, newLength)
-        if reduceMotion || !isStreaming {
-            settleAll(totalLength: safeLength)
-            return .settledAll
-        }
-
-        if safeLength <= committedLength {
-            settledLength = min(settledLength, safeLength)
-            committedLength = safeLength
-            activeChunks = activeChunks.compactMap { chunk in
-                let clampedEnd = min(chunk.endOffset, safeLength)
-                guard clampedEnd > chunk.startOffset else { return nil }
-                return StreamingRevealChunk(
-                    startOffset: chunk.startOffset,
-                    endOffset: clampedEnd,
-                    appearedAt: chunk.appearedAt
-                )
-            }
-            return .noChange
-        }
-
-        let elapsed = now - lastCommitTime
-        if elapsed >= coalesceInterval {
-            commitRange(upTo: safeLength, at: now)
-            return .committed
-        } else {
-            return .scheduleCoalesce(delay: max(0.004, coalesceInterval - elapsed))
-        }
-    }
-
-    public mutating func commitPending(totalLength: Int, reduceMotion: Bool, now: TimeInterval) {
-        let safeLength = max(0, totalLength)
-        if reduceMotion {
-            settleAll(totalLength: safeLength)
-            return
-        }
-        if safeLength > committedLength {
-            commitRange(upTo: safeLength, at: now)
-        } else {
-            pruneExpired(at: now)
-        }
-    }
-
-    public mutating func commitRange(upTo newLength: Int, at now: TimeInterval) {
-        pruneExpired(at: now)
-        let safeLength = max(0, newLength)
-        let start = min(committedLength, safeLength)
-        guard safeLength > start else { return }
-
-        activeChunks.append(
-            StreamingRevealChunk(startOffset: start, endOffset: safeLength, appearedAt: now)
-        )
-        committedLength = safeLength
-        lastCommitTime = now
-    }
-
-    public mutating func pruneExpired(at now: TimeInterval) {
-        var nextSettled = settledLength
-        var remaining: [StreamingRevealChunk] = []
-        remaining.reserveCapacity(activeChunks.count)
-
-        for chunk in activeChunks {
-            if now - chunk.appearedAt >= revealDuration {
-                nextSettled = max(nextSettled, chunk.endOffset)
-            } else {
-                remaining.append(chunk)
-            }
-        }
-        settledLength = nextSettled
-        activeChunks = remaining
-    }
-
-    public mutating func settleAll(totalLength: Int) {
-        let safeLength = max(0, totalLength)
-        settledLength = safeLength
-        committedLength = safeLength
-        activeChunks = []
-    }
-
-    /// Produces ordered, non-overlapping character ranges covering `0..<totalLength`.
-    public func segments(totalLength: Int) -> [Segment] {
-        let safeTotal = max(0, totalLength)
-        guard safeTotal > 0 else { return [] }
-
-        var result: [Segment] = []
-        let safeSettled = max(0, min(settledLength, safeTotal))
-        if safeSettled > 0 {
-            result.append(.settled(0..<safeSettled))
-        }
-
-        var cursor = safeSettled
-        for chunk in activeChunks {
-            let chunkStart = max(cursor, min(chunk.startOffset, safeTotal))
-            let chunkEnd = max(chunkStart, min(chunk.endOffset, safeTotal))
-            guard chunkEnd > chunkStart else { continue }
-            if chunkStart > cursor {
-                result.append(.settled(cursor..<chunkStart))
-            }
-            result.append(.revealing(chunkStart..<chunkEnd, appearedAt: chunk.appearedAt))
-            cursor = chunkEnd
-        }
-
-        if cursor < safeTotal {
-            result.append(.pendingTail(cursor..<safeTotal))
-        }
-        return result
-    }
-}
-
 // MARK: - 120 Hz ProMotion CADisplayLink Driver
 
 /// Requests native 120 Hz ProMotion cadence via `CADisplayLink` exclusively while
@@ -968,9 +788,29 @@ public struct ZDRFluidRevealRenderer: TextRenderer, Equatable, Sendable {
 
 // MARK: - Message Entrance Transition Modifier
 
+/// Pure visual state evaluated for `ZDRMessageEntranceModifier`.
+/// Guarantees non-zero initial opacity (`>= 0.88`) so rows inside a scrolling
+/// `LazyVStack` can never be stranded invisible if `.onAppear` is skipped.
+public struct ZDRMessageEntranceMetrics: Equatable, Sendable {
+    public let opacity: Double
+    public let scale: CGFloat
+    public let offsetY: CGFloat
+
+    public init(opacity: Double, scale: CGFloat, offsetY: CGFloat) {
+        self.opacity = opacity
+        self.scale = scale
+        self.offsetY = offsetY
+    }
+}
+
 /// Smoothly settles newly sent or newly started chat turns into the stream
-/// without re-animating historical messages on session switch or scroll reuse.
+/// without re-animating historical messages on session switch or scroll reuse,
+/// and never renders at `opacity(0.0)` so scroll churn cannot leave invisible rows.
 public struct ZDRMessageEntranceModifier: ViewModifier {
+    public nonisolated static let initialOpacity: Double = 0.88
+    public nonisolated static let initialUserScale: CGFloat = 0.97
+    public nonisolated static let initialUserOffsetY: CGFloat = 4
+
     public let isUserMessage: Bool
     public let shouldAnimateEntrance: Bool
 
@@ -983,25 +823,50 @@ public struct ZDRMessageEntranceModifier: ViewModifier {
         self._hasAppeared = State(initialValue: !shouldAnimateEntrance)
     }
 
+    public nonisolated static func evaluate(
+        hasAppeared: Bool,
+        isUserMessage: Bool,
+        reduceMotion: Bool
+    ) -> ZDRMessageEntranceMetrics {
+        if hasAppeared || reduceMotion {
+            return ZDRMessageEntranceMetrics(opacity: 1.0, scale: 1.0, offsetY: 0)
+        }
+        return ZDRMessageEntranceMetrics(
+            opacity: initialOpacity,
+            scale: isUserMessage ? initialUserScale : 1.0,
+            offsetY: isUserMessage ? initialUserOffsetY : 0
+        )
+    }
+
     public func body(content: Content) -> some View {
-        let hiddenScale: CGFloat = (isUserMessage && !reduceMotion) ? 0.96 : 1.0
-        let hiddenOffset: CGFloat = (isUserMessage && !reduceMotion) ? 8 : 0
+        let metrics = Self.evaluate(
+            hasAppeared: hasAppeared,
+            isUserMessage: isUserMessage,
+            reduceMotion: reduceMotion
+        )
 
         content
-            .opacity(hasAppeared ? 1.0 : 0.0)
-            .scaleEffect(hasAppeared ? 1.0 : hiddenScale, anchor: isUserMessage ? .bottomTrailing : .topLeading)
-            .offset(y: hasAppeared ? 0 : hiddenOffset)
+            .opacity(metrics.opacity)
+            .scaleEffect(metrics.scale, anchor: isUserMessage ? .bottomTrailing : .topLeading)
+            .offset(y: metrics.offsetY)
             .onAppear {
-                guard !hasAppeared else { return }
-                withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
-                    hasAppeared = true
-                }
+                triggerEntranceIfNeeded()
+            }
+            .task(id: shouldAnimateEntrance) {
+                triggerEntranceIfNeeded()
             }
             .onChange(of: shouldAnimateEntrance) { _, shouldAnimate in
                 if !shouldAnimate && !hasAppeared {
                     hasAppeared = true
                 }
             }
+    }
+
+    private func triggerEntranceIfNeeded() {
+        guard !hasAppeared else { return }
+        withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+            hasAppeared = true
+        }
     }
 }
 

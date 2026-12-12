@@ -1066,7 +1066,7 @@ struct DeepBranchCoverageTests {
                 headerFields: ["Content-Type": "text/event-stream", "X-Token-Retention": "zero"]
             )!
             // No trailing newline -> exercises tail chunkBuffer + parser.flush()!
-            return (resp, Data("data: {\"choices\":[{\"delta\":{\"content\":\"NoNewlineTail\"}}]}".utf8))
+            return (resp, Data("data: {\"choices\":[{\"delta\":{\"content\":\"NoNewlineTail\"},\"finish_reason\":\"stop\"}]}".utf8))
         }
         let session = ZDRURLSessionFactory.makeEphemeralTLS13Session(protocolClasses: [DeepHTTPURLProtocol.self])
         let origin = URL(string: "https://\(host)")!

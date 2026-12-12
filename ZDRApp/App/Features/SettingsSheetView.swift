@@ -38,6 +38,7 @@ struct SettingsSheetView: View {
     @State private var securityAuthError: String?
     @State private var isAuthenticatingToggle = false
     @State private var biometricAuthTask: Task<Void, Never>?
+    @State private var availableVoiceLanguages: [ZDRVoiceLanguageOption] = []
     @State private var burnHapticTick = 0
     @State private var selectionHapticTick = 0
 
@@ -191,8 +192,13 @@ struct SettingsSheetView: View {
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
         .task {
-            await coordinator.refreshVaultProtectionStatus()
-            await coordinator.refreshNotificationAuthorizationStatus()
+            async let vaultCheck: Void = coordinator.refreshVaultProtectionStatus()
+            async let notificationCheck: Void = coordinator.refreshNotificationAuthorizationStatus()
+            async let voiceLanguages = ZDRVoiceLanguageCatalog.loadAvailableOnDeviceOptionsAsync()
+            let loadedLanguages = await voiceLanguages
+            _ = await (vaultCheck, notificationCheck)
+            guard !Task.isCancelled else { return }
+            availableVoiceLanguages = loadedLanguages.isEmpty ? coordinator.availableVoiceLanguages : loadedLanguages
         }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .active {
@@ -222,8 +228,12 @@ struct SettingsSheetView: View {
                 AccountHubView(
                     coordinator: coordinator,
                     onOpenTargets: {
+                        let coord = coordinator
                         dismiss()
-                        coordinator.activeSheet = .harnessSwitcher
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(350))
+                            coord.activeSheet = .harnessSwitcher
+                        }
                     }
                 )
             } label: {
@@ -779,7 +789,7 @@ struct SettingsSheetView: View {
             let code = ZDRVoiceLanguageCatalog.languageCode(for: coordinator.resolvedVoiceLocale)
             return "Automatic (\(code))"
         case .fixed(let id):
-            if let match = coordinator.availableVoiceLanguages.first(where: {
+            if let match = availableVoiceLanguages.first(where: {
                 $0.id.caseInsensitiveCompare(id) == .orderedSame
             }) {
                 return match.displayName
@@ -802,7 +812,7 @@ struct SettingsSheetView: View {
                     }
                 }
 
-                ForEach(coordinator.availableVoiceLanguages) { option in
+                ForEach(availableVoiceLanguages) { option in
                     Button {
                         selectionHapticTick += 1
                         coordinator.setVoiceLanguage(.fixed(option.id))

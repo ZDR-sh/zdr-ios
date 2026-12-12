@@ -307,6 +307,7 @@ public struct ChatMessage: Identifiable, Sendable, Equatable, Codable {
     public private(set) var reasoningWordCount: Int
     public var reasoningDurationSeconds: Int?
     public var attachments: [String]
+    public var attachmentTexts: [String: String]
     public var toolCalls: [ToolCallItem]
     public var generatedImages: [GeneratedImageItem]
     public var attachedPhotos: [AttachedPhotoItem]
@@ -325,6 +326,7 @@ public struct ChatMessage: Identifiable, Sendable, Equatable, Codable {
         case reasoning
         case reasoningDurationSeconds
         case attachments
+        case attachmentTexts
         case toolCalls
         case generatedImages
         case attachedPhotos
@@ -344,6 +346,7 @@ public struct ChatMessage: Identifiable, Sendable, Equatable, Codable {
         reasoning: String? = nil,
         reasoningDurationSeconds: Int? = nil,
         attachments: [String] = [],
+        attachmentTexts: [String: String] = [:],
         toolCalls: [ToolCallItem] = [],
         generatedImages: [GeneratedImageItem] = [],
         attachedPhotos: [AttachedPhotoItem] = [],
@@ -362,6 +365,7 @@ public struct ChatMessage: Identifiable, Sendable, Equatable, Codable {
         self.reasoningWordCount = Self.computeWordCount(reasoning)
         self.reasoningDurationSeconds = reasoningDurationSeconds
         self.attachments = attachments
+        self.attachmentTexts = attachmentTexts
         self.toolCalls = toolCalls
         self.generatedImages = generatedImages
         self.attachedPhotos = attachedPhotos
@@ -384,6 +388,7 @@ public struct ChatMessage: Identifiable, Sendable, Equatable, Codable {
         self.reasoningWordCount = Self.computeWordCount(decodedReasoning)
         self.reasoningDurationSeconds = try container.decodeIfPresent(Int.self, forKey: .reasoningDurationSeconds)
         self.attachments = try container.decodeIfPresent([String].self, forKey: .attachments) ?? []
+        self.attachmentTexts = try container.decodeIfPresent([String: String].self, forKey: .attachmentTexts) ?? [:]
         self.toolCalls = try container.decodeIfPresent([ToolCallItem].self, forKey: .toolCalls) ?? []
         self.generatedImages = try container.decodeIfPresent([GeneratedImageItem].self, forKey: .generatedImages) ?? []
         self.attachedPhotos = try container.decodeIfPresent([AttachedPhotoItem].self, forKey: .attachedPhotos) ?? []
@@ -680,6 +685,7 @@ public final class StreamingDraftStore {
     public var isActive: Bool = false
     public var isThinkingActive: Bool = false
     public var thinkingElapsedSeconds: Int = 0
+    @ObservationIgnored private var lastReasoningCharWasWhitespace: Bool = true
 
     public init() {}
 
@@ -688,6 +694,7 @@ public final class StreamingDraftStore {
         self.text = initialText
         self.reasoning = initialReasoning
         self.reasoningWordCount = ChatMessage.computeWordCount(initialReasoning)
+        self.lastReasoningCharWasWhitespace = initialReasoning.unicodeScalars.last?.properties.isWhitespace ?? true
         self.isActive = true
         self.isThinkingActive = initialText.isEmpty
         self.thinkingElapsedSeconds = 0
@@ -696,7 +703,19 @@ public final class StreamingDraftStore {
     public func appendReasoning(_ delta: String) {
         guard !delta.isEmpty else { return }
         reasoning.append(delta)
-        reasoningWordCount = ChatMessage.computeWordCount(reasoning)
+        var addedWords = 0
+        var prevWasSpace = lastReasoningCharWasWhitespace
+        for scalar in delta.unicodeScalars {
+            let isSpace = scalar.properties.isWhitespace
+            if !isSpace && prevWasSpace {
+                addedWords += 1
+            }
+            prevWasSpace = isSpace
+        }
+        lastReasoningCharWasWhitespace = prevWasSpace
+        if addedWords > 0 {
+            reasoningWordCount += addedWords
+        }
     }
 
     public func appendText(_ delta: String) {
@@ -712,6 +731,7 @@ public final class StreamingDraftStore {
         text.removeAll(keepingCapacity: false)
         reasoning.removeAll(keepingCapacity: false)
         reasoningWordCount = 0
+        lastReasoningCharWasWhitespace = true
         isActive = false
         isThinkingActive = false
         thinkingElapsedSeconds = 0
@@ -730,12 +750,14 @@ public actor SessionVaultPersistenceQueue {
 
     private let localVault: EphemeralLocalVault
     private let debounceNanoseconds: UInt64
-    private let encoder = JSONEncoder()
 
     private var burnGeneration: UInt64 = 0
     private var pendingSessions: [String: (session: ConversationSession, generation: UInt64)] = [:]
+    private var dirtySessionsToRetry: [String: (session: ConversationSession, generation: UInt64)] = [:]
     private var scheduledTasks: [String: Task<Void, Never>] = [:]
-    private var deletedIDsAtGeneration: [String: UInt64] = [:]
+    private var deletedSessionIDs: Set<String> = []
+    private var nextInFlightWriteID: UInt64 = 0
+    private var inFlightWrites: [UInt64: (sessionID: String, task: Task<Bool, Never>)] = [:]
     internal private(set) var completedWriteCount: Int = 0
 
     public init(
@@ -750,11 +772,14 @@ public actor SessionVaultPersistenceQueue {
         burnGeneration
     }
 
+    internal func pendingDeferredRetryCountForTesting() -> Int {
+        dirtySessionsToRetry.count
+    }
+
     public func enqueueSave(_ session: ConversationSession, generation: UInt64) {
         guard generation == burnGeneration else { return }
-        if let deletedGen = deletedIDsAtGeneration[session.id], deletedGen > generation {
-            return
-        }
+        guard !deletedSessionIDs.contains(session.id) else { return }
+        dirtySessionsToRetry.removeValue(forKey: session.id)
         pendingSessions[session.id] = (session, generation)
         scheduledTasks[session.id]?.cancel()
         let sessionID = session.id
@@ -770,9 +795,11 @@ public actor SessionVaultPersistenceQueue {
 
     public func saveImmediately(_ session: ConversationSession, generation: UInt64) async {
         guard generation == burnGeneration else { return }
+        guard !deletedSessionIDs.contains(session.id) else { return }
         scheduledTasks[session.id]?.cancel()
         scheduledTasks.removeValue(forKey: session.id)
         pendingSessions.removeValue(forKey: session.id)
+        dirtySessionsToRetry.removeValue(forKey: session.id)
         await performWrite(session: session, expectedGeneration: generation)
     }
 
@@ -780,22 +807,35 @@ public actor SessionVaultPersistenceQueue {
         scheduledTasks[sessionID]?.cancel()
         scheduledTasks.removeValue(forKey: sessionID)
         pendingSessions.removeValue(forKey: sessionID)
-        deletedIDsAtGeneration[sessionID] = burnGeneration
+        dirtySessionsToRetry.removeValue(forKey: sessionID)
+        deletedSessionIDs.insert(sessionID)
+        // Wait for any already-in-flight write for this session to finish before deleting on disk.
+        let matchingInFlight = inFlightWrites.values.filter { $0.sessionID == sessionID }.map(\.task)
+        for task in matchingInFlight {
+            _ = await task.value
+        }
         try? await localVault.delete(id: sessionID)
     }
 
-    /// Bumps the monotonic burn generation and cancels all pending debounced writes synchronously
-    /// inside the queue actor before `localVault.burnAll()` executes.
+    /// Bumps the monotonic burn generation, cancels all pending debounced writes synchronously,
+    /// and awaits any already-in-flight disk writes BEFORE returning to `burnAllSessions()` so
+    /// actor reentrancy can never resurrect a pre-burn write after `localVault.burnAll()`.
     @discardableResult
-    public func fenceForBurnAll() -> UInt64 {
+    public func fenceForBurnAll() async -> UInt64 {
         burnGeneration &+= 1
+        let fencedGeneration = burnGeneration
         for (_, task) in scheduledTasks {
             task.cancel()
         }
         scheduledTasks.removeAll()
         pendingSessions.removeAll()
-        deletedIDsAtGeneration.removeAll()
-        return burnGeneration
+        dirtySessionsToRetry.removeAll()
+        deletedSessionIDs.removeAll()
+        let activeInFlight = Array(inFlightWrites.values.map(\.task))
+        for task in activeInFlight {
+            _ = await task.value
+        }
+        return fencedGeneration
     }
 
     /// Immediately flushes all pending debounced writes (called on `.background` scene phase).
@@ -807,6 +847,22 @@ public actor SessionVaultPersistenceQueue {
         let snapshot = pendingSessions
         pendingSessions.removeAll()
         for (_, entry) in snapshot {
+            await performWrite(session: entry.session, expectedGeneration: entry.generation)
+        }
+    }
+
+    /// Retries any writes that previously failed transiently (for example while the device was
+    /// locked with `NSFileProtectionComplete` / `errSecInteractionNotAllowed`).
+    public func retryDeferredVaultWrites() async {
+        guard !dirtySessionsToRetry.isEmpty else { return }
+        let snapshot = dirtySessionsToRetry
+        dirtySessionsToRetry.removeAll()
+        for (sessionID, entry) in snapshot {
+            guard entry.generation == burnGeneration,
+                  !deletedSessionIDs.contains(sessionID),
+                  pendingSessions[sessionID] == nil else {
+                continue
+            }
             await performWrite(session: entry.session, expectedGeneration: entry.generation)
         }
     }
@@ -862,12 +918,43 @@ public actor SessionVaultPersistenceQueue {
     }
 
     private func performWrite(session: ConversationSession, expectedGeneration: UInt64) async {
-        guard expectedGeneration == burnGeneration else { return }
-        if var encoded = try? encoder.encode(session) {
+        guard expectedGeneration == burnGeneration,
+              !deletedSessionIDs.contains(session.id) else {
+            return
+        }
+
+        let vault = localVault
+        let sessionID = session.id
+
+        nextInFlightWriteID &+= 1
+        let writeID = nextInFlightWriteID
+        let writeTask = Task<Bool, Never> {
+            let localEncoder = JSONEncoder()
+            guard var encoded = try? localEncoder.encode(session) else {
+                return false
+            }
             defer { zeroize(&encoded) }
-            guard expectedGeneration == burnGeneration else { return }
-            try? await localVault.save(id: session.id, plaintext: encoded)
+            do {
+                try await vault.save(id: sessionID, plaintext: encoded)
+                return true
+            } catch {
+                return false
+            }
+        }
+        inFlightWrites[writeID] = (sessionID: sessionID, task: writeTask)
+        let succeeded = await writeTask.value
+        inFlightWrites.removeValue(forKey: writeID)
+
+        if succeeded {
             completedWriteCount += 1
+            if let deferred = dirtySessionsToRetry[sessionID],
+               deferred.session.updatedAt <= session.updatedAt {
+                dirtySessionsToRetry.removeValue(forKey: sessionID)
+            }
+        } else if expectedGeneration == burnGeneration,
+                  !deletedSessionIDs.contains(sessionID),
+                  pendingSessions[sessionID] == nil {
+            dirtySessionsToRetry[sessionID] = (session, expectedGeneration)
         }
     }
 }
@@ -908,7 +995,10 @@ public final class HarnessCoordinator {
     public var cloudSandboxOperationError: String?
     public var models: [ZdrModelInfo] = ZDRModelCatalog.builtinModels {
         didSet {
-            modelsByID = Dictionary(uniqueKeysWithValues: models.map { ($0.id, $0) })
+            modelsByID = Dictionary(
+                models.map { ($0.id, $0) },
+                uniquingKeysWith: { _, latest in latest }
+            )
         }
     }
     public var selectedModelID: String = ZDRModelCatalog.defaultModelID {
@@ -1334,6 +1424,8 @@ public final class HarnessCoordinator {
 
     @ObservationIgnored private var modelsByID: [String: ZdrModelInfo] = ZDRModelCatalog.builtinModelsByID
     @ObservationIgnored private var vaultBurnGeneration: UInt64 = 0
+    @ObservationIgnored private var cloudAuthGeneration: UInt64 = 0
+    @ObservationIgnored private var isDeviceLoginPollInFlight: Bool = false
     @ObservationIgnored private var redactionAPIKeySnapshot: String?
     @ObservationIgnored private var hasLoadedRedactionAPIKeySnapshot: Bool = false
     @ObservationIgnored private var isSceneActive: Bool = true
@@ -1366,6 +1458,7 @@ public final class HarnessCoordinator {
     private var pendingTextBuffer: String = ""
     private var pendingReasoningBuffer: String = ""
     private var flushTask: Task<Void, Never>?
+    private var flushTaskID: UInt64 = 0
     private var streamStartedAt: ContinuousClock.Instant?
     private var streamingReportedOutputTokens: Int?
     internal private(set) var streamFlushCount: Int = 0
@@ -1381,6 +1474,7 @@ public final class HarnessCoordinator {
     private var suppressPreferencePersistence = false
     private var pendingApprovalsByHarness: [String: ApprovalChallenge] = [:]
     private var pendingSandboxApprovalContinuation: (challengeID: String, continuation: CheckedContinuation<Bool, Never>)?
+    private var cancelledSandboxApprovalChallengeIDs: Set<String> = []
     private var activeDeviceLoginCode: String?
     private var activeDeviceLoginExpiresAt: Date?
     internal var deviceLoginMaxTransientRetries: Int = 4
@@ -1426,13 +1520,9 @@ public final class HarnessCoordinator {
         self.appReleaseFetcher = appReleaseFetcher
         self.currentAppVersionProvider = currentAppVersionProvider
         self.nowProvider = nowProvider
-        #if canImport(UIKit)
         self.keyboardLanguageProvider = keyboardLanguageProvider ?? {
-            UITextInputMode.activeInputModes.first?.primaryLanguage
+            Locale.preferredLanguages.first
         }
-        #else
-        self.keyboardLanguageProvider = keyboardLanguageProvider ?? { nil }
-        #endif
         self.preferredLanguagesProvider = preferredLanguagesProvider ?? { Locale.preferredLanguages }
         self.supportedVoiceLocalesProvider = supportedVoiceLocalesProvider ?? { nil }
         self.voiceLanguageOptionsProvider = voiceLanguageOptionsProvider ?? {
@@ -1509,12 +1599,18 @@ public final class HarnessCoordinator {
         #endif
     }
 
-    /// Updates foreground/background scene activity so mDNS Bonjour pauses and active
-    /// voice dictation stops cleanly (preserving accumulated text) when backgrounded (`P1.7`).
+    /// Updates foreground/background scene activity so mDNS Bonjour pauses, active
+    /// voice dictation stops cleanly (preserving accumulated text) when backgrounded (`P1.7`),
+    /// and any locked-device deferred vault writes retry automatically upon returning active.
     public func setSceneActive(_ isActive: Bool) {
         isSceneActive = isActive
         if !isActive && (isDictating || isDictationPaused) {
             stopVoiceDictation()
+        }
+        if isActive && historyPolicy != .ephemeralRAMOnly {
+            Task { [weak self] in
+                await self?.retryDeferredVaultWrites()
+            }
         }
         updateBonjourDiscoveryState()
     }
@@ -1522,6 +1618,12 @@ public final class HarnessCoordinator {
     /// Flushes any debounced off-MainActor encrypted vault writes immediately (e.g. on `.background`).
     public func flushPendingVaultWrites() async {
         await persistenceQueue.flushAll()
+    }
+
+    /// Retries any vault writes that were deferred while the device was locked.
+    public func retryDeferredVaultWrites() async {
+        guard historyPolicy != .ephemeralRAMOnly else { return }
+        await persistenceQueue.retryDeferredVaultWrites()
     }
 
     public func shutdownDiscovery() {
@@ -1999,6 +2101,7 @@ public final class HarnessCoordinator {
            let editIndex = messages.firstIndex(where: { $0.id == editMessageID && $0.role == .user }) {
             let original = messages[editIndex]
             let mergedAttachments = attachments.isEmpty ? original.attachments : attachments
+            let mergedAttachmentContents = attachments.isEmpty ? original.attachmentTexts : attachmentContents
             let mergedPhotos = photos.isEmpty ? original.attachedPhotos : photos
             guard !prompt.isEmpty || !mergedPhotos.isEmpty || !mergedAttachments.isEmpty else { return }
             guard canDispatchDraft(forPrompt: prompt, isImageMode: false) else { return }
@@ -2025,6 +2128,7 @@ public final class HarnessCoordinator {
                     messageIndex: remoteMessageIndex,
                     newText: effectivePrompt,
                     attachments: mergedAttachments,
+                    attachmentContents: mergedAttachmentContents,
                     photos: mergedPhotos
                 )
                 return
@@ -2032,7 +2136,7 @@ public final class HarnessCoordinator {
             await sendPrompt(
                 effectivePrompt,
                 attachments: mergedAttachments,
-                attachmentContents: attachmentContents,
+                attachmentContents: mergedAttachmentContents,
                 photos: mergedPhotos
             )
             return
@@ -2526,6 +2630,7 @@ public final class HarnessCoordinator {
         prompt: String,
         style: ZDRImageStyle
     ) {
+        resetStreamingFlushBuffers()
         activeStreamGeneration &+= 1
         let streamGeneration = activeStreamGeneration
         let targetSessionID = activeSessionID
@@ -2673,6 +2778,7 @@ public final class HarnessCoordinator {
 
         let userPrompt = messages[userIdx].text
         let userAttachments = messages[userIdx].attachments
+        let userAttachmentTexts = messages[userIdx].attachmentTexts
         let userPhotos = messages[userIdx].attachedPhotos
         messages.removeSubrange(targetIdx...)
         bannerError = nil
@@ -2683,7 +2789,7 @@ public final class HarnessCoordinator {
             await sendCloudPrompt(
                 userPrompt,
                 attachments: userAttachments,
-                attachmentContents: [:],
+                attachmentContents: userAttachmentTexts,
                 photos: userPhotos,
                 appendUserMessage: false
             )
@@ -2693,7 +2799,7 @@ public final class HarnessCoordinator {
                 sandboxName: sandboxName,
                 prompt: userPrompt,
                 attachments: userAttachments,
-                attachmentContents: [:],
+                attachmentContents: userAttachmentTexts,
                 photos: userPhotos,
                 appendUserMessage: false
             )
@@ -2705,6 +2811,7 @@ public final class HarnessCoordinator {
                 await sendHarnessPrompt(
                     userPrompt,
                     attachments: userAttachments,
+                    attachmentContents: userAttachmentTexts,
                     photos: userPhotos,
                     appendUserMessage: false
                 )
@@ -2738,7 +2845,8 @@ public final class HarnessCoordinator {
                 await sendCloudPrompt(
                     lastNonNotice.text,
                     attachments: lastNonNotice.attachments,
-                    attachmentContents: [:],
+                    attachmentContents: lastNonNotice.attachmentTexts,
+                    photos: lastNonNotice.attachedPhotos,
                     appendUserMessage: false
                 )
             case .cloudSandbox(let sandboxID, let sandboxName):
@@ -2747,7 +2855,7 @@ public final class HarnessCoordinator {
                     sandboxName: sandboxName,
                     prompt: lastNonNotice.text,
                     attachments: lastNonNotice.attachments,
-                    attachmentContents: [:],
+                    attachmentContents: lastNonNotice.attachmentTexts,
                     photos: lastNonNotice.attachedPhotos,
                     appendUserMessage: false
                 )
@@ -2755,6 +2863,7 @@ public final class HarnessCoordinator {
                 await sendHarnessPrompt(
                     lastNonNotice.text,
                     attachments: lastNonNotice.attachments,
+                    attachmentContents: lastNonNotice.attachmentTexts,
                     photos: lastNonNotice.attachedPhotos,
                     appendUserMessage: false
                 )
@@ -3193,14 +3302,17 @@ public final class HarnessCoordinator {
             cloudSandboxGallerySnapshots = []
             return
         }
+        let authGen = cloudAuthGeneration
         isLoadingCloudSandboxes = true
         defer { isLoadingCloudSandboxes = false }
         do {
             let beta = try await cloudTransport.fetchBetaStatus()
+            guard cloudAuthGeneration == authGen, isCloudSignedIn else { return }
             cloudBetaStatus = beta
             cloudBetaEnabled = beta.isSandboxesAvailable
             if beta.isSandboxesAvailable {
                 let list = try await cloudTransport.listCloudSandboxes()
+                guard cloudAuthGeneration == authGen, isCloudSignedIn else { return }
                 cloudSandboxes = list
                 if case .cloudSandbox(let activeID, let activeName) = activeTarget,
                    let match = list.first(where: { $0.id == activeID }),
@@ -3211,6 +3323,7 @@ public final class HarnessCoordinator {
                 cloudSandboxes = []
             }
         } catch {
+            guard cloudAuthGeneration == authGen else { return }
             // Preserve non-fatal behavior when beta routes are unavailable.
             if case ZDRTransportError.unauthorized = error {
                 handleTransportError(error)
@@ -3608,6 +3721,7 @@ public final class HarnessCoordinator {
         lastEventID: String? = nil
     ) -> AsyncThrowingStream<CloudSandboxLifecycleEvent, Error> {
         let transport = cloudTransport
+        let subscriptionKey = cloudSandbox(forIdentifier: identifier)?.id ?? identifier
         return AsyncThrowingStream { continuation in
             let task = Task { @MainActor [weak self] in
                 do {
@@ -3635,8 +3749,22 @@ public final class HarnessCoordinator {
                     continuation.finish(throwing: error)
                 }
             }
-            continuation.onTermination = { _ in
-                task.cancel()
+            self.activeSandboxEventSubscriptions[subscriptionKey]?.cancel()
+            self.activeSandboxEventSubscriptions[subscriptionKey] = task
+            let trackedTask = task
+            Task { @MainActor [weak self] in
+                await trackedTask.value
+                if self?.activeSandboxEventSubscriptions[subscriptionKey] == trackedTask {
+                    self?.activeSandboxEventSubscriptions.removeValue(forKey: subscriptionKey)
+                }
+            }
+            continuation.onTermination = { [weak self] _ in
+                trackedTask.cancel()
+                Task { @MainActor [weak self] in
+                    if self?.activeSandboxEventSubscriptions[subscriptionKey] == trackedTask {
+                        self?.activeSandboxEventSubscriptions.removeValue(forKey: subscriptionKey)
+                    }
+                }
             }
         }
     }
@@ -3707,6 +3835,110 @@ public final class HarnessCoordinator {
         messages[mIdx].toolCalls[tIdx].isExpanded.toggle()
     }
 
+    private static let maxCloudHistoryAttachmentChars = 120_000
+    private static let maxCloudHistoryImageMessages = 2
+
+    private func buildCloudHistoryMessages(
+        excludingAssistantID: String,
+        latestUserMessageID: String?,
+        latestAttachments: [String],
+        latestAttachmentContents: [String: String],
+        capImageBearingMessages: Bool
+    ) -> [CloudChatMessage] {
+        let relevant = messages.filter { $0.id != excludingAssistantID }
+
+        // Determine which image-bearing user messages retain inline base64 data URLs.
+        var allowedImageMessageIDs: Set<String> = []
+        if capImageBearingMessages {
+            let imageUserIDs = relevant.compactMap { msg -> String? in
+                guard msg.role == .user, !msg.attachedPhotos.isEmpty else { return nil }
+                return msg.id
+            }
+            allowedImageMessageIDs = Set(imageUserIDs.suffix(Self.maxCloudHistoryImageMessages))
+        }
+
+        // Allocate the attachment text budget from newest user messages backward so recent context wins.
+        var renderedAttachmentBlocksByMsgID: [String: String] = [:]
+        var remainingAttachmentBudget = Self.maxCloudHistoryAttachmentChars
+        for msg in relevant.reversed() where msg.role == .user {
+            var effectiveContents = msg.attachmentTexts
+            if msg.id == latestUserMessageID && !latestAttachmentContents.isEmpty {
+                for (key, value) in latestAttachmentContents {
+                    effectiveContents[key] = value
+                }
+            }
+            guard !effectiveContents.isEmpty else { continue }
+
+            var orderedNames: [String] = []
+            var seenNames: Set<String> = []
+            let preferredNames = (msg.id == latestUserMessageID && !latestAttachments.isEmpty)
+                ? latestAttachments
+                : msg.attachments
+            for name in preferredNames where seenNames.insert(name).inserted {
+                orderedNames.append(name)
+            }
+            for name in effectiveContents.keys.sorted() where seenNames.insert(name).inserted {
+                orderedNames.append(name)
+            }
+
+            var blocks: [String] = []
+            for name in orderedNames {
+                guard let content = effectiveContents[name], !content.isEmpty else { continue }
+                guard remainingAttachmentBudget > 0 else { break }
+                let clipped: String
+                if content.count <= remainingAttachmentBudget {
+                    clipped = content
+                } else if remainingAttachmentBudget >= 256 {
+                    clipped = String(content.prefix(remainingAttachmentBudget)) + "\n[Truncated to fit context budget]"
+                } else {
+                    break
+                }
+                remainingAttachmentBudget = max(0, remainingAttachmentBudget - clipped.count)
+                blocks.append("Attached file `\(name)`:\n```\n\(clipped)\n```")
+            }
+            if !blocks.isEmpty {
+                renderedAttachmentBlocksByMsgID[msg.id] = blocks.joined(separator: "\n\n")
+            }
+        }
+
+        var result: [CloudChatMessage] = []
+        result.reserveCapacity(relevant.count)
+        for msg in relevant {
+            switch msg.role {
+            case .user:
+                var contentParts: [String] = [msg.text]
+                if let attachmentBlock = renderedAttachmentBlocksByMsgID[msg.id] {
+                    contentParts.append(attachmentBlock)
+                }
+                let photoURLs: [String]
+                if !msg.attachedPhotos.isEmpty,
+                   capImageBearingMessages,
+                   !allowedImageMessageIDs.contains(msg.id) {
+                    photoURLs = []
+                    let omissionNote = msg.attachedPhotos.count == 1
+                        ? "[Earlier attached image omitted to fit context window]"
+                        : "[Earlier attached images omitted to fit context window]"
+                    contentParts.append(omissionNote)
+                } else {
+                    photoURLs = msg.attachedPhotos.map(\.dataURL)
+                }
+                result.append(
+                    CloudChatMessage(
+                        role: .user,
+                        content: contentParts.joined(separator: "\n\n"),
+                        imageDataURLs: photoURLs
+                    )
+                )
+            case .assistant:
+                guard !msg.text.isEmpty else { continue }
+                result.append(CloudChatMessage(role: .assistant, content: msg.text))
+            case .notice:
+                continue
+            }
+        }
+        return result
+    }
+
     private func sendCloudPrompt(
         _ prompt: String,
         attachments: [String],
@@ -3723,12 +3955,15 @@ public final class HarnessCoordinator {
             return
         }
 
+        resetStreamingFlushBuffers()
+
         let latestUserMessageID: String?
         if appendUserMessage {
             let userMsg = ChatMessage(
                 role: .user,
                 text: prompt,
                 attachments: attachments,
+                attachmentTexts: attachmentContents,
                 attachedPhotos: photos,
                 zdrVerified: true
             )
@@ -3759,37 +3994,20 @@ public final class HarnessCoordinator {
         activeStatusVerb = "Thinking"
         startThinkingTimer()
 
-        var historyMessages: [CloudChatMessage] = messages.compactMap { msg in
-            guard msg.id != assistantMsg.id else { return nil }
-            switch msg.role {
-            case .user:
-                let photoURLs = msg.attachedPhotos.map(\.dataURL)
-                if msg.id == latestUserMessageID && !attachmentContents.isEmpty {
-                    let blocks = attachments.compactMap { name -> String? in
-                        guard let content = attachmentContents[name], !content.isEmpty else { return nil }
-                        return "Attached file `\(name)`:\n```\n\(content)\n```"
-                    }
-                    if !blocks.isEmpty {
-                        return CloudChatMessage(
-                            role: .user,
-                            content: "\(msg.text)\n\n\(blocks.joined(separator: "\n\n"))",
-                            imageDataURLs: photoURLs
-                        )
-                    }
-                }
-                return CloudChatMessage(
-                    role: .user,
-                    content: msg.text,
-                    imageDataURLs: photoURLs
-                )
-            case .assistant:
-                guard !msg.text.isEmpty else { return nil }
-                return CloudChatMessage(role: .assistant, content: msg.text)
-            case .notice:
-                return nil
-            }
-        }
-        if historyMessages.isEmpty {
+        var historyMessages: [CloudChatMessage] = [
+            CloudChatMessage(
+                role: .system,
+                content: ZDRCloudSystemPrompt.build(now: nowProvider())
+            )
+        ]
+        let conversationMessages = buildCloudHistoryMessages(
+            excludingAssistantID: assistantMsg.id,
+            latestUserMessageID: latestUserMessageID,
+            latestAttachments: attachments,
+            latestAttachmentContents: attachmentContents,
+            capImageBearingMessages: true
+        )
+        if conversationMessages.isEmpty {
             historyMessages.append(
                 CloudChatMessage(
                     role: .user,
@@ -3797,6 +4015,8 @@ public final class HarnessCoordinator {
                     imageDataURLs: photos.map(\.dataURL)
                 )
             )
+        } else {
+            historyMessages.append(contentsOf: conversationMessages)
         }
 
         let request = CloudChatRequest(
@@ -3997,12 +4217,15 @@ public final class HarnessCoordinator {
             return
         }
 
+        resetStreamingFlushBuffers()
+
         let latestUserMessageID: String?
         if appendUserMessage {
             let userMsg = ChatMessage(
                 role: .user,
                 text: prompt,
                 attachments: attachments,
+                attachmentTexts: attachmentContents,
                 attachedPhotos: photos,
                 zdrVerified: true
             )
@@ -4039,41 +4262,15 @@ public final class HarnessCoordinator {
                 content: "You are a ZDR coding agent operating inside cloud sandbox \(sandboxName) at /workspace. Use tools when inspecting files, running commands, or checking web documentation. Keep responses concise and grounded in observed tool output."
             )
         ]
-        for msg in messages where msg.id != assistantMsg.id {
-            switch msg.role {
-            case .user:
-                let photoURLs = msg.attachedPhotos.map(\.dataURL)
-                if msg.id == latestUserMessageID && !attachmentContents.isEmpty {
-                    let blocks = attachments.compactMap { name -> String? in
-                        guard let content = attachmentContents[name], !content.isEmpty else { return nil }
-                        return "Attached file `\(name)`:\n```\n\(content)\n```"
-                    }
-                    if !blocks.isEmpty {
-                        conversation.append(
-                            CloudChatMessage(
-                                role: .user,
-                                content: "\(msg.text)\n\n\(blocks.joined(separator: "\n\n"))",
-                                imageDataURLs: photoURLs
-                            )
-                        )
-                        continue
-                    }
-                }
-                conversation.append(
-                    CloudChatMessage(
-                        role: .user,
-                        content: msg.text,
-                        imageDataURLs: photoURLs
-                    )
-                )
-            case .assistant:
-                if !msg.text.isEmpty {
-                    conversation.append(CloudChatMessage(role: .assistant, content: msg.text))
-                }
-            case .notice:
-                continue
-            }
-        }
+        conversation.append(
+            contentsOf: buildCloudHistoryMessages(
+                excludingAssistantID: assistantMsg.id,
+                latestUserMessageID: latestUserMessageID,
+                latestAttachments: attachments,
+                latestAttachmentContents: attachmentContents,
+                capImageBearingMessages: false
+            )
+        )
 
         let transport = cloudTransport
         let modelID = selectedModelID
@@ -4118,11 +4315,17 @@ public final class HarnessCoordinator {
                     }
                 }
 
-                for _ in 0..<Self.maxCloudSandboxToolRounds {
+                var hadPriorAssistantText = false
+                var needsFinalToollessSummary = false
+
+                for round in 0..<Self.maxCloudSandboxToolRounds {
                     try Task.checkCancellation()
                     guard self.activeSessionID == targetSessionID,
                           self.activeStreamGeneration == streamGeneration else {
                         return
+                    }
+                    if round > 0 {
+                        self.startThinkingTimer()
                     }
 
                     let request = CloudChatRequest(
@@ -4133,6 +4336,7 @@ public final class HarnessCoordinator {
                     )
 
                     var roundText = ""
+                    var insertedSeparatorForRound = false
                     var accumulator = CloudToolCallAccumulator()
 
                     let stream = transport.streamChatCompletion(request)
@@ -4149,7 +4353,11 @@ public final class HarnessCoordinator {
                                 self.messages[idx].zdrVerified = meta.isVerifiedZDR
                             }
                         case .chunk(let chunk):
-                            if case .textDelta(_, let delta) = chunk {
+                            if case .textDelta(let idx, let delta) = chunk, !delta.isEmpty {
+                                if round > 0 && hadPriorAssistantText && !insertedSeparatorForRound {
+                                    insertedSeparatorForRound = true
+                                    self.ingestStreamChunk(.textDelta(index: idx, delta: "\n\n"))
+                                }
                                 roundText.append(delta)
                             }
                             accumulator.ingest(chunk)
@@ -4159,6 +4367,9 @@ public final class HarnessCoordinator {
                         }
                     }
 
+                    if !roundText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        hadPriorAssistantText = true
+                    }
                     self.commitStreamingDraftToMessages()
                     let toolCalls = accumulator.calls
                     if toolCalls.isEmpty {
@@ -4194,6 +4405,54 @@ public final class HarnessCoordinator {
                         )
                     }
                     self.activeStatusVerb = "Thinking"
+                    if round == Self.maxCloudSandboxToolRounds - 1 {
+                        needsFinalToollessSummary = true
+                    }
+                }
+
+                // If the final tool-calling round executed tools, run one tool-less summary pass
+                // so those tool outputs are never silently discarded.
+                if needsFinalToollessSummary {
+                    try Task.checkCancellation()
+                    guard self.activeSessionID == targetSessionID,
+                          self.activeStreamGeneration == streamGeneration else {
+                        return
+                    }
+                    self.startThinkingTimer()
+                    let summaryRequest = CloudChatRequest(
+                        model: modelID,
+                        messages: conversation,
+                        effort: effort,
+                        tools: []
+                    )
+                    var insertedSeparatorForSummary = false
+                    let summaryStream = transport.streamChatCompletion(summaryRequest)
+                    for try await event in summaryStream {
+                        try Task.checkCancellation()
+                        guard self.activeSessionID == targetSessionID,
+                              self.activeStreamGeneration == streamGeneration else {
+                            return
+                        }
+                        switch event {
+                        case .meta(let meta):
+                            self.lastResponseMeta = meta
+                            if let idx = self.messages.firstIndex(where: { $0.id == assistantMsg.id }) {
+                                self.messages[idx].zdrVerified = meta.isVerifiedZDR
+                            }
+                        case .chunk(let chunk):
+                            if case .textDelta(let idx, let delta) = chunk,
+                               !delta.isEmpty,
+                               hadPriorAssistantText,
+                               !insertedSeparatorForSummary {
+                                insertedSeparatorForSummary = true
+                                self.ingestStreamChunk(.textDelta(index: idx, delta: "\n\n"))
+                            }
+                            self.ingestStreamChunk(chunk)
+                        case .completed:
+                            break
+                        }
+                    }
+                    self.commitStreamingDraftToMessages()
                 }
 
                 guard self.activeSessionID == targetSessionID,
@@ -4242,9 +4501,19 @@ public final class HarnessCoordinator {
         buffer.append(chunk)
         if buffer.utf8.count > limitBytes {
             let excess = buffer.utf8.count - limitBytes
-            let startIdx = buffer.utf8.index(buffer.utf8.startIndex, offsetBy: excess, limitedBy: buffer.utf8.endIndex) ?? buffer.utf8.startIndex
-            let aligned = startIdx.samePosition(in: buffer) ?? buffer.index(after: buffer.startIndex)
-            buffer = String(buffer[aligned...])
+            var utf8Idx = buffer.utf8.index(
+                buffer.utf8.startIndex,
+                offsetBy: excess,
+                limitedBy: buffer.utf8.endIndex
+            ) ?? buffer.utf8.endIndex
+            while utf8Idx < buffer.utf8.endIndex, utf8Idx.samePosition(in: buffer) == nil {
+                utf8Idx = buffer.utf8.index(after: utf8Idx)
+            }
+            if let aligned = utf8Idx.samePosition(in: buffer) {
+                buffer = String(buffer[aligned...])
+            } else {
+                buffer = ""
+            }
         }
     }
 
@@ -4619,14 +4888,28 @@ public final class HarnessCoordinator {
 
     private func requestLocalSandboxApproval(_ challenge: ApprovalChallenge) async -> Bool {
         resolvePendingSandboxApprovalIfNeeded(approved: false)
+        let challengeID = challenge.challengeID
+        cancelledSandboxApprovalChallengeIDs.remove(challengeID)
+        if Task.isCancelled {
+            return false
+        }
         presentApproval(challenge)
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
-                pendingSandboxApprovalContinuation = (challenge.challengeID, continuation)
+                if Task.isCancelled || cancelledSandboxApprovalChallengeIDs.remove(challengeID) != nil {
+                    continuation.resume(returning: false)
+                    return
+                }
+                pendingSandboxApprovalContinuation = (challengeID, continuation)
             }
         } onCancel: {
             Task { @MainActor [weak self] in
-                self?.resolvePendingSandboxApprovalIfNeeded(approved: false, matchingChallengeID: challenge.challengeID)
+                guard let self else { return }
+                if self.pendingSandboxApprovalContinuation?.challengeID == challengeID {
+                    self.resolvePendingSandboxApprovalIfNeeded(approved: false, matchingChallengeID: challengeID)
+                } else {
+                    self.cancelledSandboxApprovalChallengeIDs.insert(challengeID)
+                }
             }
         }
     }
@@ -4639,6 +4922,7 @@ public final class HarnessCoordinator {
         if let matchingChallengeID, pending.challengeID != matchingChallengeID {
             return
         }
+        cancelledSandboxApprovalChallengeIDs.remove(pending.challengeID)
         pendingSandboxApprovalContinuation = nil
         pending.continuation.resume(returning: approved)
     }
@@ -4701,6 +4985,7 @@ public final class HarnessCoordinator {
                     role: .user,
                     text: prompt,
                     attachments: attachments,
+                    attachmentTexts: attachmentContents,
                     attachedPhotos: photos
                 )
             )
@@ -4724,6 +5009,7 @@ public final class HarnessCoordinator {
         messageIndex: Int,
         newText: String,
         attachments: [String],
+        attachmentContents: [String: String] = [:],
         photos: [AttachedPhotoItem]
     ) async {
         messages.append(
@@ -4731,6 +5017,7 @@ public final class HarnessCoordinator {
                 role: .user,
                 text: newText,
                 attachments: attachments,
+                attachmentTexts: attachmentContents,
                 attachedPhotos: photos
             )
         )
@@ -4757,6 +5044,7 @@ public final class HarnessCoordinator {
         sessionID: String,
         command: ClientCommand
     ) {
+        resetStreamingFlushBuffers()
         let assistantMsg = ChatMessage(
             role: .assistant,
             text: "",
@@ -4850,15 +5138,31 @@ public final class HarnessCoordinator {
         }
     }
 
+    private func resetStreamingFlushBuffers() {
+        flushTaskID &+= 1
+        flushTask?.cancel()
+        flushTask = nil
+        pendingTextBuffer.removeAll(keepingCapacity: false)
+        pendingReasoningBuffer.removeAll(keepingCapacity: false)
+    }
+
     private func scheduleCoalescedFlush() {
         guard flushTask == nil else { return }
+        flushTaskID &+= 1
+        let taskID = flushTaskID
         let targetSessionID = activeSessionID
         let streamGeneration = activeStreamGeneration
         let delayNs = streamCoalesceNanoseconds
         // P1.3: Task inherits @MainActor directly without redundant inner `await MainActor.run`.
         flushTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: delayNs)
-            guard let self,
+            guard let self else { return }
+            defer {
+                if self.flushTaskID == taskID {
+                    self.flushTask = nil
+                }
+            }
+            guard !Task.isCancelled,
                   self.activeSessionID == targetSessionID,
                   self.activeStreamGeneration == streamGeneration else {
                 return
@@ -4870,6 +5174,7 @@ public final class HarnessCoordinator {
     /// Flushes pending 120 Hz text/reasoning buffers into the isolated `streamingDraft` store
     /// without mutating `messages` (so historical rows never re-evaluate during token bursts).
     public func flushStreamingBuffersNow() {
+        flushTaskID &+= 1
         flushTask?.cancel()
         flushTask = nil
 
@@ -5403,6 +5708,13 @@ public final class HarnessCoordinator {
                 isGenerating = true
                 activeStatusVerb = liveTurn.status ?? (liveTurn.text.isEmpty ? "Thinking" : nil)
                 startThinkingTimer()
+            } else {
+                isGenerating = false
+                streamingMessageID = nil
+                streamingDraft.reset()
+                stopThinkingTimer()
+                activeStatusVerb = nil
+                resetStreamingFlushBuffers()
             }
 
             messages = reconstructed
@@ -5512,6 +5824,7 @@ public final class HarnessCoordinator {
         ruleGrant: ApprovalRuleGrant? = nil
     ) async {
         guard let challenge = pendingApproval else { return }
+        guard case .pending = approvalState else { return }
         approvalErrorMessage = nil
 
         if challenge.isExpired() {
@@ -5755,6 +6068,7 @@ public final class HarnessCoordinator {
 
     public func startCloudDeviceLogin() async throws -> URL {
         deviceLoginTask?.cancel()
+        isDeviceLoginPollInFlight = false
         cloudAuthError = nil
         let start = try await cloudTransport.startDeviceLogin(clientName: "ZDR iOS")
         let verifyURL = try ZDRCloudTransport.validateVerificationURI(
@@ -5779,14 +6093,36 @@ public final class HarnessCoordinator {
             while !Task.isCancelled && Date() < expiresAt {
                 try? await Task.sleep(nanoseconds: UInt64(max(0.01, interval) * 1_000_000_000))
                 guard !Task.isCancelled, let self else { return }
+                guard case .authorizing = self.cloudAuthState else { return }
+                if self.isDeviceLoginPollInFlight {
+                    continue
+                }
+                self.isDeviceLoginPollInFlight = true
+                let pollResult: Result<DeviceLoginPollResult, Error>
                 do {
                     let poll = try await transport.pollDeviceLogin(deviceCode: start.deviceCode)
-                    guard !Task.isCancelled else { return }
-                    consecutiveTransientErrors = 0
-                    let finished = try await self.applyDeviceLoginPollResult(poll, interval: &interval)
-                    if finished { return }
+                    pollResult = .success(poll)
                 } catch {
-                    guard !Task.isCancelled else { return }
+                    pollResult = .failure(error)
+                }
+                self.isDeviceLoginPollInFlight = false
+                guard !Task.isCancelled else { return }
+                switch pollResult {
+                case .success(let poll):
+                    consecutiveTransientErrors = 0
+                    do {
+                        let finished = try await self.applyDeviceLoginPollResult(poll, interval: &interval)
+                        if finished { return }
+                    } catch {
+                        guard !Task.isCancelled else { return }
+                        self.activeDeviceLoginCode = nil
+                        self.activeDeviceLoginExpiresAt = nil
+                        self.cloudAuthState = .signedOut
+                        self.cloudAuthError = Self.plainEnglishAuthError(error)
+                        self.handleTransportError(error)
+                        return
+                    }
+                case .failure(let error):
                     if Self.isTransientDeviceLoginError(error),
                        consecutiveTransientErrors < maxTransientRetries,
                        Date() < expiresAt {
@@ -5823,6 +6159,9 @@ public final class HarnessCoordinator {
               let code = activeDeviceLoginCode else {
             return
         }
+        guard !isDeviceLoginPollInFlight else {
+            return
+        }
         if let expiresAt = activeDeviceLoginExpiresAt, Date() >= expiresAt {
             activeDeviceLoginCode = nil
             activeDeviceLoginExpiresAt = nil
@@ -5832,6 +6171,8 @@ public final class HarnessCoordinator {
             cloudAuthError = ZDRTransportError.deviceLoginExpired.localizedDescription
             return
         }
+        isDeviceLoginPollInFlight = true
+        defer { isDeviceLoginPollInFlight = false }
         do {
             let poll = try await cloudTransport.pollDeviceLogin(deviceCode: code)
             var ignoredInterval = deviceLoginMinPollIntervalSeconds
@@ -5857,6 +6198,9 @@ public final class HarnessCoordinator {
         _ poll: DeviceLoginPollResult,
         interval: inout Double
     ) async throws -> Bool {
+        guard case .authorizing = cloudAuthState else {
+            return true
+        }
         switch poll {
         case .pending:
             return false
@@ -5954,10 +6298,26 @@ public final class HarnessCoordinator {
     }
 
     public func signOutCloud() async {
+        cloudAuthGeneration &+= 1
         deviceLoginTask?.cancel()
         deviceLoginTask = nil
+        isDeviceLoginPollInFlight = false
         activeDeviceLoginCode = nil
         activeDeviceLoginExpiresAt = nil
+        if activeTarget == .zdrCloud || activeTarget.isCloudSandbox {
+            resolvePendingSandboxApprovalIfNeeded(approved: false)
+            activeStreamGeneration &+= 1
+            streamingTask?.cancel()
+            streamingTask = nil
+            resetStreamingFlushBuffers()
+            streamingDraft.reset()
+            stopThinkingTimer()
+            isGenerating = false
+            activeStatusVerb = nil
+            streamingMessageID = nil
+            streamStartedAt = nil
+            streamingReportedOutputTokens = nil
+        }
         for (_, task) in activeSandboxEventSubscriptions {
             task.cancel()
         }
@@ -6014,7 +6374,7 @@ public final class HarnessCoordinator {
         )
         let store = HostedAgentStore(
             transport: transport,
-            notifier: LocalHostedAgentNotifier(),
+            notifier: NoOpHostedAgentNotifier(),
             approvalAuthorizer: makeHostedAgentApprovalAuthorizer()
         )
         wireHostedAgentNotifications(on: store)
@@ -6104,7 +6464,8 @@ public final class HarnessCoordinator {
         if !force,
            let lastCheckedTimestamp = userDefaults.object(forKey: PrefKey.updateLastCheckedAt) as? TimeInterval {
             let lastCheckedDate = Date(timeIntervalSince1970: lastCheckedTimestamp)
-            if now.timeIntervalSince(lastCheckedDate) < Self.updateCheckMinimumIntervalSeconds {
+            let elapsed = now.timeIntervalSince(lastCheckedDate)
+            if elapsed >= 0 && elapsed < Self.updateCheckMinimumIntervalSeconds {
                 reevaluateCachedReleaseManifest(currentVersion: currentVersion, now: now)
                 return
             }
@@ -6228,7 +6589,8 @@ public final class HarnessCoordinator {
     private func makeHostedAgentApprovalAuthorizer() -> @MainActor @Sendable (HostedAgentApproval) async -> Bool {
         { [weak self] approval in
             guard let self else { return false }
-            let needsBiometrics = self.requireBiometricsForHighRisk || approval.risk == .critical
+            let needsBiometrics = approval.risk == .critical
+                || (approval.risk == .high && self.requireBiometricsForHighRisk)
             guard needsBiometrics else { return true }
             let reason = approval.summary.isEmpty
                 ? "Confirm sensitive hosted agent action."
@@ -6282,41 +6644,92 @@ public final class HarnessCoordinator {
         fallbackEmail: String,
         fallbackName: String
     ) async {
+        let authGen = cloudAuthGeneration
         let transport = cloudTransport
         enum CloudMetadataItem: Sendable {
-            case account(ZdrAccountProfile?)
-            case usage(ZdrUsageSummary?)
-            case models([ZdrModelInfo]?)
-            case beta(CloudBetaStatus?)
+            case account(Result<ZdrAccountProfile, Error>)
+            case usage(Result<ZdrUsageSummary, Error>)
+            case models(Result<[ZdrModelInfo], Error>)
+            case beta(Result<CloudBetaStatus, Error>)
         }
 
         var profile: ZdrAccountProfile?
         var usage: ZdrUsageSummary?
         var fetchedModels: [ZdrModelInfo]?
         var betaStatus: CloudBetaStatus?
+        var sawAccountUnauthorized = false
+        var sawAnyUnauthorized = false
 
         await withTaskGroup(of: CloudMetadataItem.self) { group in
             group.addTask {
-                .account(try? await transport.fetchAccount())
+                do {
+                    return .account(.success(try await transport.fetchAccount()))
+                } catch {
+                    return .account(.failure(error))
+                }
             }
             group.addTask {
-                .usage(try? await transport.fetchUsage())
+                do {
+                    return .usage(.success(try await transport.fetchUsage()))
+                } catch {
+                    return .usage(.failure(error))
+                }
             }
             group.addTask {
-                .models(try? await transport.fetchModels())
+                do {
+                    return .models(.success(try await transport.fetchModels()))
+                } catch {
+                    return .models(.failure(error))
+                }
             }
             group.addTask {
-                .beta(try? await transport.fetchBetaStatus())
+                do {
+                    return .beta(.success(try await transport.fetchBetaStatus()))
+                } catch {
+                    return .beta(.failure(error))
+                }
             }
 
             for await item in group {
                 switch item {
-                case .account(let p): profile = p
-                case .usage(let u): usage = u
-                case .models(let m): fetchedModels = m
-                case .beta(let b): betaStatus = b
+                case .account(.success(let p)):
+                    profile = p
+                case .account(.failure(let err)):
+                    if case ZDRTransportError.unauthorized = err {
+                        sawAccountUnauthorized = true
+                        sawAnyUnauthorized = true
+                    }
+                case .usage(.success(let u)):
+                    usage = u
+                case .usage(.failure(let err)):
+                    if case ZDRTransportError.unauthorized = err {
+                        sawAnyUnauthorized = true
+                    }
+                case .models(.success(let m)):
+                    fetchedModels = m
+                case .models(.failure(let err)):
+                    if case ZDRTransportError.unauthorized = err {
+                        sawAnyUnauthorized = true
+                    }
+                case .beta(.success(let b)):
+                    betaStatus = b
+                case .beta(.failure(let err)):
+                    if case ZDRTransportError.unauthorized = err {
+                        sawAnyUnauthorized = true
+                    }
                 }
             }
+        }
+
+        guard cloudAuthGeneration == authGen else { return }
+
+        if sawAccountUnauthorized || (profile == nil && sawAnyUnauthorized) {
+            accountProfile = nil
+            usageSummary = nil
+            accountBalanceEur = nil
+            cloudAuthState = .signedOut
+            handleTransportError(ZDRTransportError.unauthorized)
+            return
         }
 
         let resolvedBalance: Double?
@@ -6346,6 +6759,7 @@ public final class HarnessCoordinator {
             cloudBetaEnabled = beta.isSandboxesAvailable
             if beta.isSandboxesAvailable {
                 if let list = try? await transport.listCloudSandboxes() {
+                    guard cloudAuthGeneration == authGen else { return }
                     cloudSandboxes = list
                 }
             } else {
@@ -6367,6 +6781,7 @@ public final class HarnessCoordinator {
     }
 
     private func completeCloudSignIn(apiKey: String, fallbackName: String) async throws {
+        cloudAuthGeneration &+= 1
         try keychain.save(
             Data(apiKey.utf8),
             service: ZDRKeychainService.cloudCredentials,
@@ -6760,10 +7175,7 @@ public final class HarnessCoordinator {
             activeStreamGeneration &+= 1
             streamingTask?.cancel()
             streamingTask = nil
-            flushTask?.cancel()
-            flushTask = nil
-            pendingTextBuffer.removeAll(keepingCapacity: false)
-            pendingReasoningBuffer.removeAll(keepingCapacity: false)
+            resetStreamingFlushBuffers()
             streamingDraft.reset()
             stopThinkingTimer()
             isGenerating = false
@@ -6812,14 +7224,26 @@ public final class HarnessCoordinator {
     public func burnAllSessions() async {
         // P0.5 Burn-Safety Fence: synchronously bump generation and cancel active tasks BEFORE any await.
         vaultBurnGeneration &+= 1
+        cloudAuthGeneration &+= 1
         cancelVoiceDictation()
         let shouldCancelHarnessTurn = isGenerating
         let harnessSessionToCancel = activeHarnessSessionID
         activeStreamGeneration &+= 1
         streamingTask?.cancel()
         streamingTask = nil
-        flushTask?.cancel()
-        flushTask = nil
+        deviceLoginTask?.cancel()
+        deviceLoginTask = nil
+        isDeviceLoginPollInFlight = false
+        activeDeviceLoginCode = nil
+        activeDeviceLoginExpiresAt = nil
+        inFlightWorkbenchRefresh?.task.cancel()
+        inFlightWorkbenchRefresh = nil
+        for (_, task) in activeSandboxEventSubscriptions {
+            task.cancel()
+        }
+        activeSandboxEventSubscriptions.removeAll()
+        cancelledSandboxApprovalChallengeIDs.removeAll()
+        resetStreamingFlushBuffers()
         stopThinkingTimer()
         streamingDraft.reset()
         isGenerating = false
@@ -6827,8 +7251,6 @@ public final class HarnessCoordinator {
         streamingMessageID = nil
         streamStartedAt = nil
         streamingReportedOutputTokens = nil
-        pendingTextBuffer.removeAll(keepingCapacity: false)
-        pendingReasoningBuffer.removeAll(keepingCapacity: false)
         draftsBySessionID.removeAll()
         sandboxWorkspaceFilesCache.removeAll()
         redactionAPIKeySnapshot = nil
@@ -6855,7 +7277,8 @@ public final class HarnessCoordinator {
         clearHarnessAgentState()
         clearApprovalState()
 
-        _ = await persistenceQueue.fenceForBurnAll()
+        let fencedGen = await persistenceQueue.fenceForBurnAll()
+        vaultBurnGeneration = max(vaultBurnGeneration, fencedGen)
         await cloudTransport.clearCaches()
 
         if shouldCancelHarnessTurn,
@@ -6990,6 +7413,11 @@ public final class HarnessCoordinator {
         }
         let targetMode = historyPolicy.vaultMode
         let modeChanged = (lastSyncedVaultMode != targetMode)
+        if targetMode == .ephemeralInMemory {
+            vaultBurnGeneration &+= 1
+            let fencedGen = await persistenceQueue.fenceForBurnAll()
+            vaultBurnGeneration = max(vaultBurnGeneration, fencedGen)
+        }
         try? await localVault.setMode(targetMode)
         lastSyncedVaultMode = targetMode
         if historyPolicy != .ephemeralRAMOnly {
@@ -7025,13 +7453,32 @@ public final class HarnessCoordinator {
             sessions = []
             return
         }
+        let expectedBurnGen = vaultBurnGeneration
         let cutoff: Date? = historyPolicy == .autoBurn24Hours
             ? Date().addingTimeInterval(-Self.autoBurnIntervalSeconds)
             : nil
         let loaded = await persistenceQueue.restoreAllSessions(autoBurnCutoff: cutoff)
-        // Guard against Burn racing while restore was in flight.
-        guard historyPolicy != .ephemeralRAMOnly else { return }
-        sessions = loaded
+        // Guard against Burn or policy change racing while restore was in flight.
+        guard vaultBurnGeneration == expectedBurnGen,
+              historyPolicy != .ephemeralRAMOnly else {
+            return
+        }
+        var mergedByID: [String: ConversationSession] = Dictionary(
+            loaded.map { ($0.id, $0) },
+            uniquingKeysWith: { existing, incoming in
+                incoming.updatedAt >= existing.updatedAt ? incoming : existing
+            }
+        )
+        for inMemory in sessions {
+            if let existing = mergedByID[inMemory.id] {
+                if inMemory.updatedAt >= existing.updatedAt {
+                    mergedByID[inMemory.id] = inMemory
+                }
+            } else {
+                mergedByID[inMemory.id] = inMemory
+            }
+        }
+        sessions = Array(mergedByID.values)
         sortSessions()
     }
 
@@ -7093,7 +7540,10 @@ public final class HarnessCoordinator {
 
     public func reloadPairedHarnesses() async {
         guard let records = try? await pairedStore.listAll() else { return }
-        let existingMap = Dictionary(uniqueKeysWithValues: pairedHarnesses.map { ($0.id, $0) })
+        let existingMap = Dictionary(
+            pairedHarnesses.map { ($0.id, $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
         pairedHarnesses = records.map { rec in
             let prev = existingMap[rec.harnessID]
             let discovered = discoveredPeers.first(where: { $0.harnessID == rec.harnessID })
@@ -7125,7 +7575,10 @@ public final class HarnessCoordinator {
     }
 
     internal func reconcileDiscoveredPeers(_ peers: [DiscoveredHarnessPeer]) {
-        let byID = Dictionary(uniqueKeysWithValues: peers.map { ($0.harnessID, $0) })
+        let byID = Dictionary(
+            peers.map { ($0.harnessID, $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
         for idx in pairedHarnesses.indices {
             let hid = pairedHarnesses[idx].id
             if let peer = byID[hid] {
@@ -7435,6 +7888,7 @@ public final class HarnessCoordinator {
         }
     }
 
+    #if DEBUG
     // MARK: - Deterministic Visual QA Fixture Loader (`--qa-scene <name>`)
 
     public func applyQAScene(_ scene: ZDRQAScene) {
@@ -8518,8 +8972,10 @@ public final class HarnessCoordinator {
             activeSheet = nil
         }
     }
+    #endif
 }
 
+#if DEBUG
 private actor QAPreviewHostedAgentTransport: HostedAgentTransport {
     private var home: HostedAgentHome
     private let messages: [HostedAgentMessage]
@@ -8579,3 +9035,4 @@ private actor QAPreviewHostedAgentTransport: HostedAgentTransport {
         return HostedAgentTurnStream(events: stream) { continuation.finish() }
     }
 }
+#endif

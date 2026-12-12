@@ -21,9 +21,11 @@ final class ZDRAppSessionController {
     var isAppLocked: Bool
     var lockErrorMessage: String?
     private(set) var isUnlockInProgress = false
+    private(set) var requiresManualUnlockRetry = false
     private(set) var pendingIncomingURL: URL?
     private(set) var pendingNotificationRoute: ZDRNotificationRoute?
     private(set) var hasBootstrapped = false
+    @ObservationIgnored private var isBootstrapping = false
     #if canImport(UIKit)
     @ObservationIgnored private var activeTurnBackgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     #endif
@@ -94,14 +96,14 @@ final class ZDRAppSessionController {
     func syncPrivacyOverlay(scenePhase: ScenePhase) {
         overlayPresenter(overlayMode(for: scenePhase)) { [weak self] in
             guard let self else { return }
-            Task { await self.unlockApp(scenePhase: .active) }
+            Task { await self.unlockApp(scenePhase: .active, userInitiated: true) }
         }
     }
 
     func performInitialTask(scenePhase: ScenePhase) async {
         syncPrivacyOverlay(scenePhase: scenePhase)
         if isAppLocked {
-            await unlockApp(scenePhase: scenePhase)
+            await unlockApp(scenePhase: scenePhase, userInitiated: false)
         }
         await bootstrapIfUnlocked()
         await drainPendingIntentIfUnlocked()
@@ -109,9 +111,11 @@ final class ZDRAppSessionController {
     }
 
     func bootstrapIfUnlocked() async {
-        guard !isAppLocked, !hasBootstrapped else { return }
-        hasBootstrapped = true
+        guard !isAppLocked, !hasBootstrapped, !isBootstrapping else { return }
+        isBootstrapping = true
+        defer { isBootstrapping = false }
         await coordinator.bootstrap()
+        hasBootstrapped = true
         Task {
             await coordinator.refreshNotificationAuthorizationStatus()
             await coordinator.checkForAppUpdates()
@@ -174,7 +178,7 @@ final class ZDRAppSessionController {
     }
 
     func drainPendingIntentIfUnlocked() async {
-        guard !isAppLocked else { return }
+        guard !isAppLocked, hasBootstrapped else { return }
         await intentRouter.consumePendingAction(with: coordinator)
     }
 
@@ -184,6 +188,7 @@ final class ZDRAppSessionController {
             coordinator.setSceneActive(false)
             flushPendingVaultWritesWithBackgroundTask()
             beginActiveTurnCompletionBackgroundTaskIfNeeded()
+            requiresManualUnlockRetry = false
             let isQAScene = Self.isQASceneActive(arguments: processArgumentsProvider())
             if coordinator.lockWithFaceID && !isQAScene {
                 isAppLocked = true
@@ -197,10 +202,13 @@ final class ZDRAppSessionController {
             coordinator.setSceneActive(true)
             syncPrivacyOverlay(scenePhase: newPhase)
             if isAppLocked {
-                Task { await unlockApp(scenePhase: newPhase) }
+                if !requiresManualUnlockRetry {
+                    Task { await unlockApp(scenePhase: newPhase, userInitiated: false) }
+                }
             } else {
                 drainPendingNotificationRouteIfUnlocked()
                 Task {
+                    await coordinator.retryDeferredVaultWrites()
                     await drainPendingIntentIfUnlocked()
                     await coordinator.pollDeviceLoginNow()
                 }
@@ -283,8 +291,13 @@ final class ZDRAppSessionController {
         #endif
     }
 
-    func unlockApp(scenePhase: ScenePhase = .active) async {
+    func unlockApp(scenePhase: ScenePhase = .active, userInitiated: Bool = false) async {
         guard isAppLocked, !isUnlockInProgress else { return }
+        if userInitiated {
+            requiresManualUnlockRetry = false
+        } else if requiresManualUnlockRetry {
+            return
+        }
         isUnlockInProgress = true
         let hadPriorError = lockErrorMessage != nil
         lockErrorMessage = nil
@@ -296,9 +309,11 @@ final class ZDRAppSessionController {
         do {
             let unlocked = try await appLockGate.confirmHighRiskApproval(reason: "Unlock ZDR.sh")
             if unlocked {
+                requiresManualUnlockRetry = false
                 isAppLocked = false
                 syncPrivacyOverlay(scenePhase: scenePhase)
                 await bootstrapIfUnlocked()
+                await coordinator.retryDeferredVaultWrites()
                 await coordinator.pollDeviceLoginNow()
                 Task {
                     await coordinator.refreshNotificationAuthorizationStatus()
@@ -311,9 +326,11 @@ final class ZDRAppSessionController {
                 await drainPendingIntentIfUnlocked()
                 drainPendingNotificationRouteIfUnlocked()
             } else {
+                requiresManualUnlockRetry = true
                 syncPrivacyOverlay(scenePhase: scenePhase)
             }
         } catch {
+            requiresManualUnlockRetry = true
             lockErrorMessage = error.localizedDescription
             syncPrivacyOverlay(scenePhase: scenePhase)
         }

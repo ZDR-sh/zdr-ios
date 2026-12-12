@@ -41,7 +41,7 @@ struct SessionChangesSheetView: View {
                     .background(ZDRColor.canvas)
                 } else {
                     ScrollView {
-                        LazyVStack(alignment: .leading, spacing: ZDRSpacing.lg) {
+                        VStack(alignment: .leading, spacing: ZDRSpacing.lg) {
                             if let rewindErrorMessage, !rewindErrorMessage.isEmpty {
                                 ZDRSectionNotice(
                                     systemImage: "exclamationmark.triangle.fill",

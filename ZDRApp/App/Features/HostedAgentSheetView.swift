@@ -175,6 +175,7 @@ struct HostedAgentView: View {
     @Bindable var store: HostedAgentStore
     var onRequestSignIn: (() -> Void)? = nil
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.openURL) private var openURL
@@ -210,55 +211,72 @@ struct HostedAgentView: View {
     }
 
     var body: some View {
-        List {
-            statusSection
-            if !store.pendingApprovals.isEmpty {
-                approvalSection
+        ScrollViewReader { scrollProxy in
+            List {
+                statusSection
+                if !store.pendingApprovals.isEmpty {
+                    approvalSection
+                }
+                conversationSection
+                if let agent = store.agent {
+                    controlSection(for: agent)
+                    navigationSection
+                    notificationSection
+                }
             }
-            conversationSection
-            if let agent = store.agent {
-                controlSection(for: agent)
-                navigationSection
-                notificationSection
+            .listStyle(.insetGrouped)
+            .listSectionSpacing(ZDRSpacing.md)
+            .scrollContentBackground(.hidden)
+            .background(groupedListBackground)
+            .zdrSoftScrollEdge()
+            .scrollDismissesKeyboard(.interactively)
+            .refreshable {
+                await store.refreshAll()
+                await refreshSystemNotificationStatus()
             }
-        }
-        .listStyle(.insetGrouped)
-        .listSectionSpacing(ZDRSpacing.md)
-        .scrollContentBackground(.hidden)
-        .background(groupedListBackground)
-        .zdrSoftScrollEdge()
-        .scrollDismissesKeyboard(.interactively)
-        .refreshable {
-            await store.refreshAll()
-            await refreshSystemNotificationStatus()
-        }
-        .task {
-            await store.refreshIfIdle()
-            await refreshSystemNotificationStatus()
-        }
-        .onChange(of: scenePhase) { _, newPhase in
-            if newPhase == .active {
+            .task {
+                await store.refreshIfIdle()
+                await refreshSystemNotificationStatus()
+            }
+            .onChange(of: store.messages.count) { _, _ in
+                scrollToConversationBottom(using: scrollProxy)
+            }
+            .onChange(of: store.isStreaming) { _, isStreaming in
+                if isStreaming {
+                    scrollToConversationBottom(using: scrollProxy)
+                }
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                if newPhase == .active {
+                    Task { await refreshSystemNotificationStatus() }
+                }
+            }
+            .onChange(of: store.notificationsEnabled) { _, _ in
                 Task { await refreshSystemNotificationStatus() }
             }
-        }
-        .onChange(of: store.notificationsEnabled) { _, _ in
-            Task { await refreshSystemNotificationStatus() }
-        }
-        .onDisappear {
-            dictation.cancel()
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if store.agent != nil, store.agent?.state != .ending {
-                composerBar
+            .onDisappear {
+                dictation.cancel()
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if store.agent != nil, store.agent?.state != .ending {
+                    composerBar
+                }
+            }
+            .overlay(alignment: .center) {
+                if store.isLoading, store.agent == nil, store.connection != .signedOut {
+                    ProgressView("Connecting to your agent")
+                        .padding(ZDRSpacing.lg)
+                        .background(ZDRColor.surface, in: RoundedRectangle(cornerRadius: ZDRRadius.card, style: .continuous))
+                        .zdrHairlineBorder(in: RoundedRectangle(cornerRadius: ZDRRadius.card, style: .continuous), color: ZDRColor.hairline)
+                }
             }
         }
-        .overlay(alignment: .center) {
-            if store.isLoading, store.agent == nil, store.connection != .signedOut {
-                ProgressView("Connecting to your agent")
-                    .padding(ZDRSpacing.lg)
-                    .background(ZDRColor.surface, in: RoundedRectangle(cornerRadius: ZDRRadius.card, style: .continuous))
-                    .zdrHairlineBorder(in: RoundedRectangle(cornerRadius: ZDRRadius.card, style: .continuous), color: ZDRColor.hairline)
-            }
+    }
+
+    private func scrollToConversationBottom(using scrollProxy: ScrollViewProxy) {
+        guard !store.messages.isEmpty || store.isStreaming else { return }
+        withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+            scrollProxy.scrollTo("hosted-conversation-bottom", anchor: .bottom)
         }
     }
 
@@ -695,6 +713,7 @@ struct HostedAgentView: View {
                         EditorialMarkdownView(
                             markdown: store.liveDraft,
                             isStreaming: true,
+                            streamID: "hosted-live-\(store.agent?.id ?? store.conversationID ?? "agent")",
                             onCopyCode: { SafePasteboard.copySensitive($0) },
                             onOpenSafeURL: openValidatedExternalURL
                         )
@@ -705,6 +724,16 @@ struct HostedAgentView: View {
                 .listRowInsets(EdgeInsets(top: 3, leading: ZDRSpacing.md, bottom: 3, trailing: ZDRSpacing.md))
                 .listRowBackground(Color.clear)
                 .accessibilityIdentifier("agent.liveDraft")
+            }
+
+            if !store.messages.isEmpty || store.isStreaming {
+                Color.clear
+                    .frame(height: 1)
+                    .id("hosted-conversation-bottom")
+                    .listRowSeparator(.hidden)
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+                    .accessibilityHidden(true)
             }
         } header: {
             if store.agent != nil {
@@ -909,6 +938,7 @@ struct HostedAgentView: View {
                         if isBusy {
                             Task { await store.stopTurn() }
                         } else {
+                            composerFocused = false
                             Task { await store.send() }
                         }
                     } label: {
@@ -1209,6 +1239,7 @@ private struct HostedAgentMessageRow: View {
                         EditorialMarkdownView(
                             markdown: message.text,
                             isStreaming: false,
+                            streamID: "hosted-\(message.id)",
                             onCopyCode: { SafePasteboard.copySensitive($0) },
                             onOpenSafeURL: onOpenSafeURL
                         )

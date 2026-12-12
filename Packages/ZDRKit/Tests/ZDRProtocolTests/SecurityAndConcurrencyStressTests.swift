@@ -2048,7 +2048,7 @@ struct SecurityAndConcurrencyStressTests {
                     headerFields: ["Content-Type": "text/event-stream", "X-Token-Retention": "zero"]
                 )!
                 // No trailing newline on final usage line -> exercises tail/flush emit() path!
-                let body = "data: {\"choices\":[{\"delta\":{\"content\":\"Streamed cleanly\"}}]}\ndata: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":17}}"
+                let body = "data: {\"choices\":[{\"delta\":{\"content\":\"Streamed cleanly\"},\"finish_reason\":\"stop\"}]}\ndata: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":17}}"
                 return (resp, Data(body.utf8))
             }
             let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
@@ -2317,7 +2317,7 @@ struct SecurityAndConcurrencyStressTests {
                 headerFields: ["Content-Type": "text/event-stream", "X-Token-Retention": "zdr"]
             )!
             // No trailing newline at EOF -> exercises parser.flush() emit(chunk) path!
-            return (resp, Data(#"data: {"choices":[{"delta":{"content":"eof-flushed"}}]}"#.utf8))
+            return (resp, Data(#"data: {"choices":[{"delta":{"content":"eof-flushed"},"finish_reason":"stop"}]}"#.utf8))
         }
         let eofSession = ZDRURLSessionFactory.makeEphemeralTLS13Session(protocolClasses: [StressCloudURLProtocol.self])
         defer { eofSession.invalidateAndCancel() }

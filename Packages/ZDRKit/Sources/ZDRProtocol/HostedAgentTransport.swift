@@ -150,17 +150,17 @@ public actor HostedAgentHTTPTransport: HostedAgentTransport {
         session.delegate is ZDRRedirectBlockingDelegate
     }
 
-    /// The URLSession the app should use: TLS 1.3 minimum, zero URL cache,
-    /// redirect blocking so session cookies and Bearer tokens never leak across
-    /// 3xx redirects, and the shared cookie store so the web session cookie is
-    /// presented to account routes.
+    /// The URLSession the app should use: ephemeral (zero disk cookie/credential persistence),
+    /// TLS 1.3 minimum, zero URL cache, and redirect blocking so session cookies and Bearer tokens
+    /// never leak across 3xx redirects. Session and CSRF cookies are managed strictly in memory.
     public static func makeSession() -> URLSession {
-        let configuration = URLSessionConfiguration.default
+        let configuration = URLSessionConfiguration.ephemeral
         configuration.tlsMinimumSupportedProtocolVersion = .TLSv13
         configuration.urlCache = nil
         configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        configuration.httpShouldSetCookies = true
-        configuration.httpCookieStorage = .shared
+        configuration.httpCookieAcceptPolicy = .never
+        configuration.httpShouldSetCookies = false
+        configuration.httpCookieStorage = nil
         return URLSession(
             configuration: configuration,
             delegate: ZDRRedirectBlockingDelegate(),
@@ -257,10 +257,10 @@ public actor HostedAgentHTTPTransport: HostedAgentTransport {
             csrfCookieValue = parsed
             return parsed
         }
-        if let stored = Self.csrfToken(for: url, response: response, session: session) {
-            return stored
+        if let csrfCookieValue, !csrfCookieValue.isEmpty {
+            return csrfCookieValue
         }
-        return csrfCookieValue
+        return Self.csrfToken(for: url, response: response, session: session)
     }
 
     /// The double-submit token for this origin, preferring a freshly re-issued
@@ -287,12 +287,14 @@ public actor HostedAgentHTTPTransport: HostedAgentTransport {
     private func perform(
         _ original: URLRequest,
         retryOnCSRF: Bool = true,
-        allowAccountRetry: Bool = true
+        allowAccountRetry: Bool = true,
+        allowSessionRetry: Bool = true
     ) async throws -> Data {
         let (data, _) = try await performWithResponse(
             original,
             retryOnCSRF: retryOnCSRF,
-            allowAccountRetry: allowAccountRetry
+            allowAccountRetry: allowAccountRetry,
+            allowSessionRetry: allowSessionRetry
         )
         return data
     }
@@ -300,7 +302,8 @@ public actor HostedAgentHTTPTransport: HostedAgentTransport {
     private func performWithResponse(
         _ original: URLRequest,
         retryOnCSRF: Bool = true,
-        allowAccountRetry: Bool = true
+        allowAccountRetry: Bool = true,
+        allowSessionRetry: Bool = true
     ) async throws -> (Data, HTTPURLResponse) {
         var request = original
         if allowAccountRetry,
@@ -324,6 +327,28 @@ public actor HostedAgentHTTPTransport: HostedAgentTransport {
             throw HostedAgentError(kind: .invalidResponse)
         }
         rememberCookies(from: http)
+        if http.statusCode == 401,
+           allowSessionRetry,
+           !apiKey.isEmpty {
+            try await bootstrapSession(force: true)
+            var retry = original
+            if let url = retry.url {
+                applySessionCookie(to: &retry, url: url)
+                if retry.httpMethod != "GET", retry.httpMethod != "HEAD",
+                   let token = resolvedCSRFToken(for: url, response: nil) {
+                    retry.setValue(token, forHTTPHeaderField: Self.csrfHeaderName)
+                }
+            }
+            if let account = request.value(forHTTPHeaderField: Self.accountHeaderName) {
+                retry.setValue(account, forHTTPHeaderField: Self.accountHeaderName)
+            }
+            return try await performWithResponse(
+                retry,
+                retryOnCSRF: retryOnCSRF,
+                allowAccountRetry: allowAccountRetry,
+                allowSessionRetry: false
+            )
+        }
         let body = try? JSONDecoder().decode(ErrorBody.self, from: data)
         if http.statusCode == 403,
            retryOnCSRF,
@@ -339,7 +364,8 @@ public actor HostedAgentHTTPTransport: HostedAgentTransport {
             return try await performWithResponse(
                 retry,
                 retryOnCSRF: false,
-                allowAccountRetry: allowAccountRetry
+                allowAccountRetry: allowAccountRetry,
+                allowSessionRetry: allowSessionRetry
             )
         }
         // The account routes name the account in a header. A client that was
@@ -356,7 +382,8 @@ public actor HostedAgentHTTPTransport: HostedAgentTransport {
                 return try await performWithResponse(
                     retry,
                     retryOnCSRF: retryOnCSRF,
-                    allowAccountRetry: false
+                    allowAccountRetry: false,
+                    allowSessionRetry: allowSessionRetry
                 )
             }
         }

@@ -105,23 +105,19 @@ struct TargetsSheetView: View {
                     .accessibilityLabel(Text("Close"))
                 }
             }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                VStack(spacing: 0) {
-                    ZDRHairlineDivider()
-                    Button {
-                        selectionTick += 1
-                        coordinator.beginPairingSheet()
-                    } label: {
-                        Label("Pair new device", systemImage: "qrcode.viewfinder")
-                            .font(ZDRTypography.control)
-                            .frame(maxWidth: .infinity, minHeight: ZDRSpacing.minTouchTarget)
-                    }
-                    .zdrPrimaryGlassButton()
-                    .accessibilityIdentifier("targets.pairNewButton")
-                    .padding(.horizontal, ZDRSpacing.screenMargin)
-                    .padding(.vertical, ZDRSpacing.xs)
+            .safeAreaBar(edge: .bottom, spacing: 0) {
+                Button {
+                    selectionTick += 1
+                    coordinator.beginPairingSheet()
+                } label: {
+                    Label("Pair new device", systemImage: "qrcode.viewfinder")
+                        .font(ZDRTypography.control)
+                        .frame(maxWidth: .infinity, minHeight: ZDRSpacing.minTouchTarget)
                 }
-                .background(groupedListBackground)
+                .zdrPrimaryGlassButton()
+                .accessibilityIdentifier("targets.pairNewButton")
+                .padding(.horizontal, ZDRSpacing.screenMargin)
+                .padding(.vertical, ZDRSpacing.sm)
             }
         }
         .presentationDetents([.large])

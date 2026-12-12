@@ -163,28 +163,10 @@ public actor LocalHostedAgentNotifier: HostedAgentNotifying {
         client.setNotificationCategories(Self.makeCategories())
     }
 
-    /// Builds the notification categories used for hosted agent approvals and runs.
+    /// Builds the unified canonical notification categories so hosted-agent registration
+    /// never clobbers app-wide `sh.zdr.notify.*` categories.
     internal static func makeCategories() -> Set<UNNotificationCategory> {
-        let allow = UNNotificationAction(identifier: HostedAgentNotificationAction.allow, title: "Allow once")
-        let deny = UNNotificationAction(
-            identifier: HostedAgentNotificationAction.deny,
-            title: "Deny",
-            options: [.destructive]
-        )
-        let open = UNNotificationAction(identifier: HostedAgentNotificationAction.open, title: "Open agent")
-        let approval = UNNotificationCategory(
-            identifier: LocalHostedAgentNotifier.approvalCategory,
-            actions: [allow, deny],
-            intentIdentifiers: [],
-            options: []
-        )
-        let run = UNNotificationCategory(
-            identifier: LocalHostedAgentNotifier.runCategory,
-            actions: [open],
-            intentIdentifiers: [],
-            options: []
-        )
-        return [approval, run]
+        ZDRNotificationCategoryRegistry.allCategories()
     }
 
     /// Registers the categories once. Safe to call from the app delegate at
@@ -229,6 +211,15 @@ public enum HostedAgentNotificationAction {
     public static func approvalID(from userInfo: [AnyHashable: Any]) -> String? {
         (userInfo[approvalIDKey] as? String).flatMap { $0.isEmpty ? nil : $0 }
     }
+}
+
+/// A notifier that intentionally suppresses direct delivery when hosted-agent alerts
+/// are routed through the privacy-first `ZDRNotificationService`.
+public struct NoOpHostedAgentNotifier: HostedAgentNotifying {
+    public init() {}
+
+    public func requestAuthorization() async -> Bool { false }
+    public func deliver(_ notification: HostedAgentNotification) async {}
 }
 
 /// A notifier that records instead of delivering, for previews and tests.

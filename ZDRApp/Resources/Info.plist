@@ -65,16 +65,20 @@
 	<array>
 		<string>_zdr-harness._tcp</string>
 	</array>
+	<key>NSCalendarsWriteOnlyAccessUsageDescription</key>
+	<string>Add calendar events you confirm in chat to your Calendar.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Scan the pairing code shown on your computer.</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>Unlock ZDR.sh and confirm sensitive actions on your paired computer.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Find and connect to your paired ZDR computer on the local network.</string>
+	<string>Find and connect to your paired ZDR.sh computer on the local network.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>ZDR uses your microphone for private on-device voice dictation.</string>
+	<string>ZDR.sh uses your microphone for private on-device voice dictation.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>Save generated pictures to your photo library.</string>
+	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>Add reminders and tasks you confirm in chat to Apple Reminders.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>ZDR.sh transcribes your voice entirely on this device so audio never leaves your device.</string>
 	<key>UIApplicationSceneManifest</key>

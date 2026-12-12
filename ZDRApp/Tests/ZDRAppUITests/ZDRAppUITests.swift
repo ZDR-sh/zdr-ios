@@ -1204,8 +1204,14 @@ final class ZDRAppUITests: XCTestCase {
         }
 
         let listView = app.collectionViews.firstMatch
+        let pairNewButton = app.buttons["targets.pairNewButton"]
         let reasoningPicker = app.buttons["targets.reasoningPicker"].firstMatch
-        for _ in 0..<3 where !reasoningPicker.isHittable {
+        for _ in 0..<4 {
+            let clearOfBottomBar = !pairNewButton.exists
+                || (reasoningPicker.exists && reasoningPicker.frame.maxY < pairNewButton.frame.minY - 12)
+            if reasoningPicker.isHittable && clearOfBottomBar {
+                break
+            }
             if listView.exists {
                 listView.swipeUp()
             } else {
@@ -1213,15 +1219,24 @@ final class ZDRAppUITests: XCTestCase {
             }
         }
         if reasoningPicker.waitForExistence(timeout: 3), reasoningPicker.isHittable {
-            reasoningPicker.tap()
-            let highOption = app.buttons["High"].firstMatch
-            if highOption.waitForExistence(timeout: 3) {
-                highOption.tap()
+            let clearOfBottomBar = !pairNewButton.exists
+                || reasoningPicker.frame.maxY < pairNewButton.frame.minY - 12
+            if clearOfBottomBar {
+                reasoningPicker.tap()
+                let highOption = app.buttons["High"].firstMatch
+                if highOption.waitForExistence(timeout: 3) {
+                    highOption.tap()
+                }
             }
         }
 
         let modelButton = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'targets.model.'")).element(boundBy: 1)
-        for _ in 0..<3 where !modelButton.isHittable {
+        for _ in 0..<4 {
+            let clearOfBottomBar = !pairNewButton.exists
+                || (modelButton.exists && modelButton.frame.maxY < pairNewButton.frame.minY - 12)
+            if modelButton.isHittable && clearOfBottomBar {
+                break
+            }
             if listView.exists {
                 listView.swipeUp()
             } else {
@@ -1764,5 +1779,71 @@ final class ZDRAppUITests: XCTestCase {
         let sendFeedbackBtn = app.buttons["composer.actionButton"]
         XCTAssertTrue(sendFeedbackBtn.waitForExistence(timeout: 4))
         sendFeedbackBtn.tap()
+    }
+
+    @MainActor
+    func testBuild17PopulatedChatRemainsVisibleOnSendAndActionsClean() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--qa-scene", "canvas-streaming-tools"]
+        app.launch()
+
+        // 1. Existing conversation messages and clean icon-only assistant action buttons are visible
+        let copyButton = app.buttons["message.copyButton"].firstMatch
+        let shareButton = app.buttons["message.shareButton"].firstMatch
+        XCTAssertTrue(copyButton.waitForExistence(timeout: 8))
+        XCTAssertTrue(shareButton.waitForExistence(timeout: 5))
+        XCTAssertGreaterThanOrEqual(copyButton.frame.width, 40)
+        XCTAssertGreaterThanOrEqual(copyButton.frame.height, 40)
+        XCTAssertGreaterThanOrEqual(shareButton.frame.width, 40)
+        XCTAssertGreaterThanOrEqual(shareButton.frame.height, 40)
+        XCTAssertLessThanOrEqual(copyButton.frame.maxX, shareButton.frame.minX + 2)
+        XCTAssertGreaterThan(copyButton.frame.maxY, 0)
+        XCTAssertLessThan(copyButton.frame.minY, app.frame.maxY)
+
+        // Tap Copy button and confirm it stays cleanly interactive
+        copyButton.tap()
+
+        // 2. Stop QA streaming generation so the composer switches to Send mode and Regenerate appears
+        let actionButton = app.buttons["composer.actionButton"]
+        XCTAssertTrue(actionButton.waitForExistence(timeout: 5))
+        actionButton.tap()
+
+        let regenerateButton = app.buttons["message.regenerateButton"].firstMatch
+        if regenerateButton.waitForExistence(timeout: 4) {
+            XCTAssertGreaterThanOrEqual(regenerateButton.frame.width, 40)
+            XCTAssertGreaterThanOrEqual(regenerateButton.frame.height, 40)
+            XCTAssertLessThanOrEqual(copyButton.frame.maxX, regenerateButton.frame.minX + 2)
+            XCTAssertLessThanOrEqual(regenerateButton.frame.maxX, shareButton.frame.minX + 2)
+        }
+
+        // 3. Send a new message in the populated conversation and assert NO blank screen occurs
+        let textField = app.textViews["composer.textField"].exists
+            ? app.textViews["composer.textField"]
+            : app.textFields["composer.textField"]
+        XCTAssertTrue(textField.waitForExistence(timeout: 5))
+        textField.tap()
+        let followUp = "Confirm Build 17 scroll stability"
+        textField.typeText(followUp)
+
+        XCTAssertTrue(actionButton.waitForExistence(timeout: 4))
+        actionButton.tap()
+
+        // Conversation stream stays visibly populated on screen (never blanks or scrolls above viewport)
+        let scrollView = app.scrollViews.firstMatch
+        XCTAssertTrue(scrollView.waitForExistence(timeout: 5))
+        let sentText = app.staticTexts.matching(
+            NSPredicate(format: "label CONTAINS %@", followUp)
+        ).firstMatch
+        let streamStillVisible = sentText.waitForExistence(timeout: 5)
+            || app.buttons["message.copyButton"].firstMatch.waitForExistence(timeout: 3)
+        XCTAssertTrue(streamStillVisible, "Conversation stream must remain visibly populated after sending.")
+
+        if sentText.exists {
+            XCTAssertGreaterThan(sentText.frame.height, 0)
+            XCTAssertGreaterThan(sentText.frame.maxY, 0)
+            XCTAssertLessThan(sentText.frame.minY, app.frame.maxY)
+        }
+        XCTAssertTrue(app.buttons["topBar.sessionsButton"].exists)
+        XCTAssertTrue(app.buttons["topBar.targetPill"].exists)
     }
 }

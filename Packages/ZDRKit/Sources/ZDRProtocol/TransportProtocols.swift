@@ -485,8 +485,15 @@ public final class ZDRChunkedHTTPStreamDelegate: NSObject, URLSessionDataDelegat
         if let error {
             if error is CancellationError {
                 mappedError = CancellationError()
-            } else if let urlErr = error as? URLError, urlErr.code == .cancelled {
-                mappedError = CancellationError()
+            } else if let urlErr = error as? URLError {
+                switch urlErr.code {
+                case .cancelled:
+                    mappedError = CancellationError()
+                case .timedOut:
+                    mappedError = ZDRTransportError.timeout
+                default:
+                    mappedError = ZDRTransportError.networkFailure(error.localizedDescription)
+                }
             } else {
                 mappedError = ZDRTransportError.networkFailure(error.localizedDescription)
             }

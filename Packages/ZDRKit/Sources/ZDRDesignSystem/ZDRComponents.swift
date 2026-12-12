@@ -28,6 +28,8 @@ public struct ZDRThinkingLatticeDot: Equatable, Sendable {
 /// at compact editorial scale (`14x14`).
 public enum ZDRThinkingPulseMath: Sendable {
     public static let gridDimension: Int = 3
+    /// Calm 30 Hz cadence shared by the thinking lattice pulse and status luminance sweep.
+    public static let thinkingFrameInterval: TimeInterval = 1.0 / 30.0
 
     public static func computeDots(
         size: CGSize,
@@ -89,8 +91,37 @@ public enum ZDRThinkingPulseMath: Sendable {
     }
 }
 
+/// Stateless canvas body for the 3x3 monochrome thinking lattice, rendered from a
+/// caller-provided timestamp so paired indicators can share a single `TimelineView`.
+private struct ZDRThinkingPulseCanvas: View {
+    let size: CGFloat
+    let tint: Color
+    let isActive: Bool
+    let time: TimeInterval
+    let shouldAnimate: Bool
+
+    var body: some View {
+        Canvas { graphics, canvasSize in
+            let dots = ZDRThinkingPulseMath.computeDots(
+                size: canvasSize,
+                time: time,
+                isActive: isActive,
+                reduceMotion: !shouldAnimate
+            )
+            for dot in dots {
+                graphics.fill(
+                    Path(ellipseIn: dot.boundingRect),
+                    with: .color(tint.opacity(dot.opacity))
+                )
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+}
+
 /// Sculptural `14x14` 3x3 monochrome micro-lattice pulsing in a calm diagonal
-/// harmonic wave at up to 120 Hz ProMotion, with a tranquil static fallback under
+/// harmonic wave at 30 Hz, with a tranquil static fallback under
 /// `accessibilityReduceMotion`.
 public struct ZDRThinkingPulseMark: View {
     public let size: CGFloat
@@ -115,28 +146,19 @@ public struct ZDRThinkingPulseMark: View {
 
         TimelineView(
             .animation(
-                minimumInterval: StreamingRevealTimeline.proMotionFrameInterval,
+                minimumInterval: ZDRThinkingPulseMath.thinkingFrameInterval,
                 paused: !shouldAnimate
             )
         ) { context in
             let time = shouldAnimate ? context.date.timeIntervalSinceReferenceDate : 0.0
-            Canvas { graphics, canvasSize in
-                let dots = ZDRThinkingPulseMath.computeDots(
-                    size: canvasSize,
-                    time: time,
-                    isActive: isActive,
-                    reduceMotion: !shouldAnimate
-                )
-                for dot in dots {
-                    graphics.fill(
-                        Path(ellipseIn: dot.boundingRect),
-                        with: .color(tint.opacity(dot.opacity))
-                    )
-                }
-            }
+            ZDRThinkingPulseCanvas(
+                size: size,
+                tint: tint,
+                isActive: isActive,
+                time: time,
+                shouldAnimate: shouldAnimate
+            )
         }
-        .frame(width: size, height: size)
-        .accessibilityHidden(true)
     }
 }
 
@@ -219,7 +241,7 @@ public struct ZDRThinkingShimmerRenderer: TextRenderer, Equatable, Sendable {
     }
 }
 
-/// Whisper-quiet 120 Hz luminance-swept status text using native `TextRenderer`.
+/// Whisper-quiet 30 Hz luminance-swept status text using native `TextRenderer`.
 public struct ZDRThinkingShimmerText: View {
     public let text: String
     public let isActive: Bool
@@ -237,7 +259,7 @@ public struct ZDRThinkingShimmerText: View {
 
         TimelineView(
             .animation(
-                minimumInterval: StreamingRevealTimeline.proMotionFrameInterval,
+                minimumInterval: ZDRThinkingPulseMath.thinkingFrameInterval,
                 paused: !shouldAnimate
             )
         ) { context in
@@ -253,11 +275,56 @@ public struct ZDRThinkingShimmerText: View {
     }
 }
 
-// MARK: - Quiet Thinking Row (120 Hz Sculptural Mark & Luminance Sweep)
+/// Shared single-`TimelineView` thinking indicator pairing the 3x3 lattice mark and
+/// shimmer status text on one synchronized 30 Hz timer instead of dual timers.
+private struct ZDRThinkingAnimatedPair: View {
+    let status: String
+    let markSize: CGFloat
+    let markTint: Color
+    let isActive: Bool
 
-/// Calm editorial progress indicator pairing the 120 Hz 3x3 micro-lattice mark,
-/// a whisper-quiet `TextRenderer` luminance sweep on the real status verb, and
-/// tabular numeric elapsed seconds.
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+
+    var body: some View {
+        let shouldAnimate = isActive && !reduceMotion && scenePhase == .active
+
+        TimelineView(
+            .animation(
+                minimumInterval: ZDRThinkingPulseMath.thinkingFrameInterval,
+                paused: !shouldAnimate
+            )
+        ) { context in
+            let time = shouldAnimate ? context.date.timeIntervalSinceReferenceDate : 0.0
+            HStack(spacing: ZDRSpacing.xs) {
+                ZDRThinkingPulseCanvas(
+                    size: markSize,
+                    tint: markTint,
+                    isActive: isActive,
+                    time: time,
+                    shouldAnimate: shouldAnimate
+                )
+
+                Text(status)
+                    .textRenderer(
+                        ZDRThinkingShimmerRenderer(
+                            time: time,
+                            reduceMotion: !shouldAnimate
+                        )
+                    )
+                    .font(ZDRTypography.metadata.weight(.medium))
+                    .foregroundStyle(ZDRColor.inkPrimary)
+                    .lineLimit(1)
+            }
+        }
+    }
+}
+
+// MARK: - Quiet Thinking Row (Synchronized Sculptural Mark & Luminance Sweep)
+
+/// Calm editorial progress indicator pairing the 3x3 micro-lattice mark,
+/// a whisper-quiet `TextRenderer` luminance sweep on the real status verb driven by
+/// a single shared 30 Hz `TimelineView`, and tabular numeric elapsed seconds.
 public struct QuietThinkingRow: View {
     public let status: String
     public let elapsedSeconds: Int?
@@ -271,12 +338,12 @@ public struct QuietThinkingRow: View {
 
     public var body: some View {
         HStack(spacing: ZDRSpacing.xs) {
-            ZDRThinkingPulseMark(size: 14, tint: ZDRColor.inkSecondary, isActive: true)
-
-            ZDRThinkingShimmerText(status, isActive: true)
-                .font(ZDRTypography.metadata.weight(.medium))
-                .foregroundStyle(ZDRColor.inkPrimary)
-                .lineLimit(1)
+            ZDRThinkingAnimatedPair(
+                status: status,
+                markSize: 14,
+                markTint: ZDRColor.inkSecondary,
+                isActive: true
+            )
 
             if let elapsedSeconds, elapsedSeconds > 0 {
                 Text("\(elapsedSeconds)s")
@@ -1216,8 +1283,7 @@ public struct VerificationCodeDisplay: View {
 
 // MARK: - Curated Live Thinking Box (Opaque Layer 1 Content)
 
-/// Pure math helpers for the live reasoning viewport's throttled auto-scroll
-/// and stepped `Canvas` surface edge-fade masks.
+/// Pure math helpers for the live reasoning viewport's throttled auto-scroll.
 public enum ZDRReasoningViewportMath: Sendable {
     public static let minimumAutoScrollInterval: TimeInterval = 0.12
 
@@ -1227,17 +1293,6 @@ public enum ZDRReasoningViewportMath: Sendable {
         minimumInterval: TimeInterval = minimumAutoScrollInterval
     ) -> Bool {
         now - lastScrollAt >= max(0.016, minimumInterval)
-    }
-
-    /// Generates smooth quadratic opacity steps from edge (`0.96`) inward (`0.0`)
-    /// so `Canvas` can softly feather clipped lines into `ZDRColor.surface`.
-    public static func edgeFadeAlphas(steps: Int) -> [Double] {
-        let safeSteps = max(2, steps)
-        return (0..<safeSteps).map { idx in
-            let progress = Double(idx) / Double(safeSteps - 1)
-            let eased = pow(1.0 - progress, 1.85)
-            return 0.96 * eased
-        }
     }
 }
 
@@ -1364,11 +1419,12 @@ public struct ZDRReasoningDisclosure: View {
             }
         } label: {
             HStack(spacing: ZDRSpacing.xs) {
-                ZDRThinkingPulseMark(size: 14, tint: ZDRColor.inkPrimary, isActive: isStreaming)
-
-                ZDRThinkingShimmerText("Thinking", isActive: isStreaming)
-                    .font(ZDRTypography.metadata.weight(.medium))
-                    .foregroundStyle(ZDRColor.inkPrimary)
+                ZDRThinkingAnimatedPair(
+                    status: "Thinking",
+                    markSize: 14,
+                    markTint: ZDRColor.inkPrimary,
+                    isActive: isStreaming
+                )
 
                 if let durationSeconds, durationSeconds > 0 {
                     Text("\(durationSeconds)s")
@@ -1528,12 +1584,16 @@ public struct ZDRReasoningDisclosure: View {
 
 /// Right-aligned tailored asymmetric iOS user bubble (`ZDRColor.surfaceElevated` + 1px hairline).
 public struct ZDRUserMessageBubble: View {
+    public nonisolated static let maxVisibleAttachmentChips: Int = 3
+
     public let text: String
     public let attachmentNames: [String]
     public let photoDataList: [Data]
     public let photoIDs: [String]
     public let isHighlighted: Bool
     public let onTapPhoto: ((Int) -> Void)?
+
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     public init(
         text: String,
@@ -1549,6 +1609,23 @@ public struct ZDRUserMessageBubble: View {
         self.photoIDs = photoIDs
         self.isHighlighted = isHighlighted
         self.onTapPhoto = onTapPhoto
+    }
+
+    public nonisolated static func overflowAttachmentCount(totalCount: Int) -> Int {
+        max(0, totalCount - maxVisibleAttachmentChips)
+    }
+
+    public nonisolated static func overflowAttachmentLabel(totalCount: Int) -> String? {
+        let overflow = overflowAttachmentCount(totalCount: totalCount)
+        guard overflow > 0 else { return nil }
+        return "+\(overflow) more"
+    }
+
+    public nonisolated static func overflowAttachmentAccessibilityLabel(totalCount: Int) -> String? {
+        let overflow = overflowAttachmentCount(totalCount: totalCount)
+        guard overflow > 0 else { return nil }
+        let noun = overflow == 1 ? "attachment" : "attachments"
+        return "\(overflow) more \(noun), \(totalCount) total attachments"
     }
 
     private var bubbleShape: UnevenRoundedRectangle {
@@ -1571,23 +1648,7 @@ public struct ZDRUserMessageBubble: View {
                 }
 
                 if !attachmentNames.isEmpty {
-                    HStack(spacing: ZDRSpacing.xxs) {
-                        ForEach(attachmentNames.prefix(3), id: \.self) { name in
-                            HStack(spacing: ZDRSpacing.xxs) {
-                                Image(systemName: "paperclip")
-                                    .font(.caption2)
-                                Text(name)
-                                    .font(ZDRTypography.micro.monospaced())
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                            }
-                            .foregroundStyle(ZDRColor.inkSecondary)
-                            .padding(.horizontal, ZDRSpacing.xs)
-                            .padding(.vertical, 3)
-                            .background(ZDRColor.surface, in: Capsule())
-                            .zdrHairlineBorder(in: Capsule())
-                        }
-                    }
+                    attachmentChipRow
                 }
 
                 if !text.isEmpty {
@@ -1614,30 +1675,73 @@ public struct ZDRUserMessageBubble: View {
     }
 
     @ViewBuilder
+    private var attachmentChipRow: some View {
+        let visibleNames = Array(attachmentNames.prefix(Self.maxVisibleAttachmentChips))
+        let overflowText = Self.overflowAttachmentLabel(totalCount: attachmentNames.count)
+        let overflowA11y = Self.overflowAttachmentAccessibilityLabel(totalCount: attachmentNames.count)
+
+        if dynamicTypeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: ZDRSpacing.xxs) {
+                attachmentChips(visibleNames: visibleNames, overflowText: overflowText, overflowA11y: overflowA11y)
+            }
+        } else {
+            HStack(spacing: ZDRSpacing.xxs) {
+                attachmentChips(visibleNames: visibleNames, overflowText: overflowText, overflowA11y: overflowA11y)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func attachmentChips(
+        visibleNames: [String],
+        overflowText: String?,
+        overflowA11y: String?
+    ) -> some View {
+        ForEach(Array(visibleNames.enumerated()), id: \.offset) { _, name in
+            HStack(spacing: ZDRSpacing.xxs) {
+                Image(systemName: "paperclip")
+                    .font(.caption2)
+                    .accessibilityHidden(true)
+                Text(name)
+                    .font(ZDRTypography.micro.monospaced())
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .foregroundStyle(ZDRColor.inkSecondary)
+            .padding(.horizontal, ZDRSpacing.xs)
+            .padding(.vertical, 3)
+            .background(ZDRColor.surface, in: Capsule())
+            .zdrHairlineBorder(in: Capsule())
+        }
+
+        if let overflowText, let overflowA11y {
+            Text(overflowText)
+                .font(ZDRTypography.micro.weight(.medium).monospacedDigit())
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .foregroundStyle(ZDRColor.inkSecondary)
+                .padding(.horizontal, ZDRSpacing.xs)
+                .padding(.vertical, 3)
+                .background(ZDRColor.surface, in: Capsule())
+                .zdrHairlineBorder(in: Capsule())
+                .layoutPriority(1)
+                .accessibilityLabel(Text(overflowA11y))
+                .accessibilityIdentifier("userBubble.attachmentOverflowBadge")
+        }
+    }
+
+    @ViewBuilder
     private var photoStrip: some View {
         #if canImport(UIKit)
-        let thumbShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         HStack(spacing: ZDRSpacing.xs) {
             ForEach(Array(photoDataList.prefix(4).enumerated()), id: \.offset) { index, data in
                 let photoKey = index < photoIDs.count ? photoIDs[index] : ""
-                if let uiImage = ZDRDecodedImageCache.shared.image(
-                    forKey: photoKey,
+                ZDRUserPhotoThumbnailView(
+                    photoKey: photoKey,
                     data: data,
-                    bucket: .thumb144
-                ) {
-                    Button {
-                        onTapPhoto?(index)
-                    } label: {
-                        Image(uiImage: uiImage)
-                            .resizable()
-                            .scaledToFill()
-                            .frame(width: 72, height: 72)
-                            .clipShape(thumbShape)
-                            .zdrHairlineBorder(in: thumbShape)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(Text("Attached photo \(index + 1)"))
-                }
+                    index: index,
+                    onTap: onTapPhoto.map { handler in { handler(index) } }
+                )
             }
         }
         #else
@@ -1645,6 +1749,86 @@ public struct ZDRUserMessageBubble: View {
         #endif
     }
 }
+
+#if canImport(UIKit)
+/// Cache-first, async-decoding photo thumbnail tile for `ZDRUserMessageBubble`.
+/// Never calls synchronous `UIImage(data:)` on the main thread when the image cache misses.
+private struct ZDRUserPhotoThumbnailView: View {
+    let photoKey: String
+    let data: Data
+    let index: Int
+    let onTap: (() -> Void)?
+
+    @State private var loadedImage: UIImage?
+    @State private var decodeFailed: Bool = false
+
+    private var taskID: String {
+        let fp = ZDRDecodedImageCache.fastFingerprint(for: data)
+        return "\(photoKey)|\(data.count)|\(fp)"
+    }
+
+    private var displayImage: UIImage? {
+        if let cached = ZDRDecodedImageCache.shared.cachedImage(
+            forKey: photoKey,
+            data: data,
+            bucket: .thumb144
+        ) {
+            return cached
+        }
+        return loadedImage
+    }
+
+    var body: some View {
+        let thumbShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+
+        Group {
+            if let uiImage = displayImage {
+                Button {
+                    onTap?()
+                } label: {
+                    Image(uiImage: uiImage)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 72, height: 72)
+                        .clipShape(thumbShape)
+                        .zdrHairlineBorder(in: thumbShape)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text("Attached photo \(index + 1)"))
+            } else if !data.isEmpty && !decodeFailed {
+                thumbShape
+                    .fill(ZDRColor.surface)
+                    .frame(width: 72, height: 72)
+                    .zdrHairlineBorder(in: thumbShape)
+                    .accessibilityHidden(true)
+            }
+        }
+        .task(id: taskID) {
+            decodeFailed = false
+            if let cached = ZDRDecodedImageCache.shared.cachedImage(
+                forKey: photoKey,
+                data: data,
+                bucket: .thumb144
+            ) {
+                loadedImage = cached
+                return
+            }
+            loadedImage = nil
+            let decoded = await ZDRDecodedImageCache.shared.loadImageAsync(
+                forKey: photoKey,
+                data: data,
+                bucket: .thumb144
+            )
+            guard !Task.isCancelled else { return }
+            if let decoded {
+                loadedImage = decoded
+            } else {
+                decodeFailed = true
+            }
+        }
+    }
+}
+#endif
 
 // MARK: - Curated Chrome-Free UI Craft Primitives (Settings, Targets & Sidebar)
 

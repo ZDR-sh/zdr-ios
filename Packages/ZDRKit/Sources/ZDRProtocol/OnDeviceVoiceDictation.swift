@@ -177,6 +177,18 @@ public enum ZDRVoiceLanguageCatalog: Sendable {
         }
     }
 
+    public static func loadAvailableOnDeviceOptionsAsync(
+        supportedLocales: Set<Locale>? = nil,
+        onDeviceCheck: (@Sendable (Locale) -> Bool)? = nil
+    ) async -> [ZDRVoiceLanguageOption] {
+        await Task.detached(priority: .utility) {
+            availableOnDeviceOptions(
+                supportedLocales: supportedLocales,
+                onDeviceCheck: onDeviceCheck
+            )
+        }.value
+    }
+
     public static func resolveEffectiveLocale(
         selection: ZDRVoiceLanguageSelection,
         keyboardLanguage: String? = nil,
@@ -460,6 +472,12 @@ public struct ZDRVoiceTranscriptAccumulator: Sendable, Equatable {
         // (b) Text-shape reset heuristic when timestamps aren't supplied or didn't reset.
         let commonPrefixWords = Self.commonPrefixWordCount(oldWords, newWords)
         if oldWords.count >= 2, commonPrefixWords == 0, !sharesFirstPrefix {
+            // Do not split on Apple Speech number/punctuation normalizations
+            // (e.g. "two hundred dollars" -> "200 dollars" or >=50% shared words).
+            if Self.hasSubstantialWordOverlap(oldWords: oldWords, newWords: newWords)
+                || Self.looksLikeNumericOrPunctuationNormalization(oldWords: oldWords, newWords: newWords) {
+                return false
+            }
             if newWords.count < oldWords.count {
                 return true
             }
@@ -473,6 +491,33 @@ public struct ZDRVoiceTranscriptAccumulator: Sendable, Equatable {
         }
 
         return false
+    }
+
+    private static let spokenNumberWords: Set<String> = [
+        "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+        "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen",
+        "seventeen", "eighteen", "nineteen", "twenty", "thirty", "forty", "fifty",
+        "sixty", "seventy", "eighty", "ninety", "hundred", "thousand", "million",
+        "billion", "point", "percent", "dollar", "dollars", "euro", "euros",
+        "uno", "due", "tre", "quattro", "cinque", "sei", "sette", "otto", "nove",
+        "dieci", "venti", "trenta", "cento", "mille"
+    ]
+
+    private static func hasSubstantialWordOverlap(oldWords: [String], newWords: [String]) -> Bool {
+        let minCount = min(oldWords.count, newWords.count)
+        guard minCount > 0 else { return false }
+        let oldSet = Set(oldWords)
+        let sharedCount = newWords.reduce(0) { count, word in
+            count + (oldSet.contains(word) ? 1 : 0)
+        }
+        return sharedCount * 2 >= minCount
+    }
+
+    private static func looksLikeNumericOrPunctuationNormalization(oldWords: [String], newWords: [String]) -> Bool {
+        let newHasDigits = newWords.contains { word in word.unicodeScalars.contains(where: { CharacterSet.decimalDigits.contains($0) }) }
+        guard newHasDigits else { return false }
+        let oldHasSpokenNumber = oldWords.contains { spokenNumberWords.contains($0) }
+        return oldHasSpokenNumber
     }
 
     private static func normalizedWords(of text: String) -> [String] {
@@ -851,6 +896,13 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
     private let captureDriver: any VoiceSpeechCaptureDriver
     private let autoRestartOnFinal: Bool
     private let notificationCenter: NotificationCenter
+    private static let monotonicOrigin = ContinuousClock.now
+
+    internal static func monotonicSeconds() -> TimeInterval {
+        let elapsed = monotonicOrigin.duration(to: ContinuousClock.now)
+        return Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
+    }
+
     private var activeHandle: (any VoiceActiveCaptureHandle)?
     private var activeLocale: Locale?
     private var activeCallbacks: VoiceDictationCallbacks?
@@ -858,9 +910,10 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
     private var isUserStopping = false
     private var captureGeneration: UInt64 = 0
     private var requestGeneration: UInt64 = 0
-    private var lastLevelEmitTime: TimeInterval = 0
+    private var lastLevelEmitTime: TimeInterval?
     private var accumulator = ZDRVoiceTranscriptAccumulator()
     private var interruptionObserver: NSObjectProtocol?
+    private var routeChangeObserver: NSObjectProtocol?
 
     init(
         audioSessionController: any VoiceAudioSessionControlling = SystemVoiceAudioSessionController(),
@@ -936,7 +989,7 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
                     guard self.captureGeneration == generation,
                           self.requestGeneration == reqGen else { return false }
                     self.activeHandle = handle
-                    self.lastLevelEmitTime = 0
+                    self.lastLevelEmitTime = nil
                     return true
                 }
 
@@ -989,7 +1042,7 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
 
     private func installInterruptionObserver(generation: UInt64) {
         removeInterruptionObserver()
-        let observer = notificationCenter.addObserver(
+        let intObserver = notificationCenter.addObserver(
             forName: AVAudioSession.interruptionNotification,
             object: nil,
             queue: nil
@@ -999,37 +1052,82 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
             }
             self?.handleAudioSessionInterruption(typeRawValue: rawType, generation: generation)
         }
+        let routeObserver = notificationCenter.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] notification in
+            guard let rawReason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt else {
+                return
+            }
+            self?.handleAudioSessionRouteChange(reasonRawValue: rawReason, generation: generation)
+        }
         let shouldRemoveImmediately = lock.withLock { () -> Bool in
             guard captureGeneration == generation else { return true }
-            interruptionObserver = observer
+            interruptionObserver = intObserver
+            routeChangeObserver = routeObserver
             return false
         }
         if shouldRemoveImmediately {
-            notificationCenter.removeObserver(observer)
+            notificationCenter.removeObserver(intObserver)
+            notificationCenter.removeObserver(routeObserver)
         }
     }
 
     private func removeInterruptionObserver() {
-        let observer = lock.withLock { () -> NSObjectProtocol? in
-            let current = interruptionObserver
+        let (intObs, routeObs) = lock.withLock { () -> (NSObjectProtocol?, NSObjectProtocol?) in
+            let currentInt = interruptionObserver
+            let currentRoute = routeChangeObserver
             interruptionObserver = nil
-            return current
+            routeChangeObserver = nil
+            return (currentInt, currentRoute)
         }
-        if let observer {
-            notificationCenter.removeObserver(observer)
+        if let intObs {
+            notificationCenter.removeObserver(intObs)
+        }
+        if let routeObs {
+            notificationCenter.removeObserver(routeObs)
         }
     }
 
     private func removeInterruptionObserverIfCurrent(generation: UInt64) {
-        let observer = lock.withLock { () -> NSObjectProtocol? in
-            guard captureGeneration == generation else { return nil }
-            let current = interruptionObserver
+        let (intObs, routeObs) = lock.withLock { () -> (NSObjectProtocol?, NSObjectProtocol?) in
+            guard captureGeneration == generation else { return (nil, nil) }
+            let currentInt = interruptionObserver
+            let currentRoute = routeChangeObserver
             interruptionObserver = nil
-            return current
+            routeChangeObserver = nil
+            return (currentInt, currentRoute)
         }
-        if let observer {
-            notificationCenter.removeObserver(observer)
+        if let intObs {
+            notificationCenter.removeObserver(intObs)
         }
+        if let routeObs {
+            notificationCenter.removeObserver(routeObs)
+        }
+    }
+
+    internal func handleAudioSessionRouteChange(reasonRawValue: UInt, generation: UInt64? = nil) {
+        guard AVAudioSession.RouteChangeReason(rawValue: reasonRawValue) == .oldDeviceUnavailable else {
+            return
+        }
+        let outcome = lock.withLock { () -> (callbacks: VoiceDictationCallbacks, pendingFinal: String)? in
+            if let generation, captureGeneration != generation {
+                return nil
+            }
+            guard let callbacks = activeCallbacks, activeHandle != nil || isAudioSessionActive else {
+                return nil
+            }
+            let committed = accumulator.commitCurrentSegment()
+            accumulator = ZDRVoiceTranscriptAccumulator()
+            return (callbacks, committed)
+        }
+        guard let outcome else { return }
+        if !outcome.pendingFinal.isEmpty {
+            outcome.callbacks.onFinal(outcome.pendingFinal)
+        }
+        tearDownCaptureDetached()
+        outcome.callbacks.onFinished()
     }
 
     internal func handleAudioSessionInterruption(typeRawValue: UInt, generation: UInt64? = nil) {
@@ -1096,7 +1194,7 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
         _ buffer: AVAudioPCMBuffer,
         request: SFSpeechAudioBufferRecognitionRequest,
         callbacks: VoiceDictationCallbacks,
-        now: TimeInterval = ProcessInfo.processInfo.systemUptime,
+        now: TimeInterval = AppleSpeechVoiceDictationBackend.monotonicSeconds(),
         generation: UInt64? = nil,
         requestGeneration reqGen: UInt64? = nil
     ) {
@@ -1111,11 +1209,11 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
             if let reqGen, requestGeneration != reqGen {
                 return false
             }
-            if now - lastLevelEmitTime >= 0.025 {
-                lastLevelEmitTime = now
-                return true
+            if let previous = lastLevelEmitTime, now - previous < 0.025 {
+                return false
             }
-            return false
+            lastLevelEmitTime = now
+            return true
         }
         if shouldEmit {
             let level = ZDRVoiceDictationHelpers.normalizedAudioLevel(from: buffer)
@@ -1437,7 +1535,8 @@ public final class OnDeviceVoiceDictationEngine: ZDRVoiceDictationEngine, @unche
     }
 
     public var isOnDeviceRecognitionAvailable: Bool {
-        backend.isOnDeviceAvailable(locale: .current)
+        let effectiveLocale = ZDRVoiceLanguageCatalog.resolveEffectiveLocale(selection: .automatic)
+        return backend.isOnDeviceAvailable(locale: effectiveLocale)
     }
 
     public func startDictation(locale: Locale = .current) -> AsyncThrowingStream<ZDRVoiceDictationEvent, Error> {
@@ -1519,10 +1618,10 @@ public final class OnDeviceVoiceDictationEngine: ZDRVoiceDictationEngine, @unche
         await backend.finishAudioInput()
         await waitForStopFlush(token: token, timeoutNanoseconds: stopFlushTimeoutNanoseconds)
 
-        let (continuationToFinish, waiters) = lock.withLock {
-            () -> (AsyncThrowingStream<ZDRVoiceDictationEvent, Error>.Continuation?, [CheckedContinuation<Void, Never>]) in
+        let (continuationToFinish, waiters, tearDownToken) = lock.withLock {
+            () -> (AsyncThrowingStream<ZDRVoiceDictationEvent, Error>.Continuation?, [CheckedContinuation<Void, Never>], UInt64?) in
             guard sessionToken == token else {
-                return (nil, [])
+                return (nil, [], nil)
             }
             let cont = activeContinuation
             let pendingWaiters = stopFlushWaiters
@@ -1532,7 +1631,7 @@ public final class OnDeviceVoiceDictationEngine: ZDRVoiceDictationEngine, @unche
             isActiveSession = false
             isStopping = false
             sessionToken &+= 1
-            return (cont, pendingWaiters)
+            return (cont, pendingWaiters, sessionToken)
         }
         for waiter in waiters {
             waiter.resume()
@@ -1541,16 +1640,20 @@ public final class OnDeviceVoiceDictationEngine: ZDRVoiceDictationEngine, @unche
             continuationToFinish.yield(.stopped)
             continuationToFinish.finish()
         }
-        await backend.tearDownCapture()
+        if let tearDownToken, lock.withLock({ !isActiveSession && sessionToken == tearDownToken }) {
+            await backend.tearDownCapture()
+        }
     }
 
     public func cancelDictation() async {
-        let (taskToCancel, continuationToFinish, waiters) = lock.withLock {
+        let (taskToCancel, continuationToFinish, waiters, tearDownToken) = lock.withLock {
             () -> (
                 Task<Void, Never>?,
                 AsyncThrowingStream<ZDRVoiceDictationEvent, Error>.Continuation?,
-                [CheckedContinuation<Void, Never>]
+                [CheckedContinuation<Void, Never>],
+                UInt64?
             ) in
+            let hadActive = isActiveSession || activeStartTask != nil || activeContinuation != nil
             let task = activeStartTask
             let cont = activeContinuation
             let pendingWaiters = stopFlushWaiters
@@ -1559,16 +1662,18 @@ public final class OnDeviceVoiceDictationEngine: ZDRVoiceDictationEngine, @unche
             activeContinuation = nil
             isActiveSession = false
             isStopping = false
-            if task != nil || cont != nil {
+            if hadActive {
                 sessionToken &+= 1
             }
-            return (task, cont, pendingWaiters)
+            return (task, cont, pendingWaiters, hadActive ? sessionToken : nil)
         }
         for waiter in waiters {
             waiter.resume()
         }
         taskToCancel?.cancel()
-        await backend.tearDownCapture()
+        if let tearDownToken, lock.withLock({ !isActiveSession && sessionToken == tearDownToken }) {
+            await backend.tearDownCapture()
+        }
         if let continuationToFinish {
             continuationToFinish.yield(.stopped)
             continuationToFinish.finish()

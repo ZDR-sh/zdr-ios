@@ -717,8 +717,8 @@ struct HostedAgentHTTPTests {
         #expect(config.tlsMinimumSupportedProtocolVersion == .TLSv13)
         #expect(config.urlCache == nil)
         #expect(config.requestCachePolicy == .reloadIgnoringLocalAndRemoteCacheData)
-        #expect(config.httpShouldSetCookies == true)
-        #expect(config.httpCookieStorage === HTTPCookieStorage.shared)
+        #expect(config.httpShouldSetCookies == false)
+        #expect(config.httpCookieStorage == nil)
         #expect(owned.hasRedirectBlockingDelegateForTesting == true)
     }
 
@@ -1860,9 +1860,13 @@ struct HostedAgentNotifierTests {
         #expect(HostedAgentNotificationAction.approvalID(from: [:]) == nil)
 
         let categories = LocalHostedAgentNotifier.makeCategories()
-        #expect(categories.count == 2)
-        #expect(categories.contains(where: { $0.identifier == LocalHostedAgentNotifier.approvalCategory && $0.actions.count == 2 }))
+        #expect(categories.count == 6)
+        #expect(categories.contains(where: { $0.identifier == LocalHostedAgentNotifier.approvalCategory && $0.actions.count == 3 }))
         #expect(categories.contains(where: { $0.identifier == LocalHostedAgentNotifier.runCategory && $0.actions.count == 1 }))
+        #expect(categories.contains(where: { $0.identifier == ZDRNotificationCategory.reply }))
+        #expect(categories.contains(where: { $0.identifier == ZDRNotificationCategory.image }))
+        #expect(categories.contains(where: { $0.identifier == ZDRNotificationCategory.approval }))
+        #expect(categories.contains(where: { $0.identifier == ZDRNotificationCategory.update }))
 
         // LocalHostedAgentNotifier with mock center client
         let client = MockNotificationCenterClient(shouldGrant: true)
