@@ -46,6 +46,9 @@ struct ApprovalSheetView: View {
     }
 
     private var approvalDetents: Set<PresentationDetent> {
+        if dynamicTypeSize.isAccessibilitySize {
+            return [.large]
+        }
         let isHighRisk = (coordinator.pendingApproval?.riskTier ?? .low) >= .high
         return isHighRisk ? [.fraction(0.80), .large] : [.fraction(0.70), .large]
     }
@@ -69,9 +72,7 @@ struct ApprovalSheetView: View {
             .toolbar {
                 if isPendingInteraction {
                     ToolbarItem(placement: .topBarTrailing) {
-                        Button {
-                            coordinator.minimizeApproval()
-                        } label: {
+                        Button(action: coordinator.minimizeApproval) {
                             Image(systemName: "chevron.down")
                         }
                         .accessibilityLabel(Text("Minimize"))
@@ -79,9 +80,7 @@ struct ApprovalSheetView: View {
                     }
                 } else {
                     ToolbarItem(placement: .topBarTrailing) {
-                        Button {
-                            coordinator.clearApprovalState()
-                        } label: {
+                        Button(action: coordinator.clearApprovalState) {
                             Image(systemName: "xmark")
                         }
                         .accessibilityLabel(Text("Close"))
@@ -114,15 +113,9 @@ struct ApprovalSheetView: View {
                 break
             }
         }
-        .sensoryFeedback(trigger: warningHapticTick) {
-            hapticsEnabled ? .warning : nil
-        }
-        .sensoryFeedback(trigger: denyHapticTick) {
-            hapticsEnabled ? .error : nil
-        }
-        .sensoryFeedback(trigger: allowHapticTick) {
-            hapticsEnabled ? .success : nil
-        }
+        .zdrSensoryFeedback(.warning, trigger: warningHapticTick, enabled: hapticsEnabled)
+        .zdrSensoryFeedback(.error, trigger: denyHapticTick, enabled: hapticsEnabled)
+        .zdrSensoryFeedback(.success, trigger: allowHapticTick, enabled: hapticsEnabled)
         .onDisappear {
             copyResetTask?.cancel()
         }
@@ -272,14 +265,7 @@ struct ApprovalSheetView: View {
                     .foregroundStyle(ZDRColor.inkTertiary)
                 Spacer()
                 Button {
-                    SafePasteboard.copySensitive(command)
-                    copiedCommand = true
-                    copyResetTask?.cancel()
-                    copyResetTask = Task { @MainActor in
-                        try? await Task.sleep(for: .seconds(1.5))
-                        guard !Task.isCancelled else { return }
-                        copiedCommand = false
-                    }
+                    handleCopyCommand(command)
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: copiedCommand ? "checkmark" : "doc.on.doc")
@@ -313,6 +299,17 @@ struct ApprovalSheetView: View {
         .background(ZDRColor.codeWell, in: shape)
         .zdrHairlineBorder(in: shape)
         .accessibilityIdentifier("approval.commandWell")
+    }
+
+    internal func handleCopyCommand(_ command: String) {
+        SafePasteboard.copySensitive(command)
+        copiedCommand = true
+        copyResetTask?.cancel()
+        copyResetTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.5))
+            guard !Task.isCancelled else { return }
+            copiedCommand = false
+        }
     }
 
     private func metadataTable(
@@ -448,7 +445,36 @@ struct ApprovalSheetView: View {
         }
         .padding(.horizontal, ZDRSpacing.screenMargin)
         .padding(.vertical, ZDRSpacing.sm)
+        .background(dynamicTypeSize.isAccessibilitySize ? ZDRColor.rail.opacity(0.96) : Color.clear)
+        .overlay(alignment: .top) {
+            if dynamicTypeSize.isAccessibilitySize {
+                ZDRHairlineDivider()
+            }
+        }
         .animation(ZDRMotion.morph(reduceMotion: reduceMotion), value: coordinator.approvalState)
+    }
+
+    internal func handleDenyApproval() {
+        Task { await coordinator.resolvePendingApproval(decision: .deny) }
+    }
+
+    internal func handleAllowOnceApproval() {
+        Task { await coordinator.resolvePendingApproval(decision: .allowOnce) }
+    }
+
+    @ViewBuilder
+    internal func sessionRuleMenuContent(for challenge: ApprovalChallenge) -> some View {
+        let safePrefix = suggestedCommandPrefixGrant(for: challenge)
+        if allowsToolOnlyRuleGrant(for: challenge) {
+            Button { grantSessionRule(.toolOnly(toolName: challenge.toolName)) } label: {
+                Label("Allow \(challenge.toolName) for this session", systemImage: "checkmark.circle")
+            }
+        }
+        if let safePrefix {
+            Button { grantSessionRule(.commandPrefix(prefix: safePrefix)) } label: {
+                Label("Allow \"\(safePrefix)\" for this session", systemImage: "terminal")
+            }
+        }
     }
 
     @ViewBuilder
@@ -458,9 +484,7 @@ struct ApprovalSheetView: View {
 
         GlassEffectContainer(spacing: ZDRSpacing.sm) {
             if challenge.riskTier >= .high || holdMs > 0 {
-                let denyButton = Button {
-                    Task { await coordinator.resolvePendingApproval(decision: .deny) }
-                } label: {
+                let denyButton = Button(action: handleDenyApproval) {
                     Text("Deny")
                         .font(ZDRTypography.control)
                         .frame(
@@ -484,12 +508,9 @@ struct ApprovalSheetView: View {
                     isDestructive: true,
                     isDisabled: isBusy,
                     systemImage: (challenge.riskTier == .critical || coordinator.requireBiometricsForHighRisk) ? "faceid" : nil,
-                    resetTrigger: holdResetToken
-                ) {
-                    Task {
-                        await coordinator.resolvePendingApproval(decision: .allowOnce)
-                    }
-                }
+                    resetTrigger: holdResetToken,
+                    onComplete: handleAllowOnceApproval
+                )
                 .frame(maxWidth: .infinity)
                 .accessibilityIdentifier("approval.holdToAllowButton")
 
@@ -505,9 +526,7 @@ struct ApprovalSheetView: View {
                     }
                 }
             } else {
-                let denyButton = Button {
-                    Task { await coordinator.resolvePendingApproval(decision: .deny) }
-                } label: {
+                let denyButton = Button(action: handleDenyApproval) {
                     Text("Deny")
                         .font(ZDRTypography.control)
                         .frame(maxWidth: .infinity, minHeight: 50)
@@ -516,9 +535,7 @@ struct ApprovalSheetView: View {
                 .disabled(isBusy)
                 .accessibilityIdentifier("approval.denyButton")
 
-                let allowOnceButton = Button {
-                    Task { await coordinator.resolvePendingApproval(decision: .allowOnce) }
-                } label: {
+                let allowOnceButton = Button(action: handleAllowOnceApproval) {
                     Text(isBusy ? "Submitting" : "Allow once")
                         .font(ZDRTypography.control)
                         .frame(maxWidth: .infinity, minHeight: 50)
@@ -554,22 +571,8 @@ struct ApprovalSheetView: View {
         isBusy: Bool,
         expandedLabel: Bool
     ) -> some View {
-        let safePrefix = suggestedCommandPrefixGrant(for: challenge)
         Menu {
-            if allowsToolOnlyRuleGrant(for: challenge) {
-                Button {
-                    grantSessionRule(.toolOnly(toolName: challenge.toolName))
-                } label: {
-                    Label("Allow \(challenge.toolName) for this session", systemImage: "checkmark.circle")
-                }
-            }
-            if let safePrefix {
-                Button {
-                    grantSessionRule(.commandPrefix(prefix: safePrefix))
-                } label: {
-                    Label("Allow \"\(safePrefix)\" for this session", systemImage: "terminal")
-                }
-            }
+            sessionRuleMenuContent(for: challenge)
         } label: {
             if expandedLabel {
                 Label("More approval options", systemImage: "ellipsis.circle")

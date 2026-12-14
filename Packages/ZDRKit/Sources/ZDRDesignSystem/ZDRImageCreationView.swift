@@ -463,6 +463,10 @@ public struct ZDRGeneratedImageCard: View {
     @State private var copyFeedback: ZDRTransientFeedbackState
     @State private var saveController: ZDRImageSaveController
     @State private var revealSuccessTick = 0
+    #if canImport(UIKit)
+    @State private var decodedImage: UIImage?
+    #endif
+    @State private var decodeFailed = false
 
     public init(
         imageID: String? = nil,
@@ -540,6 +544,11 @@ public struct ZDRGeneratedImageCard: View {
         onSaveAsync != nil || onSave != nil
     }
 
+    private var decodeTaskID: String {
+        guard let pngData, !isGenerating else { return "idle" }
+        return "\(imageID ?? ""):\(pngData.count):\(pngData.prefix(16).base64EncodedString())"
+    }
+
     public var body: some View {
         Group {
             if isGenerating {
@@ -549,7 +558,7 @@ public struct ZDRGeneratedImageCard: View {
                     styleLabel: styleLabel
                 )
                 .transition(.opacity)
-            } else if let pngData, let renderedImage = makePlatformImage(from: pngData) {
+            } else if let pngData, let renderedImage = resolvedPlatformImage(from: pngData) {
                 completedCard(pngData: pngData, image: renderedImage)
             } else if let errorMessage, !errorMessage.isEmpty {
                 ZDRSectionNotice(
@@ -560,7 +569,7 @@ public struct ZDRGeneratedImageCard: View {
                     onAction: onRegenerate
                 )
                 .frame(maxWidth: 320, alignment: .leading)
-            } else if pngData != nil {
+            } else if pngData != nil && decodeFailed {
                 ZDRSectionNotice(
                     systemImage: "photo.badge.exclamationmark",
                     message: "Could not display this image.",
@@ -570,29 +579,35 @@ public struct ZDRGeneratedImageCard: View {
                 )
                 .frame(maxWidth: 320, alignment: .leading)
                 .accessibilityIdentifier("generatedImage.decodeFallbackNotice")
+            } else if pngData != nil {
+                RoundedRectangle(cornerRadius: ZDRRadius.card, style: .continuous)
+                    .fill(ZDRColor.surface)
+                    .aspectRatio(1.0, contentMode: .fit)
+                    .frame(maxWidth: 320)
+                    .zdrHairlineBorder(in: RoundedRectangle(cornerRadius: ZDRRadius.card, style: .continuous))
+                    .accessibilityHidden(true)
             }
         }
+        .task(id: decodeTaskID) {
+            await decodeImageOffMainIfNeeded()
+        }
         .onAppear {
-            if !isGenerating, let pngData, makePlatformImage(from: pngData) != nil, !isRevealed {
+            if !isGenerating, let pngData, resolvedPlatformImage(from: pngData) != nil, !isRevealed {
                 triggerIrisReveal()
             }
         }
         .onChange(of: isGenerating) { wasGenerating, nowGenerating in
             if nowGenerating {
                 isRevealed = false
-            } else if wasGenerating, let pngData, makePlatformImage(from: pngData) != nil {
+                decodeFailed = false
+                #if canImport(UIKit)
+                decodedImage = nil
+                #endif
+            } else if wasGenerating, let pngData, resolvedPlatformImage(from: pngData) != nil {
                 triggerIrisReveal()
             }
         }
-        .onChange(of: pngData != nil) { hadData, hasData in
-            if !hadData && hasData && !isGenerating,
-               let pngData, makePlatformImage(from: pngData) != nil {
-                triggerIrisReveal()
-            }
-        }
-        .sensoryFeedback(trigger: revealSuccessTick) {
-            hapticsEnabled ? .success : nil
-        }
+        .zdrSensoryFeedback(.success, trigger: revealSuccessTick, enabled: hapticsEnabled)
         .sensoryFeedback(trigger: saveFeedback.isActive) {
             (hapticsEnabled && saveFeedback.isActive) ? .selection : nil
         }
@@ -613,9 +628,7 @@ public struct ZDRGeneratedImageCard: View {
         let revealOpacity: Double = isRevealed ? 1.0 : 0.15
 
         return VStack(alignment: .leading, spacing: ZDRSpacing.xs) {
-            Button {
-                onTapImage?()
-            } label: {
+            Button(action: performTapImage) {
                 ZStack {
                     ZDRColor.codeWell
                     image
@@ -691,13 +704,7 @@ public struct ZDRGeneratedImageCard: View {
     @ViewBuilder
     private var saveActionButton: some View {
         if hasSaveAction {
-            Button {
-                saveController.performSave(
-                    onSaveAsync: onSaveAsync,
-                    onSave: onSave,
-                    feedback: saveFeedback
-                )
-            } label: {
+            Button(action: performSaveAction) {
                 HStack(spacing: 4) {
                     if saveController.isSaving {
                         ProgressView()
@@ -735,10 +742,8 @@ public struct ZDRGeneratedImageCard: View {
 
     @ViewBuilder
     private var copyActionButton: some View {
-        if let onCopy {
-            Button {
-                copyFeedback.trigger(duration: 1.8) { onCopy() }
-            } label: {
+        if onCopy != nil {
+            Button(action: performCopyAction) {
                 HStack(spacing: 4) {
                     Image(systemName: copyFeedback.isActive ? "checkmark" : "doc.on.doc")
                         .font(.caption.weight(.medium))
@@ -788,9 +793,7 @@ public struct ZDRGeneratedImageCard: View {
     @ViewBuilder
     private var regenerateActionButton: some View {
         if let onRegenerate {
-            Button {
-                onRegenerate()
-            } label: {
+            Button(action: onRegenerate) {
                 HStack(spacing: 4) {
                     Image(systemName: "arrow.clockwise")
                         .font(.caption.weight(.medium))
@@ -811,6 +814,23 @@ public struct ZDRGeneratedImageCard: View {
         }
     }
 
+    internal func performTapImage() {
+        onTapImage?()
+    }
+
+    internal func performSaveAction() {
+        saveController.performSave(
+            onSaveAsync: onSaveAsync,
+            onSave: onSave,
+            feedback: saveFeedback
+        )
+    }
+
+    internal func performCopyAction() {
+        guard let onCopy else { return }
+        copyFeedback.trigger(duration: 1.8) { onCopy() }
+    }
+
     private func triggerIrisReveal() {
         let animation: Animation = reduceMotion
             ? .easeOut(duration: 0.18)
@@ -821,16 +841,61 @@ public struct ZDRGeneratedImageCard: View {
         }
     }
 
-    private func makePlatformImage(from data: Data) -> Image? {
+    private func resolvedPlatformImage(from data: Data) -> Image? {
         #if canImport(UIKit)
-        guard let uiImage = ZDRDecodedImageCache.shared.image(
+        if let cached = ZDRDecodedImageCache.shared.cachedImage(
             forKey: imageID ?? "",
             data: data,
             bucket: .card768
-        ) else { return nil }
-        return Image(uiImage: uiImage)
+        ) {
+            return Image(uiImage: cached)
+        }
+        if let decodedImage {
+            return Image(uiImage: decodedImage)
+        }
+        return nil
         #else
         return nil
+        #endif
+    }
+
+    private func decodeImageOffMainIfNeeded() async {
+        decodeFailed = false
+        guard !isGenerating, let pngData else {
+            #if canImport(UIKit)
+            decodedImage = nil
+            #endif
+            return
+        }
+        #if canImport(UIKit)
+        if let cached = ZDRDecodedImageCache.shared.cachedImage(
+            forKey: imageID ?? "",
+            data: pngData,
+            bucket: .card768
+        ) {
+            decodedImage = cached
+            if !isRevealed {
+                triggerIrisReveal()
+            }
+            return
+        }
+        decodedImage = nil
+        let loaded = await ZDRDecodedImageCache.shared.loadImageAsync(
+            forKey: imageID ?? "",
+            data: pngData,
+            bucket: .card768
+        )
+        guard !Task.isCancelled else { return }
+        if let loaded {
+            decodedImage = loaded
+            if !isRevealed {
+                triggerIrisReveal()
+            }
+        } else {
+            decodeFailed = true
+        }
+        #else
+        decodeFailed = true
         #endif
     }
 }

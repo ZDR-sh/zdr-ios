@@ -398,36 +398,10 @@ internal protocol ZDRUserNotificationCenterClient: Sendable {
     func removeAllPendingNotificationRequests()
 }
 
-private final class SystemZDRUserNotificationCenterClient: ZDRUserNotificationCenterClient, @unchecked Sendable {
-    private let center: UNUserNotificationCenter
-
-    init(center: UNUserNotificationCenter) {
-        self.center = center
-    }
-
+extension UNUserNotificationCenter: @retroactive @unchecked Sendable, ZDRUserNotificationCenterClient {
     func authorizationStatus() async -> ZDRNotificationAuthorizationState {
-        let settings = await center.notificationSettings()
+        let settings = await notificationSettings()
         return ZDRNotificationAuthorizationState.from(settings.authorizationStatus)
-    }
-
-    func requestAuthorization(options: UNAuthorizationOptions) async throws -> Bool {
-        try await center.requestAuthorization(options: options)
-    }
-
-    func add(_ request: UNNotificationRequest) async throws {
-        try await center.add(request)
-    }
-
-    func setNotificationCategories(_ categories: Set<UNNotificationCategory>) {
-        center.setNotificationCategories(categories)
-    }
-
-    func removeAllDeliveredNotifications() {
-        center.removeAllDeliveredNotifications()
-    }
-
-    func removeAllPendingNotificationRequests() {
-        center.removeAllPendingNotificationRequests()
     }
 }
 
@@ -454,13 +428,12 @@ public final class SystemZDRNotificationDeliverer: ZDRNotificationDelivering, @u
             guard Bundle.main.bundleURL.pathExtension == "app" else {
                 return UnavailableZDRUserNotificationCenterClient()
             }
-            return SystemZDRUserNotificationCenterClient(center: .current())
+            return UNUserNotificationCenter.current()
         }
     }
 
     public init(center: UNUserNotificationCenter) {
-        let client = SystemZDRUserNotificationCenterClient(center: center)
-        self.clientProvider = { client }
+        self.clientProvider = { center }
     }
 
     internal init(client: any ZDRUserNotificationCenterClient) {

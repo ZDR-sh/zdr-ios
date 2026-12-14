@@ -522,15 +522,9 @@ public struct HoldToConfirmCapsule: View {
             }
         }
         .opacity(isDisabled ? 0.45 : 1.0)
-        .sensoryFeedback(trigger: controller.pressTickCount) {
-            hapticsEnabled ? .impact(weight: .light, intensity: 0.65) : nil
-        }
-        .sensoryFeedback(trigger: controller.milestoneTickCount) {
-            hapticsEnabled ? .impact(flexibility: .rigid, intensity: 0.45) : nil
-        }
-        .sensoryFeedback(trigger: controller.successTickCount) {
-            hapticsEnabled ? .success : nil
-        }
+        .zdrSensoryFeedback(.impact(weight: .light, intensity: 0.65), trigger: controller.pressTickCount, enabled: hapticsEnabled)
+        .zdrSensoryFeedback(.impact(flexibility: .rigid, intensity: 0.45), trigger: controller.milestoneTickCount, enabled: hapticsEnabled)
+        .zdrSensoryFeedback(.success, trigger: controller.successTickCount, enabled: hapticsEnabled)
         .onChange(of: resetTrigger) { _, _ in
             controller.reset()
         }
@@ -558,13 +552,7 @@ public struct HoldToConfirmCapsule: View {
                         .multilineTextAlignment(.center)
                 }
                 if holdDurationMs > 0 && !controller.isCompleted {
-                    let remaining = ZDRHoldToConfirmMath.remainingSeconds(
-                        progress: controller.progress,
-                        targetSeconds: effectiveDurationSeconds
-                    )
-                    Text(String(format: "%.1fs", remaining))
-                        .font(ZDRTypography.micro.monospacedDigit())
-                        .opacity(controller.isHolding ? 0.96 : 0.86)
+                    countdownLabel
                 }
             }
             .padding(.vertical, ZDRSpacing.xs)
@@ -585,15 +573,21 @@ public struct HoldToConfirmCapsule: View {
                     .minimumScaleFactor(0.85)
 
                 if holdDurationMs > 0 && !controller.isCompleted {
-                    let remaining = ZDRHoldToConfirmMath.remainingSeconds(
-                        progress: controller.progress,
-                        targetSeconds: effectiveDurationSeconds
-                    )
-                    Text(String(format: "%.1fs", remaining))
-                        .font(ZDRTypography.micro.monospacedDigit())
-                        .opacity(controller.isHolding ? 0.96 : 0.86)
+                    countdownLabel
                 }
             }
+        }
+    }
+
+    private var countdownLabel: some View {
+        TimelineView(.animation(minimumInterval: 0.1, paused: !controller.isActivelyTimingHold)) { _ in
+            let remaining = ZDRHoldToConfirmMath.remainingSeconds(
+                progress: controller.progress,
+                targetSeconds: effectiveDurationSeconds
+            )
+            Text(String(format: "%.1fs", remaining))
+                .font(ZDRTypography.micro.monospacedDigit())
+                .opacity(controller.isHolding ? 0.96 : 0.86)
         }
     }
 

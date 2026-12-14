@@ -184,75 +184,47 @@ enum ZDRDeviceAttachmentExtractor: Sendable {
             headerBytes: headerSniff
         )
 
-        switch kind {
-        case .pdf:
-            if let size = values.fileSize, size > maxPDFFileSizeBytes {
-                return .fileTooLarge(maxBytes: maxPDFFileSizeBytes)
+        func extractBounded(
+            maxBytes: Int,
+            transform: (Data) -> ZDRDeviceAttachmentExtractionResult
+        ) -> ZDRDeviceAttachmentExtractionResult {
+            if let size = values.fileSize, size > maxBytes {
+                return .fileTooLarge(maxBytes: maxBytes)
             }
-            switch readBoundedFile(from: url, maxBytes: maxPDFFileSizeBytes) {
+            switch readBoundedFile(from: url, maxBytes: maxBytes) {
             case .data(let data):
-                if data.isEmpty { return .emptyFile }
-                return extractPDF(data: data, fallbackURL: url, maxTextBytes: maxTextBytes)
+                return data.isEmpty ? .emptyFile : transform(data)
             case .tooLarge:
-                return .fileTooLarge(maxBytes: maxPDFFileSizeBytes)
+                return .fileTooLarge(maxBytes: maxBytes)
             case .failed:
                 return .emptyOrUnreadableDocument
+            }
+        }
+
+        switch kind {
+        case .pdf:
+            return extractBounded(maxBytes: maxPDFFileSizeBytes) { data in
+                extractPDF(data: data, fallbackURL: url, maxTextBytes: maxTextBytes)
             }
 
         case .docx:
-            if let size = values.fileSize, size > maxDOCXFileSizeBytes {
-                return .fileTooLarge(maxBytes: maxDOCXFileSizeBytes)
-            }
-            switch readBoundedFile(from: url, maxBytes: maxDOCXFileSizeBytes) {
-            case .data(let data):
-                if data.isEmpty { return .emptyFile }
-                return extractDOCX(data: data, maxTextBytes: maxTextBytes)
-            case .tooLarge:
-                return .fileTooLarge(maxBytes: maxDOCXFileSizeBytes)
-            case .failed:
-                return .emptyOrUnreadableDocument
+            return extractBounded(maxBytes: maxDOCXFileSizeBytes) { data in
+                extractDOCX(data: data, maxTextBytes: maxTextBytes)
             }
 
         case .rtf:
-            if let size = values.fileSize, size > maxRichTextFileSizeBytes {
-                return .fileTooLarge(maxBytes: maxRichTextFileSizeBytes)
-            }
-            switch readBoundedFile(from: url, maxBytes: maxRichTextFileSizeBytes) {
-            case .data(let data):
-                if data.isEmpty { return .emptyFile }
-                return extractRTF(data: data, maxTextBytes: maxTextBytes)
-            case .tooLarge:
-                return .fileTooLarge(maxBytes: maxRichTextFileSizeBytes)
-            case .failed:
-                return .emptyOrUnreadableDocument
+            return extractBounded(maxBytes: maxRichTextFileSizeBytes) { data in
+                extractRTF(data: data, maxTextBytes: maxTextBytes)
             }
 
         case .html:
-            if let size = values.fileSize, size > maxRichTextFileSizeBytes {
-                return .fileTooLarge(maxBytes: maxRichTextFileSizeBytes)
-            }
-            switch readBoundedFile(from: url, maxBytes: maxRichTextFileSizeBytes) {
-            case .data(let data):
-                if data.isEmpty { return .emptyFile }
-                return extractHTML(data: data, maxTextBytes: maxTextBytes)
-            case .tooLarge:
-                return .fileTooLarge(maxBytes: maxRichTextFileSizeBytes)
-            case .failed:
-                return .emptyOrUnreadableDocument
+            return extractBounded(maxBytes: maxRichTextFileSizeBytes) { data in
+                extractHTML(data: data, maxTextBytes: maxTextBytes)
             }
 
         case .image:
-            if let size = values.fileSize, size > maxImageFileSizeBytes {
-                return .fileTooLarge(maxBytes: maxImageFileSizeBytes)
-            }
-            switch readBoundedFile(from: url, maxBytes: maxImageFileSizeBytes) {
-            case .data(let data):
-                if data.isEmpty { return .emptyFile }
-                return extractImage(data: data, filename: filename)
-            case .tooLarge:
-                return .fileTooLarge(maxBytes: maxImageFileSizeBytes)
-            case .failed:
-                return .emptyOrUnreadableDocument
+            return extractBounded(maxBytes: maxImageFileSizeBytes) { data in
+                extractImage(data: data, filename: filename)
             }
 
         case .plainText:

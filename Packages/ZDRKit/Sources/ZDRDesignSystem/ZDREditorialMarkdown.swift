@@ -939,9 +939,7 @@ public struct MathFormulaCard: View {
             }
             .scrollEdgeEffectStyle(.soft, for: .horizontal)
 
-            Button {
-                copyFeedback.trigger { onCopy?(tex) }
-            } label: {
+            Button(action: performCopyTeX) {
                 Image(systemName: copyFeedback.isActive ? "checkmark" : "doc.on.doc")
                     .font(.caption.weight(.medium))
                     .contentTransition(.symbolEffect(.replace))
@@ -963,6 +961,10 @@ public struct MathFormulaCard: View {
         .onDisappear {
             copyFeedback.cancel()
         }
+    }
+
+    internal func performCopyTeX() {
+        copyFeedback.trigger { onCopy?(tex) }
     }
 }
 
@@ -1672,9 +1674,7 @@ public struct CodeBlockWell: View {
         .sensoryFeedback(trigger: copyFeedback.isActive) {
             (hapticsEnabled && copyFeedback.isActive) ? .selection : nil
         }
-        .sensoryFeedback(trigger: effectiveIsWrapped) {
-            hapticsEnabled ? .selection : nil
-        }
+        .zdrSensoryFeedback(.selection, trigger: effectiveIsWrapped, enabled: hapticsEnabled)
         .sheet(isPresented: $isShowingFullScreen) {
             FullScreenCodeViewerSheet(
                 language: language,
@@ -1713,11 +1713,7 @@ public struct CodeBlockWell: View {
             Spacer(minLength: ZDRSpacing.xxs)
 
             HStack(spacing: 0) {
-                Button {
-                    withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
-                        userWrapOverride = !effectiveIsWrapped
-                    }
-                } label: {
+                Button(action: performToggleWrap) {
                     Image(systemName: "arrow.turn.down.left")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(effectiveIsWrapped ? ZDRColor.inkPrimary : ZDRColor.inkSecondary)
@@ -1734,9 +1730,7 @@ public struct CodeBlockWell: View {
                 .accessibilityValue(Text(effectiveIsWrapped ? "On" : "Off"))
 
                 if !isFullScreen {
-                    Button {
-                        isShowingFullScreen = true
-                    } label: {
+                    Button(action: performExpandFullScreen) {
                         Image(systemName: "arrow.up.left.and.arrow.down.right")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(ZDRColor.inkSecondary)
@@ -1747,9 +1741,7 @@ public struct CodeBlockWell: View {
                     .accessibilityLabel(Text("Expand code"))
                 }
 
-                Button {
-                    copyFeedback.trigger { onCopy?(code) }
-                } label: {
+                Button(action: performCopyCode) {
                     HStack(spacing: 4) {
                         Image(systemName: copyFeedback.isActive ? "checkmark" : "doc.on.doc")
                             .font(.caption.weight(.medium))
@@ -1936,6 +1928,20 @@ public struct CodeBlockWell: View {
         result.languageIdentifier = "zxx"
         return result
     }
+
+    internal func performToggleWrap() {
+        withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+            userWrapOverride = !effectiveIsWrapped
+        }
+    }
+
+    internal func performExpandFullScreen() {
+        isShowingFullScreen = true
+    }
+
+    internal func performCopyCode() {
+        copyFeedback.trigger { onCopy?(code) }
+    }
 }
 
 // MARK: - Full-Screen Code Viewer Sheet
@@ -2013,19 +2019,13 @@ public struct FullScreenCodeViewerSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItemGroup(placement: .topBarLeading) {
-                    Button {
-                        withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
-                            isWrapped.toggle()
-                        }
-                    } label: {
+                    Button(action: performToggleWrap) {
                         Image(systemName: "arrow.turn.down.left")
                             .foregroundStyle(isWrapped ? ZDRColor.inkPrimary : ZDRColor.inkSecondary)
                     }
                     .accessibilityLabel(Text(isWrapped ? "Disable line wrap" : "Wrap long lines"))
 
-                    Button {
-                        copyFeedback.trigger { onCopy?(code) }
-                    } label: {
+                    Button(action: performCopyCode) {
                         Image(systemName: copyFeedback.isActive ? "checkmark" : "doc.on.doc")
                             .contentTransition(.symbolEffect(.replace))
                             .foregroundStyle(copyFeedback.isActive ? ZDRColor.positive : ZDRColor.inkPrimary)
@@ -2034,9 +2034,7 @@ public struct FullScreenCodeViewerSheet: View {
                 }
 
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        dismiss()
-                    } label: {
+                    Button(action: performDismiss) {
                         Image(systemName: "xmark")
                     }
                     .accessibilityLabel(Text("Close"))
@@ -2091,6 +2089,20 @@ public struct FullScreenCodeViewerSheet: View {
                 }
             }
         }
+    }
+
+    internal func performToggleWrap() {
+        withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+            isWrapped.toggle()
+        }
+    }
+
+    internal func performCopyCode() {
+        copyFeedback.trigger { onCopy?(code) }
+    }
+
+    internal func performDismiss() {
+        dismiss()
     }
 }
 

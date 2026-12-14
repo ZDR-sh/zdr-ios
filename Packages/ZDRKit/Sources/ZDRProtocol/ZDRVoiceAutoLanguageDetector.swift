@@ -854,16 +854,22 @@ internal final class VoiceProbeContinuationTracker: @unchecked Sendable {
     }
 }
 
+internal protocol SpeechTaskCancelable: AnyObject {
+    func cancel()
+}
+
+extension SFSpeechRecognitionTask: SpeechTaskCancelable {}
+
 internal final class CancelableSpeechTaskBox: @unchecked Sendable {
     private let lock = NSLock()
-    private var task: SFSpeechRecognitionTask?
+    private var task: (any SpeechTaskCancelable)?
 
-    init(_ task: SFSpeechRecognitionTask) {
+    init(_ task: any SpeechTaskCancelable) {
         self.task = task
     }
 
     func cancel() {
-        let active = lock.withLock { () -> SFSpeechRecognitionTask? in
+        let active = lock.withLock { () -> (any SpeechTaskCancelable)? in
             let current = task
             task = nil
             return current
@@ -893,13 +899,21 @@ internal struct AppleSpeechLanguageCandidateProber: VoiceLanguageCandidateProbin
         self.taskStarter = taskStarter
     }
 
-    internal static let liveTaskStarter: TaskStarter = { locale, request, onUpdate in
-        guard let recognizer = SFSpeechRecognizer(locale: locale),
-              recognizer.isAvailable,
-              recognizer.supportsOnDeviceRecognition else {
-            return nil
-        }
-        let task = recognizer.recognitionTask(with: request) { result, error in
+    internal typealias RecognizerTaskStarter = @Sendable (
+        _ locale: Locale,
+        _ request: SFSpeechAudioBufferRecognitionRequest,
+        _ resultHandler: @escaping @Sendable (SFSpeechRecognitionResult?, Error?) -> Void
+    ) -> (any SpeechTaskCancelable)?
+
+    internal static func makeProbeResultHandler(
+        _ onUpdate: @escaping @Sendable (
+            _ transcript: String?,
+            _ averageConfidence: Double?,
+            _ isFinal: Bool,
+            _ hasError: Bool
+        ) -> Void
+    ) -> @Sendable (SFSpeechRecognitionResult?, Error?) -> Void {
+        { result, error in
             let avgConf = ZDRVoiceDictationHelpers.averageSegmentConfidence(
                 from: result?.bestTranscription.segments
             )
@@ -910,9 +924,32 @@ internal struct AppleSpeechLanguageCandidateProber: VoiceLanguageCandidateProbin
                 error != nil
             )
         }
-        let box = CancelableSpeechTaskBox(task)
-        return { box.cancel() }
     }
+
+    internal static func makeLiveTaskStarter(
+        recognizerTaskStarter: @escaping RecognizerTaskStarter = { locale, request, handler in
+            guard let recognizer = SFSpeechRecognizer(locale: locale),
+                  recognizer.isAvailable,
+                  recognizer.supportsOnDeviceRecognition else {
+                return nil
+            }
+            return recognizer.recognitionTask(with: request, resultHandler: handler)
+        }
+    ) -> TaskStarter {
+        { locale, request, onUpdate in
+            guard let task = recognizerTaskStarter(
+                locale,
+                request,
+                makeProbeResultHandler(onUpdate)
+            ) else {
+                return nil
+            }
+            let box = CancelableSpeechTaskBox(task)
+            return { box.cancel() }
+        }
+    }
+
+    internal static let liveTaskStarter: TaskStarter = makeLiveTaskStarter()
 
     func probe(
         locale: Locale,

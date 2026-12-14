@@ -39,18 +39,24 @@ final class HostedAgentNotificationRouter: NSObject, UNUserNotificationCenterDel
         Self.foregroundPresentationOptions
     }
 
+    nonisolated static func parseResponsePayload(
+        userInfo: [AnyHashable: Any]
+    ) -> (approvalID: String?, route: ZDRNotificationRoute) {
+        (
+            HostedAgentNotificationAction.approvalID(from: userInfo),
+            ZDRNotificationRoute.from(userInfo: userInfo) ?? .hostedAgent
+        )
+    }
+
     func userNotificationCenter(
         _ center: UNUserNotificationCenter,
         didReceive response: UNNotificationResponse
     ) async {
-        let actionIdentifier = response.actionIdentifier
-        let userInfo = response.notification.request.content.userInfo
-        let approvalID = HostedAgentNotificationAction.approvalID(from: userInfo)
-        let route = ZDRNotificationRoute.from(userInfo: userInfo) ?? .hostedAgent
+        let payload = Self.parseResponsePayload(userInfo: response.notification.request.content.userInfo)
         await dispatchNotificationResponse(
-            actionIdentifier: actionIdentifier,
-            approvalID: approvalID,
-            route: route
+            actionIdentifier: response.actionIdentifier,
+            approvalID: payload.approvalID,
+            route: payload.route
         )
     }
 
@@ -60,12 +66,11 @@ final class HostedAgentNotificationRouter: NSObject, UNUserNotificationCenterDel
         userInfo: [AnyHashable: Any],
         notificationCenter: NotificationCenter = .default
     ) {
-        let approvalID = HostedAgentNotificationAction.approvalID(from: userInfo)
-        let route = ZDRNotificationRoute.from(userInfo: userInfo) ?? .hostedAgent
+        let payload = Self.parseResponsePayload(userInfo: userInfo)
         dispatchNotificationResponse(
             actionIdentifier: actionIdentifier,
-            approvalID: approvalID,
-            route: route,
+            approvalID: payload.approvalID,
+            route: payload.route,
             notificationCenter: notificationCenter
         )
     }

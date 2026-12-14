@@ -152,10 +152,6 @@ public struct ZDRSSEParser: Sendable {
         guard !buffer.isEmpty else { return ([], false) }
         let lineData = buffer
         buffer = Data()
-        guard lineData.count <= maxLineBytes else {
-            droppedOversizedLineCount += 1
-            return ([], false)
-        }
         var emitted: [StreamChunk] = []
         let done = processLine(lineData, into: &emitted)
         return (emitted, done)
@@ -785,9 +781,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
             return existing
         }
         let created: URLSession
-        if !ownsSession {
-            created = resolvedSession()
-        } else if allowLoopbackForTesting && Self.isLoopbackHost(apiOrigin.host) {
+        if allowLoopbackForTesting && Self.isLoopbackHost(apiOrigin.host) {
             created = ZDRURLSessionFactory.makeLocalEphemeralSession(
                 delegate: redirectBlocker,
                 timeoutIntervalForRequest: 90,
@@ -855,9 +849,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
     }
 
     private func makeStreamSnapshot() throws -> StreamSnapshot {
-        guard let key = apiKey, !key.isEmpty else {
-            throw ZDRTransportError.unauthorized
-        }
+        let key = try requireAPIKey()
         return StreamSnapshot(
             apiKey: key,
             apiOrigin: apiOrigin,
@@ -998,10 +990,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.httpBody = try JSONSerialization.data(withJSONObject: ["client_name": cleanName])
 
-        let (data, response) = try await performDataRequest(req)
-        guard let http = response as? HTTPURLResponse else {
-            throw ZDRTransportError.protocolViolation
-        }
+        let (data, http) = try await performDataRequest(req)
 
         if http.statusCode == 404 {
             // Native gateway fallback: POST https://api.zdr.sh/v1/cli/login
@@ -1013,10 +1002,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
             fallbackReq.setValue("application/json", forHTTPHeaderField: "Accept")
             fallbackReq.httpBody = try JSONSerialization.data(withJSONObject: ["client_name": cleanName])
 
-            let (fbData, fbResp) = try await performDataRequest(fallbackReq)
-            guard let fbHTTP = fbResp as? HTTPURLResponse else {
-                throw ZDRTransportError.protocolViolation
-            }
+            let (fbData, fbHTTP) = try await performDataRequest(fallbackReq)
             guard (200..<300).contains(fbHTTP.statusCode) else {
                 throw mapSimpleHTTPStatus(fbHTTP.statusCode, headers: fbHTTP)
             }
@@ -1087,10 +1073,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.httpBody = try JSONSerialization.data(withJSONObject: ["device_code": deviceCode])
 
-        let (data, response) = try await performDataRequest(req)
-        guard let http = response as? HTTPURLResponse else {
-            throw ZDRTransportError.protocolViolation
-        }
+        let (data, http) = try await performDataRequest(req)
 
         switch http.statusCode {
         case 200:
@@ -1098,11 +1081,15 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
                 let apiKey: String
                 let accountName: String?
                 let baseURL: String?
+                let isBeta: Bool?
+                let telemetryRequired: Bool?
 
                 private enum CodingKeys: String, CodingKey {
                     case apiKey = "api_key"
                     case accountName = "account_name"
                     case baseURL = "base_url"
+                    case isBeta = "beta"
+                    case telemetryRequired = "telemetry_required"
                 }
             }
             let ok = try decoder.decode(TokenOK.self, from: data)
@@ -1110,7 +1097,9 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
             return .approved(
                 apiKey: ok.apiKey,
                 accountName: ok.accountName ?? "zdr.sh",
-                baseURL: normalizedBase
+                baseURL: normalizedBase,
+                isBeta: ok.isBeta,
+                telemetryRequired: ok.telemetryRequired
             )
         case 428:
             return .pending
@@ -1137,18 +1126,27 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
             fbReq.setValue("application/json", forHTTPHeaderField: "Accept")
             fbReq.httpBody = try JSONSerialization.data(withJSONObject: ["device_code": deviceCode])
 
-            let (fbData, fbResp) = try await performDataRequest(fbReq)
-            guard let fbHTTP = fbResp as? HTTPURLResponse else {
-                throw ZDRTransportError.protocolViolation
-            }
+            let (fbData, fbHTTP) = try await performDataRequest(fbReq)
             switch fbHTTP.statusCode {
             case 200:
-                struct NativeToken: Decodable { let token: String }
+                struct NativeToken: Decodable {
+                    let token: String
+                    let isBeta: Bool?
+                    let telemetryRequired: Bool?
+
+                    private enum CodingKeys: String, CodingKey {
+                        case token
+                        case isBeta = "beta"
+                        case telemetryRequired = "telemetry_required"
+                    }
+                }
                 let tok = try decoder.decode(NativeToken.self, from: fbData)
                 return .approved(
                     apiKey: tok.token,
                     accountName: "zdr.sh",
-                    baseURL: apiOrigin.absoluteString
+                    baseURL: apiOrigin.absoluteString,
+                    isBeta: tok.isBeta,
+                    telemetryRequired: tok.telemetryRequired
                 )
             case 428:
                 return .pending
@@ -1182,10 +1180,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         var req = makeAuthorizedRequest(url: url, method: "POST", apiKey: key, isWrite: true)
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = Data("{}".utf8)
-        let (_, response) = try await performDataRequest(req)
-        guard let http = response as? HTTPURLResponse else {
-            throw ZDRTransportError.protocolViolation
-        }
+        let (_, http) = try await performDataRequest(req)
         guard (200..<300).contains(http.statusCode) || http.statusCode == 401 else {
             throw mapSimpleHTTPStatus(http.statusCode, headers: http)
         }
@@ -1202,10 +1197,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         let url = apiOrigin.appendingPathComponent("v1/models")
         try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
         let req = makeAuthorizedRequest(url: url, method: "GET", apiKey: trimmed, isWrite: false)
-        let (_, response) = try await performDataRequest(req)
-        guard let http = response as? HTTPURLResponse else {
-            throw ZDRTransportError.protocolViolation
-        }
+        let (_, http) = try await performDataRequest(req)
         if http.statusCode == 401 || http.statusCode == 403 {
             throw ZDRTransportError.unauthorized
         }
@@ -1255,16 +1247,12 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         let req = makeAuthorizedRequest(url: url, method: "GET", apiKey: key, isWrite: false)
 
         let data: Data
-        let response: URLResponse
+        let http: HTTPURLResponse
         do {
-            (data, response) = try await performDataRequest(req)
+            (data, http) = try await performDataRequest(req)
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            return ZDRModelCatalog.builtinModels
-        }
-
-        guard let http = response as? HTTPURLResponse else {
             return ZDRModelCatalog.builtinModels
         }
         if http.statusCode == 401 {
@@ -1389,17 +1377,12 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
     }
 
     public func fetchAccount() async throws -> ZdrAccountProfile {
-        guard let key = apiKey, !key.isEmpty else {
-            throw ZDRTransportError.unauthorized
-        }
+        let key = try requireAPIKey()
         let url = apiOrigin.appendingPathComponent("v1/me")
         try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
         let req = makeAuthorizedRequest(url: url, method: "GET", apiKey: key, isWrite: false)
 
-        let (data, response) = try await performDataRequest(req)
-        guard let http = response as? HTTPURLResponse else {
-            throw ZDRTransportError.protocolViolation
-        }
+        let (data, http) = try await performDataRequest(req)
         guard (200..<300).contains(http.statusCode) else {
             throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
         }
@@ -1407,17 +1390,12 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
     }
 
     public func fetchUsage() async throws -> ZdrUsageSummary {
-        guard let key = apiKey, !key.isEmpty else {
-            throw ZDRTransportError.unauthorized
-        }
+        let key = try requireAPIKey()
         let url = apiOrigin.appendingPathComponent("v1/usage")
         try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
         let req = makeAuthorizedRequest(url: url, method: "GET", apiKey: key, isWrite: false)
 
-        let (data, response) = try await performDataRequest(req)
-        guard let http = response as? HTTPURLResponse else {
-            throw ZDRTransportError.protocolViolation
-        }
+        let (data, http) = try await performDataRequest(req)
         guard (200..<300).contains(http.statusCode) else {
             throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
         }
@@ -1442,17 +1420,12 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
     }
 
     public func fetchBetaStatus() async throws -> CloudBetaStatus {
-        guard let key = apiKey, !key.isEmpty else {
-            throw ZDRTransportError.unauthorized
-        }
+        let key = try requireAPIKey()
         let url = apiOrigin.appendingPathComponent("v1/beta")
         try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
         let req = makeAuthorizedRequest(url: url, method: "GET", apiKey: key, isWrite: false)
 
-        let (data, response) = try await performDataRequest(req)
-        guard let http = response as? HTTPURLResponse else {
-            throw ZDRTransportError.protocolViolation
-        }
+        let (data, http) = try await performDataRequest(req)
         if http.statusCode == 403 || http.statusCode == 404 {
             return CloudBetaStatus(enabled: false)
         }
@@ -1463,9 +1436,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
     }
 
     public func listCloudSandboxImages() async throws -> [CloudSandboxImage] {
-        guard let key = apiKey, !key.isEmpty else {
-            throw ZDRTransportError.unauthorized
-        }
+        let key = try requireAPIKey()
         let now = ContinuousClock.now
         if let cached = cachedSandboxImages, now < cached.expiresAt {
             return cached.images
@@ -1491,10 +1462,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
         let req = makeAuthorizedRequest(url: url, method: "GET", apiKey: key, isWrite: false)
 
-        let (data, response) = try await performDataRequest(req)
-        guard let http = response as? HTTPURLResponse else {
-            throw ZDRTransportError.protocolViolation
-        }
+        let (data, http) = try await performDataRequest(req)
         guard (200..<300).contains(http.statusCode) else {
             throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
         }
@@ -1522,25 +1490,37 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         return images
     }
 
-    public func listCloudSandboxes(project: String? = nil) async throws -> [CloudSandboxSummary] {
-        guard let key = apiKey, !key.isEmpty else {
-            throw ZDRTransportError.unauthorized
-        }
-        let baseURL = apiOrigin.appendingPathComponent("v1/boxes")
+    private func buildQueryURL(baseURL: URL, queryItems: [URLQueryItem]) throws -> URL {
+        try Self.buildQueryURL(baseURL: baseURL, queryItems: queryItems, allowLoopback: allowLoopbackForTesting)
+    }
+
+    private nonisolated static func buildQueryURL(
+        baseURL: URL,
+        queryItems: [URLQueryItem],
+        allowLoopback: Bool
+    ) throws -> URL {
         var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
-        if let trimmedProject = project?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmedProject.isEmpty {
-            comps?.queryItems = [URLQueryItem(name: "project", value: trimmedProject)]
+        if !queryItems.isEmpty {
+            comps?.queryItems = queryItems
         }
         guard let url = comps?.url else {
             throw ZDRTransportError.invalidEndpointURL
         }
-        try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
+        try Self.validateOriginURL(url, allowLoopback: allowLoopback)
+        return url
+    }
+
+    public func listCloudSandboxes(project: String? = nil) async throws -> [CloudSandboxSummary] {
+        let key = try requireAPIKey()
+        let baseURL = apiOrigin.appendingPathComponent("v1/boxes")
+        var queryItems: [URLQueryItem] = []
+        if let trimmedProject = project?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmedProject.isEmpty {
+            queryItems.append(URLQueryItem(name: "project", value: trimmedProject))
+        }
+        let url = try buildQueryURL(baseURL: baseURL, queryItems: queryItems)
         let req = makeAuthorizedRequest(url: url, method: "GET", apiKey: key, isWrite: false)
 
-        let (data, response) = try await performDataRequest(req)
-        guard let http = response as? HTTPURLResponse else {
-            throw ZDRTransportError.protocolViolation
-        }
+        let (data, http) = try await performDataRequest(req)
         if http.statusCode == 403 {
             let parsed = Self.parseServerError(statusCode: 403, data: data, headers: http)
             if case .commandRejected = parsed {
@@ -1569,9 +1549,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
     }
 
     public func getCloudSandbox(identifier: String) async throws -> CloudSandboxSummary {
-        guard let key = apiKey, !key.isEmpty else {
-            throw ZDRTransportError.unauthorized
-        }
+        let key = try requireAPIKey()
         let boxID = try Self.validateSandboxIdentifier(identifier)
         let url = apiOrigin
             .appendingPathComponent("v1/boxes")
@@ -1579,10 +1557,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
         let req = makeAuthorizedRequest(url: url, method: "GET", apiKey: key, isWrite: false)
 
-        let (data, response) = try await performDataRequest(req)
-        guard let http = response as? HTTPURLResponse else {
-            throw ZDRTransportError.protocolViolation
-        }
+        let (data, http) = try await performDataRequest(req)
         guard (200..<300).contains(http.statusCode) else {
             throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
         }
@@ -1590,9 +1565,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
     }
 
     public func createCloudSandbox(_ request: CloudSandboxCreateRequest) async throws -> CloudSandboxSummary {
-        guard let key = apiKey, !key.isEmpty else {
-            throw ZDRTransportError.unauthorized
-        }
+        let key = try requireAPIKey()
         if let rawName = request.name?.trimmingCharacters(in: .whitespacesAndNewlines), !rawName.isEmpty {
             guard CloudSandboxValidator.isValidCreateOrRenameName(rawName) else {
                 throw ZDRTransportError.validationFailed(.invalidIdentifier("sandbox name"))
@@ -1611,10 +1584,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try encoder.encode(request)
 
-        let (data, response) = try await performDataRequest(req)
-        guard let http = response as? HTTPURLResponse else {
-            throw ZDRTransportError.protocolViolation
-        }
+        let (data, http) = try await performDataRequest(req)
         guard (200..<300).contains(http.statusCode) else {
             throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
         }
@@ -1625,9 +1595,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         identifier: String,
         patch: CloudSandboxPatchRequest
     ) async throws -> CloudSandboxSummary {
-        guard let key = apiKey, !key.isEmpty else {
-            throw ZDRTransportError.unauthorized
-        }
+        let key = try requireAPIKey()
         let boxID = try Self.validateSandboxIdentifier(identifier)
         let url = apiOrigin
             .appendingPathComponent("v1/boxes")
@@ -1638,10 +1606,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try encoder.encode(patch)
 
-        let (data, response) = try await performDataRequest(req)
-        guard let http = response as? HTTPURLResponse else {
-            throw ZDRTransportError.protocolViolation
-        }
+        let (data, http) = try await performDataRequest(req)
         guard (200..<300).contains(http.statusCode) else {
             throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
         }
@@ -1649,9 +1614,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
     }
 
     public func renameCloudSandbox(identifier: String, newName: String) async throws -> CloudSandboxSummary {
-        guard let key = apiKey, !key.isEmpty else {
-            throw ZDRTransportError.unauthorized
-        }
+        let key = try requireAPIKey()
         let boxID = try Self.validateSandboxIdentifier(identifier)
         let trimmedNew = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard CloudSandboxValidator.isValidCreateOrRenameName(trimmedNew) else {
@@ -1669,10 +1632,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try encoder.encode(RenameBody(name: trimmedNew))
 
-        let (data, response) = try await performDataRequest(req)
-        guard let http = response as? HTTPURLResponse else {
-            throw ZDRTransportError.protocolViolation
-        }
+        let (data, http) = try await performDataRequest(req)
         guard (200..<300).contains(http.statusCode) else {
             throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
         }
@@ -1680,9 +1640,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
     }
 
     public func resizeCloudSandbox(identifier: String, size: CloudSandboxSize) async throws -> CloudSandboxSummary {
-        guard let key = apiKey, !key.isEmpty else {
-            throw ZDRTransportError.unauthorized
-        }
+        let key = try requireAPIKey()
         let boxID = try Self.validateSandboxIdentifier(identifier)
         let url = apiOrigin
             .appendingPathComponent("v1/boxes")
@@ -1695,10 +1653,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try encoder.encode(ResizeBody(size: size.rawValue))
 
-        let (data, response) = try await performDataRequest(req)
-        guard let http = response as? HTTPURLResponse else {
-            throw ZDRTransportError.protocolViolation
-        }
+        let (data, http) = try await performDataRequest(req)
         guard (200..<300).contains(http.statusCode) else {
             throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
         }
@@ -1710,9 +1665,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         count: Int? = nil,
         project: String? = nil
     ) async throws -> [CloudSandboxSummary] {
-        guard let key = apiKey, !key.isEmpty else {
-            throw ZDRTransportError.unauthorized
-        }
+        let key = try requireAPIKey()
         let boxID = try Self.validateSandboxIdentifier(identifier)
         let url = apiOrigin
             .appendingPathComponent("v1/boxes")
@@ -1732,10 +1685,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try encoder.encode(body)
 
-        let (data, response) = try await performDataRequest(req)
-        guard let http = response as? HTTPURLResponse else {
-            throw ZDRTransportError.protocolViolation
-        }
+        let (data, http) = try await performDataRequest(req)
         guard (200..<300).contains(http.statusCode) else {
             throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
         }
@@ -1753,9 +1703,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
     }
 
     public func deleteCloudSandbox(identifier: String) async throws {
-        guard let key = apiKey, !key.isEmpty else {
-            throw ZDRTransportError.unauthorized
-        }
+        let key = try requireAPIKey()
         let boxID = try Self.validateSandboxIdentifier(identifier)
         let url = apiOrigin
             .appendingPathComponent("v1/boxes")
@@ -1763,10 +1711,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
 
         let req = makeAuthorizedRequest(url: url, method: "DELETE", apiKey: key, isWrite: true)
-        let (data, response) = try await performDataRequest(req)
-        guard let http = response as? HTTPURLResponse else {
-            throw ZDRTransportError.protocolViolation
-        }
+        let (data, http) = try await performDataRequest(req)
         guard (200..<300).contains(http.statusCode) else {
             throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
         }
@@ -1777,9 +1722,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         identifier: String,
         action: CloudSandboxLifecycleAction
     ) async throws -> CloudSandboxSummary {
-        guard let key = apiKey, !key.isEmpty else {
-            throw ZDRTransportError.unauthorized
-        }
+        let key = try requireAPIKey()
         let boxID = try Self.validateSandboxIdentifier(identifier)
         let url = apiOrigin
             .appendingPathComponent("v1/boxes")
@@ -1791,10 +1734,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = Data("{}".utf8)
 
-        let (data, response) = try await performDataRequest(req)
-        guard let http = response as? HTTPURLResponse else {
-            throw ZDRTransportError.protocolViolation
-        }
+        let (data, http) = try await performDataRequest(req)
         guard (200..<300).contains(http.statusCode) else {
             throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
         }
@@ -1832,9 +1772,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         timeoutSeconds: Int? = nil,
         user: String? = nil
     ) async throws -> CloudSandboxExecResult {
-        guard let key = apiKey, !key.isEmpty else {
-            throw ZDRTransportError.unauthorized
-        }
+        let key = try requireAPIKey()
         let boxID = try Self.validateSandboxIdentifier(identifier)
         let trimmedCmd = command.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedCmd.isEmpty else {
@@ -1881,10 +1819,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try encoder.encode(initialBody)
 
-        let (data, response) = try await performDataRequest(req)
-        guard let http = response as? HTTPURLResponse else {
-            throw ZDRTransportError.protocolViolation
-        }
+        let (data, http) = try await performDataRequest(req)
         guard (200..<300).contains(http.statusCode) else {
             throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
         }
@@ -1906,10 +1841,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
             pollReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
             pollReq.httpBody = try encoder.encode(ExecJobPollBody(job: jobID))
 
-            let (pollData, pollResp) = try await performDataRequest(pollReq)
-            guard let pollHTTP = pollResp as? HTTPURLResponse else {
-                throw ZDRTransportError.protocolViolation
-            }
+            let (pollData, pollHTTP) = try await performDataRequest(pollReq)
             guard (200..<300).contains(pollHTTP.statusCode) else {
                 throw mapSimpleHTTPStatus(pollHTTP.statusCode, headers: pollHTTP, data: pollData)
             }
@@ -2049,9 +1981,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         maxBytes: Int = 2 * 1024 * 1024,
         user: String? = nil
     ) async throws -> CloudSandboxFileReadResult {
-        guard let key = apiKey, !key.isEmpty else {
-            throw ZDRTransportError.unauthorized
-        }
+        let key = try requireAPIKey()
         let boxID = try Self.validateSandboxIdentifier(identifier)
         guard let resolvedPath = CloudSandboxValidator.resolveSandboxPath(path) else {
             throw ZDRTransportError.validationFailed(.invalidIdentifier("path"))
@@ -2083,7 +2013,6 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
             try Task.checkCancellation()
             chunkIterations += 1
 
-            var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
             var queryItems = [URLQueryItem(name: "path", value: resolvedPath)]
             if currentOffset > 0 {
                 queryItems.append(URLQueryItem(name: "offset", value: String(currentOffset)))
@@ -2091,17 +2020,10 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
             if let trimmedUser = user?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmedUser.isEmpty {
                 queryItems.append(URLQueryItem(name: "user", value: trimmedUser))
             }
-            comps?.queryItems = queryItems
-            guard let url = comps?.url else {
-                throw ZDRTransportError.invalidEndpointURL
-            }
-            try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
+            let url = try buildQueryURL(baseURL: baseURL, queryItems: queryItems)
 
             let req = makeAuthorizedRequest(url: url, method: "GET", apiKey: key, isWrite: false)
-            let (data, response) = try await performDataRequest(req)
-            guard let http = response as? HTTPURLResponse else {
-                throw ZDRTransportError.protocolViolation
-            }
+            let (data, http) = try await performDataRequest(req)
             guard (200..<300).contains(http.statusCode) else {
                 throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
             }
@@ -2226,9 +2148,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         content: String,
         user: String? = nil
     ) async throws {
-        guard let key = apiKey, !key.isEmpty else {
-            throw ZDRTransportError.unauthorized
-        }
+        let key = try requireAPIKey()
         let boxID = try Self.validateSandboxIdentifier(identifier)
         guard let resolvedPath = CloudSandboxValidator.resolveSandboxPath(path) else {
             throw ZDRTransportError.validationFailed(.invalidIdentifier("path"))
@@ -2242,26 +2162,18 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
             .appendingPathComponent("v1/boxes")
             .appendingPathComponent(boxID)
             .appendingPathComponent("files")
-        var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
         var queryItems = [URLQueryItem(name: "path", value: resolvedPath)]
         if let trimmedUser = user?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmedUser.isEmpty {
             queryItems.append(URLQueryItem(name: "user", value: trimmedUser))
         }
-        comps?.queryItems = queryItems
-        guard let url = comps?.url else {
-            throw ZDRTransportError.invalidEndpointURL
-        }
-        try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
+        let url = try buildQueryURL(baseURL: baseURL, queryItems: queryItems)
 
         var req = makeAuthorizedRequest(url: url, method: "PUT", apiKey: key, isWrite: true)
         req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         req.setValue("\(bodyData.count)", forHTTPHeaderField: "Content-Length")
         req.httpBody = bodyData
 
-        let (data, response) = try await performDataRequest(req)
-        guard let http = response as? HTTPURLResponse else {
-            throw ZDRTransportError.protocolViolation
-        }
+        let (data, http) = try await performDataRequest(req)
         guard (200..<300).contains(http.statusCode) else {
             throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
         }
@@ -2273,9 +2185,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
     }
 
     public func fetchCloudSandboxStats(identifier: String) async throws -> CloudSandboxStats {
-        guard let key = apiKey, !key.isEmpty else {
-            throw ZDRTransportError.unauthorized
-        }
+        let key = try requireAPIKey()
         let boxID = try Self.validateSandboxIdentifier(identifier)
         let url = apiOrigin
             .appendingPathComponent("v1/boxes")
@@ -2284,10 +2194,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
         let req = makeAuthorizedRequest(url: url, method: "GET", apiKey: key, isWrite: false)
 
-        let (data, response) = try await performDataRequest(req)
-        guard let http = response as? HTTPURLResponse else {
-            throw ZDRTransportError.protocolViolation
-        }
+        let (data, http) = try await performDataRequest(req)
         guard (200..<300).contains(http.statusCode) else {
             throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
         }
@@ -2295,27 +2202,17 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
     }
 
     public func fetchCloudSandboxLogs(identifier: String, tail: Int = 200) async throws -> CloudSandboxLogs {
-        guard let key = apiKey, !key.isEmpty else {
-            throw ZDRTransportError.unauthorized
-        }
+        let key = try requireAPIKey()
         let boxID = try Self.validateSandboxIdentifier(identifier)
         let clampedTail = min(max(tail, 1), 2000)
         let baseURL = apiOrigin
             .appendingPathComponent("v1/boxes")
             .appendingPathComponent(boxID)
             .appendingPathComponent("logs")
-        var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
-        comps?.queryItems = [URLQueryItem(name: "tail", value: String(clampedTail))]
-        guard let url = comps?.url else {
-            throw ZDRTransportError.invalidEndpointURL
-        }
-        try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
+        let url = try buildQueryURL(baseURL: baseURL, queryItems: [URLQueryItem(name: "tail", value: String(clampedTail))])
         let req = makeAuthorizedRequest(url: url, method: "GET", apiKey: key, isWrite: false)
 
-        let (data, response) = try await performDataRequest(req)
-        guard let http = response as? HTTPURLResponse else {
-            throw ZDRTransportError.protocolViolation
-        }
+        let (data, http) = try await performDataRequest(req)
         guard (200..<300).contains(http.statusCode) else {
             throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
         }
@@ -2323,9 +2220,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
     }
 
     public func fetchCloudSandboxScreenshot(identifier: String) async throws -> Data {
-        guard let key = apiKey, !key.isEmpty else {
-            throw ZDRTransportError.unauthorized
-        }
+        let key = try requireAPIKey()
         let boxID = try Self.validateSandboxIdentifier(identifier)
         let url = apiOrigin
             .appendingPathComponent("v1/boxes")
@@ -2362,9 +2257,6 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         }
         for try await chunk in chunks {
             try Task.checkCancellation()
-            if buffer.count + chunk.count > maxBytes {
-                throw ZDRTransportError.frameTooLarge
-            }
             buffer.append(chunk)
         }
 
@@ -2376,9 +2268,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
     }
 
     public func listCloudSandboxPorts(identifier: String) async throws -> [CloudSandboxPort] {
-        guard let key = apiKey, !key.isEmpty else {
-            throw ZDRTransportError.unauthorized
-        }
+        let key = try requireAPIKey()
         let boxID = try Self.validateSandboxIdentifier(identifier)
         let url = apiOrigin
             .appendingPathComponent("v1/boxes")
@@ -2387,10 +2277,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
         let req = makeAuthorizedRequest(url: url, method: "GET", apiKey: key, isWrite: false)
 
-        let (data, response) = try await performDataRequest(req)
-        guard let http = response as? HTTPURLResponse else {
-            throw ZDRTransportError.protocolViolation
-        }
+        let (data, http) = try await performDataRequest(req)
         guard (200..<300).contains(http.statusCode) else {
             throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
         }
@@ -2409,9 +2296,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         port: Int,
         access: CloudSandboxPort.Access
     ) async throws -> CloudSandboxPort {
-        guard let key = apiKey, !key.isEmpty else {
-            throw ZDRTransportError.unauthorized
-        }
+        let key = try requireAPIKey()
         let boxID = try Self.validateSandboxIdentifier(identifier)
         guard CloudSandboxValidator.isValidExposePort(port) else {
             throw ZDRTransportError.validationFailed(.invalidIdentifier("port"))
@@ -2428,10 +2313,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try encoder.encode(PortBody(access: access.rawValue))
 
-        let (data, response) = try await performDataRequest(req)
-        guard let http = response as? HTTPURLResponse else {
-            throw ZDRTransportError.protocolViolation
-        }
+        let (data, http) = try await performDataRequest(req)
         guard (200..<300).contains(http.statusCode) else {
             throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
         }
@@ -2439,9 +2321,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
     }
 
     public func deleteCloudSandboxPort(identifier: String, port: Int) async throws {
-        guard let key = apiKey, !key.isEmpty else {
-            throw ZDRTransportError.unauthorized
-        }
+        let key = try requireAPIKey()
         let boxID = try Self.validateSandboxIdentifier(identifier)
         guard CloudSandboxValidator.isValidExposePort(port) else {
             throw ZDRTransportError.validationFailed(.invalidIdentifier("port"))
@@ -2454,19 +2334,14 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
 
         let req = makeAuthorizedRequest(url: url, method: "DELETE", apiKey: key, isWrite: true)
-        let (data, response) = try await performDataRequest(req)
-        guard let http = response as? HTTPURLResponse else {
-            throw ZDRTransportError.protocolViolation
-        }
+        let (data, http) = try await performDataRequest(req)
         guard (200..<300).contains(http.statusCode) else {
             throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
         }
     }
 
     public func fetchCloudSandboxEgress(identifier: String) async throws -> CloudSandboxEgressPolicy {
-        guard let key = apiKey, !key.isEmpty else {
-            throw ZDRTransportError.unauthorized
-        }
+        let key = try requireAPIKey()
         let boxID = try Self.validateSandboxIdentifier(identifier)
         let url = apiOrigin
             .appendingPathComponent("v1/boxes")
@@ -2475,10 +2350,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
         let req = makeAuthorizedRequest(url: url, method: "GET", apiKey: key, isWrite: false)
 
-        let (data, response) = try await performDataRequest(req)
-        guard let http = response as? HTTPURLResponse else {
-            throw ZDRTransportError.protocolViolation
-        }
+        let (data, http) = try await performDataRequest(req)
         guard (200..<300).contains(http.statusCode) else {
             throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
         }
@@ -2489,9 +2361,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         identifier: String,
         policy: CloudSandboxEgressPolicy
     ) async throws -> CloudSandboxEgressPolicy {
-        guard let key = apiKey, !key.isEmpty else {
-            throw ZDRTransportError.unauthorized
-        }
+        let key = try requireAPIKey()
         let boxID = try Self.validateSandboxIdentifier(identifier)
         let url = apiOrigin
             .appendingPathComponent("v1/boxes")
@@ -2503,10 +2373,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try encoder.encode(policy)
 
-        let (data, response) = try await performDataRequest(req)
-        guard let http = response as? HTTPURLResponse else {
-            throw ZDRTransportError.protocolViolation
-        }
+        let (data, http) = try await performDataRequest(req)
         guard (200..<300).contains(http.statusCode) else {
             throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
         }
@@ -2528,14 +2395,15 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
                         .appendingPathComponent("v1/boxes")
                         .appendingPathComponent(boxID)
                         .appendingPathComponent("events")
-                    var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
+                    var queryItems: [URLQueryItem] = []
                     if let trimmedAfter = after?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmedAfter.isEmpty {
-                        comps?.queryItems = [URLQueryItem(name: "after", value: trimmedAfter)]
+                        queryItems.append(URLQueryItem(name: "after", value: trimmedAfter))
                     }
-                    guard let url = comps?.url else {
-                        throw ZDRTransportError.invalidEndpointURL
-                    }
-                    try Self.validateOriginURL(url, allowLoopback: snapshot.allowLoopbackForTesting)
+                    let url = try Self.buildQueryURL(
+                        baseURL: baseURL,
+                        queryItems: queryItems,
+                        allowLoopback: snapshot.allowLoopbackForTesting
+                    )
 
                     var req = URLRequest(url: url)
                     req.httpMethod = "GET"
@@ -2583,24 +2451,16 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
     }
 
     public func listCloudSandboxSnapshots(project: String? = nil) async throws -> CloudSandboxSnapshotList {
-        guard let key = apiKey, !key.isEmpty else {
-            throw ZDRTransportError.unauthorized
-        }
+        let key = try requireAPIKey()
         let baseURL = apiOrigin.appendingPathComponent("v1/snapshots")
-        var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
+        var queryItems: [URLQueryItem] = []
         if let trimmedProject = project?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmedProject.isEmpty {
-            comps?.queryItems = [URLQueryItem(name: "project", value: trimmedProject)]
+            queryItems.append(URLQueryItem(name: "project", value: trimmedProject))
         }
-        guard let url = comps?.url else {
-            throw ZDRTransportError.invalidEndpointURL
-        }
-        try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
+        let url = try buildQueryURL(baseURL: baseURL, queryItems: queryItems)
         let req = makeAuthorizedRequest(url: url, method: "GET", apiKey: key, isWrite: false)
 
-        let (data, response) = try await performDataRequest(req)
-        guard let http = response as? HTTPURLResponse else {
-            throw ZDRTransportError.protocolViolation
-        }
+        let (data, http) = try await performDataRequest(req)
         guard (200..<300).contains(http.statusCode) else {
             throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
         }
@@ -2617,9 +2477,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         identifier: String,
         name: String? = nil
     ) async throws -> CloudSandboxSnapshot {
-        guard let key = apiKey, !key.isEmpty else {
-            throw ZDRTransportError.unauthorized
-        }
+        let key = try requireAPIKey()
         let boxID = try Self.validateSandboxIdentifier(identifier)
         let trimmedName = name?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let trimmedName, !trimmedName.isEmpty {
@@ -2639,10 +2497,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try encoder.encode(SnapshotCreateBody(name: (trimmedName?.isEmpty == false) ? trimmedName : nil))
 
-        let (data, response) = try await performDataRequest(req)
-        guard let http = response as? HTTPURLResponse else {
-            throw ZDRTransportError.protocolViolation
-        }
+        let (data, http) = try await performDataRequest(req)
         guard (200..<300).contains(http.statusCode) else {
             throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
         }
@@ -2653,9 +2508,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         identifier: String,
         newName: String
     ) async throws -> CloudSandboxSnapshot {
-        guard let key = apiKey, !key.isEmpty else {
-            throw ZDRTransportError.unauthorized
-        }
+        let key = try requireAPIKey()
         let trimmedID = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
         guard CloudSandboxValidator.isValidSnapshotName(trimmedID) else {
             throw ZDRTransportError.validationFailed(.invalidIdentifier("snapshot"))
@@ -2676,10 +2529,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try encoder.encode(RenameBody(name: trimmedNew))
 
-        let (data, response) = try await performDataRequest(req)
-        guard let http = response as? HTTPURLResponse else {
-            throw ZDRTransportError.protocolViolation
-        }
+        let (data, http) = try await performDataRequest(req)
         guard (200..<300).contains(http.statusCode) else {
             throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
         }
@@ -2687,9 +2537,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
     }
 
     public func deleteCloudSandboxSnapshot(identifier: String) async throws {
-        guard let key = apiKey, !key.isEmpty else {
-            throw ZDRTransportError.unauthorized
-        }
+        let key = try requireAPIKey()
         let trimmedID = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
         guard CloudSandboxValidator.isValidSnapshotName(trimmedID) else {
             throw ZDRTransportError.validationFailed(.invalidIdentifier("snapshot"))
@@ -2701,19 +2549,14 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
 
         let req = makeAuthorizedRequest(url: url, method: "DELETE", apiKey: key, isWrite: true)
-        let (data, response) = try await performDataRequest(req)
-        guard let http = response as? HTTPURLResponse else {
-            throw ZDRTransportError.protocolViolation
-        }
+        let (data, http) = try await performDataRequest(req)
         guard (200..<300).contains(http.statusCode) else {
             throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
         }
     }
 
     public func webSearch(queries: [String]) async throws -> [CloudWebSearchResult] {
-        guard let key = apiKey, !key.isEmpty else {
-            throw ZDRTransportError.unauthorized
-        }
+        let key = try requireAPIKey()
         let cleaned = queries
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
@@ -2733,10 +2576,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: ["queries": Array(cleaned)])
 
-        let (data, response) = try await performDataRequest(req)
-        guard let http = response as? HTTPURLResponse else {
-            throw ZDRTransportError.protocolViolation
-        }
+        let (data, http) = try await performDataRequest(req)
         guard (200..<300).contains(http.statusCode) else {
             throw mapSimpleHTTPStatus(http.statusCode, headers: http)
         }
@@ -2754,9 +2594,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
     }
 
     public func webBrowse(url targetURLString: String) async throws -> CloudWebBrowseResult {
-        guard let key = apiKey, !key.isEmpty else {
-            throw ZDRTransportError.unauthorized
-        }
+        let key = try requireAPIKey()
         let trimmed = targetURLString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let targetURL = URL(string: trimmed) else {
             throw ZDRTransportError.invalidEndpointURL
@@ -2770,10 +2608,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: ["url": targetURL.absoluteString])
 
-        let (data, response) = try await performDataRequest(req)
-        guard let http = response as? HTTPURLResponse else {
-            throw ZDRTransportError.protocolViolation
-        }
+        let (data, http) = try await performDataRequest(req)
         guard (200..<300).contains(http.statusCode) else {
             throw mapSimpleHTTPStatus(http.statusCode, headers: http)
         }
@@ -2791,9 +2626,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         modelID: String?,
         size: String = "1024x1024"
     ) async throws -> Data {
-        guard let key = apiKey, !key.isEmpty else {
-            throw ZDRTransportError.unauthorized
-        }
+        let key = try requireAPIKey()
         let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedPrompt.isEmpty else {
             throw ZDRImageGenerationError.emptyPrompt
@@ -2822,10 +2655,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         req.setValue("zdr-img-\(UUID().uuidString.lowercased())", forHTTPHeaderField: "Idempotency-Key")
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
-        let (data, response) = try await performDataRequest(req)
-        guard let http = response as? HTTPURLResponse else {
-            throw ZDRTransportError.protocolViolation
-        }
+        let (data, http) = try await performDataRequest(req)
         guard (200..<300).contains(http.statusCode) else {
             throw mapImageHTTPStatus(http.statusCode, headers: http, allowUnserved404: true)
         }
@@ -2890,9 +2720,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         style: ZDRImageStyle,
         modelID: String
     ) async throws -> String {
-        guard let key = apiKey, !key.isEmpty else {
-            throw ZDRTransportError.unauthorized
-        }
+        let key = try requireAPIKey()
         let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedPrompt.isEmpty else {
             throw ZDRImageGenerationError.emptyPrompt
@@ -2925,10 +2753,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         req.setValue("zdr-svg-\(UUID().uuidString.lowercased())", forHTTPHeaderField: "Idempotency-Key")
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        let (data, response) = try await performDataRequest(req)
-        guard let http = response as? HTTPURLResponse else {
-            throw ZDRTransportError.protocolViolation
-        }
+        let (data, http) = try await performDataRequest(req)
         guard (200..<300).contains(http.statusCode) else {
             throw mapImageHTTPStatus(http.statusCode, headers: http, allowUnserved404: false)
         }
@@ -3030,20 +2855,14 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
                 )
             } catch is CancellationError {
                 throw CancellationError()
-            } catch let transportErr as ZDRTransportError {
+            } catch {
+                let transportErr = (error as? ZDRTransportError) ?? .networkFailure(error.localizedDescription)
                 if case .networkFailure = transportErr, attempt < Self.maxRetryAttempts {
                     attempt += 1
                     try await Self.sleepBackoff(attempt: attempt, retryAfterSeconds: nil)
                     continue
                 }
                 throw transportErr
-            } catch {
-                if attempt < Self.maxRetryAttempts {
-                    attempt += 1
-                    try await Self.sleepBackoff(attempt: attempt, retryAfterSeconds: nil)
-                    continue
-                }
-                throw ZDRTransportError.networkFailure(error.localizedDescription)
             }
 
             let shouldRetryHeader = http.value(forHTTPHeaderField: "x-should-retry")?
@@ -3789,9 +3608,18 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         return req
     }
 
-    private func performDataRequest(_ request: URLRequest) async throws -> (Data, URLResponse) {
+    private func requireAPIKey() throws -> String {
+        guard let key = apiKey, !key.isEmpty else {
+            throw ZDRTransportError.unauthorized
+        }
+        return key
+    }
+
+    private func performDataRequest(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let data: Data
+        let response: URLResponse
         do {
-            return try await resolvedSession().data(for: request, delegate: redirectBlocker)
+            (data, response) = try await resolvedSession().data(for: request, delegate: redirectBlocker)
         } catch is CancellationError {
             throw CancellationError()
         } catch let urlErr as URLError where urlErr.code == .cancelled {
@@ -3799,6 +3627,10 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         } catch {
             throw ZDRTransportError.networkFailure(error.localizedDescription)
         }
+        guard let http = response as? HTTPURLResponse else {
+            throw ZDRTransportError.protocolViolation
+        }
+        return (data, http)
     }
 
     private func downloadBoundedCloudImage(from url: URL, maxBytes: Int) async throws -> Data {
@@ -3835,9 +3667,6 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         }
         for try await chunk in chunks {
             try Task.checkCancellation()
-            if buffer.count + chunk.count > maxBytes {
-                throw ZDRTransportError.frameTooLarge
-            }
             buffer.append(chunk)
         }
         guard !buffer.isEmpty else {
@@ -3936,8 +3765,6 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
             return "Cloud sandboxes are not enabled on this account yet."
         case "insufficient_scope":
             return "This API key does not have permission for cloud sandboxes."
-        case "insufficient_balance":
-            return "No usage credit remaining on this account."
         case "limit_reached":
             return "You reached the maximum number of sandboxes for your account."
         case "capacity_exhausted":

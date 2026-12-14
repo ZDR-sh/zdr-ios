@@ -764,41 +764,29 @@ public actor HostedAgentHTTPTransport: HostedAgentTransport {
         text: String
     ) async -> HostedAgentTurnStream {
         let (stream, continuation) = AsyncThrowingStream<HostedAgentTurnEvent, Error>.makeStream()
-        let body: Data
-        do {
-            // The request body is the chat completion the route documents: the
-            // conversation to append to, the turn the client will name it by,
-            // and the streaming options the route forces anyway.
-            body = try JSONSerialization.data(withJSONObject: [
-                "model": model,
-                "messages": [["role": "user", "content": text]],
-                "stream": true,
-                "stream_options": ["include_usage": true],
-                "conversation_id": conversationID,
-                "turn_id": turnID,
-            ])
-        } catch {
-            continuation.finish(throwing: HostedAgentError(kind: .invalidResponse))
-            return HostedAgentTurnStream(events: stream) { continuation.finish() }
-        }
         let session = self.session
         let initialAccount = await accountIdentifier()
-        let initialRequest: URLRequest
-        do {
-            initialRequest = try makeTurnRequest(body: body, account: initialAccount)
-        } catch {
-            continuation.finish(throwing: error)
-            return HostedAgentTurnStream(events: stream) { continuation.finish() }
-        }
 
         let task = Task { [weak self] in
             do {
-                var currentRequest = initialRequest
+                let body = try JSONSerialization.data(withJSONObject: [
+                    "model": model,
+                    "messages": [["role": "user", "content": text]],
+                    "stream": true,
+                    "stream_options": ["include_usage": true],
+                    "conversation_id": conversationID,
+                    "turn_id": turnID,
+                ])
+                guard let transportForInit = self else {
+                    continuation.finish()
+                    return
+                }
+                var currentRequest = try await transportForInit.makeTurnRequest(body: body, account: initialAccount)
                 var retriedCSRF = false
                 var retriedAccount = false
                 var retriedSession = false
 
-                var opened: ZDRChunkedHTTPStreamDelegate.OpenResult?
+                var opened: ZDRChunkedHTTPStreamDelegate.OpenResult!
                 while opened == nil {
                     try Task.checkCancellation()
                     let (http, chunks) = try await ZDRChunkedHTTPStreamDelegate.open(
@@ -853,16 +841,11 @@ public actor HostedAgentHTTPTransport: HostedAgentTransport {
                             continue
                         }
                         try Self.validate(http: http, data: errorData)
-                        continuation.finish()
-                        return
                     }
                     opened = (http, chunks)
                 }
 
-                guard let (_, chunks) = opened else {
-                    continuation.finish()
-                    return
-                }
+                let (_, chunks) = opened!
 
                 // Chunked SSE line scanning: splits on `0x0A` across Data slices
                 // while enforcing the 4 MiB line/frame ceiling without byte-by-byte
@@ -932,26 +915,21 @@ public actor HostedAgentHTTPTransport: HostedAgentTransport {
                 if let frame = parser.finish(),
                    let event = HostedAgentTurnFrameDecoder.event(for: frame) {
                     continuation.yield(event)
-                    switch event {
-                    case .done, .failure:
+                    if case .done = event {
                         continuation.finish()
                         return
-                    default:
-                        break
+                    }
+                    if case .failure = event {
+                        continuation.finish()
+                        return
                     }
                 }
                 // A stream that ends without [DONE] is a drop, not a success.
                 continuation.finish(throwing: HostedAgentError(kind: .streamClosed, detail: "the stream ended without [DONE]"))
             } catch is CancellationError {
                 continuation.finish()
-            } catch let error as HostedAgentError {
-                continuation.finish(throwing: error)
-            } catch let error as URLError {
-                continuation.finish(throwing: Self.map(error))
-            } catch let error as ZDRTransportError {
-                continuation.finish(throwing: Self.map(error))
             } catch {
-                continuation.finish(throwing: HostedAgentError(kind: .streamClosed, detail: String(describing: error)))
+                continuation.finish(throwing: Self.mapTurnStreamError(error))
             }
         }
 
@@ -961,6 +939,19 @@ public actor HostedAgentHTTPTransport: HostedAgentTransport {
             task.cancel()
             continuation.finish()
         }
+    }
+
+    internal nonisolated static func mapTurnStreamError(_ error: Error) -> HostedAgentError {
+        if let hosted = error as? HostedAgentError {
+            return hosted
+        }
+        if let transportErr = error as? ZDRTransportError {
+            return Self.map(transportErr)
+        }
+        if let urlErr = error as? URLError {
+            return Self.map(urlErr)
+        }
+        return HostedAgentError(kind: .streamClosed, detail: String(describing: error))
     }
 
     private func refreshTurnCookies(on request: URLRequest, url: URL) -> URLRequest {

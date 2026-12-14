@@ -242,7 +242,7 @@ struct CreateCloudSandboxSheetView: View {
                             message: errorMessage,
                             tone: .danger,
                             actionTitle: "Dismiss",
-                            onAction: { model.dismissError() }
+                            onAction: model.dismissError
                         )
                         .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
                         .listRowBackground(Color.clear)
@@ -274,14 +274,7 @@ struct CreateCloudSandboxSheetView: View {
                 }
 
                 ToolbarItem(placement: .confirmationAction) {
-                    Button {
-                        Task {
-                            if let created = await model.submitCreate() {
-                                onCreated?(created)
-                                dismiss()
-                            }
-                        }
-                    } label: {
+                    Button(action: handleSubmitCreate) {
                         if model.isSubmitting {
                             ProgressView().controlSize(.small)
                         } else {
@@ -300,8 +293,15 @@ struct CreateCloudSandboxSheetView: View {
         .onChange(of: model.selectedImageName) { _, _ in
             model.reconcileSizeForSelectedImage()
         }
-        .sensoryFeedback(trigger: model.selectionTick) {
-            hapticsEnabled ? .selection : nil
+        .zdrSensoryFeedback(.selection, trigger: model.selectionTick, enabled: hapticsEnabled)
+    }
+
+    internal func handleSubmitCreate() {
+        Task {
+            if let created = await model.submitCreate() {
+                onCreated?(created)
+                dismiss()
+            }
         }
     }
 
@@ -434,9 +434,7 @@ struct CreateCloudSandboxSheetView: View {
         let isSelected = model.selectedSnapshot?.id == snapshot.id
         let subtitle = Self.snapshotSubtitle(for: snapshot)
 
-        return Button {
-            model.selectSnapshot(snapshot.id)
-        } label: {
+        return Button { model.selectSnapshot(snapshot.id) } label: {
             HStack(alignment: .center, spacing: ZDRSpacing.sm) {
                 rowIcon(
                     snapshot.gallery ? "sparkles.rectangle.stack" : "square.stack",
@@ -486,9 +484,7 @@ struct CreateCloudSandboxSheetView: View {
         Section {
             ForEach(model.compatibleSizes) { size in
                 let isSelected = model.selectedSize == size
-                Button {
-                    model.selectSize(size)
-                } label: {
+                Button { model.selectSize(size) } label: {
                     HStack(alignment: .center, spacing: ZDRSpacing.sm) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(size.displayName)

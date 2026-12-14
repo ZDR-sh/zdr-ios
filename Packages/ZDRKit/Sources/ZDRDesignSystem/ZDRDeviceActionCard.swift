@@ -153,9 +153,7 @@ public struct ZDRDeviceActionCard: View {
     private var stateContent: some View {
         switch state {
         case .idle:
-            Button {
-                triggerPrimaryAction()
-            } label: {
+            Button(action: triggerPrimaryAction) {
                 Text(actionTitle)
                     .font(ZDRTypography.control)
                     .foregroundStyle(ZDRColor.primaryActionInk)
@@ -261,9 +259,7 @@ public struct ZDRDeviceActionCard: View {
     }
 
     private var retryButton: some View {
-        Button {
-            triggerPrimaryAction()
-        } label: {
+        Button(action: triggerPrimaryAction) {
             Text("Retry")
                 .font(ZDRTypography.control)
                 .foregroundStyle(ZDRColor.inkPrimary)
@@ -284,9 +280,7 @@ public struct ZDRDeviceActionCard: View {
     }
 
     private var openSettingsButton: some View {
-        Button {
-            triggerOpenSettings()
-        } label: {
+        Button(action: triggerOpenSettings) {
             Text("Open Settings")
                 .font(ZDRTypography.control)
                 .foregroundStyle(ZDRColor.primaryActionInk)

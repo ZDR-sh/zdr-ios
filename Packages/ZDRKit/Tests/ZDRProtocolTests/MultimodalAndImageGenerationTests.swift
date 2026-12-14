@@ -116,7 +116,7 @@ struct MultimodalAndImageGenerationTests {
 
     @Test("SessionHistoryPolicy posture summaries are crisp plain English with zero jargon or em dashes")
     func sessionHistoryPolicyCopyCompliance() {
-        #expect(SessionHistoryPolicy.encryptedOnDevice.postureSummary == "Encrypted on this iPhone")
+        #expect(SessionHistoryPolicy.encryptedOnDevice.postureSummary == "Encrypted on this device")
         #expect(SessionHistoryPolicy.autoBurn24Hours.postureSummary == "Auto-burns after 24 hours")
         #expect(SessionHistoryPolicy.ephemeralRAMOnly.postureSummary == "Temporary · Cleared on quit")
 

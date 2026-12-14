@@ -357,6 +357,7 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
     private let autoReconnectEnabled: Bool
     private let maxReconnectAttempts: Int?
     private let happyEyeballsHeadStartSeconds: TimeInterval
+    private let nowProvider: @Sendable () -> Date
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
@@ -404,7 +405,8 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
         reconnectJitterFraction: Double = RemotePQCHarnessTransport.defaultReconnectJitterFraction,
         autoReconnectEnabled: Bool = true,
         maxReconnectAttempts: Int? = nil,
-        happyEyeballsHeadStartSeconds: TimeInterval = RemotePQCHarnessTransport.defaultHappyEyeballsHeadStartSeconds
+        happyEyeballsHeadStartSeconds: TimeInterval = RemotePQCHarnessTransport.defaultHappyEyeballsHeadStartSeconds,
+        nowProvider: @escaping @Sendable () -> Date = Date.init
     ) {
         self.pairedHarness = pairedHarness
         self.identityStore = identityStore
@@ -422,6 +424,7 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
         self.autoReconnectEnabled = autoReconnectEnabled
         self.maxReconnectAttempts = maxReconnectAttempts
         self.happyEyeballsHeadStartSeconds = max(0.01, happyEyeballsHeadStartSeconds)
+        self.nowProvider = nowProvider
 
         let initialMode: HarnessTransportMode
         if connectionPreference == .automatic,
@@ -571,14 +574,11 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
             eventContinuation.yield(result.readyEvent)
 
             startBackgroundTasks(link: result.link, generation: generation)
-        } catch let err as ZDRTransportError {
-            if Self.isTerminalError(err) {
+        } catch {
+            let mapped = (error as? ZDRTransportError) ?? .networkFailure(error.localizedDescription)
+            if Self.isTerminalError(mapped) {
                 isPermanentlyStopped = true
             }
-            transition(to: .failed(err))
-            throw err
-        } catch {
-            let mapped = ZDRTransportError.networkFailure(error.localizedDescription)
             transition(to: .failed(mapped))
             throw mapped
         }
@@ -650,7 +650,8 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
         }
 
         // Proactively rotate session keys before soft limits are crossed.
-        if let currentSession = session, currentSession.needsRekey(), !rekeyInFlight {
+        let now = nowProvider()
+        if let currentSession = session, currentSession.needsRekey(now: now), !rekeyInFlight {
             try await initiateRekeyLocked(link: link)
         }
 
@@ -664,7 +665,7 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
             guard var currentSession = session else {
                 throw ZDRTransportError.notConnected
             }
-            sealedFrame = try currentSession.seal(frameType: .commandEnvelope, plaintext: payload)
+            sealedFrame = try currentSession.seal(frameType: .commandEnvelope, plaintext: payload, now: now)
             session = currentSession
         } catch let err as ZDRCryptoError {
             throw mapCryptoError(err)
@@ -721,24 +722,21 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
         )
         let payload = try encoder.encode(revokeMsg)
 
-        if let link = activeLink, var currentSession = session {
-            // Clear stored reference BEFORE zeroizeKeys() so CoW refcount is 1 for in-place wipe.
-            session = nil
-            activeLink = nil
-            if let frame = try? currentSession.seal(frameType: .revokePairing, plaintext: payload) {
+        // Clear stored references BEFORE zeroizeKeys() so CoW refcount is 1 for in-place wipe.
+        let link = activeLink
+        var currentSession = session
+        activeLink = nil
+        session = nil
+        if let link, var activeSession = currentSession {
+            if let frame = try? activeSession.seal(frameType: .revokePairing, plaintext: payload) {
                 try? await link.send(.binary(frame))
             }
-            currentSession.zeroizeKeys()
-            await link.close()
+            activeSession.zeroizeKeys()
+            currentSession = nil
         } else {
-            var oldSession = session
-            session = nil
-            oldSession?.zeroizeKeys()
-            if let link = activeLink {
-                activeLink = nil
-                await link.close()
-            }
+            currentSession?.zeroizeKeys()
         }
+        await link?.close()
         activeDeviceID = nil
 
         receiveTask?.cancel()
@@ -842,6 +840,16 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
         case headStartElapsed
     }
 
+    internal nonisolated static func mapDialTaskError(_ error: Error) -> ZDRTransportError {
+        if let err = error as? ZDRTransportError {
+            return err
+        }
+        if error is CancellationError {
+            return .timeout
+        }
+        return .networkFailure(error.localizedDescription)
+    }
+
     /// Happy-Eyeballs staggered race (`P1.7`): dials LAN first, launches Blind Relay fallback after
     /// `happyEyeballsHeadStartSeconds` (default 350ms) or immediately on fast LAN failure, and cancels
     /// + cleanly closes/zeroizes whichever leg loses the race.
@@ -876,12 +884,8 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
                         }
                     )
                     return .connected(index: 0, result)
-                } catch let err as ZDRTransportError {
-                    return .failed(index: 0, err)
-                } catch is CancellationError {
-                    return .failed(index: 0, .timeout)
                 } catch {
-                    return .failed(index: 0, .networkFailure(error.localizedDescription))
+                    return .failed(index: 0, Self.mapDialTaskError(error))
                 }
             }
 
@@ -907,12 +911,8 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
                     do {
                         let result = try await self.dialCandidatesSequentially(fallbacks, identity: identity)
                         return .connected(index: 1, result)
-                    } catch let err as ZDRTransportError {
-                        return .failed(index: 1, err)
-                    } catch is CancellationError {
-                        return .failed(index: 1, .timeout)
                     } catch {
-                        return .failed(index: 1, .networkFailure(error.localizedDescription))
+                        return .failed(index: 1, Self.mapDialTaskError(error))
                     }
                 }
             }
@@ -1342,7 +1342,8 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
             return false
         }
 
-        if currentSession.needsRekey(), !rekeyInFlight {
+        let now = nowProvider()
+        if currentSession.needsRekey(now: now), !rekeyInFlight {
             do {
                 try await initiateRekeyLocked(link: link)
             } catch {
@@ -1355,17 +1356,15 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
         }
 
         let baselinePongCount = pongCount
-        let nowMs = Int64(Date().timeIntervalSince1970 * 1000).bigEndian
+        let nowMs = Int64(now.timeIntervalSince1970 * 1000).bigEndian
         let pingPayload = withUnsafeBytes(of: nowMs) { Data($0) }
         let frame: Data
         do {
-            frame = try currentSession.seal(frameType: .keepalivePing, plaintext: pingPayload)
+            frame = try currentSession.seal(frameType: .keepalivePing, plaintext: pingPayload, now: now)
             session = currentSession
-        } catch let err as ZDRCryptoError {
-            await handleLinkLoss(error: mapCryptoError(err), generation: generation)
-            return false
         } catch {
-            await handleLinkLoss(error: .protocolViolation, generation: generation)
+            let mapped = (error as? ZDRCryptoError).map(mapCryptoError) ?? .protocolViolation
+            await handleLinkLoss(error: mapped, generation: generation)
             return false
         }
 
@@ -1562,16 +1561,14 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
                     }
                 }
                 return
-            } catch let err as ZDRTransportError {
-                if Self.isTerminalError(err) {
+            } catch {
+                if let err = error as? ZDRTransportError, Self.isTerminalError(err) {
                     isPermanentlyStopped = true
                     reconnectTask = nil
                     transition(to: .failed(err))
                     eventContinuation.finish(throwing: err)
                     return
                 }
-            } catch {
-                // Transient error: continue bounded exponential backoff.
             }
         }
         reconnectTask = nil

@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import os
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -82,7 +83,7 @@ public enum SessionHistoryPolicy: String, Codable, Sendable, CaseIterable, Hasha
 
     public var postureSummary: String {
         switch self {
-        case .encryptedOnDevice: "Encrypted on this iPhone"
+        case .encryptedOnDevice: "Encrypted on this device"
         case .autoBurn24Hours: "Auto-burns after 24 hours"
         case .ephemeralRAMOnly: "Temporary · Cleared on quit"
         }
@@ -679,7 +680,15 @@ public enum ZDRQAScene: String, Sendable, CaseIterable {
 @Observable
 public final class StreamingDraftStore {
     public var messageID: String?
-    public var text: String = ""
+    public var text: String = "" {
+        didSet {
+            let nonEmpty = !text.isEmpty
+            if hasText != nonEmpty {
+                hasText = nonEmpty
+            }
+        }
+    }
+    public private(set) var hasText: Bool = false
     public var reasoning: String = ""
     public var reasoningWordCount: Int = 0
     public var isActive: Bool = false
@@ -750,6 +759,7 @@ public actor SessionVaultPersistenceQueue {
 
     private let localVault: EphemeralLocalVault
     private let debounceNanoseconds: UInt64
+    private let onWriteFailure: (@Sendable () -> Void)?
 
     private var burnGeneration: UInt64 = 0
     private var pendingSessions: [String: (session: ConversationSession, generation: UInt64)] = [:]
@@ -762,10 +772,12 @@ public actor SessionVaultPersistenceQueue {
 
     public init(
         localVault: EphemeralLocalVault,
-        debounceNanoseconds: UInt64 = SessionVaultPersistenceQueue.defaultDebounceNanoseconds
+        debounceNanoseconds: UInt64 = SessionVaultPersistenceQueue.defaultDebounceNanoseconds,
+        onWriteFailure: (@Sendable () -> Void)? = nil
     ) {
         self.localVault = localVault
         self.debounceNanoseconds = debounceNanoseconds
+        self.onWriteFailure = onWriteFailure
     }
 
     public func currentBurnGeneration() -> UInt64 {
@@ -955,6 +967,7 @@ public actor SessionVaultPersistenceQueue {
                   !deletedSessionIDs.contains(sessionID),
                   pendingSessions[sessionID] == nil {
             dirtySessionsToRetry[sessionID] = (session, expectedGeneration)
+            onWriteFailure?()
         }
     }
 }
@@ -982,7 +995,9 @@ public final class HarnessCoordinator {
     public var cloudAuthState: CloudAuthState = .signedOut
     public var cloudAuthError: String?
     public var accountBalanceEur: Double?
-    public private(set) var accountProfile: ZdrAccountProfile?
+    public private(set) var accountProfile: ZdrAccountProfile? {
+        didSet { syncTelemetryPolicy() }
+    }
     public private(set) var usageSummary: ZdrUsageSummary?
     public var cloudBetaEnabled: Bool = false
     public var cloudBetaStatus: CloudBetaStatus?
@@ -992,7 +1007,17 @@ public final class HarnessCoordinator {
     public var cloudSandboxGallerySnapshots: [CloudSandboxSnapshot] = []
     public var isLoadingCloudSandboxes: Bool = false
     public var isSubmittingCloudSandboxAction: Bool = false
-    public var cloudSandboxOperationError: String?
+    public var cloudSandboxOperationError: String? {
+        didSet {
+            if let message = cloudSandboxOperationError, !message.isEmpty {
+                recordTelemetryError(
+                    category: .tool,
+                    errorCode: "tool.sandbox_operation_failed",
+                    summary: "Cloud sandbox operation failed"
+                )
+            }
+        }
+    }
     public var models: [ZdrModelInfo] = ZDRModelCatalog.builtinModels {
         didSet {
             modelsByID = Dictionary(
@@ -1322,6 +1347,21 @@ public final class HarnessCoordinator {
     public var disableKeyboardLearning: Bool = true {
         didSet { savePreferences() }
     }
+    public var telemetryEnabled: Bool = true {
+        didSet {
+            telemetryReporter.isUserEnabled = telemetryEnabled
+            savePreferences()
+        }
+    }
+    private var deviceLoginTelemetryRequired: Bool = false {
+        didSet { syncTelemetryPolicy() }
+    }
+    public var isTelemetryRequiredByPolicy: Bool {
+        accountProfile?.telemetryRequired == true || deviceLoginTelemetryRequired
+    }
+    public var isTelemetryEffectivelyEnabled: Bool {
+        isTelemetryRequiredByPolicy || telemetryEnabled
+    }
 
     // MARK: - Computed Presentation Helpers
 
@@ -1443,7 +1483,8 @@ public final class HarnessCoordinator {
         }
         let hasGeneratingImage = messages.last?.generatedImages.contains(where: \.isGenerating) == true
         let hasActiveToolCalls = messages.last?.toolCalls.contains(where: \.isRunning) == true
-        let hasLiveStreamingText = !streamingDraft.text.isEmpty
+        let hasLiveStreamingText = streamingDraft.hasText
+        _ = hostedAgentStoreVersion
         let hostedStore = hostedAgentStoreStorage
         let input = ZDRLiveActivityInput(
             isGenerating: isGenerating,
@@ -1453,14 +1494,31 @@ public final class HarnessCoordinator {
             activeStatusVerb: activeStatusVerb,
             activeTargetCategory: targetCategory,
             hasPendingApproval: hasActiveApproval,
-            isHostedAgentStreaming: hostedStore?.isStreaming == true,
-            isHostedAgentProvisioning: hostedStore?.agent?.state.isProvisioning == true,
+            isHostedAgentStreaming: hostedStore?.isSending == true
+                || hostedStore?.isStreaming == true
+                || hostedStore?.activeRun != nil,
+            isHostedAgentProvisioning: hostedStore?.agent?.state.isProvisioning == true
+                || hostedStore?.isWorkingOnAgent == true,
             hasHostedAgentPendingApproval: hostedStore.map { !$0.pendingApprovals.isEmpty } ?? false
         )
         return ZDRLiveActivitySnapshotBuilder.buildContentState(
             from: input,
             startedAt: startedAt ?? now
         )
+    }
+
+    /// Returns `true` when either the primary conversation or hosted agent ended in an error state
+    /// so background Live Activity completion displays `"Needs attention"` instead of `"Ready"`.
+    public var hasLiveActivityFailure: Bool {
+        _ = hostedAgentStoreVersion
+        if bannerError != nil {
+            return true
+        }
+        if let hostedError = hostedAgentStoreStorage?.lastError,
+           !hostedError.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return true
+        }
+        return false
     }
 
     // MARK: - Private Dependencies & Tasks
@@ -1476,6 +1534,7 @@ public final class HarnessCoordinator {
     private let bonjourDiscovery: BonjourHarnessDiscovery
     private let networkPathMonitor: any RemoteNetworkPathMonitoring
     private let cloudTransport: ZDRCloudTransport
+    public let telemetryReporter: ZDRClientTelemetryReporter
     private let customImageGenerator: (any ZDRImageGenerating)?
     private let svgRasterizer: ZDRCloudImageGenerator.SVGRasterizer
     private let voiceDictationEngine: any ZDRVoiceDictationEngine
@@ -1496,7 +1555,13 @@ public final class HarnessCoordinator {
     @ObservationIgnored private var vaultBurnGeneration: UInt64 = 0
     @ObservationIgnored private var cloudAuthGeneration: UInt64 = 0
     @ObservationIgnored private var isDeviceLoginPollInFlight: Bool = false
-    @ObservationIgnored private var redactionAPIKeySnapshot: String?
+    @ObservationIgnored private let telemetryTokenBox = OSAllocatedUnfairLock<String?>(initialState: nil)
+    @ObservationIgnored private var redactionAPIKeySnapshot: String? {
+        didSet {
+            let snapshot = redactionAPIKeySnapshot
+            telemetryTokenBox.withLock { $0 = snapshot }
+        }
+    }
     @ObservationIgnored private var hasLoadedRedactionAPIKeySnapshot: Bool = false
     @ObservationIgnored private var isSceneActive: Bool = true
     @ObservationIgnored private var hasBootstrapped: Bool = false
@@ -1505,7 +1570,12 @@ public final class HarnessCoordinator {
     @ObservationIgnored private var sandboxWorkspaceFilesCache: [String: [WorkspaceFileEntry]] = [:]
     @ObservationIgnored private var activeSandboxEventSubscriptions: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var lastSyncedVaultMode: ZDRStorageMode?
-    @ObservationIgnored internal var hostedAgentStoreStorage: HostedAgentStore?
+    public private(set) var hostedAgentStoreVersion: UInt64 = 0
+    @ObservationIgnored internal var hostedAgentStoreStorage: HostedAgentStore? {
+        didSet {
+            hostedAgentStoreVersion &+= 1
+        }
+    }
     @ObservationIgnored private var hostedAgentStoreKey: String?
     @ObservationIgnored private var cachedVoiceLanguages: [ZDRVoiceLanguageOption]?
     @ObservationIgnored private var deliveredNotificationDedupKeys: Set<String> = []
@@ -1573,7 +1643,8 @@ public final class HarnessCoordinator {
         keyboardLanguageProvider: (@MainActor () -> String?)? = nil,
         preferredLanguagesProvider: (@Sendable () -> [String])? = nil,
         supportedVoiceLocalesProvider: (@Sendable () -> Set<Locale>?)? = nil,
-        voiceLanguageOptionsProvider: (@Sendable () -> [ZDRVoiceLanguageOption])? = nil
+        voiceLanguageOptionsProvider: (@Sendable () -> [ZDRVoiceLanguageOption])? = nil,
+        telemetryReporter: ZDRClientTelemetryReporter? = nil
     ) {
         self.keychain = keychain
         self.userDefaults = userDefaults
@@ -1607,7 +1678,34 @@ public final class HarnessCoordinator {
             keychain: keychain,
             vaultDirectoryURL: vaultDirectoryURL
         )
-        self.persistenceQueue = SessionVaultPersistenceQueue(localVault: self.localVault)
+        let resolvedCloudTransport: ZDRCloudTransport
+        if let cloudTransport {
+            resolvedCloudTransport = cloudTransport
+        } else {
+            resolvedCloudTransport = try! ZDRCloudTransport()
+        }
+        self.cloudTransport = resolvedCloudTransport
+        let resolvedTelemetryReporter: ZDRClientTelemetryReporter
+        if let telemetryReporter {
+            resolvedTelemetryReporter = telemetryReporter
+        } else {
+            let tokenBox = self.telemetryTokenBox
+            resolvedTelemetryReporter = ZDRClientTelemetryReporter(
+                transport: ZDRHTTPTelemetryTransport(apiOrigin: resolvedCloudTransport.origin),
+                tokenProvider: { tokenBox.withLock { $0 } }
+            )
+        }
+        self.telemetryReporter = resolvedTelemetryReporter
+        self.persistenceQueue = SessionVaultPersistenceQueue(
+            localVault: self.localVault,
+            onWriteFailure: {
+                resolvedTelemetryReporter.record(
+                    category: .runtime,
+                    errorCode: "runtime.vault_save_failed",
+                    summary: "Encrypted local vault persistence failed"
+                )
+            }
+        )
         self.burnService = VaultBurnService(vault: self.localVault, keychain: keychain)
         self.bonjourDiscovery = BonjourHarnessDiscovery()
         self.pairingClient = RemotePairingClient(
@@ -1616,13 +1714,10 @@ public final class HarnessCoordinator {
             connector: wsConnector,
             allowLoopbackForTesting: allowLoopbackForTesting
         )
-        if let cloudTransport {
-            self.cloudTransport = cloudTransport
-        } else {
-            self.cloudTransport = try! ZDRCloudTransport()
-        }
 
         loadPreferences()
+        self.telemetryReporter.isUserEnabled = telemetryEnabled
+        syncTelemetryPolicy()
 
         #if DEBUG
         if let qaScene = ZDRQAScene.fromArguments() {
@@ -1633,10 +1728,10 @@ public final class HarnessCoordinator {
 
     // MARK: - Lifecycle Bootstrap
 
-    public func bootstrap() async {
+    public func bootstrap(arguments: [String] = ProcessInfo.processInfo.arguments) async {
         #if DEBUG
         // Skip live network bootstrap when running deterministic Simulator QA fixture scenes.
-        if ZDRQAScene.fromArguments() != nil {
+        if ZDRQAScene.fromArguments(arguments) != nil {
             return
         }
         #endif
@@ -1658,7 +1753,7 @@ public final class HarnessCoordinator {
         #if DEBUG
         // Support automated Simulator live loopback launch via arguments (DEBUG only):
         // --loopback-port <port> --loopback-token <token>
-        let args = ProcessInfo.processInfo.arguments
+        let args = arguments
         if let portIdx = args.firstIndex(of: "--loopback-port"),
            let tokIdx = args.firstIndex(of: "--loopback-token"),
            args.indices.contains(portIdx + 1),
@@ -2392,6 +2487,12 @@ public final class HarnessCoordinator {
                 if mapped != .cancelled {
                     self.dictationError = mapped.localizedDescription
                     self.dictationErrorRequiresSettings = mapped.requiresSettingsPermission
+                    self.recordTelemetryError(
+                        category: .tool,
+                        errorCode: "tool.voice_dictation_error",
+                        summary: mapped.localizedDescription,
+                        context: ["requires_settings": .bool(mapped.requiresSettingsPermission)]
+                    )
                 }
             }
         }
@@ -2434,7 +2535,7 @@ public final class HarnessCoordinator {
     /// Gracefully stops active on-device voice dictation, flushing trailing speech cleanly
     /// and preserving `composerDraft` with zero audio retention.
     public func stopVoiceDictation() {
-        let wasCapturing = isDictating || dictationTask != nil
+        let wasCapturing = isDictating || dictationTask != nil || isStoppingDictation
         let wasPaused = isDictationPaused
         guard wasCapturing || wasPaused else { return }
 
@@ -2449,30 +2550,60 @@ public final class HarnessCoordinator {
             return
         }
 
+        if isStoppingDictation, dictationStopTask != nil {
+            return
+        }
+
         let generation = dictationGeneration
         isStoppingDictation = true
         let engine = voiceDictationEngine
         let activeStreamTask = dictationTask
         dictationStopTask?.cancel()
         dictationStopTask = Task { [weak self] in
-            await engine.stopDictation()
-            guard let self, self.dictationGeneration == generation else { return }
-            // Drain all already-yielded trailing events (`.detectedLocale`, `.revisedSegment`,
-            // `.finalTranscript`, `.stopped`) on MainActor before cancelling any stream that
-            // did not close automatically on `stopDictation()`.
-            for _ in 0..<16 {
-                if !self.isStoppingDictation || self.dictationGeneration != generation {
-                    break
-                }
+            await self?.drainStopVoiceDictation(
+                generation: generation,
+                engine: engine,
+                activeStreamTask: activeStreamTask
+            )
+        }
+    }
+
+    /// Stops dictation if active or paused and awaits completion of any trailing speech flush.
+    public func stopVoiceDictationAndFlush() async {
+        if isDictating || isDictationPaused || isStoppingDictation || dictationTask != nil {
+            stopVoiceDictation()
+            await dictationStopTask?.value
+        }
+    }
+
+    private func drainStopVoiceDictation(
+        generation: UInt64,
+        engine: any ZDRVoiceDictationEngine,
+        activeStreamTask: Task<Void, Never>?
+    ) async {
+        await engine.stopDictation()
+        guard dictationGeneration == generation else { return }
+        // Drain all already-yielded trailing events (`.detectedLocale`, `.revisedSegment`,
+        // `.finalTranscript`, `.stopped`) on MainActor before cancelling any stream that
+        // did not close automatically on `stopDictation()`. Under normal conditions this
+        // exits on the first iteration once `.stopped` arrives; under heavy MainActor load
+        // it waits up to ~1.5s before forcibly cancelling so trailing punctuation is never lost.
+        for attempt in 0..<158 {
+            if !isStoppingDictation || dictationGeneration != generation {
+                break
+            }
+            if attempt < 8 {
                 await Task.yield()
+            } else {
+                try? await Task.sleep(for: .milliseconds(10))
             }
-            guard self.dictationGeneration == generation else { return }
-            self.composerDraft = self.voiceTranscriptAccumulator.commitCurrentSegment()
-            self.isStoppingDictation = false
-            activeStreamTask?.cancel()
-            if self.dictationTask == activeStreamTask {
-                self.dictationTask = nil
-            }
+        }
+        guard dictationGeneration == generation else { return }
+        composerDraft = voiceTranscriptAccumulator.commitCurrentSegment()
+        isStoppingDictation = false
+        activeStreamTask?.cancel()
+        if dictationTask == activeStreamTask {
+            dictationTask = nil
         }
     }
 
@@ -2506,10 +2637,7 @@ public final class HarnessCoordinator {
 
     /// Commits and flushes all dictated text, stops dictation, and sends the composer draft.
     public func sendDictatedDraft() async {
-        if isDictating || isDictationPaused || isStoppingDictation {
-            stopVoiceDictation()
-            await dictationStopTask?.value
-        }
+        await stopVoiceDictationAndFlush()
         await sendDraft()
     }
 
@@ -2865,6 +2993,14 @@ public final class HarnessCoordinator {
                     message = clean.isEmpty
                         ? ZDRImageGenerationError.creationFailed.localizedDescription
                         : clean
+                }
+                if (error as? ZDRImageGenerationError) != .cancelled {
+                    self.recordTelemetryError(
+                        category: .tool,
+                        errorCode: "tool.image_generation_failed",
+                        summary: "Image generation failed",
+                        context: ["style": .string(style.rawValue)]
+                    )
                 }
                 if let mIdx = self.messages.firstIndex(where: { $0.id == messageID }),
                    let iIdx = self.messages[mIdx].generatedImages.firstIndex(where: { $0.id == imageID }) {
@@ -4145,17 +4281,7 @@ public final class HarnessCoordinator {
             latestAttachmentContents: attachmentContents,
             capImageBearingMessages: true
         )
-        if conversationMessages.isEmpty {
-            historyMessages.append(
-                CloudChatMessage(
-                    role: .user,
-                    content: prompt,
-                    imageDataURLs: photos.map(\.dataURL)
-                )
-            )
-        } else {
-            historyMessages.append(contentsOf: conversationMessages)
-        }
+        historyMessages.append(contentsOf: conversationMessages)
 
         let request = CloudChatRequest(
             model: selectedModelID,
@@ -4634,7 +4760,7 @@ public final class HarnessCoordinator {
 
     private static let maxStreamingToolOutputBytes = 64 * 1024
 
-    private static func appendTailBounded(_ chunk: String, to buffer: inout String, limitBytes: Int = maxStreamingToolOutputBytes) {
+    internal static func appendTailBounded(_ chunk: String, to buffer: inout String, limitBytes: Int = maxStreamingToolOutputBytes) {
         guard !chunk.isEmpty else { return }
         buffer.append(chunk)
         if buffer.utf8.count > limitBytes {
@@ -4811,7 +4937,6 @@ public final class HarnessCoordinator {
             var liveStdout = ""
             var liveStderr = ""
             var exitCode = 0
-            var streamFailedWithUnserved = false
             var lastUIUpdate = ContinuousClock.now
 
             func combinedLiveOutput(final: Bool) -> String {
@@ -4860,44 +4985,43 @@ public final class HarnessCoordinator {
                 let partial = combinedLiveOutput(final: false)
                 let finalText = partial.isEmpty ? "Command canceled." : "\(partial)\n(canceled)"
                 return finishTool(output: finalText, isError: true, summaryOverride: "Canceled")
-            } catch let transportErr as ZDRTransportError {
-                switch transportErr {
-                case .serverError(let code) where code == 404 || code == 501:
-                    streamFailedWithUnserved = true
-                case .commandRejected(let code, _) where code == "not_found" || code == "unsupported":
-                    streamFailedWithUnserved = true
-                default:
-                    let errText = SecretScanner.redact(transportErr.localizedDescription).redacted
-                    return finishTool(output: errText, isError: true, summaryOverride: "Error")
-                }
             } catch {
-                let errText = SecretScanner.redact(error.localizedDescription).redacted
-                return finishTool(output: errText, isError: true, summaryOverride: "Error")
-            }
-
-            if streamFailedWithUnserved {
-                do {
-                    let res = try await transport.execCloudSandboxCommand(
-                        identifier: boxIdentifier,
-                        command: command,
-                        cwd: "/workspace"
-                    )
-                    var parts: [String] = []
-                    if !res.stdout.isEmpty { parts.append(res.stdout) }
-                    if !res.stderr.isEmpty { parts.append("stderr:\n\(res.stderr)") }
-                    let combined = parts.isEmpty ? "(no output, exit code \(res.exitCode))" : parts.joined(separator: "\n")
-                    let redacted = SecretScanner.redact(combined).redacted
-                    return finishTool(
-                        output: redacted,
-                        isError: res.exitCode != 0,
-                        summaryOverride: res.exitCode == 0 ? "Exit 0" : "Exit \(res.exitCode)"
-                    )
-                } catch {
+                let isUnservedStream: Bool
+                switch error as? ZDRTransportError {
+                case .serverError(let status) where status == 404 || status == 501:
+                    isUnservedStream = true
+                case .commandRejected(let code, _) where code == "not_found" || code == "unsupported":
+                    isUnservedStream = true
+                default:
+                    isUnservedStream = false
+                }
+                if !isUnservedStream {
                     let errText = SecretScanner.redact(error.localizedDescription).redacted
                     return finishTool(output: errText, isError: true, summaryOverride: "Error")
                 }
             }
-            return finishTool(output: "Command failed.", isError: true, summaryOverride: "Error")
+
+            // Stream endpoint was unserved (404/501): fall back to synchronous exec.
+            do {
+                let res = try await transport.execCloudSandboxCommand(
+                    identifier: boxIdentifier,
+                    command: command,
+                    cwd: "/workspace"
+                )
+                var parts: [String] = []
+                if !res.stdout.isEmpty { parts.append(res.stdout) }
+                if !res.stderr.isEmpty { parts.append("stderr:\n\(res.stderr)") }
+                let combined = parts.isEmpty ? "(no output, exit code \(res.exitCode))" : parts.joined(separator: "\n")
+                let redacted = SecretScanner.redact(combined).redacted
+                return finishTool(
+                    output: redacted,
+                    isError: res.exitCode != 0,
+                    summaryOverride: res.exitCode == 0 ? "Exit 0" : "Exit \(res.exitCode)"
+                )
+            } catch {
+                let errText = SecretScanner.redact(error.localizedDescription).redacted
+                return finishTool(output: errText, isError: true, summaryOverride: "Error")
+            }
 
         case "write_file":
             let path = args.stringValue(forKey: "path")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -5054,7 +5178,8 @@ public final class HarnessCoordinator {
 
     private func resolvePendingSandboxApprovalIfNeeded(
         approved: Bool,
-        matchingChallengeID: String? = nil
+        matchingChallengeID: String? = nil,
+        clearPendingUI: Bool = true
     ) {
         guard let pending = pendingSandboxApprovalContinuation else { return }
         if let matchingChallengeID, pending.challengeID != matchingChallengeID {
@@ -5062,6 +5187,15 @@ public final class HarnessCoordinator {
         }
         cancelledSandboxApprovalChallengeIDs.remove(pending.challengeID)
         pendingSandboxApprovalContinuation = nil
+        if clearPendingUI, pendingApproval?.challengeID == pending.challengeID {
+            pendingApproval = nil
+            isApprovalMinimized = false
+            approvalErrorMessage = nil
+            approvalState = .pending
+            if activeSheet == .approval {
+                activeSheet = nil
+            }
+        }
         pending.continuation.resume(returning: approved)
     }
 
@@ -6054,7 +6188,8 @@ public final class HarnessCoordinator {
         if isLocalSandboxChallenge {
             resolvePendingSandboxApprovalIfNeeded(
                 approved: decision != .deny,
-                matchingChallengeID: challenge.challengeID
+                matchingChallengeID: challenge.challengeID,
+                clearPendingUI: false
             )
             if activeSheet == .approval {
                 activeSheet = nil
@@ -6345,10 +6480,11 @@ public final class HarnessCoordinator {
         case .slowDown(let newInterval):
             interval = max(Double(newInterval), interval)
             return false
-        case .approved(let apiKey, let accountName, _):
+        case .approved(let apiKey, let accountName, _, _, let telemetryRequired):
             activeDeviceLoginCode = nil
             activeDeviceLoginExpiresAt = nil
             cloudAuthError = nil
+            deviceLoginTelemetryRequired = (telemetryRequired == true)
             try await completeCloudSignIn(apiKey: apiKey, fallbackName: accountName)
             return true
         case .denied:
@@ -6470,6 +6606,7 @@ public final class HarnessCoordinator {
         cloudAuthState = .signedOut
         cloudAuthError = nil
         accountBalanceEur = nil
+        deviceLoginTelemetryRequired = false
         clearHostedAgentStateAndCookies()
         cloudBetaStatus = nil
         cloudBetaEnabled = false
@@ -6544,6 +6681,14 @@ public final class HarnessCoordinator {
                     isHostedAgent: true
                 ),
                 requireBackground: false
+            )
+        }
+        store.onTelemetryError = { [weak self] category, errorCode, summary, context in
+            self?.recordTelemetryError(
+                category: category,
+                errorCode: errorCode,
+                summary: summary,
+                context: context
             )
         }
     }
@@ -6625,6 +6770,12 @@ public final class HarnessCoordinator {
             applyEvaluatedReleaseManifest(manifest, currentVersion: currentVersion, now: now, notify: true)
         } catch {
             // Fail-open on transport/fetcher error; surface calm message only on manual force check.
+            recordTelemetryError(
+                category: .updater,
+                errorCode: "updater.manifest_fetch_failed",
+                summary: "Release manifest fetch failed",
+                context: ["forced": .bool(force)]
+            )
             if force {
                 let redacted = SecretScanner.redact(error.localizedDescription).redacted
                     .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -7393,6 +7544,8 @@ public final class HarnessCoordinator {
         sandboxWorkspaceFilesCache.removeAll()
         redactionAPIKeySnapshot = nil
         hasLoadedRedactionAPIKeySnapshot = false
+        deviceLoginTelemetryRequired = false
+        telemetryReporter.resetForBurn()
         clearHostedAgentStateAndCookies()
         deliveredNotificationDedupKeys.removeAll()
         let delivererToClear = notificationDeliverer
@@ -7748,9 +7901,109 @@ public final class HarnessCoordinator {
         pairedHarnesses[idx].connectionLabel = "Reconnecting..."
     }
 
+    // MARK: - Privacy-First Client Diagnostics Telemetry
+
+    public func recordTelemetryError(
+        category: ZDRTelemetryCategory,
+        errorCode: String,
+        summary: String,
+        context: [String: ZDRTelemetryContextValue] = [:]
+    ) {
+        telemetryReporter.record(
+            category: category,
+            errorCode: errorCode,
+            summary: summary,
+            context: context
+        )
+    }
+
+    private func syncTelemetryPolicy() {
+        telemetryReporter.isRequiredByPolicy = isTelemetryRequiredByPolicy
+    }
+
+    private var telemetryTargetKind: String {
+        switch activeTarget {
+        case .zdrCloud:
+            return "cloud"
+        case .cloudSandbox:
+            return "cloud_sandbox"
+        case .loopback:
+            return "loopback"
+        case .pairedHarness:
+            return "paired_harness"
+        }
+    }
+
+    private func recordTransportTelemetry(_ error: Error) {
+        let targetCtx: [String: ZDRTelemetryContextValue] = ["target": .string(telemetryTargetKind)]
+        guard let transportError = error as? ZDRTransportError else {
+            recordTelemetryError(
+                category: .network,
+                errorCode: "network.transport_error",
+                summary: "Transport operation failed",
+                context: targetCtx
+            )
+            return
+        }
+        switch transportError {
+        case .unauthorized:
+            recordTelemetryError(
+                category: .auth,
+                errorCode: "auth.unauthorized",
+                summary: "Authentication rejected",
+                context: targetCtx
+            )
+        case .rateLimited(let retryAfter):
+            recordTelemetryError(
+                category: .network,
+                errorCode: "network.rate_limited",
+                summary: "Rate limit encountered",
+                context: ["target": .string(telemetryTargetKind), "retry_after_s": .int(Int64(retryAfter))]
+            )
+        case .timeout:
+            recordTelemetryError(
+                category: .network,
+                errorCode: "network.timeout",
+                summary: "Transport request timed out",
+                context: targetCtx
+            )
+        case .serverError(let statusCode):
+            recordTelemetryError(
+                category: .network,
+                errorCode: "network.server_error",
+                summary: "Server returned HTTP error",
+                context: ["target": .string(telemetryTargetKind), "status": .int(Int64(statusCode))]
+            )
+        case .zdrRetentionUnverified, .zdrRouteUnavailable:
+            recordTelemetryError(
+                category: .network,
+                errorCode: "network.zdr_verification_failed",
+                summary: "Zero-retention verification failed",
+                context: targetCtx
+            )
+        case .contextWindowExceeded:
+            recordTelemetryError(
+                category: .network,
+                errorCode: "network.context_window_exceeded",
+                summary: "Context window exceeded",
+                context: targetCtx
+            )
+        case .notConnected, .networkFailure, .insufficientBalance:
+            break
+        default:
+            recordTelemetryError(
+                category: .network,
+                errorCode: "network.transport_error",
+                summary: "Transport operation failed",
+                context: targetCtx
+            )
+        }
+    }
+
     // MARK: - Error Mapping
 
     internal func handleTransportError(_ error: Error) {
+        recordTransportTelemetry(error)
         if let transportError = error as? ZDRTransportError {
             switch transportError {
             case .unauthorized:
@@ -7816,6 +8069,7 @@ public final class HarnessCoordinator {
         static let recentVoiceLocales = "sh.zdr.recentVoiceLocales"
         static let notificationPreferences = "sh.zdr.notificationPreferences"
         static let liveActivitiesEnabled = "sh.zdr.liveActivitiesEnabled"
+        static let telemetryEnabled = "sh.zdr.telemetryEnabled"
         static let updateLastCheckedAt = "sh.zdr.appUpdate.lastCheckedAt"
         static let updateLastKnownAppVersion = "sh.zdr.appUpdate.lastKnownAppVersion"
         static let updateFirstObservedVersionKey = "sh.zdr.appUpdate.firstObservedVersionKey"
@@ -7860,6 +8114,9 @@ public final class HarnessCoordinator {
         }
         if userDefaults.object(forKey: PrefKey.liveActivitiesEnabled) != nil {
             liveActivitiesEnabled = userDefaults.bool(forKey: PrefKey.liveActivitiesEnabled)
+        }
+        if userDefaults.object(forKey: PrefKey.telemetryEnabled) != nil {
+            telemetryEnabled = userDefaults.bool(forKey: PrefKey.telemetryEnabled)
         }
         if userDefaults.object(forKey: PrefKey.lockWithFaceID) != nil {
             lockWithFaceID = userDefaults.bool(forKey: PrefKey.lockWithFaceID)
@@ -7915,6 +8172,7 @@ public final class HarnessCoordinator {
         userDefaults.set(appearance.rawValue, forKey: PrefKey.appearance)
         userDefaults.set(hapticsEnabled, forKey: PrefKey.hapticsEnabled)
         userDefaults.set(liveActivitiesEnabled, forKey: PrefKey.liveActivitiesEnabled)
+        userDefaults.set(telemetryEnabled, forKey: PrefKey.telemetryEnabled)
         userDefaults.set(lockWithFaceID, forKey: PrefKey.lockWithFaceID)
         userDefaults.set(requireBiometricsForHighRisk, forKey: PrefKey.requireBiometricsForHighRisk)
         userDefaults.set(disableKeyboardLearning, forKey: PrefKey.disableKeyboardLearning)

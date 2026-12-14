@@ -29,8 +29,28 @@ struct AppUpdateRequiredView: View {
         coordinator.appUpdateStatus.manifest
     }
 
-    private var updateURL: URL {
+    internal var updateURL: URL {
         coordinator.appUpdateStatus.updateURL ?? ZDRAppReleasePolicy.defaultUpdateURL
+    }
+
+    internal func handleConfirmBurnAllLocalData() {
+        burnHapticTick += 1
+        Task {
+            await coordinator.burnAllSessions()
+            ZDRIntentRouter.wipeVolatileCaches()
+        }
+    }
+
+    internal func handleOpenUpdateURL() { handleOpenUpdateURL(urlOpener: nil) }
+    internal func handleOpenUpdateURL(urlOpener: ((URL) -> Void)?) {
+        selectionHapticTick += 1
+        ZDRURLOpening.open(updateURL, using: openURL, override: urlOpener)
+    }
+
+    @ViewBuilder
+    internal var burnConfirmationDialogActions: some View {
+        Button("Burn all local data", role: .destructive, action: handleConfirmBurnAllLocalData)
+        Button("Cancel", role: .cancel) {}
     }
 
     private var latestVersionDisplay: String? {
@@ -83,23 +103,12 @@ struct AppUpdateRequiredView: View {
             isPresented: $showBurnConfirmation,
             titleVisibility: .visible
         ) {
-            Button("Burn all local data", role: .destructive) {
-                burnHapticTick += 1
-                Task {
-                    await coordinator.burnAllSessions()
-                    ZDRIntentRouter.wipeVolatileCaches()
-                }
-            }
-            Button("Cancel", role: .cancel) {}
+            burnConfirmationDialogActions
         } message: {
             Text("This permanently erases all locally stored conversations and memory buffers.")
         }
-        .sensoryFeedback(trigger: selectionHapticTick) {
-            hapticsEnabled ? .selection : nil
-        }
-        .sensoryFeedback(trigger: burnHapticTick) {
-            hapticsEnabled ? .impact(weight: .heavy, intensity: 0.78) : nil
-        }
+        .zdrSensoryFeedback(.selection, trigger: selectionHapticTick, enabled: hapticsEnabled)
+        .zdrSensoryFeedback(.impact(weight: .heavy, intensity: 0.78), trigger: burnHapticTick, enabled: hapticsEnabled)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("updateGate.root")
     }
@@ -190,10 +199,7 @@ struct AppUpdateRequiredView: View {
 
     private var actionsSection: some View {
         VStack(spacing: ZDRSpacing.sm) {
-            Button {
-                selectionHapticTick += 1
-                openURL(updateURL)
-            } label: {
+            Button(action: handleOpenUpdateURL) {
                 Text("Update ZDR.sh")
                     .font(ZDRTypography.control.weight(.semibold))
                     .foregroundStyle(ZDRColor.primaryActionInk)

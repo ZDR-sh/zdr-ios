@@ -1,3 +1,4 @@
+import LocalAuthentication
 import Observation
 import SwiftUI
 #if canImport(UIKit)
@@ -15,6 +16,8 @@ final class ZDRAppSessionController {
     let coordinator: HarnessCoordinator
     let intentRouter: ZDRIntentRouter
     let liveActivityController: ZDRLiveActivityController
+    let crashSentinel: ZDRCrashSentinelStore
+    let metricKitBridge: ZDRMetricKitCrashBridge
     private let appLockGate: any BiometricAuthenticating
     private let overlayPresenter: @MainActor (PrivacyOverlayMode, @escaping @MainActor () -> Void) -> Void
     private let processArgumentsProvider: () -> [String]
@@ -27,12 +30,20 @@ final class ZDRAppSessionController {
     private(set) var pendingNotificationRoute: ZDRNotificationRoute?
     private(set) var hasBootstrapped = false
     @ObservationIgnored private var isBootstrapping = false
+    @ObservationIgnored private var hasEvaluatedCrashSentinel = false
     #if canImport(UIKit)
     @ObservationIgnored private var activeTurnBackgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+    @ObservationIgnored private let beginBackgroundTaskHandler: (String, @escaping @MainActor @Sendable () -> Void) -> UIBackgroundTaskIdentifier
+    @ObservationIgnored private let endBackgroundTaskHandler: (UIBackgroundTaskIdentifier) -> Void
     #endif
     @ObservationIgnored private var activeTurnBackgroundMonitorTask: Task<Void, Never>?
     @ObservationIgnored private var activeTurnBackgroundGeneration: UInt64 = 0
     @ObservationIgnored private var liveActivityTransitionTask: Task<Void, Never>?
+    @ObservationIgnored private var liveActivityObservationTask: Task<Void, Never>?
+    @ObservationIgnored private var liveActivityObservationGeneration: UInt64 = 0
+    @ObservationIgnored private var liveActivityObservationContinuation: CheckedContinuation<Void, Never>?
+    @ObservationIgnored private var liveActivityObservationPendingSignal = false
+    @ObservationIgnored private var currentScenePhase: ScenePhase = .active
     @ObservationIgnored private let backgroundMonitorInterval: Duration
 
     init(
@@ -44,22 +55,46 @@ final class ZDRAppSessionController {
         },
         processArgumentsProvider: @escaping () -> [String] = { ProcessInfo.processInfo.arguments },
         liveActivityController: ZDRLiveActivityController = ZDRLiveActivityController(),
-        backgroundMonitorInterval: Duration = .milliseconds(500)
+        crashSentinel: ZDRCrashSentinelStore = ZDRCrashSentinelStore(),
+        metricKitBridge: ZDRMetricKitCrashBridge? = nil,
+        backgroundMonitorInterval: Duration = .milliseconds(500),
+        beginBackgroundTaskHandler: ((String, @escaping @MainActor @Sendable () -> Void) -> UIBackgroundTaskIdentifier)? = nil,
+        endBackgroundTaskHandler: ((UIBackgroundTaskIdentifier) -> Void)? = nil
     ) {
         self.coordinator = coordinator
         self.intentRouter = intentRouter
         self.liveActivityController = liveActivityController
+        self.crashSentinel = crashSentinel
+        self.metricKitBridge = metricKitBridge ?? ZDRMetricKitCrashBridge(reporter: coordinator.telemetryReporter)
         self.appLockGate = appLockGate
         self.overlayPresenter = overlayPresenter
         self.processArgumentsProvider = processArgumentsProvider
         self.backgroundMonitorInterval = backgroundMonitorInterval
+        #if canImport(UIKit)
+        self.beginBackgroundTaskHandler = beginBackgroundTaskHandler ?? { name, handler in
+            UIApplication.shared.beginBackgroundTask(withName: name, expirationHandler: handler)
+        }
+        self.endBackgroundTaskHandler = endBackgroundTaskHandler ?? { id in
+            UIApplication.shared.endBackgroundTask(id)
+        }
+        #endif
 
         let isQAScene = Self.isQASceneActive(arguments: processArgumentsProvider())
         self.isAppLocked = coordinator.lockWithFaceID && !isQAScene
         liveActivityController.isEnabled = coordinator.liveActivitiesEnabled
+        liveActivityController.onStartFailed = { [weak coordinator] reason in
+            Task { @MainActor in
+                coordinator?.recordTelemetryError(
+                    category: .runtime,
+                    errorCode: "runtime.live_activity_start_failed",
+                    summary: reason
+                )
+            }
+        }
         intentRouter.attachedCoordinator = coordinator
         coordinator.onVaultBurned = { [weak self] in
             ZDRIntentRouter.wipeVolatileCaches()
+            self?.crashSentinel.wipeForBurn()
             self?.endActiveTurnCompletionBackgroundTask()
             self?.enqueueLiveActivityTransition { controller in
                 await controller.endAllImmediatelyForBurn()
@@ -114,6 +149,13 @@ final class ZDRAppSessionController {
     }
 
     func performInitialTask(scenePhase: ScenePhase) async {
+        currentScenePhase = scenePhase
+        metricKitBridge.start()
+        evaluatePreviousCrashSentinelIfNeeded()
+        if scenePhase == .active {
+            markCrashSentinelActive(phase: "active")
+            startForegroundLiveActivityObserverIfNeeded()
+        }
         syncPrivacyOverlay(scenePhase: scenePhase)
         if isAppLocked {
             await unlockApp(scenePhase: scenePhase, userInitiated: false)
@@ -121,6 +163,34 @@ final class ZDRAppSessionController {
         await bootstrapIfUnlocked()
         await drainPendingIntentIfUnlocked()
         drainPendingNotificationRouteIfUnlocked()
+    }
+
+    func handleApplicationWillTerminate() {
+        crashSentinel.markCleanExit()
+    }
+
+    private func evaluatePreviousCrashSentinelIfNeeded() {
+        guard !hasEvaluatedCrashSentinel else { return }
+        hasEvaluatedCrashSentinel = true
+        guard let previous = crashSentinel.consumePreviousUncleanMarker() else { return }
+        coordinator.recordTelemetryError(
+            category: .crash,
+            errorCode: "crash.unclean_termination",
+            summary: "Previous session ended unexpectedly",
+            context: [
+                "prev_version": .string(previous.version),
+                "prev_channel": .string(previous.channel),
+                "last_phase": .string(previous.lastPhase)
+            ]
+        )
+    }
+
+    private func markCrashSentinelActive(phase: String) {
+        crashSentinel.markActive(
+            version: ZDRTelemetryErrorEvent.currentAppVersion(),
+            channel: ZDRTelemetryChannel.detectCurrent().rawValue,
+            phase: phase
+        )
     }
 
     func bootstrapIfUnlocked() async {
@@ -208,9 +278,24 @@ final class ZDRAppSessionController {
         await intentRouter.consumePendingAction(with: coordinator)
     }
 
+    func handleLiveActivitiesSettingChanged(_ enabled: Bool) {
+        liveActivityController.isEnabled = enabled
+        guard currentScenePhase == .active else { return }
+        let snapshot = coordinator.currentLiveActivityContentState(
+            startedAt: liveActivityController.activeWorkStartedAt ?? Date()
+        )
+        enqueueLiveActivityTransition { controller in
+            await controller.handleForegroundSync(activeState: snapshot)
+        }
+        signalForegroundLiveActivityObservation()
+    }
+
     func handleScenePhaseChange(_ newPhase: ScenePhase) {
+        currentScenePhase = newPhase
         switch newPhase {
         case .background:
+            crashSentinel.markCleanExit()
+            stopForegroundLiveActivityObserver()
             coordinator.setSceneActive(false)
             liveActivityController.isEnabled = coordinator.liveActivitiesEnabled
             let snapshot = coordinator.currentLiveActivityContentState(
@@ -229,14 +314,20 @@ final class ZDRAppSessionController {
             }
             syncPrivacyOverlay(scenePhase: newPhase)
         case .inactive:
+            markCrashSentinelActive(phase: "inactive")
             syncPrivacyOverlay(scenePhase: newPhase)
         case .active:
+            markCrashSentinelActive(phase: "active")
             endActiveTurnCompletionBackgroundTask()
             coordinator.setSceneActive(true)
             liveActivityController.isEnabled = coordinator.liveActivitiesEnabled
+            let foregroundSnapshot = coordinator.currentLiveActivityContentState(
+                startedAt: liveActivityController.activeWorkStartedAt ?? Date()
+            )
             enqueueLiveActivityTransition { controller in
-                await controller.handleEnterForeground()
+                await controller.handleEnterForeground(activeState: foregroundSnapshot)
             }
+            startForegroundLiveActivityObserverIfNeeded()
             syncPrivacyOverlay(scenePhase: newPhase)
             if isAppLocked {
                 if !requiresManualUnlockRetry {
@@ -259,6 +350,84 @@ final class ZDRAppSessionController {
         }
     }
 
+    private func startForegroundLiveActivityObserverIfNeeded() {
+        guard liveActivityObservationTask == nil else {
+            signalForegroundLiveActivityObservation()
+            return
+        }
+        liveActivityObservationPendingSignal = false
+        liveActivityObservationGeneration &+= 1
+        let observerGen = liveActivityObservationGeneration
+        liveActivityObservationTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.liveActivityObservationGeneration == observerGen {
+                    self.liveActivityObservationTask = nil
+                }
+            }
+            while !Task.isCancelled {
+                guard let self, self.currentScenePhase != .background else { break }
+                let snapshot = withObservationTracking {
+                    self.liveActivityController.isEnabled = self.coordinator.liveActivitiesEnabled
+                    return self.coordinator.currentLiveActivityContentState(
+                        startedAt: self.liveActivityController.activeWorkStartedAt ?? Date()
+                    )
+                } onChange: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        self?.signalForegroundLiveActivityObservation()
+                    }
+                }
+                self.enqueueLiveActivityTransition { controller in
+                    await controller.handleForegroundSync(activeState: snapshot)
+                }
+                await self.waitForForegroundLiveActivitySignal()
+            }
+        }
+    }
+
+    private func stopForegroundLiveActivityObserver() {
+        liveActivityObservationGeneration &+= 1
+        liveActivityObservationTask?.cancel()
+        liveActivityObservationTask = nil
+        liveActivityObservationPendingSignal = false
+        if let continuation = liveActivityObservationContinuation {
+            liveActivityObservationContinuation = nil
+            continuation.resume()
+        }
+    }
+
+    private func signalForegroundLiveActivityObservation() {
+        if let continuation = liveActivityObservationContinuation {
+            liveActivityObservationContinuation = nil
+            continuation.resume()
+        } else {
+            liveActivityObservationPendingSignal = true
+        }
+    }
+
+    private func waitForForegroundLiveActivitySignal() async {
+        if liveActivityObservationPendingSignal {
+            liveActivityObservationPendingSignal = false
+            return
+        }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled || self.liveActivityObservationPendingSignal {
+                    self.liveActivityObservationPendingSignal = false
+                    continuation.resume()
+                } else {
+                    self.liveActivityObservationContinuation = continuation
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                if let continuation = self?.liveActivityObservationContinuation {
+                    self?.liveActivityObservationContinuation = nil
+                    continuation.resume()
+                }
+            }
+        }
+    }
+
     private func enqueueLiveActivityTransition(
         _ work: @escaping @MainActor (ZDRLiveActivityController) async -> Void
     ) {
@@ -277,7 +446,7 @@ final class ZDRAppSessionController {
         endActiveTurnCompletionBackgroundTask()
         activeTurnBackgroundGeneration &+= 1
         let generation = activeTurnBackgroundGeneration
-        let taskID = UIApplication.shared.beginBackgroundTask(withName: "sh.zdr.ios.activeTurnCompletion") { [weak self] in
+        let taskID = beginBackgroundTaskHandler("sh.zdr.ios.activeTurnCompletion") { [weak self] in
             self?.endActiveTurnCompletionBackgroundTask(matchingGeneration: generation)
         }
         guard taskID != .invalid else { return }
@@ -288,19 +457,30 @@ final class ZDRAppSessionController {
         activeTurnBackgroundMonitorTask = Task { @MainActor [weak self] in
             await initialTransitionTask?.value
             let maxWaitChecks = 56 // Bounded to ~28s well inside iOS background execution window.
-            for _ in 0..<maxWaitChecks {
+            var lastCheckedEnabled = self?.coordinator.liveActivitiesEnabled
+            var lastCheckedSnapshot = self?.liveActivityController.lastPublishedState
+            for checkIndex in 0..<maxWaitChecks {
                 guard !Task.isCancelled, let self, self.activeTurnBackgroundGeneration == generation else { return }
-                self.liveActivityController.isEnabled = self.coordinator.liveActivitiesEnabled
+                let enabledNow = self.coordinator.liveActivitiesEnabled
+                self.liveActivityController.isEnabled = enabledNow
                 let nextSnapshot = self.coordinator.currentLiveActivityContentState(
                     startedAt: self.liveActivityController.activeWorkStartedAt ?? Date()
                 )
                 if let nextSnapshot {
-                    await self.liveActivityController.handleBackgroundUpdate(
-                        activeState: nextSnapshot,
-                        terminalPhase: nil
-                    )
+                    let shouldSync = checkIndex == 0
+                        || checkIndex % 4 == 0
+                        || enabledNow != lastCheckedEnabled
+                        || nextSnapshot != lastCheckedSnapshot
+                    if shouldSync {
+                        lastCheckedEnabled = enabledNow
+                        lastCheckedSnapshot = nextSnapshot
+                        await self.liveActivityController.handleBackgroundUpdate(
+                            activeState: nextSnapshot,
+                            terminalPhase: nil
+                        )
+                    }
                 } else {
-                    let terminalPhase: ZDRLiveActivityPhase = self.coordinator.bannerError != nil ? .failed : .completed
+                    let terminalPhase: ZDRLiveActivityPhase = self.coordinator.hasLiveActivityFailure ? .failed : .completed
                     await self.liveActivityController.handleBackgroundUpdate(
                         activeState: nil,
                         terminalPhase: terminalPhase
@@ -329,7 +509,7 @@ final class ZDRAppSessionController {
         if activeTurnBackgroundTaskID != .invalid {
             let expiring = activeTurnBackgroundTaskID
             activeTurnBackgroundTaskID = .invalid
-            UIApplication.shared.endBackgroundTask(expiring)
+            endBackgroundTaskHandler(expiring)
         }
         #endif
     }
@@ -337,12 +517,13 @@ final class ZDRAppSessionController {
     private func flushPendingVaultWritesWithBackgroundTask() {
         let coord = coordinator
         #if canImport(UIKit)
+        let endTask = endBackgroundTaskHandler
         var taskID: UIBackgroundTaskIdentifier = .invalid
-        taskID = UIApplication.shared.beginBackgroundTask(withName: "sh.zdr.ios.flushVault") {
+        taskID = beginBackgroundTaskHandler("sh.zdr.ios.flushVault") {
             if taskID != .invalid {
                 let expiring = taskID
                 taskID = .invalid
-                UIApplication.shared.endBackgroundTask(expiring)
+                endTask(expiring)
             }
         }
         Task { @MainActor in
@@ -350,7 +531,7 @@ final class ZDRAppSessionController {
             if taskID != .invalid {
                 let completed = taskID
                 taskID = .invalid
-                UIApplication.shared.endBackgroundTask(completed)
+                endTask(completed)
             }
         }
         #else
@@ -401,8 +582,33 @@ final class ZDRAppSessionController {
         } catch {
             requiresManualUnlockRetry = true
             lockErrorMessage = error.localizedDescription
+            if !Self.isUserCancelledBiometricError(error) {
+                coordinator.recordTelemetryError(
+                    category: .runtime,
+                    errorCode: "runtime.biometric_unlock_failed",
+                    summary: error.localizedDescription,
+                    context: ["user_initiated": .bool(userInitiated)]
+                )
+            }
             syncPrivacyOverlay(scenePhase: scenePhase)
         }
+    }
+
+    nonisolated static func isUserCancelledBiometricError(_ error: Error) -> Bool {
+        if let laError = error as? LAError {
+            switch laError.code {
+            case .userCancel, .appCancel, .systemCancel:
+                return true
+            default:
+                return false
+            }
+        }
+        let nsError = error as NSError
+        if nsError.domain == LAError.errorDomain {
+            let code = LAError.Code(rawValue: nsError.code)
+            return code == .userCancel || code == .appCancel || code == .systemCancel
+        }
+        return false
     }
 }
 
@@ -452,57 +658,96 @@ struct ZDRApp: App {
 
     var body: some Scene {
         WindowGroup {
-            ZStack {
-                ZDRColor.privacyObsidian
-                    .ignoresSafeArea()
-                RootAgentView(coordinator: sessionController.coordinator)
-                    .opacity(sessionController.isAppLocked || sessionController.coordinator.isAppUpdateRequired ? 0 : 1)
-                    .allowsHitTesting(!sessionController.isAppLocked && !sessionController.coordinator.isAppUpdateRequired)
-                    .accessibilityHidden(sessionController.isAppLocked || sessionController.coordinator.isAppUpdateRequired)
+            ZDRRootWindowContent(sessionController: sessionController)
+        }
+    }
+}
 
-                if sessionController.coordinator.isAppUpdateRequired {
-                    AppUpdateRequiredView(coordinator: sessionController.coordinator)
-                        .opacity(sessionController.isAppLocked ? 0 : 1)
-                        .allowsHitTesting(!sessionController.isAppLocked)
-                        .accessibilityHidden(sessionController.isAppLocked)
-                        .transition(.opacity)
-                }
-            }
-            .environment(\.zdrHapticsEnabled, sessionController.coordinator.hapticsEnabled)
-            .preferredColorScheme(sessionController.resolvedColorScheme)
-            .task {
-                await sessionController.performInitialTask(scenePhase: scenePhase)
-            }
-            .onOpenURL { url in
-                sessionController.handleIncomingURL(url)
-            }
-            .onChange(of: scenePhase) { _, newPhase in
-                sessionController.handleScenePhaseChange(newPhase)
-            }
-            .onChange(of: sessionController.isAppLocked) { _, _ in
-                sessionController.syncPrivacyOverlay(scenePhase: scenePhase)
-            }
-            .onChange(of: sessionController.lockErrorMessage) { _, _ in
-                sessionController.syncPrivacyOverlay(scenePhase: scenePhase)
-            }
-            .onChange(of: sessionController.intentRouter.pendingAction) { _, _ in
-                Task { await sessionController.drainPendingIntentIfUnlocked() }
-            }
-            .onChange(of: sessionController.coordinator.liveActivitiesEnabled) { _, enabled in
-                sessionController.liveActivityController.isEnabled = enabled
-            }
-            .onReceive(
-                NotificationCenter.default.publisher(for: HostedAgentNotificationRouter.routeNotification)
-            ) { notification in
-                if let route = notification.userInfo?[HostedAgentNotificationRouter.routeKey] as? ZDRNotificationRoute {
-                    sessionController.handleNotificationRoute(route)
-                }
-            }
-            .onReceive(
-                NotificationCenter.default.publisher(for: HostedAgentNotificationAction.openAgentNotification)
-            ) { _ in
-                sessionController.handleNotificationRoute(.hostedAgent)
+/// Extracted root window content view so scene lifecycle, lock overlay, intent routing,
+/// and notification routing modifiers are directly testable in unit tests.
+internal struct ZDRRootWindowContent: View {
+    @Environment(\.scenePhase) private var scenePhase
+    let sessionController: ZDRAppSessionController
+
+    var body: some View {
+        ZStack {
+            ZDRColor.privacyObsidian
+                .ignoresSafeArea()
+            RootAgentView(coordinator: sessionController.coordinator)
+                .opacity(sessionController.isAppLocked || sessionController.coordinator.isAppUpdateRequired ? 0 : 1)
+                .allowsHitTesting(!sessionController.isAppLocked && !sessionController.coordinator.isAppUpdateRequired)
+                .accessibilityHidden(sessionController.isAppLocked || sessionController.coordinator.isAppUpdateRequired)
+
+            if sessionController.coordinator.isAppUpdateRequired {
+                AppUpdateRequiredView(coordinator: sessionController.coordinator)
+                    .opacity(sessionController.isAppLocked ? 0 : 1)
+                    .allowsHitTesting(!sessionController.isAppLocked)
+                    .accessibilityHidden(sessionController.isAppLocked)
+                    .transition(.opacity)
             }
         }
+        .environment(\.zdrHapticsEnabled, sessionController.coordinator.hapticsEnabled)
+        .preferredColorScheme(sessionController.resolvedColorScheme)
+        .task {
+            await sessionController.performInitialTask(scenePhase: scenePhase)
+        }
+        .onOpenURL(perform: sessionController.handleIncomingURL)
+        .onChange(of: scenePhase) { _, newPhase in
+            sessionController.handleScenePhaseChange(newPhase)
+        }
+        .onChange(of: sessionController.isAppLocked) { _, _ in
+            sessionController.syncPrivacyOverlay(scenePhase: scenePhase)
+        }
+        .onChange(of: sessionController.lockErrorMessage) { _, _ in
+            sessionController.syncPrivacyOverlay(scenePhase: scenePhase)
+        }
+        .onChange(of: sessionController.intentRouter.pendingAction) { _, _ in
+            Task { await sessionController.drainPendingIntentIfUnlocked() }
+        }
+        .onChange(of: sessionController.coordinator.liveActivitiesEnabled) { _, enabled in
+            sessionController.handleLiveActivitiesSettingChanged(enabled)
+        }
+        .onReceive(
+            NotificationCenter.default.publisher(for: HostedAgentNotificationRouter.routeNotification)
+        ) { notification in
+            if let route = notification.userInfo?[HostedAgentNotificationRouter.routeKey] as? ZDRNotificationRoute {
+                sessionController.handleNotificationRoute(route)
+            }
+        }
+        .onReceive(
+            NotificationCenter.default.publisher(for: HostedAgentNotificationAction.openAgentNotification)
+        ) { _ in
+            sessionController.handleNotificationRoute(.hostedAgent)
+        }
+        #if canImport(UIKit)
+        .onReceive(
+            NotificationCenter.default.publisher(for: UIApplication.willTerminateNotification)
+        ) { _ in
+            sessionController.handleApplicationWillTerminate()
+        }
+        #endif
+    }
+}
+
+@MainActor
+enum ZDRURLOpening {
+    static func open(
+        _ url: URL,
+        using openURL: OpenURLAction,
+        override: ((URL) -> Void)? = nil
+    ) {
+        if let override {
+            override(url)
+        } else {
+            openURL(url)
+        }
+    }
+}
+
+extension SafePasteboard {
+    /// Zero-default-argument wrapper for direct SwiftUI `onCopy` / `onCopyCode` function references.
+    @MainActor
+    static func copySensitiveDefault(_ value: String) {
+        copySensitive(value)
     }
 }

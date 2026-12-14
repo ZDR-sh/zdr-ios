@@ -667,9 +667,7 @@ public struct UnifiedDiffWell: View {
                 }
 
                 if let onExpand, parsed.lines.count > 10 {
-                    Button {
-                        onExpand()
-                    } label: {
+                    Button(action: onExpand) {
                         Image(systemName: "arrow.up.left.and.arrow.down.right")
                             .font(.caption)
                             .foregroundStyle(ZDRColor.inkSecondary)
@@ -680,9 +678,7 @@ public struct UnifiedDiffWell: View {
                     .accessibilityLabel(Text("Expand diff"))
                 }
 
-                Button {
-                    copyFeedback.trigger { onCopy?(unifiedDiff) }
-                } label: {
+                Button(action: performCopyDiff) {
                     Image(systemName: copyFeedback.isActive ? "checkmark" : "doc.on.doc")
                         .font(.caption)
                         .contentTransition(.symbolEffect(.replace))
@@ -766,6 +762,10 @@ public struct UnifiedDiffWell: View {
         } else {
             content
         }
+    }
+
+    internal func performCopyDiff() {
+        copyFeedback.trigger { onCopy?(unifiedDiff) }
     }
 }
 
@@ -996,12 +996,7 @@ public struct CollapsibleToolRow: View {
     public var body: some View {
         let shape = RoundedRectangle(cornerRadius: ZDRRadius.tool, style: .continuous)
         VStack(alignment: .leading, spacing: 0) {
-            Button {
-                guard hasDetails else { return }
-                withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
-                    isExpanded.toggle()
-                }
-            } label: {
+            Button(action: performToggleExpanded) {
                 HStack(spacing: ZDRSpacing.xs) {
                     Image(systemName: systemImage)
                         .font(.footnote.weight(.medium))
@@ -1087,9 +1082,7 @@ public struct CollapsibleToolRow: View {
         .background(ZDRColor.surface)
         .clipShape(shape)
         .zdrHairlineBorder(in: shape)
-        .sensoryFeedback(trigger: isExpanded) {
-            hapticsEnabled ? .selection : nil
-        }
+        .zdrSensoryFeedback(.selection, trigger: isExpanded, enabled: hapticsEnabled)
         .sensoryFeedback(trigger: copyFeedback.isActive) {
             (hapticsEnabled && copyFeedback.isActive) ? .selection : nil
         }
@@ -1155,12 +1148,7 @@ public struct CollapsibleToolRow: View {
                     .font(ZDRTypography.micro)
                     .foregroundStyle(ZDRColor.inkTertiary)
                 Spacer()
-                Button {
-                    commandCopyFeedback.trigger {
-                        let rawCopy = commandPreview?.trimmingCharacters(in: .whitespacesAndNewlines)
-                        onCopy?(rawCopy?.isEmpty == false ? (rawCopy ?? text) : text)
-                    }
-                } label: {
+                Button(action: { performCopyCommand(formattedText: text) }) {
                     Image(systemName: commandCopyFeedback.isActive ? "checkmark" : "doc.on.doc")
                         .font(.caption)
                         .contentTransition(.symbolEffect(.replace))
@@ -1197,9 +1185,7 @@ public struct CollapsibleToolRow: View {
                     .font(ZDRTypography.micro)
                     .foregroundStyle(ZDRColor.inkTertiary)
                 Spacer()
-                Button {
-                    copyFeedback.trigger { onCopy?(text) }
-                } label: {
+                Button(action: { performCopyOutput(text) }) {
                     Image(systemName: copyFeedback.isActive ? "checkmark" : "doc.on.doc")
                         .font(.caption)
                         .contentTransition(.symbolEffect(.replace))
@@ -1227,6 +1213,24 @@ public struct CollapsibleToolRow: View {
             .frame(maxHeight: 220)
         }
         .background(ZDRColor.codeWell)
+    }
+
+    internal func performToggleExpanded() {
+        guard hasDetails else { return }
+        withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+            isExpanded.toggle()
+        }
+    }
+
+    internal func performCopyCommand(formattedText: String) {
+        commandCopyFeedback.trigger {
+            let rawCopy = commandPreview?.trimmingCharacters(in: .whitespacesAndNewlines)
+            onCopy?(rawCopy?.isEmpty == false ? (rawCopy ?? formattedText) : formattedText)
+        }
+    }
+
+    internal func performCopyOutput(_ text: String) {
+        copyFeedback.trigger { onCopy?(text) }
     }
 }
 
@@ -1401,9 +1405,7 @@ public struct ZDRReasoningDisclosure: View {
                 }
             }
         }
-        .sensoryFeedback(trigger: isExpanded) {
-            hapticsEnabled ? .selection : nil
-        }
+        .zdrSensoryFeedback(.selection, trigger: isExpanded, enabled: hapticsEnabled)
         .sensoryFeedback(trigger: copyFeedback.isActive) {
             (hapticsEnabled && copyFeedback.isActive) ? .selection : nil
         }
@@ -1413,11 +1415,7 @@ public struct ZDRReasoningDisclosure: View {
     }
 
     private var streamingHeader: some View {
-        Button {
-            withAnimation(ZDRMotion.smooth(reduceMotion: reduceMotion)) {
-                isExpanded.toggle()
-            }
-        } label: {
+        Button(action: performToggleExpanded) {
             HStack(spacing: ZDRSpacing.xs) {
                 ZDRThinkingAnimatedPair(
                     status: "Thinking",
@@ -1504,11 +1502,7 @@ public struct ZDRReasoningDisclosure: View {
     }
 
     private var completedHeader: some View {
-        Button {
-            withAnimation(ZDRMotion.smooth(reduceMotion: reduceMotion)) {
-                isExpanded.toggle()
-            }
-        } label: {
+        Button(action: performToggleExpanded) {
             HStack(spacing: ZDRSpacing.xs) {
                 Image(systemName: "sparkle")
                     .font(.caption.weight(.medium))
@@ -1558,9 +1552,7 @@ public struct ZDRReasoningDisclosure: View {
 
             HStack {
                 Spacer(minLength: 0)
-                Button {
-                    copyFeedback.trigger { onCopy?(reasoningText) }
-                } label: {
+                Button(action: performCopyReasoning) {
                     HStack(spacing: 4) {
                         Image(systemName: copyFeedback.isActive ? "checkmark" : "doc.on.doc")
                             .font(.caption.weight(.medium))
@@ -1577,6 +1569,16 @@ public struct ZDRReasoningDisclosure: View {
                 .accessibilityLabel(Text(copyFeedback.isActive ? "Copied reasoning" : "Copy reasoning"))
             }
         }
+    }
+
+    internal func performToggleExpanded() {
+        withAnimation(ZDRMotion.smooth(reduceMotion: reduceMotion)) {
+            isExpanded.toggle()
+        }
+    }
+
+    internal func performCopyReasoning() {
+        copyFeedback.trigger { onCopy?(reasoningText) }
     }
 }
 
@@ -2251,9 +2253,7 @@ public struct ZDRVoiceWaveformView: View {
         .onDisappear {
             syncDotPulse(shouldAnimate: false)
         }
-        .sensoryFeedback(trigger: actionTick) {
-            hapticsEnabled ? .selection : nil
-        }
+        .zdrSensoryFeedback(.selection, trigger: actionTick, enabled: hapticsEnabled)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(
             Text(
@@ -2306,20 +2306,25 @@ public struct ZDRVoiceWaveformView: View {
     }
 
     @ViewBuilder
+    internal func languageMenuContent() -> some View {
+        ForEach(languageOptions, id: \.id) { option in
+            Button {
+                performSelectLanguage(option.id)
+            } label: {
+                if option.isSelected {
+                    Label(option.title, systemImage: "checkmark")
+                } else {
+                    Text(option.title)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
     private var languageMenuPill: some View {
         if let badge = visibleLanguageBadge {
             Menu {
-                ForEach(languageOptions, id: \.id) { option in
-                    Button {
-                        triggerAction { onSelectLanguage?(option.id) }
-                    } label: {
-                        if option.isSelected {
-                            Label(option.title, systemImage: "checkmark")
-                        } else {
-                            Text(option.title)
-                        }
-                    }
-                }
+                languageMenuContent()
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: "globe")
@@ -2346,7 +2351,7 @@ public struct ZDRVoiceWaveformView: View {
     }
 
     private func discardButton(_ action: @escaping () -> Void) -> some View {
-        Button { triggerAction(action) } label: {
+        Button(action: { triggerAction(action) }) {
             Image(systemName: "xmark")
                 .font(.footnote.weight(.semibold))
                 .foregroundStyle(ZDRColor.inkSecondary)
@@ -2359,7 +2364,7 @@ public struct ZDRVoiceWaveformView: View {
     }
 
     private func pauseResumeButton(_ action: @escaping () -> Void) -> some View {
-        Button { triggerAction(action) } label: {
+        Button(action: { triggerAction(action) }) {
             Image(systemName: isPaused ? "mic.fill" : "pause.fill")
                 .font(.footnote.weight(.semibold))
                 .contentTransition(.symbolEffect(.replace))
@@ -2375,7 +2380,7 @@ public struct ZDRVoiceWaveformView: View {
     private var stopButton: some View {
         let usesCheckmark = onSend != nil
         let isSecondaryCheck = usesCheckmark && canSend
-        return Button { triggerAction(onStop) } label: {
+        return Button(action: performStop) {
             ZStack {
                 if isSecondaryCheck {
                     Circle()
@@ -2424,9 +2429,17 @@ public struct ZDRVoiceWaveformView: View {
         .accessibilityLabel(Text("Send dictated message"))
     }
 
-    private func triggerAction(_ action: () -> Void) {
+    internal func triggerAction(_ action: () -> Void) {
         actionTick += 1
         action()
+    }
+
+    internal func performStop() {
+        triggerAction(onStop)
+    }
+
+    internal func performSelectLanguage(_ id: String) {
+        triggerAction { onSelectLanguage?(id) }
     }
 
     private func syncDotPulse(shouldAnimate: Bool) {

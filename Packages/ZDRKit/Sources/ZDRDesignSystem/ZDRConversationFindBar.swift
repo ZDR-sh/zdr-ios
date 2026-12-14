@@ -239,9 +239,7 @@ public struct ZDRConversationFindBar: View {
             x: 0,
             y: 4
         )
-        .sensoryFeedback(trigger: selectionTick) {
-            hapticsEnabled ? .selection : nil
-        }
+        .zdrSensoryFeedback(.selection, trigger: selectionTick, enabled: hapticsEnabled)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("canvas.findBar")
     }
@@ -262,20 +260,11 @@ public struct ZDRConversationFindBar: View {
                 .autocorrectionDisabled(disableKeyboardLearning)
                 .submitLabel(.search)
                 .focused(isFocused)
-                .onSubmit {
-                    if hasMatches {
-                        selectionTick += 1
-                        onNext()
-                    }
-                }
+                .onSubmit(performSubmit)
                 .accessibilityIdentifier("canvas.findTextField")
 
             if !query.isEmpty {
-                Button {
-                    selectionTick += 1
-                    query = ""
-                    isFocused.wrappedValue = true
-                } label: {
+                Button(action: performClearQuery) {
                     Image(systemName: "xmark.circle.fill")
                         .font(.footnote.weight(.medium))
                         .foregroundStyle(ZDRColor.inkTertiary)
@@ -303,10 +292,7 @@ public struct ZDRConversationFindBar: View {
 
     private var actionButtons: some View {
         HStack(spacing: 0) {
-            Button {
-                selectionTick += 1
-                onPrevious()
-            } label: {
+            Button(action: performPrevious) {
                 Image(systemName: "chevron.up")
                     .font(.footnote.weight(.semibold))
                     .foregroundStyle(hasMatches ? ZDRColor.inkPrimary : ZDRColor.inkTertiary)
@@ -318,10 +304,7 @@ public struct ZDRConversationFindBar: View {
             .accessibilityIdentifier("canvas.findPreviousButton")
             .accessibilityLabel(Text("Previous match"))
 
-            Button {
-                selectionTick += 1
-                onNext()
-            } label: {
+            Button(action: performNext) {
                 Image(systemName: "chevron.down")
                     .font(.footnote.weight(.semibold))
                     .foregroundStyle(hasMatches ? ZDRColor.inkPrimary : ZDRColor.inkTertiary)
@@ -333,10 +316,7 @@ public struct ZDRConversationFindBar: View {
             .accessibilityIdentifier("canvas.findNextButton")
             .accessibilityLabel(Text("Next match"))
 
-            Button {
-                selectionTick += 1
-                onClose()
-            } label: {
+            Button(action: performClose) {
                 Image(systemName: "xmark")
                     .font(.footnote.weight(.semibold))
                     .foregroundStyle(ZDRColor.inkSecondary)
@@ -347,5 +327,33 @@ public struct ZDRConversationFindBar: View {
             .accessibilityIdentifier("canvas.findCloseButton")
             .accessibilityLabel(Text("Close find"))
         }
+    }
+
+    internal func performSubmit() {
+        if hasMatches {
+            selectionTick += 1
+            onNext()
+        }
+    }
+
+    internal func performClearQuery() {
+        selectionTick += 1
+        query = ""
+        isFocused.wrappedValue = true
+    }
+
+    internal func performPrevious() {
+        selectionTick += 1
+        onPrevious()
+    }
+
+    internal func performNext() {
+        selectionTick += 1
+        onNext()
+    }
+
+    internal func performClose() {
+        selectionTick += 1
+        onClose()
     }
 }

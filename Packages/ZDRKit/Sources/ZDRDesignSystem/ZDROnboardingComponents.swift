@@ -497,9 +497,7 @@ public struct ZDRSlashCommandBar: View {
             .background(ZDRColor.surfaceElevated, in: shape)
             .clipShape(shape)
             .zdrHairlineBorder(in: shape)
-            .sensoryFeedback(trigger: selectionTick) {
-                hapticsEnabled ? .selection : nil
-            }
+            .zdrSensoryFeedback(.selection, trigger: selectionTick, enabled: hapticsEnabled)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("composer.slashCommandBar")
         }
@@ -509,10 +507,7 @@ public struct ZDRSlashCommandBar: View {
         let displayCommand = ZDRSlashCommandMatcher.normalizedCommand(item.command)
         let trimmedSubtitle = item.subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        return Button {
-            selectionTick += 1
-            onSelect(item)
-        } label: {
+        return Button(action: { performSelectCommand(item) }) {
             HStack(spacing: ZDRSpacing.sm) {
                 Image(systemName: item.systemImage)
                     .font(.subheadline.weight(.medium))
@@ -564,5 +559,10 @@ public struct ZDRSlashCommandBar: View {
         .accessibilityElement(children: .combine)
         .accessibilityLabel(Text(Self.rowAccessibilityLabel(for: item)))
         .accessibilityHint(Text("Double tap to select command."))
+    }
+
+    internal func performSelectCommand(_ item: ZDRSlashCommandItem) {
+        selectionTick += 1
+        onSelect(item)
     }
 }

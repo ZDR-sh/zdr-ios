@@ -173,7 +173,7 @@ final class LightboxViewModel {
     private var saveTask: Task<Void, Never>?
 
     init(
-        photoSaver: @escaping @Sendable (Data) async -> ZDRPhotoSaveResult = ZDRPhotoLibrarySaver.saveImageData,
+        photoSaver: @escaping @Sendable (Data) async -> ZDRPhotoSaveResult = { await ZDRPhotoLibrarySaver.saveImageData($0) },
         initialScale: CGFloat = 1.0,
         initialChromeVisible: Bool = true,
         initialSaveState: ImageLightboxView.PhotoSaveState = .idle,
@@ -332,7 +332,7 @@ struct ImageLightboxView: View {
         payload: LightboxImagePayload,
         isGenerating: Bool = false,
         onRegenerate: (() -> Void)? = nil,
-        photoSaver: @escaping @Sendable (Data) async -> ZDRPhotoSaveResult = ZDRPhotoLibrarySaver.saveImageData,
+        photoSaver: @escaping @Sendable (Data) async -> ZDRPhotoSaveResult = { await ZDRPhotoLibrarySaver.saveImageData($0) },
         initialScale: CGFloat = 1.0,
         initialChromeVisible: Bool = true,
         initialSaveState: PhotoSaveState = .idle,
@@ -419,13 +419,9 @@ struct ImageLightboxView: View {
                                 message: message,
                                 tone: .warning,
                                 actionTitle: "Open Settings",
-                                onAction: {
-                                    if let settingsURL = URL(string: UIApplication.openSettingsURLString) {
-                                        openURL(settingsURL)
-                                    }
-                                },
+                                onAction: handleOpenAppSettings,
                                 secondaryActionTitle: "Dismiss",
-                                onSecondaryAction: { model.dismissError() }
+                                onSecondaryAction: model.dismissError
                             )
                             .padding(.horizontal, ZDRSpacing.screenMargin)
                             .padding(.bottom, ZDRSpacing.sm)
@@ -436,7 +432,7 @@ struct ImageLightboxView: View {
                                 message: message,
                                 tone: .warning,
                                 actionTitle: "Dismiss",
-                                onAction: { model.dismissError() }
+                                onAction: model.dismissError
                             )
                             .padding(.horizontal, ZDRSpacing.screenMargin)
                             .padding(.bottom, ZDRSpacing.sm)
@@ -450,12 +446,8 @@ struct ImageLightboxView: View {
         }
         .preferredColorScheme(.dark)
         .statusBarHidden(!model.chromeVisible)
-        .sensoryFeedback(trigger: model.successHapticTick) {
-            hapticsEnabled ? .success : nil
-        }
-        .sensoryFeedback(trigger: model.selectionHapticTick) {
-            hapticsEnabled ? .selection : nil
-        }
+        .zdrSensoryFeedback(.success, trigger: model.successHapticTick, enabled: hapticsEnabled)
+        .zdrSensoryFeedback(.selection, trigger: model.selectionHapticTick, enabled: hapticsEnabled)
         .task(id: payload.id) {
             if let cached = ZDRDecodedImageCache.shared.cachedImage(
                 forKey: payload.id,
@@ -483,6 +475,28 @@ struct ImageLightboxView: View {
         }
         .onDisappear {
             model.cancelFeedbackReset()
+        }
+    }
+
+    internal func handleOpenAppSettings() { handleOpenAppSettings(urlOpener: nil) }
+    internal func handleOpenAppSettings(urlOpener: ((URL) -> Void)?) {
+        if let settingsURL = URL(string: UIApplication.openSettingsURLString) {
+            ZDRURLOpening.open(settingsURL, using: openURL, override: urlOpener)
+        }
+    }
+
+    internal func handleSaveToPhotos() {
+        model.startSaveToPhotos(imageData: payload.imageData)
+    }
+
+    internal func handleRegenerate() {
+        guard let onRegenerate else { return }
+        model.triggerRegenerate(dismiss: { dismiss() }, onRegenerate: onRegenerate)
+    }
+
+    internal func handleMagnifyEnded(_ magnification: CGFloat, containerSize: CGSize) {
+        withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+            model.handleMagnifyEnded(magnification, containerSize: containerSize)
         }
     }
 
@@ -535,9 +549,7 @@ struct ImageLightboxView: View {
     private func bottomGlassToolbar(uiImage: UIImage?) -> some View {
         GlassEffectContainer(spacing: ZDRSpacing.sm) {
             HStack(spacing: ZDRSpacing.sm) {
-                Button {
-                    model.startSaveToPhotos(imageData: payload.imageData)
-                } label: {
+                Button(action: handleSaveToPhotos) {
                     VStack(spacing: 3) {
                         Image(systemName: model.saveState == .saved ? "checkmark" : "square.and.arrow.down")
                             .font(.subheadline.weight(.medium))
@@ -603,10 +615,8 @@ struct ImageLightboxView: View {
                 .accessibilityIdentifier("lightbox.copyButton")
                 .accessibilityLabel(Text(model.copiedImage ? "Copied picture" : "Copy picture"))
 
-                if payload.canRegenerate, let onRegenerate {
-                    Button {
-                        model.triggerRegenerate(dismiss: { dismiss() }, onRegenerate: onRegenerate)
-                    } label: {
+                if payload.canRegenerate, onRegenerate != nil {
+                    Button(action: handleRegenerate) {
                         VStack(spacing: 3) {
                             Image(systemName: "arrow.clockwise")
                                 .font(.subheadline.weight(.medium))
@@ -636,25 +646,35 @@ struct ImageLightboxView: View {
         let magnify = MagnifyGesture()
             .onChanged { model.handleMagnifyChanged($0.magnification) }
             .onEnded { value in
-                withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
-                    model.handleMagnifyEnded(value.magnification, containerSize: containerSize)
-                }
+                handleMagnifyEnded(value.magnification, containerSize: containerSize)
             }
 
         let drag = DragGesture(minimumDistance: 8)
             .onChanged { model.handleDragChanged($0.translation, containerSize: containerSize) }
             .onEnded { value in
-                let shouldDismiss = withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
-                    model.handleDragEnded(
-                        translation: value.translation,
-                        predictedEndTranslation: value.predictedEndTranslation,
-                        containerSize: containerSize
-                    )
-                }
-                if shouldDismiss { dismiss() }
+                handleDragGestureEnded(
+                    translation: value.translation,
+                    predictedEndTranslation: value.predictedEndTranslation,
+                    containerSize: containerSize
+                )
             }
 
         return magnify.simultaneously(with: drag)
+    }
+
+    internal func handleDragGestureEnded(
+        translation: CGSize,
+        predictedEndTranslation: CGSize,
+        containerSize: CGSize
+    ) {
+        let shouldDismiss = withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+            model.handleDragEnded(
+                translation: translation,
+                predictedEndTranslation: predictedEndTranslation,
+                containerSize: containerSize
+            )
+        }
+        if shouldDismiss { dismiss() }
     }
 
     static func clampedOffset(_ offset: CGSize, scale: CGFloat, size: CGSize) -> CGSize {
@@ -702,22 +722,14 @@ enum ZDRPhotoSaveResult: Sendable, Equatable {
 }
 
 enum ZDRPhotoLibrarySaver {
-    static func saveImageData(_ data: Data) async -> ZDRPhotoSaveResult {
-        await saveImageData(
-            data,
-            requestAuthorization: { await PHPhotoLibrary.requestAuthorization(for: .addOnly) },
-            performWrite: { payload in
-                try await PHPhotoLibrary.shared().performChanges {
-                    PHAssetCreationRequest.forAsset().addResource(with: .photo, data: payload, options: nil)
-                }
-            }
-        )
-    }
-
     static func saveImageData(
         _ data: Data,
-        requestAuthorization: @Sendable () async -> PHAuthorizationStatus,
-        performWrite: @Sendable (Data) async throws -> Void
+        requestAuthorization: @Sendable () async -> PHAuthorizationStatus = { await PHPhotoLibrary.requestAuthorization(for: .addOnly) },
+        performWrite: @Sendable (Data) async throws -> Void = { payload in
+            try await PHPhotoLibrary.shared().performChanges {
+                PHAssetCreationRequest.forAsset().addResource(with: .photo, data: payload, options: nil)
+            }
+        }
     ) async -> ZDRPhotoSaveResult {
         let status = await requestAuthorization()
         guard status == .authorized || status == .limited else {

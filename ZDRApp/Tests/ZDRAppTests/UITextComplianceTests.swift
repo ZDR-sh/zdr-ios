@@ -462,7 +462,21 @@ struct UITextComplianceTests {
         let dict = try #require(manifestObj as? [String: Any])
         #expect(dict["NSPrivacyTracking"] as? Bool == false)
         #expect((dict["NSPrivacyTrackingDomains"] as? [Any])?.isEmpty == true)
-        #expect((dict["NSPrivacyCollectedDataTypes"] as? [Any])?.isEmpty == true)
+        let collectedTypes = try #require(dict["NSPrivacyCollectedDataTypes"] as? [[String: Any]])
+        #expect(collectedTypes.count == 2)
+        let collectedByType = Dictionary(
+            uniqueKeysWithValues: collectedTypes.compactMap { entry -> (String, [String: Any])? in
+                guard let key = entry["NSPrivacyCollectedDataType"] as? String else { return nil }
+                return (key, entry)
+            }
+        )
+        for expectedType in ["NSPrivacyCollectedDataTypeCrashData", "NSPrivacyCollectedDataTypeOtherDiagnosticData"] {
+            let entry = try #require(collectedByType[expectedType], "Missing \(expectedType) in PrivacyInfo.xcprivacy")
+            #expect(entry["NSPrivacyCollectedDataTypeLinked"] as? Bool == false)
+            #expect(entry["NSPrivacyCollectedDataTypeTracking"] as? Bool == false)
+            let purposes = try #require(entry["NSPrivacyCollectedDataTypePurposes"] as? [String])
+            #expect(purposes == ["NSPrivacyCollectedDataTypePurposeAppFunctionality"])
+        }
 
         let apiTypes = try #require(dict["NSPrivacyAccessedAPITypes"] as? [[String: Any]])
         let byType = Dictionary(
@@ -477,12 +491,12 @@ struct UITextComplianceTests {
         #expect(byType["NSPrivacyAccessedAPICategoryUserDefaults"]?.contains("CA92.1") == true)
         #expect(byType["NSPrivacyAccessedAPICategoryFileTimestamp"]?.contains("C617.1") == true)
 
-        // 3. Build 18 version verification in project.pbxproj, scheme test coverage, Required Reason API ban,
+        // 3. Build 19 version verification in project.pbxproj, scheme test coverage, Required Reason API ban,
         // lock-screen router guard & zero remote push registration without entitlement
         let pbxprojURL = repoRoot.appendingPathComponent("ZDRApp.xcodeproj/project.pbxproj")
         let pbxproj = try String(contentsOf: pbxprojURL, encoding: .utf8)
-        #expect(pbxproj.contains("CURRENT_PROJECT_VERSION = 18;"))
-        #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 17;"))
+        #expect(pbxproj.contains("CURRENT_PROJECT_VERSION = 19;"))
+        #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 18;"))
         #expect(pbxproj.contains("sh.zdr.ios.live-activity"))
         #expect(pbxproj.contains("ZDRLiveActivityExtension.appex"))
 
@@ -685,11 +699,15 @@ struct UITextComplianceTests {
         #expect((extPrivacyDict["NSPrivacyTrackingDomains"] as? [Any])?.isEmpty == true)
         #expect((extPrivacyDict["NSPrivacyCollectedDataTypes"] as? [Any])?.isEmpty == true)
 
-        let extSwiftFiles = collectFiles(
+        var extSwiftFiles = collectFiles(
             under: repoRoot.appendingPathComponent("ZDRLiveActivityExtension"),
             pathExtension: "swift"
         )
-        #expect(extSwiftFiles.count >= 2)
+        let sharedLiveActivityViews = repoRoot.appendingPathComponent(
+            "Packages/ZDRKit/Sources/ZDRProtocol/ZDRLiveActivityViews.swift"
+        )
+        extSwiftFiles.append(sharedLiveActivityViews)
+        #expect(extSwiftFiles.count >= 3)
         let forbiddenPrivateAccessTokens = [
             "composerDraft",
             "commandPreview",
@@ -743,6 +761,11 @@ struct UITextComplianceTests {
             }
         }
 
+        // Reject any user-facing "iPhone" copy (ITMS-90626), while allowing Apple's
+        // idiom-adaptive SF Symbol name "lock.iphone" (paired with "lock.ipad").
+        if lowered.contains("iphone") && lowered != "lock.iphone" {
+            issues.append("\(context): forbidden hardware reference 'iPhone' in \"\(text)\"")
+        }
         if text.contains("\u{2014}") {
             issues.append("\(context): forbidden em dash in \"\(text)\"")
         }

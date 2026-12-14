@@ -151,11 +151,7 @@ public actor BonjourHarnessDiscovery {
 
         browser.browseResultsChangedHandler = { [weak self] results, _ in
             guard let self else { return }
-            let now = Date()
-            let parsed = results.compactMap { result -> DiscoveredHarnessPeer? in
-                guard case .bonjour(let txtRecord) = result.metadata else { return nil }
-                return Self.parseServiceRecord(txtRecord: txtRecord, endpoint: result.endpoint, now: now)
-            }
+            let parsed = Self.parseBrowseResults(results, now: Date())
             Task { await self.replacePeers(parsed) }
         }
 
@@ -172,6 +168,16 @@ public actor BonjourHarnessDiscovery {
         }
 
         browser.start(queue: queue)
+    }
+
+    internal nonisolated static func parseBrowseResults(
+        _ results: Set<NWBrowser.Result>,
+        now: Date = Date()
+    ) -> [DiscoveredHarnessPeer] {
+        results.compactMap { result -> DiscoveredHarnessPeer? in
+            guard case .bonjour(let txtRecord) = result.metadata else { return nil }
+            return Self.parseServiceRecord(txtRecord: txtRecord, endpoint: result.endpoint, now: now)
+        }
     }
 
     public func stop() {

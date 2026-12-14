@@ -312,9 +312,7 @@ struct DeviceLoginSheetView: View {
             .safeAreaBar(edge: .bottom, spacing: 0) {
                 VStack(spacing: ZDRSpacing.xs) {
                     if case .signedOut = coordinator.cloudAuthState {
-                        Button {
-                            flow.startSignInTask(coordinator: coordinator)
-                        } label: {
+                        Button(action: handleStartSignIn) {
                             HStack(spacing: ZDRSpacing.xs) {
                                 if flow.isStarting {
                                     ProgressView()
@@ -329,9 +327,7 @@ struct DeviceLoginSheetView: View {
                         .zdrPrimaryGlassButton()
                         .disabled(flow.isStarting)
 
-                        Button {
-                            showManualAPIKey = true
-                        } label: {
+                        Button(action: handleOpenManualAPIKey) {
                             Text("Enter API key")
                                 .font(ZDRTypography.control)
                                 .frame(maxWidth: .infinity, minHeight: 46)
@@ -342,9 +338,7 @@ struct DeviceLoginSheetView: View {
                     } else if case let .authorizing(userCode, verificationURL, expiresAt) = coordinator.cloudAuthState {
                         let remaining = currentRemainingSeconds(until: expiresAt)
                         if remaining <= 0 {
-                            Button {
-                                flow.startSignInTask(coordinator: coordinator)
-                            } label: {
+                            Button(action: handleStartSignIn) {
                                 HStack(spacing: ZDRSpacing.xs) {
                                     if flow.isStarting {
                                         ProgressView()
@@ -360,13 +354,7 @@ struct DeviceLoginSheetView: View {
                             .disabled(flow.isStarting)
                             .accessibilityIdentifier("deviceLogin.requestNewCodeButton")
                         } else {
-                            Button {
-                                flow.copyAndOpenBrowser(
-                                    userCode: userCode,
-                                    verificationURL: verificationURL,
-                                    coordinator: coordinator
-                                )
-                            } label: {
+                            Button { handleCopyAndOpenBrowser(userCode: userCode, verificationURL: verificationURL) } label: {
                                 HStack(spacing: ZDRSpacing.xs) {
                                     Image(systemName: flow.copiedCode ? "checkmark" : "doc.on.doc")
                                         .font(.footnote.weight(.medium))
@@ -380,9 +368,7 @@ struct DeviceLoginSheetView: View {
                             .accessibilityIdentifier("deviceLogin.copyAndOpenButton")
                         }
 
-                        Button {
-                            flow.cancelSignIn(coordinator: coordinator)
-                        } label: {
+                        Button(action: handleCancelSignIn) {
                             Text("Cancel")
                                 .font(ZDRTypography.control)
                                 .foregroundStyle(ZDRColor.dangerText)
@@ -391,9 +377,7 @@ struct DeviceLoginSheetView: View {
                         .zdrSecondaryGlassButton()
                         .accessibilityIdentifier("deviceLogin.cancelButton")
                     } else if case .signedIn = coordinator.cloudAuthState {
-                        Button {
-                            dismiss()
-                        } label: {
+                        Button(action: handleDismissSheet) {
                             Text("Done")
                                 .font(ZDRTypography.control)
                                 .frame(maxWidth: .infinity, minHeight: 50)
@@ -405,23 +389,10 @@ struct DeviceLoginSheetView: View {
                 .padding(.vertical, ZDRSpacing.sm)
             }
             .task(id: countdownTaskKey) {
-                guard scenePhase == .active, let expiresAt = authorizingExpiresAt else {
-                    return
-                }
-                syncedExpiresAt = expiresAt
-                var remaining = Self.remainingSeconds(until: expiresAt, at: Date())
-                remainingAuthSeconds = remaining
-                while remaining > 0 && !Task.isCancelled {
-                    try? await Task.sleep(for: .seconds(1))
-                    guard !Task.isCancelled else { return }
-                    remaining = Self.remainingSeconds(until: expiresAt, at: Date())
-                    remainingAuthSeconds = remaining
-                }
+                await runCountdownLoop()
             }
             .onChange(of: coordinator.cloudAuthState) { _, state in
-                flow.scheduleAutoDismissIfSignedIn(state: state) {
-                    dismiss()
-                }
+                handleAuthStateChange(state)
             }
             .sheet(isPresented: $showManualAPIKey) {
                 ManualAPIKeySheetView(coordinator: coordinator)
@@ -429,12 +400,57 @@ struct DeviceLoginSheetView: View {
             .onDisappear {
                 flow.cleanup()
             }
-            .sensoryFeedback(trigger: flow.selectionTick) {
-                hapticsEnabled ? .selection : nil
-            }
+            .zdrSensoryFeedback(.selection, trigger: flow.selectionTick, enabled: hapticsEnabled)
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
+    }
+
+    internal func handleStartSignIn() {
+        flow.startSignInTask(coordinator: coordinator)
+    }
+
+    internal func handleOpenManualAPIKey() {
+        showManualAPIKey = true
+    }
+
+    internal func handleCopyAndOpenBrowser(userCode: String, verificationURL: URL) {
+        flow.copyAndOpenBrowser(
+            userCode: userCode,
+            verificationURL: verificationURL,
+            coordinator: coordinator
+        )
+    }
+
+    internal func handleCancelSignIn() {
+        flow.cancelSignIn(coordinator: coordinator)
+    }
+
+    internal func handleDismissSheet() {
+        dismiss()
+    }
+
+    internal func runCountdownLoop(maxTicks: Int = .max, tickInterval: Duration = .seconds(1)) async {
+        guard scenePhase == .active, let expiresAt = authorizingExpiresAt else {
+            return
+        }
+        syncedExpiresAt = expiresAt
+        var remaining = Self.remainingSeconds(until: expiresAt, at: Date())
+        remainingAuthSeconds = remaining
+        var ticks = 0
+        while remaining > 0 && !Task.isCancelled && ticks < maxTicks {
+            ticks += 1
+            try? await Task.sleep(for: tickInterval)
+            guard !Task.isCancelled else { return }
+            remaining = Self.remainingSeconds(until: expiresAt, at: Date())
+            remainingAuthSeconds = remaining
+        }
+    }
+
+    internal func handleAuthStateChange(_ state: CloudAuthState) {
+        flow.scheduleAutoDismissIfSignedIn(state: state) {
+            dismiss()
+        }
     }
 
     nonisolated static func remainingSeconds(until expiresAt: Date, at now: Date = Date()) -> Int {
@@ -510,39 +526,12 @@ struct ManualAPIKeySheetView: View {
                             .textInputAutocapitalization(.never)
                             .submitLabel(.done)
                             .focused($isKeyFieldFocused)
-                            .onSubmit {
-                                guard !isSaving, !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                                    return
-                                }
-                                isKeyFieldFocused = false
-                                saveTask?.cancel()
-                                saveTask = Task { await saveKey() }
-                            }
+                            .onSubmit(handleSubmitKeyField)
                             .onChange(of: apiKey) { _, _ in
-                                if errorMessage != nil {
-                                    errorMessage = nil
-                                }
-                                if clipboardEmptyNotice {
-                                    clipboardEmptyNotice = false
-                                }
+                                handleAPIKeyEdited()
                             }
 
-                        Button {
-                            if let pasted = Self.trimmedClipboardKey() {
-                                selectionHapticTick += 1
-                                clipboardEmptyNotice = false
-                                apiKey = pasted
-                                errorMessage = nil
-                            } else {
-                                clipboardEmptyNotice = true
-                                clipboardNoticeResetTask?.cancel()
-                                clipboardNoticeResetTask = Task { @MainActor in
-                                    try? await Task.sleep(for: .seconds(2.5))
-                                    guard !Task.isCancelled else { return }
-                                    clipboardEmptyNotice = false
-                                }
-                            }
-                        } label: {
+                        Button { handlePasteFromClipboard() } label: {
                             Text("Paste")
                                 .font(ZDRTypography.micro.weight(.medium))
                                 .foregroundStyle(ZDRColor.inkPrimary)
@@ -619,10 +608,7 @@ struct ManualAPIKeySheetView: View {
                 .padding(.vertical, ZDRSpacing.sm)
             }
             .onChange(of: scenePhase) { _, newPhase in
-                if newPhase == .background {
-                    isKeyFieldFocused = false
-                    apiKey = ""
-                }
+                handleScenePhaseChange(newPhase)
             }
             .onDisappear {
                 saveTask?.cancel()
@@ -631,15 +617,9 @@ struct ManualAPIKeySheetView: View {
                 clipboardNoticeResetTask = nil
                 apiKey = ""
             }
-            .sensoryFeedback(trigger: selectionHapticTick) {
-                hapticsEnabled ? .selection : nil
-            }
-            .sensoryFeedback(trigger: successHapticTick) {
-                hapticsEnabled ? .success : nil
-            }
-            .sensoryFeedback(trigger: errorHapticTick) {
-                hapticsEnabled ? .error : nil
-            }
+            .zdrSensoryFeedback(.selection, trigger: selectionHapticTick, enabled: hapticsEnabled)
+            .zdrSensoryFeedback(.success, trigger: successHapticTick, enabled: hapticsEnabled)
+            .zdrSensoryFeedback(.error, trigger: errorHapticTick, enabled: hapticsEnabled)
         }
         .presentationDetents([.medium])
         .presentationDragIndicator(.visible)
@@ -670,7 +650,55 @@ struct ManualAPIKeySheetView: View {
         }
     }
 
-    private func saveKey() async {
+    internal func handleSubmitKeyField() {
+        guard !isSaving, !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return
+        }
+        isKeyFieldFocused = false
+        saveTask?.cancel()
+        saveTask = Task { await saveKey() }
+    }
+
+    internal func handleAPIKeyEdited() {
+        if errorMessage != nil {
+            errorMessage = nil
+        }
+        if clipboardEmptyNotice {
+            clipboardEmptyNotice = false
+        }
+    }
+
+    internal func handlePasteFromClipboard(readPasteboard: (() -> String?)? = nil) {
+        let pasted: String?
+        if let readPasteboard {
+            pasted = Self.trimmedClipboardKey(from: readPasteboard)
+        } else {
+            pasted = Self.trimmedClipboardKey()
+        }
+        if let pasted {
+            selectionHapticTick += 1
+            clipboardEmptyNotice = false
+            apiKey = pasted
+            errorMessage = nil
+        } else {
+            clipboardEmptyNotice = true
+            clipboardNoticeResetTask?.cancel()
+            clipboardNoticeResetTask = Task { @MainActor in
+                try? await Task.sleep(for: .seconds(2.5))
+                guard !Task.isCancelled else { return }
+                clipboardEmptyNotice = false
+            }
+        }
+    }
+
+    internal func handleScenePhaseChange(_ newPhase: ScenePhase) {
+        if newPhase == .background {
+            isKeyFieldFocused = false
+            apiKey = ""
+        }
+    }
+
+    internal func saveKey() async {
         isSaving = true
         errorMessage = nil
         let submittedKey = apiKey
@@ -693,6 +721,12 @@ struct ManualAPIKeySheetView: View {
 final class WebAuthSessionPresenter: NSObject, ASWebAuthenticationPresentationContextProviding {
     private var session: ASWebAuthenticationSession?
     private var isClosingProgrammatically = false
+    private let sessionLauncher: ((URL, @escaping @MainActor (Error?) -> Void) -> Void)?
+
+    init(sessionLauncher: ((URL, @escaping @MainActor (Error?) -> Void) -> Void)? = nil) {
+        self.sessionLauncher = sessionLauncher
+        super.init()
+    }
 
     nonisolated static func isUserCancellationError(_ error: Error?) -> Bool {
         guard let authError = error as? ASWebAuthenticationSessionError else {
@@ -704,6 +738,12 @@ final class WebAuthSessionPresenter: NSObject, ASWebAuthenticationPresentationCo
     func open(url: URL, onCancel: (@MainActor () -> Void)? = nil) {
         close()
         isClosingProgrammatically = false
+        if let sessionLauncher {
+            sessionLauncher(url) { [weak self] error in
+                self?.handleCompletion(error: error, onCancel: onCancel)
+            }
+            return
+        }
         let authSession = ASWebAuthenticationSession(
             url: url,
             callbackURLScheme: "zdr"

@@ -858,13 +858,8 @@ public enum ZDRSVGRasterizer: Sendable {
 
         let startedAt = ContinuousClock.now
         let html = buildHTMLDocument(for: sanitizedSVG)
-        try await withTaskCancellationHandler {
+        try await withWebViewCancellation(webView: webView, cancelBridge: { bridge.cancel() }) {
             try await bridge.load(html: html, in: webView, timeoutSeconds: totalBudget)
-        } onCancel: {
-            Task { @MainActor in
-                bridge.cancel()
-                webView.stopLoading()
-            }
         }
 
         try Task.checkCancellation()
@@ -882,17 +877,12 @@ public enum ZDRSVGRasterizer: Sendable {
         snapshotConfig.snapshotWidth = NSNumber(value: targetSize)
 
         let snapshotBridge = SnapshotBridge()
-        let image = try await withTaskCancellationHandler {
+        let image = try await withWebViewCancellation(webView: webView, cancelBridge: { snapshotBridge.cancel() }) {
             try await snapshotBridge.takeSnapshot(
                 in: webView,
                 configuration: snapshotConfig,
                 timeoutSeconds: remainingBudget
             )
-        } onCancel: {
-            Task { @MainActor in
-                snapshotBridge.cancel()
-                webView.stopLoading()
-            }
         }
 
         try Task.checkCancellation()
@@ -901,6 +891,22 @@ public enum ZDRSVGRasterizer: Sendable {
             throw ZDRImageGenerationError.encodingFailed
         }
         return cgImage
+    }
+
+    @MainActor
+    private static func withWebViewCancellation<T>(
+        webView: WKWebView,
+        cancelBridge: @escaping @MainActor @Sendable () -> Void,
+        operation: () async throws -> T
+    ) async throws -> T {
+        try await withTaskCancellationHandler {
+            try await operation()
+        } onCancel: {
+            Task { @MainActor in
+                cancelBridge()
+                webView.stopLoading()
+            }
+        }
     }
     #endif
 
@@ -1092,22 +1098,26 @@ public struct ZDRCloudImageGenerator: ZDRImageGenerating, Sendable {
     private let svgRasterizer: SVGRasterizer
     private let imageSize: Int
 
+    public static func defaultModelSelection() async -> (chatModelID: String, imageModelID: String?) {
+        (ZDRModelCatalog.defaultModelID, nil)
+    }
+
+    public static func defaultSVGRasterizer(svg: String, size: Int) async throws -> Data {
+        try await ZDRSVGRasterizer.rasterize(svg: svg, size: size, alreadySanitized: true)
+    }
+
     /// Default unauthenticated initializer. Requests require a signed-in ZDR.sh Cloud transport.
     public init() {
         self.transport = nil
-        self.modelSelectionProvider = { (ZDRModelCatalog.defaultModelID, nil) }
-        self.svgRasterizer = { svg, size in
-            try await ZDRSVGRasterizer.rasterize(svg: svg, size: size, alreadySanitized: true)
-        }
+        self.modelSelectionProvider = Self.defaultModelSelection
+        self.svgRasterizer = Self.defaultSVGRasterizer
         self.imageSize = ZDRSVGRasterizer.defaultSize
     }
 
     public init(
         transport: ZDRCloudTransport,
-        modelSelectionProvider: @escaping ModelSelectionProvider = { (ZDRModelCatalog.defaultModelID, nil) },
-        svgRasterizer: @escaping SVGRasterizer = { svg, size in
-            try await ZDRSVGRasterizer.rasterize(svg: svg, size: size, alreadySanitized: true)
-        },
+        modelSelectionProvider: @escaping ModelSelectionProvider = ZDRCloudImageGenerator.defaultModelSelection,
+        svgRasterizer: @escaping SVGRasterizer = ZDRCloudImageGenerator.defaultSVGRasterizer,
         imageSize: Int = ZDRSVGRasterizer.defaultSize
     ) {
         self.transport = transport

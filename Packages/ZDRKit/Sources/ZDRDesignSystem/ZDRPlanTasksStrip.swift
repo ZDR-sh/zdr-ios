@@ -247,16 +247,8 @@ public struct ZDRPlanTasksStrip: View {
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    private var expandedScrollMinHeight: CGFloat {
-        let contentSections = steps.count + todos.count + (trimmedSummary == nil ? 0 : 1)
-        if dynamicTypeSize.isAccessibilitySize {
-            return contentSections <= 1 ? 84 : 144
-        }
-        return contentSections <= 1 ? 56 : 120
-    }
-
     private var expandedScrollMaxHeight: CGFloat {
-        dynamicTypeSize.isAccessibilitySize ? 170 : 215
+        dynamicTypeSize.isAccessibilitySize ? 156 : 248
     }
 
     private var usesStackedHeaderLayout: Bool {
@@ -272,15 +264,18 @@ public struct ZDRPlanTasksStrip: View {
 
                 if isExpanded {
                     ZDRHairlineDivider()
-                    ScrollView(.vertical, showsIndicators: true) {
+                    ViewThatFits(in: .vertical) {
                         expandedScrollBody
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        ScrollView(.vertical, showsIndicators: true) {
+                            expandedScrollBody
+                        }
+                        .scrollBounceBehavior(.basedOnSize)
+                        .scrollEdgeEffectStyle(.soft, for: .vertical)
+                        .frame(height: expandedScrollMaxHeight)
                     }
-                    .scrollBounceBehavior(.basedOnSize)
-                    .scrollEdgeEffectStyle(.soft, for: .vertical)
-                    .frame(
-                        minHeight: expandedScrollMinHeight,
-                        maxHeight: expandedScrollMaxHeight
-                    )
+                    .frame(maxHeight: expandedScrollMaxHeight)
                     .layoutPriority(1)
                     .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
 
@@ -307,23 +302,15 @@ public struct ZDRPlanTasksStrip: View {
                     }
                 }
             }
-            .sensoryFeedback(trigger: isExpanded) {
-                hapticsEnabled ? .selection : nil
-            }
-            .sensoryFeedback(trigger: actionTick) {
-                hapticsEnabled ? .impact(weight: .light) : nil
-            }
+            .zdrSensoryFeedback(.selection, trigger: isExpanded, enabled: hapticsEnabled)
+            .zdrSensoryFeedback(.impact(weight: .light), trigger: actionTick, enabled: hapticsEnabled)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("agent.planStrip")
         }
     }
 
     private var headerButton: some View {
-        Button {
-            withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
-                isExpanded.toggle()
-            }
-        } label: {
+        Button(action: performToggleExpanded) {
             HStack(spacing: ZDRSpacing.xs) {
                 leadingMark
 
@@ -588,11 +575,8 @@ public struct ZDRPlanTasksStrip: View {
 
     @ViewBuilder
     private var approveButton: some View {
-        if let onApprove {
-            Button {
-                actionTick += 1
-                onApprove()
-            } label: {
+        if onApprove != nil {
+            Button(action: performApprove) {
                 Text("Approve and build")
                     .font(ZDRTypography.control.weight(.semibold))
                     .foregroundStyle(ZDRColor.primaryActionInk)
@@ -610,11 +594,8 @@ public struct ZDRPlanTasksStrip: View {
 
     @ViewBuilder
     private var requestChangesButton: some View {
-        if let onRequestChanges {
-            Button {
-                actionTick += 1
-                onRequestChanges()
-            } label: {
+        if onRequestChanges != nil {
+            Button(action: performRequestChanges) {
                 Text("Request changes")
                     .font(ZDRTypography.control)
                     .foregroundStyle(ZDRColor.inkPrimary)
@@ -633,5 +614,23 @@ public struct ZDRPlanTasksStrip: View {
             .buttonStyle(ZDRPressScaleButtonStyle())
             .accessibilityIdentifier("agent.planReviseButton")
         }
+    }
+
+    internal func performToggleExpanded() {
+        withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+            isExpanded.toggle()
+        }
+    }
+
+    internal func performApprove() {
+        guard let onApprove else { return }
+        actionTick += 1
+        onApprove()
+    }
+
+    internal func performRequestChanges() {
+        guard let onRequestChanges else { return }
+        actionTick += 1
+        onRequestChanges()
     }
 }

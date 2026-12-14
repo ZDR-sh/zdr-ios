@@ -36,7 +36,7 @@ protocol ZDREventKitActionStore: Sendable {
     func saveCalendarEvent(_ request: ZDRCalendarEventSaveRequest) throws
 }
 
-private final class SystemEventKitActionStore: ZDREventKitActionStore, @unchecked Sendable {
+final class SystemEventKitActionStore: ZDREventKitActionStore, @unchecked Sendable {
     private let eventStore: EKEventStore
 
     init(eventStore: EKEventStore) {

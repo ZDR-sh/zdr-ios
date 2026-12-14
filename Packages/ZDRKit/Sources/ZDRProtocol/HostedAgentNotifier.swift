@@ -73,24 +73,12 @@ internal protocol HostedAgentNotificationCenterClient: Sendable {
     func setNotificationCategories(_ categories: Set<UNNotificationCategory>)
 }
 
-private final class SystemNotificationCenterClient: HostedAgentNotificationCenterClient, @unchecked Sendable {
-    private let center: UNUserNotificationCenter
+extension UNUserNotificationCenter: HostedAgentNotificationCenterClient {}
 
-    init(center: UNUserNotificationCenter) {
-        self.center = center
-    }
-
-    func requestAuthorization(options: UNAuthorizationOptions) async throws -> Bool {
-        try await center.requestAuthorization(options: options)
-    }
-
-    func add(_ request: UNNotificationRequest) async throws {
-        try await center.add(request)
-    }
-
-    func setNotificationCategories(_ categories: Set<UNNotificationCategory>) {
-        center.setNotificationCategories(categories)
-    }
+private struct UnavailableHostedAgentNotificationCenterClient: HostedAgentNotificationCenterClient {
+    func requestAuthorization(options: UNAuthorizationOptions) async throws -> Bool { false }
+    func add(_ request: UNNotificationRequest) async throws {}
+    func setNotificationCategories(_ categories: Set<UNNotificationCategory>) {}
 }
 
 public actor LocalHostedAgentNotifier: HostedAgentNotifying {
@@ -101,12 +89,16 @@ public actor LocalHostedAgentNotifier: HostedAgentNotifying {
     private var didRegisterCategories = false
 
     public init() {
-        self.clientProvider = { SystemNotificationCenterClient(center: .current()) }
+        self.clientProvider = {
+            guard Bundle.main.bundleURL.pathExtension == "app" else {
+                return UnavailableHostedAgentNotificationCenterClient()
+            }
+            return UNUserNotificationCenter.current()
+        }
     }
 
     public init(center: UNUserNotificationCenter) {
-        let client = SystemNotificationCenterClient(center: center)
-        self.clientProvider = { client }
+        self.clientProvider = { center }
     }
 
     internal init(client: any HostedAgentNotificationCenterClient) {

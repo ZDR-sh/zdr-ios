@@ -733,7 +733,7 @@ struct Build12ProtocolAndAgentTests {
         // Bug 3: HTTP 400 authorization_pending -> .pending, real expired 400 -> .expired
         #expect(try await transport.pollDeviceLogin(deviceCode: "dev-1") == .pending)
         #expect(try await transport.pollDeviceLogin(deviceCode: "dev-1") == .expired)
-        if case .approved(let key, _, _) = try await transport.pollDeviceLogin(deviceCode: "dev-1") {
+        if case .approved(let key, _, _, _, _) = try await transport.pollDeviceLogin(deviceCode: "dev-1") {
             #expect(key == "zdr_native_key_1234567890")
         } else {
             Issue.record("Expected approved")

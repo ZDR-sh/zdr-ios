@@ -15,9 +15,7 @@ struct AccountHubSheetView: View {
             AccountHubView(coordinator: coordinator, onOpenTargets: onOpenTargets)
                 .toolbar {
                     ToolbarItem(placement: .topBarTrailing) {
-                        Button {
-                            dismiss()
-                        } label: {
+                        Button(action: dismiss.callAsFunction) {
                             Image(systemName: "xmark")
                         }
                         .accessibilityLabel(Text("Close"))
@@ -42,10 +40,24 @@ struct AccountHubView: View {
 
     @State private var activeAuthModal: AuthModal?
     @State private var showSignOutConfirmation = false
-    @State private var isRefreshingAccount = false
+    @State private var isRefreshingAccount: Bool
     @State private var refreshErrorMessage: String?
-    @State private var didCopyDeviceCode = false
+    @State private var didCopyDeviceCode: Bool
     @State private var copyResetTask: Task<Void, Never>?
+
+    init(
+        coordinator: HarnessCoordinator,
+        onOpenTargets: (() -> Void)? = nil,
+        initialIsRefreshingAccount: Bool = false,
+        initialRefreshErrorMessage: String? = nil,
+        initialDidCopyDeviceCode: Bool = false
+    ) {
+        self.coordinator = coordinator
+        self.onOpenTargets = onOpenTargets
+        _isRefreshingAccount = State(initialValue: initialIsRefreshingAccount)
+        _refreshErrorMessage = State(initialValue: initialRefreshErrorMessage)
+        _didCopyDeviceCode = State(initialValue: initialDidCopyDeviceCode)
+    }
 
     enum AuthModal: String, Identifiable {
         case deviceLogin
@@ -78,9 +90,7 @@ struct AccountHubView: View {
         .zdrSoftScrollEdge()
         .navigationTitle("Account")
         .navigationBarTitleDisplayMode(.inline)
-        .refreshable {
-            await performRefresh()
-        }
+        .refreshable(action: performRefresh)
         .task {
             await performRefresh()
         }
@@ -89,25 +99,33 @@ struct AccountHubView: View {
             copyResetTask = nil
         }
         .sheet(item: $activeAuthModal) { modal in
-            switch modal {
-            case .deviceLogin:
-                DeviceLoginSheetView(coordinator: coordinator)
-            case .apiKey:
-                ManualAPIKeySheetView(coordinator: coordinator)
-            }
+            authModalSheetView(for: modal)
         }
         .confirmationDialog(
             "Sign out of ZDR.sh?",
             isPresented: $showSignOutConfirmation,
             titleVisibility: .visible
         ) {
-            Button("Sign out", role: .destructive) {
-                Task { await coordinator.signOutCloud() }
-            }
-            Button("Cancel", role: .cancel) {}
+            signOutConfirmationActions
         } message: {
             Text("The agent keeps running. This device forgets the account key until you sign in again.")
         }
+    }
+
+    @ViewBuilder
+    internal func authModalSheetView(for modal: AuthModal) -> some View {
+        switch modal {
+        case .deviceLogin:
+            DeviceLoginSheetView(coordinator: coordinator)
+        case .apiKey:
+            ManualAPIKeySheetView(coordinator: coordinator)
+        }
+    }
+
+    @ViewBuilder
+    internal var signOutConfirmationActions: some View {
+        Button("Sign out", role: .destructive, action: performConfirmSignOut)
+        Button("Cancel", role: .cancel) {}
     }
 
     // MARK: Account
@@ -163,9 +181,7 @@ struct AccountHubView: View {
                     .accessibilityIdentifier("account.refreshErrorRow")
                 }
 
-                Button(role: .destructive) {
-                    showSignOutConfirmation = true
-                } label: {
+                Button(role: .destructive, action: performRequestSignOut) {
                     HStack(spacing: ZDRSpacing.sm) {
                         rowIcon("rectangle.portrait.and.arrow.right", color: ZDRColor.danger)
                         Text("Sign out")
@@ -183,9 +199,7 @@ struct AccountHubView: View {
                         .foregroundStyle(ZDRColor.inkPrimary)
                 }
 
-                Button {
-                    activeAuthModal = .deviceLogin
-                } label: {
+                Button(action: performOpenDeviceLogin) {
                     HStack(spacing: ZDRSpacing.sm) {
                         rowIcon("arrow.right.circle", color: ZDRColor.inkPrimary)
                         Text("Resume sign-in")
@@ -195,9 +209,7 @@ struct AccountHubView: View {
                 }
                 .accessibilityIdentifier("account.resumeSignInButton")
 
-                Button {
-                    copyDeviceCode(code)
-                } label: {
+                Button { copyDeviceCode(code) } label: {
                     HStack(spacing: ZDRSpacing.sm) {
                         rowIcon(didCopyDeviceCode ? "checkmark" : "doc.on.doc", color: didCopyDeviceCode ? ZDRColor.positive : ZDRColor.inkSecondary)
                         Text(didCopyDeviceCode ? "Code copied" : "Copy code")
@@ -207,14 +219,10 @@ struct AccountHubView: View {
                 }
                 .accessibilityIdentifier("account.copyCodeButton")
 
-                Button("Cancel sign-in", role: .destructive) {
-                    coordinator.cancelCloudDeviceLogin()
-                }
+                Button("Cancel sign-in", role: .destructive, action: performCancelDeviceLogin)
 
             case .signedOut:
-                Button {
-                    activeAuthModal = .deviceLogin
-                } label: {
+                Button(action: performOpenDeviceLogin) {
                     HStack(spacing: ZDRSpacing.sm) {
                         rowIcon("arrow.right.circle", color: ZDRColor.inkPrimary)
                         Text("Sign in with ZDR.sh")
@@ -224,9 +232,7 @@ struct AccountHubView: View {
                 }
                 .accessibilityIdentifier("account.signInButton")
 
-                Button {
-                    activeAuthModal = .apiKey
-                } label: {
+                Button(action: performOpenAPIKeyModal) {
                     HStack(spacing: ZDRSpacing.sm) {
                         rowIcon("key")
                         Text("Enter API key")
@@ -277,9 +283,7 @@ struct AccountHubView: View {
                         .foregroundStyle(ZDRColor.warning)
                 }
             } else if coordinator.isCloudSignedIn {
-                Button {
-                    Task { await performRefresh() }
-                } label: {
+                Button { Task { await performRefresh() } } label: {
                     HStack(spacing: ZDRSpacing.sm) {
                         if isRefreshingAccount {
                             ProgressView()
@@ -405,7 +409,8 @@ struct AccountHubView: View {
             NavigationLink {
                 HostedAgentView(
                     store: coordinator.hostedAgentStore(),
-                    onRequestSignIn: { activeAuthModal = .deviceLogin }
+                    onRequestSignIn: { activeAuthModal = .deviceLogin },
+                    disableKeyboardLearning: coordinator.disableKeyboardLearning
                 )
                 .navigationTitle("Hosted agent")
                 .navigationBarTitleDisplayMode(.inline)
@@ -501,7 +506,27 @@ struct AccountHubView: View {
             .textCase(nil)
     }
 
-    private func performRefresh() async {
+    internal func performRequestSignOut() {
+        showSignOutConfirmation = true
+    }
+
+    internal func performConfirmSignOut() {
+        Task { await coordinator.signOutCloud() }
+    }
+
+    internal func performOpenDeviceLogin() {
+        activeAuthModal = .deviceLogin
+    }
+
+    internal func performOpenAPIKeyModal() {
+        activeAuthModal = .apiKey
+    }
+
+    internal func performCancelDeviceLogin() {
+        coordinator.cancelCloudDeviceLogin()
+    }
+
+    internal func performRefresh() async {
         guard coordinator.isCloudSignedIn, !coordinator.isRunningQAScene else { return }
         guard !isRefreshingAccount else { return }
         isRefreshingAccount = true
@@ -513,12 +538,12 @@ struct AccountHubView: View {
         }
     }
 
-    private func copyDeviceCode(_ code: String) {
+    internal func copyDeviceCode(_ code: String, resetDelay: Duration = .seconds(1.8)) {
         SafePasteboard.copySensitive(code)
         didCopyDeviceCode = true
         copyResetTask?.cancel()
         copyResetTask = Task { @MainActor in
-            try? await Task.sleep(for: .seconds(1.8))
+            try? await Task.sleep(for: resetDelay)
             guard !Task.isCancelled else { return }
             didCopyDeviceCode = false
         }

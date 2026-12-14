@@ -1542,13 +1542,15 @@ final class ZDRAppUITests: XCTestCase {
         app.navigationBars.buttons.element(boundBy: 0).tap()
         XCTAssertTrue(app.navigationBars["Agent"].waitForExistence(timeout: 5))
 
-        // Composer field and Send action
+        // Composer field morphs cleanly from idle mic to append-mic + send on input
         let composerField = app.textViews["agent.composerField"].exists
             ? app.textViews["agent.composerField"]
             : app.textFields["agent.composerField"]
         XCTAssertTrue(composerField.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["agent.micButton"].waitForExistence(timeout: 3))
         composerField.tap()
         composerField.typeText("Status update")
+        XCTAssertTrue(app.buttons["agent.appendMicButton"].waitForExistence(timeout: 3))
         let sendButton = app.buttons["agent.sendButton"]
         XCTAssertTrue(sendButton.waitForExistence(timeout: 4))
         if sendButton.isEnabled {

@@ -419,24 +419,53 @@ struct Build18AppFeaturesTests {
             backgroundMonitorInterval: .milliseconds(50)
         )
 
-        // 1. Foreground return ends active Live Activity immediately
+        // 1. Active work starts Live Activity in foreground (required by ActivityKit) and stays alive
+        // while work continues across foreground/background transitions; finishes/idle ends immediately.
         coord.isGenerating = true
+        await sessionController.performInitialTask(scenePhase: .active)
+        await waitUntil { liveController.activeActivityID != nil }
+        #expect(liveController.activeActivityID != nil)
+
         sessionController.handleScenePhaseChange(.background)
         await waitUntil { liveController.activeActivityID != nil }
         #expect(liveController.activeActivityID != nil)
 
-        let endsBeforeForeground = driver.ends.count
+        // Returning to foreground while work is STILL active preserves the foreground Activity
+        // so switching away again continues showing Dynamic Island cleanly.
         sessionController.handleScenePhaseChange(.active)
+        await waitUntil { liveController.activeActivityID != nil }
+        #expect(liveController.activeActivityID != nil)
+
+        // Finishing work in foreground immediately dismisses the Live Activity (zero idle permanence)
+        let endsBeforeIdle = driver.ends.count
+        coord.isGenerating = false
         await waitUntil {
             liveController.activeActivityID == nil
-                && driver.ends.count > endsBeforeForeground
+                && driver.ends.count > endsBeforeIdle
                 && driver.ends.last?.dismissal == .immediate
         }
         #expect(liveController.activeActivityID == nil)
-        #expect(driver.ends.count > endsBeforeForeground)
+        #expect(driver.ends.count > endsBeforeIdle)
+        #expect(driver.ends.last?.dismissal == .immediate)
+
+        // Returning to foreground while idle also immediately clears any lingering Activity
+        coord.isGenerating = true
+        sessionController.handleScenePhaseChange(.background)
+        await waitUntil { liveController.activeActivityID != nil }
+        #expect(liveController.activeActivityID != nil)
+        coord.isGenerating = false
+        let endsBeforeForegroundIdle = driver.ends.count
+        sessionController.handleScenePhaseChange(.active)
+        await waitUntil {
+            liveController.activeActivityID == nil
+                && driver.ends.count > endsBeforeForegroundIdle
+                && driver.ends.last?.dismissal == .immediate
+        }
+        #expect(liveController.activeActivityID == nil)
         #expect(driver.ends.last?.dismissal == .immediate)
 
         // 2. Vault burn immediately ends any active Live Activity
+        coord.isGenerating = true
         sessionController.handleScenePhaseChange(.background)
         await waitUntil { liveController.activeActivityID != nil }
         #expect(liveController.activeActivityID != nil)
@@ -452,8 +481,9 @@ struct Build18AppFeaturesTests {
         #expect(driver.ends.count > endsBeforeBurn)
         #expect(driver.ends.last?.dismissal == .immediate)
 
-        // 3. Opting out via coordinator.liveActivitiesEnabled suppresses background start
+        // 3. Opting out via coordinator.liveActivitiesEnabled suppresses foreground & background start
         coord.liveActivitiesEnabled = false
+        sessionController.handleLiveActivitiesSettingChanged(false)
         coord.isGenerating = true
         let startsBeforeOptOut = driver.starts.count
         let endsBeforeOptOut = driver.ends.count

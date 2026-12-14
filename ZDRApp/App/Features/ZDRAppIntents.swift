@@ -82,7 +82,7 @@ final class ZDRIntentRouter {
             coordinator.isImageCreationMode = true
             if let trimmed = prompt?.trimmingCharacters(in: .whitespacesAndNewlines),
                !trimmed.isEmpty {
-                if coordinator.shouldPresentOnboarding {
+                if coordinator.shouldPresentOnboarding || !coordinator.isCloudSignedIn {
                     coordinator.composerDraft = trimmed
                     return
                 }
@@ -144,6 +144,7 @@ final class ZDRIntentRouter {
         )
         let burnService = VaultBurnService(vault: vault, keychain: keychain)
         try await burnService.burnLocalSessions()
+        await SystemZDRLiveActivityDriver().end(activityID: nil, finalState: nil, dismissal: .immediate)
         Self.clearLocalNotificationsIfSupported()
         Self.purgeZDRCookies(in: .shared)
         Self.wipeVolatileCaches()

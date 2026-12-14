@@ -259,7 +259,13 @@ public struct DeviceLoginStartResponse: Codable, Sendable, Equatable {
 public enum DeviceLoginPollResult: Sendable, Equatable {
     case pending
     case slowDown(intervalSeconds: UInt64)
-    case approved(apiKey: String, accountName: String, baseURL: String)
+    case approved(
+        apiKey: String,
+        accountName: String,
+        baseURL: String,
+        isBeta: Bool? = nil,
+        telemetryRequired: Bool? = nil
+    )
     case denied
     case expired
     case keyLimitReached

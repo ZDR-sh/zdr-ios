@@ -54,6 +54,8 @@ public actor LoopbackHarnessTransport: HarnessTransport {
     private let host: String
     private let port: UInt16
     private let authToken: String
+    private let baseHTTPOriginURL: URL
+    private let eventsWebSocketURL: URL
     private let session: URLSession
     private let ownsSession: Bool
     private let encoder: JSONEncoder
@@ -92,9 +94,26 @@ public actor LoopbackHarnessTransport: HarnessTransport {
             throw ZDRTransportError.validationFailed(.invalidAuthToken)
         }
 
+        var httpComponents = URLComponents()
+        httpComponents.scheme = "http"
+        httpComponents.host = normalizedHost
+        httpComponents.port = Int(port)
+        var wsComponents = URLComponents()
+        wsComponents.scheme = "ws"
+        wsComponents.host = normalizedHost
+        wsComponents.port = Int(port)
+        wsComponents.path = "/v1/daemon/events"
+        wsComponents.queryItems = [URLQueryItem(name: "token", value: authToken)]
+        guard let httpOrigin = httpComponents.url,
+              let wsURL = wsComponents.url else {
+            throw ZDRTransportError.invalidEndpointURL
+        }
+
         self.host = normalizedHost
         self.port = port
         self.authToken = authToken
+        self.baseHTTPOriginURL = httpOrigin
+        self.eventsWebSocketURL = wsURL
         self.mode = .loopback(host: normalizedHost, port: port)
         if let session {
             self.session = session
@@ -130,12 +149,6 @@ public actor LoopbackHarnessTransport: HarnessTransport {
         webSocketTask?.cancel(with: .goingAway, reason: nil)
         webSocketTask = nil
 
-        guard Self.isAllowedLoopbackHost(host) else {
-            let err = ZDRTransportError.nonLoopbackHostRejected
-            transition(to: .failed(err))
-            throw err
-        }
-
         transition(to: .connecting)
 
         // 1. Health pre-check enforcing zdr_enforced == true before opening WebSocket.
@@ -154,11 +167,7 @@ public actor LoopbackHarnessTransport: HarnessTransport {
         transition(to: .handshaking)
 
         // 2. Open WebSocket /v1/daemon/events?token=<pctEncoded> FIRST and await ServerEvent.ready.
-        guard let wsRequest = makeWebSocketRequest() else {
-            let err = ZDRTransportError.invalidEndpointURL
-            transition(to: .failed(err))
-            throw err
-        }
+        let wsRequest = buildWebSocketRequest()
 
         let wsTask = session.webSocketTask(with: wsRequest)
         wsTask.maximumMessageSize = Self.maxRequestBodyBytes + 16_384
@@ -231,10 +240,6 @@ public actor LoopbackHarnessTransport: HarnessTransport {
     }
 
     public func send(_ command: ClientCommand, requestID: String = ZDRBrandedID.makeRequestID()) async throws -> ServerEvent {
-        guard Self.isAllowedLoopbackHost(host) else {
-            throw ZDRTransportError.nonLoopbackHostRejected
-        }
-
         let envelope = ClientEnvelope(
             requestID: requestID,
             authToken: authToken,
@@ -251,9 +256,7 @@ public actor LoopbackHarnessTransport: HarnessTransport {
             throw ZDRTransportError.frameTooLarge
         }
 
-        guard var request = makeHTTPRequest(path: "/v1/daemon/command", method: "POST") else {
-            throw ZDRTransportError.invalidEndpointURL
-        }
+        var request = buildHTTPRequest(path: "/v1/daemon/command", method: "POST")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = bodyData
 
@@ -302,12 +305,7 @@ public actor LoopbackHarnessTransport: HarnessTransport {
 
     /// Directly verifies `GET /v1/daemon/health` (exposed internally for unit testing).
     public func verifyDaemonHealth() async throws -> DaemonHealthResponse {
-        guard Self.isAllowedLoopbackHost(host) else {
-            throw ZDRTransportError.nonLoopbackHostRejected
-        }
-        guard let request = makeHTTPRequest(path: "/v1/daemon/health", method: "GET") else {
-            throw ZDRTransportError.invalidEndpointURL
-        }
+        let request = buildHTTPRequest(path: "/v1/daemon/health", method: "GET")
 
         let data: Data
         let response: URLResponse
@@ -354,13 +352,9 @@ public actor LoopbackHarnessTransport: HarnessTransport {
         "\(host):\(port)"
     }
 
-    private func makeHTTPRequest(path: String, method: String) -> URLRequest? {
-        var components = URLComponents()
-        components.scheme = "http"
-        components.host = host
-        components.port = Int(port)
-        components.path = path
-        guard let url = components.url else { return nil }
+    private func buildHTTPRequest(path: String, method: String) -> URLRequest {
+        let trimmedPath = path.hasPrefix("/") ? String(path.dropFirst()) : path
+        let url = baseHTTPOriginURL.appendingPathComponent(trimmedPath)
 
         var request = URLRequest(url: url)
         request.httpMethod = method
@@ -372,16 +366,8 @@ public actor LoopbackHarnessTransport: HarnessTransport {
         return request
     }
 
-    internal func makeWebSocketRequest() -> URLRequest? {
-        var components = URLComponents()
-        components.scheme = "ws"
-        components.host = host
-        components.port = Int(port)
-        components.path = "/v1/daemon/events"
-        components.queryItems = [URLQueryItem(name: "token", value: authToken)]
-        guard let url = components.url else { return nil }
-
-        var request = URLRequest(url: url)
+    private func buildWebSocketRequest() -> URLRequest {
+        var request = URLRequest(url: eventsWebSocketURL)
         request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         request.setValue(hostHeaderValue(), forHTTPHeaderField: "Host")
         request.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
@@ -389,6 +375,10 @@ public actor LoopbackHarnessTransport: HarnessTransport {
         // Explicitly omit Origin header on native iOS requests.
         request.setValue(nil, forHTTPHeaderField: "Origin")
         return request
+    }
+
+    internal func makeWebSocketRequest() -> URLRequest? {
+        buildWebSocketRequest()
     }
 
     private func decodeServerEvent(from message: URLSessionWebSocketTask.Message) throws -> ServerEvent {

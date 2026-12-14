@@ -950,27 +950,37 @@ internal final class AppleSpeechActiveCaptureHandle: VoiceActiveCaptureHandle, @
     private var isActive: Bool
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var cancelTaskAction: (@Sendable () -> Void)?
+    private var stopAudioAction: (@Sendable () -> Void)?
     private var hasTap: Bool
 
-    internal static let liveResumeTaskStarter: ResumeTaskStarter = { locale, request, onUpdate in
-        guard let recognizer = SFSpeechRecognizer(locale: locale),
-              recognizer.isAvailable,
-              recognizer.supportsOnDeviceRecognition else {
-            throw ZDRVoiceDictationError.onDeviceRecognitionUnavailable
+    internal typealias RecognizerStarter = @Sendable (
+        _ locale: Locale,
+        _ request: SFSpeechAudioBufferRecognitionRequest,
+        _ resultHandler: @escaping @Sendable (SFSpeechRecognitionResult?, Error?) -> Void
+    ) throws -> any SpeechTaskCancelable
+
+    internal static func makeLiveResumeTaskStarter(
+        recognizerStarter: @escaping RecognizerStarter = AppleSpeechCaptureDriver.liveRecognitionTaskStarter
+    ) -> ResumeTaskStarter {
+        { locale, request, onUpdate in
+            let task = try recognizerStarter(
+                locale,
+                request,
+                AppleSpeechCaptureDriver.makeRecognitionResultHandler(onUpdate)
+            )
+            let box = CancelableSpeechTaskBox(task)
+            return { box.cancel() }
         }
-        let newTask = recognizer.recognitionTask(
-            with: request,
-            resultHandler: AppleSpeechCaptureDriver.makeRecognitionResultHandler(onUpdate)
-        )
-        let box = CancelableSpeechTaskBox(newTask)
-        return { box.cancel() }
     }
+
+    internal static let liveResumeTaskStarter: ResumeTaskStarter = makeLiveResumeTaskStarter()
 
     init(
         engine: AVAudioEngine?,
         request: SFSpeechAudioBufferRecognitionRequest,
-        task: SFSpeechRecognitionTask?,
+        task: (any SpeechTaskCancelable)?,
         hasTap: Bool = true,
+        stopAudioAction: (@Sendable () -> Void)? = nil,
         resumeTaskStarter: @escaping ResumeTaskStarter = AppleSpeechActiveCaptureHandle.liveResumeTaskStarter
     ) {
         self.engine = engine
@@ -981,6 +991,7 @@ internal final class AppleSpeechActiveCaptureHandle: VoiceActiveCaptureHandle, @
             self.cancelTaskAction = { box.cancel() }
         }
         self.hasTap = hasTap
+        self.stopAudioAction = stopAudioAction
         self.resumeTaskStarter = resumeTaskStarter
     }
 
@@ -1055,21 +1066,27 @@ internal final class AppleSpeechActiveCaptureHandle: VoiceActiveCaptureHandle, @
     }
 
     func stopAudioAndEndInput() {
-        let (eng, req, tap) = lock.withLock {
-            () -> (AVAudioEngine?, SFSpeechAudioBufferRecognitionRequest?, Bool) in
+        let (eng, req, tap, customStop) = lock.withLock {
+            () -> (AVAudioEngine?, SFSpeechAudioBufferRecognitionRequest?, Bool, (@Sendable () -> Void)?) in
             let e = engine
             let r = request
             let t = hasTap
+            let s = stopAudioAction
             isActive = false
             engine = nil
             request = nil
             hasTap = false
-            return (e, r, t)
+            stopAudioAction = nil
+            return (e, r, t, s)
         }
-        if tap {
-            eng?.inputNode.removeTap(onBus: 0)
+        if let customStop {
+            customStop()
+        } else {
+            if tap {
+                eng?.inputNode.removeTap(onBus: 0)
+            }
+            eng?.stop()
         }
-        eng?.stop()
         req?.endAudio()
     }
 
@@ -1084,6 +1101,57 @@ internal final class AppleSpeechActiveCaptureHandle: VoiceActiveCaptureHandle, @
 }
 
 internal struct AppleSpeechCaptureDriver: VoiceSpeechCaptureDriver {
+    internal protocol AudioEngineAdapter: AnyObject, Sendable {
+        var inputSampleRate: Double { get }
+        var inputChannelCount: UInt32 { get }
+        func installInputTap(
+            bufferSize: AVAudioFrameCount,
+            handler: @escaping @Sendable (AVAudioPCMBuffer) -> Void
+        )
+        func removeInputTap()
+        func prepare()
+        func start() throws
+        func stop()
+    }
+
+    internal typealias AudioEngineFactory = @Sendable () -> any AudioEngineAdapter
+    internal typealias RecognizerAvailabilityCheck = @Sendable (Locale) -> Bool
+    internal typealias RecognitionTaskStarter = @Sendable (
+        _ locale: Locale,
+        _ request: SFSpeechAudioBufferRecognitionRequest,
+        _ resultHandler: @escaping @Sendable (SFSpeechRecognitionResult?, Error?) -> Void
+    ) throws -> any SpeechTaskCancelable
+
+    private let availabilityCheck: RecognizerAvailabilityCheck
+    private let audioEngineFactory: AudioEngineFactory
+    private let taskStarter: RecognitionTaskStarter
+
+    internal static func liveRecognitionTaskStarter(
+        locale: Locale,
+        request: SFSpeechAudioBufferRecognitionRequest,
+        resultHandler: @escaping @Sendable (SFSpeechRecognitionResult?, Error?) -> Void
+    ) throws -> any SpeechTaskCancelable {
+        guard let recognizer = SFSpeechRecognizer(locale: locale),
+              recognizer.isAvailable,
+              recognizer.supportsOnDeviceRecognition else {
+            throw ZDRVoiceDictationError.onDeviceRecognitionUnavailable
+        }
+        return recognizer.recognitionTask(with: request, resultHandler: resultHandler)
+    }
+
+    init(
+        availabilityCheck: @escaping RecognizerAvailabilityCheck = { locale in
+            guard let recognizer = SFSpeechRecognizer(locale: locale) else { return false }
+            return recognizer.isAvailable && recognizer.supportsOnDeviceRecognition
+        },
+        audioEngineFactory: @escaping AudioEngineFactory = { AVAudioEngine() },
+        taskStarter: @escaping RecognitionTaskStarter = AppleSpeechCaptureDriver.liveRecognitionTaskStarter
+    ) {
+        self.availabilityCheck = availabilityCheck
+        self.audioEngineFactory = audioEngineFactory
+        self.taskStarter = taskStarter
+    }
+
     internal static func makeRecognitionResultHandler(
         _ onDetailedUpdate: @escaping VoiceTimedUpdateHandler
     ) -> @Sendable (SFSpeechRecognitionResult?, Error?) -> Void {
@@ -1104,8 +1172,7 @@ internal struct AppleSpeechCaptureDriver: VoiceSpeechCaptureDriver {
     }
 
     func isOnDeviceAvailable(locale: Locale) -> Bool {
-        guard let recognizer = SFSpeechRecognizer(locale: locale) else { return false }
-        return recognizer.isAvailable && recognizer.supportsOnDeviceRecognition
+        availabilityCheck(locale)
     }
 
     func startHardwareCapture(
@@ -1125,9 +1192,7 @@ internal struct AppleSpeechCaptureDriver: VoiceSpeechCaptureDriver {
         onAudioBuffer: @escaping @Sendable (AVAudioPCMBuffer, SFSpeechAudioBufferRecognitionRequest?) -> Void,
         onDetailedUpdate: @escaping VoiceTimedUpdateHandler
     ) throws -> any VoiceActiveCaptureHandle {
-        guard let recognizer = SFSpeechRecognizer(locale: locale),
-              recognizer.isAvailable,
-              recognizer.supportsOnDeviceRecognition else {
+        guard availabilityCheck(locale) else {
             throw ZDRVoiceDictationError.onDeviceRecognitionUnavailable
         }
 
@@ -1137,27 +1202,31 @@ internal struct AppleSpeechCaptureDriver: VoiceSpeechCaptureDriver {
             throw ZDRVoiceDictationError.onDeviceRecognitionUnavailable
         }
 
-        let engine = AVAudioEngine()
-        let inputNode = engine.inputNode
-        let format = inputNode.outputFormat(forBus: 0)
-        guard format.sampleRate > 0, format.channelCount > 0 else {
+        let engine = audioEngineFactory()
+        guard engine.inputSampleRate > 0, engine.inputChannelCount > 0 else {
             throw ZDRVoiceDictationError.audioSessionFailed
         }
 
+        let stopAudioAction: @Sendable () -> Void = {
+            engine.removeInputTap()
+            engine.stop()
+        }
         let handle = AppleSpeechActiveCaptureHandle(
-            engine: engine,
+            engine: nil,
             request: request,
             task: nil,
-            hasTap: true
+            hasTap: false,
+            stopAudioAction: stopAudioAction
         )
 
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak handle] buffer, _ in
+        engine.installInputTap(bufferSize: 1024) { [weak handle] buffer in
             onAudioBuffer(buffer, handle?.currentRequest())
         }
 
-        let task = recognizer.recognitionTask(
-            with: request,
-            resultHandler: Self.makeRecognitionResultHandler(onDetailedUpdate)
+        let task = try taskStarter(
+            locale,
+            request,
+            Self.makeRecognitionResultHandler(onDetailedUpdate)
         )
         let box = CancelableSpeechTaskBox(task)
         handle.attachCancelTaskAction { box.cancel() }
@@ -1172,6 +1241,25 @@ internal struct AppleSpeechCaptureDriver: VoiceSpeechCaptureDriver {
         }
 
         return handle
+    }
+}
+
+extension AVAudioEngine: AppleSpeechCaptureDriver.AudioEngineAdapter {
+    var inputSampleRate: Double { inputNode.outputFormat(forBus: 0).sampleRate }
+    var inputChannelCount: UInt32 { inputNode.outputFormat(forBus: 0).channelCount }
+
+    func installInputTap(
+        bufferSize: AVAudioFrameCount,
+        handler: @escaping @Sendable (AVAudioPCMBuffer) -> Void
+    ) {
+        let format = inputNode.outputFormat(forBus: 0)
+        inputNode.installTap(onBus: 0, bufferSize: bufferSize, format: format) { buffer, _ in
+            handler(buffer)
+        }
+    }
+
+    func removeInputTap() {
+        inputNode.removeTap(onBus: 0)
     }
 }
 
@@ -1190,6 +1278,8 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
     private let totalProbeBudgetNanoseconds: UInt64
     private let autoRestartOnFinal: Bool
     private let notificationCenter: NotificationCenter
+    private let speechAuthorizer: @Sendable () async -> Bool
+    private let microphoneAuthorizer: @Sendable () async -> Bool
     private let utteranceBuffer = ZDRVoiceUtteranceAudioBuffer()
     private static let monotonicOrigin = ContinuousClock.now
 
@@ -1224,7 +1314,9 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
         notificationCenter: NotificationCenter = .default,
         candidateProber: any VoiceLanguageCandidateProbing = AppleSpeechLanguageCandidateProber(),
         perCandidateProbeTimeoutNanoseconds: UInt64 = 650_000_000,
-        totalProbeBudgetNanoseconds: UInt64 = 2_600_000_000
+        totalProbeBudgetNanoseconds: UInt64 = 2_600_000_000,
+        speechAuthorizer: (@Sendable () async -> Bool)? = nil,
+        microphoneAuthorizer: (@Sendable () async -> Bool)? = nil
     ) {
         self.audioSessionController = audioSessionController
         self.captureDriver = captureDriver
@@ -1233,6 +1325,16 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
         self.candidateProber = candidateProber
         self.perCandidateProbeTimeoutNanoseconds = max(1_000_000, perCandidateProbeTimeoutNanoseconds)
         self.totalProbeBudgetNanoseconds = max(1_000_000, totalProbeBudgetNanoseconds)
+        self.speechAuthorizer = speechAuthorizer ?? {
+            await withCheckedContinuation { continuation in
+                SFSpeechRecognizer.requestAuthorization { status in
+                    continuation.resume(returning: status == .authorized)
+                }
+            }
+        }
+        self.microphoneAuthorizer = microphoneAuthorizer ?? {
+            await AVAudioApplication.requestRecordPermission()
+        }
     }
 
     deinit {
@@ -1258,15 +1360,11 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
     }
 
     func requestSpeechAuthorization() async -> Bool {
-        await withCheckedContinuation { continuation in
-            SFSpeechRecognizer.requestAuthorization { status in
-                continuation.resume(returning: status == .authorized)
-            }
-        }
+        await speechAuthorizer()
     }
 
     func requestMicrophoneAuthorization() async -> Bool {
-        await AVAudioApplication.requestRecordPermission()
+        await microphoneAuthorizer()
     }
 
     func startCapture(locale: Locale, callbacks: VoiceDictationCallbacks) async throws {
@@ -2033,8 +2131,8 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
             if !postProbe.finalTextIfStopping.isEmpty {
                 callbacks.onFinal(postProbe.finalTextIfStopping)
             }
-            finishProbingAndWakeWaiters(generation: generation)
             callbacks.onFinished()
+            finishProbingAndWakeWaiters(generation: generation)
             return
         }
 
@@ -2098,7 +2196,6 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
                 return true
             }
         } catch {
-            finishProbingAndWakeWaiters(generation: generation)
             let mapped = ZDRVoiceDictationHelpers.mapRecognitionError(error)
             tearDownCaptureDetached()
             if mapped == .cancelled {
@@ -2106,6 +2203,7 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
             } else {
                 callbacks.onError(mapped)
             }
+            finishProbingAndWakeWaiters(generation: generation)
             return
         }
 

@@ -199,9 +199,7 @@ struct PrivacyOverlayContainerView: View {
                             .padding(.horizontal, ZDRSpacing.xl)
                     }
 
-                    Button {
-                        onUnlock()
-                    } label: {
+                    Button(action: onUnlock) {
                         Label(unlockPresentation.title, systemImage: unlockPresentation.systemImage)
                             .font(ZDRTypography.control)
                             .frame(minHeight: ZDRSpacing.minTouchTarget)

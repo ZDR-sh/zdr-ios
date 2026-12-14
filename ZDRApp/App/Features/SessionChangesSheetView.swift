@@ -22,10 +22,12 @@ struct SessionChangesSheetView: View {
     init(
         coordinator: HarnessCoordinator,
         initialIsRewinding: Bool = false,
+        initialRewindingCheckpointID: String? = nil,
         initialRewindError: String? = nil
     ) {
         self.coordinator = coordinator
         _isRewinding = State(initialValue: initialIsRewinding)
+        _rewindingCheckpointID = State(initialValue: initialRewindingCheckpointID)
         _rewindErrorMessage = State(initialValue: initialRewindError)
     }
 
@@ -48,7 +50,7 @@ struct SessionChangesSheetView: View {
                                     message: rewindErrorMessage,
                                     tone: .danger,
                                     actionTitle: "Dismiss",
-                                    onAction: { self.rewindErrorMessage = nil }
+                                    onAction: handleDismissRewindError
                                 )
                                 .accessibilityIdentifier("changes.rewindErrorNotice")
                             }
@@ -73,9 +75,7 @@ struct SessionChangesSheetView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        dismiss()
-                    } label: {
+                    Button(action: dismiss.callAsFunction) {
                         Image(systemName: "xmark")
                     }
                     .accessibilityLabel(Text("Close"))
@@ -90,16 +90,7 @@ struct SessionChangesSheetView: View {
                 titleVisibility: .visible,
                 presenting: pendingRewindCheckpoint
             ) { checkpoint in
-                Button("Rewind to \"\(checkpoint.label)\"", role: .destructive) {
-                    pendingRewindCheckpoint = nil
-                    rewindTick += 1
-                    Task {
-                        await performRewind(to: checkpoint)
-                    }
-                }
-                Button("Cancel", role: .cancel) {
-                    pendingRewindCheckpoint = nil
-                }
+                rewindConfirmationActions(for: checkpoint)
             } message: { _ in
                 Text("Files edited after this checkpoint will be restored to their saved state.")
             }
@@ -108,12 +99,8 @@ struct SessionChangesSheetView: View {
         }
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
-        .sensoryFeedback(trigger: selectionTick) {
-            hapticsEnabled ? .selection : nil
-        }
-        .sensoryFeedback(trigger: rewindTick) {
-            hapticsEnabled ? .impact(weight: .medium, intensity: 0.72) : nil
-        }
+        .zdrSensoryFeedback(.selection, trigger: selectionTick, enabled: hapticsEnabled)
+        .zdrSensoryFeedback(.impact(weight: .medium, intensity: 0.72), trigger: rewindTick, enabled: hapticsEnabled)
     }
 
     // MARK: - Changed Files
@@ -138,9 +125,7 @@ struct SessionChangesSheetView: View {
                     addedLines: diff.addedLines,
                     removedLines: diff.removedLines,
                     maxHeight: nil,
-                    onCopy: { text in
-                        SafePasteboard.copySensitive(text)
-                    }
+                    onCopy: SafePasteboard.copySensitiveDefault
                 )
                 .accessibilityIdentifier("changes.diff.\(diff.path)")
             }
@@ -245,10 +230,7 @@ struct SessionChangesSheetView: View {
 
     private func rewindButton(for checkpoint: CheckpointInfo) -> some View {
         let isRewindingThis = isRewinding && rewindingCheckpointID == checkpoint.id
-        return Button {
-            selectionTick += 1
-            pendingRewindCheckpoint = checkpoint
-        } label: {
+        return Button { handleRequestRewind(checkpoint) } label: {
             HStack(spacing: 6) {
                 if isRewindingThis {
                     ProgressView()
@@ -271,8 +253,37 @@ struct SessionChangesSheetView: View {
         .accessibilityIdentifier("changes.rewindButton.\(checkpoint.id)")
     }
 
+    internal func handleRequestRewind(_ checkpoint: CheckpointInfo) {
+        selectionTick += 1
+        pendingRewindCheckpoint = checkpoint
+    }
+
+    internal func handleConfirmRewind(_ checkpoint: CheckpointInfo) {
+        pendingRewindCheckpoint = nil
+        rewindTick += 1
+        Task {
+            await performRewind(to: checkpoint)
+        }
+    }
+
+    internal func handleCancelRewind() {
+        pendingRewindCheckpoint = nil
+    }
+
+    @ViewBuilder
+    internal func rewindConfirmationActions(for checkpoint: CheckpointInfo) -> some View {
+        Button("Rewind to \"\(checkpoint.label)\"", role: .destructive) {
+            handleConfirmRewind(checkpoint)
+        }
+        Button("Cancel", role: .cancel, action: handleCancelRewind)
+    }
+
+    internal func handleDismissRewindError() {
+        rewindErrorMessage = nil
+    }
+
     @MainActor
-    private func performRewind(to checkpoint: CheckpointInfo) async {
+    internal func performRewind(to checkpoint: CheckpointInfo) async {
         isRewinding = true
         rewindingCheckpointID = checkpoint.id
         rewindErrorMessage = nil

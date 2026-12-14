@@ -39,26 +39,42 @@ struct SettingsSheetView: View {
     @State private var isAuthenticatingToggle = false
     @State private var biometricAuthTask: Task<Void, Never>?
     @State private var availableVoiceLanguages: [ZDRVoiceLanguageOption] = []
+    @State private var systemLiveActivitiesEnabled: Bool
     @State private var burnHapticTick = 0
     @State private var selectionHapticTick = 0
 
     private let biometricGate: any BiometricAuthenticating
     private let canEvaluateDeviceAuthentication: @MainActor () -> Bool
+    private let areSystemLiveActivitiesEnabledProvider: @MainActor () -> Bool
+    private let onRequestSheetTransition: ((ActiveCoordinatorSheet) -> Void)?
 
     init(
         coordinator: HarnessCoordinator,
         biometricGate: any BiometricAuthenticating = BiometricApprovalGate(),
         initialSecurityAuthError: String? = nil,
         initialDidCheckUpdatesUpToDate: Bool = false,
+        initialAvailableVoiceLanguages: [ZDRVoiceLanguageOption] = [],
+        initialHarnessPendingRevoke: PairedHarnessStatus? = nil,
+        initialPendingHistoryPolicyDowngrade: SessionHistoryPolicy? = nil,
         canEvaluateDeviceAuthentication: @escaping @MainActor () -> Bool = {
             LAContext().canEvaluatePolicy(.deviceOwnerAuthentication, error: nil)
-        }
+        },
+        areSystemLiveActivitiesEnabledProvider: @escaping @MainActor () -> Bool = {
+            SystemZDRLiveActivityDriver().areActivitiesEnabled
+        },
+        onRequestSheetTransition: ((ActiveCoordinatorSheet) -> Void)? = nil
     ) {
         self.coordinator = coordinator
         self.biometricGate = biometricGate
         self.canEvaluateDeviceAuthentication = canEvaluateDeviceAuthentication
+        self.areSystemLiveActivitiesEnabledProvider = areSystemLiveActivitiesEnabledProvider
+        self.onRequestSheetTransition = onRequestSheetTransition
         _securityAuthError = State(initialValue: initialSecurityAuthError)
         _didCheckUpdatesUpToDate = State(initialValue: initialDidCheckUpdatesUpToDate)
+        _availableVoiceLanguages = State(initialValue: initialAvailableVoiceLanguages)
+        _harnessPendingRevoke = State(initialValue: initialHarnessPendingRevoke)
+        _pendingHistoryPolicyDowngrade = State(initialValue: initialPendingHistoryPolicyDowngrade)
+        _systemLiveActivitiesEnabled = State(initialValue: areSystemLiveActivitiesEnabledProvider())
     }
 
     private var appShortVersion: String {
@@ -94,16 +110,12 @@ struct SettingsSheetView: View {
             .scrollContentBackground(.hidden)
             .background(groupedListBackground)
             .zdrSoftScrollEdge()
-            .refreshable {
-                await coordinator.refreshAccountAndUsage()
-            }
+            .refreshable(action: performPullToRefresh)
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        dismiss()
-                    } label: {
+                    Button(action: dismiss.callAsFunction) {
                         Image(systemName: "xmark")
                     }
                     .accessibilityLabel(Text("Close"))
@@ -114,13 +126,7 @@ struct SettingsSheetView: View {
                 isPresented: $showBurnLocalConfirmation,
                 titleVisibility: .visible
             ) {
-                Button("Burn all local data", role: .destructive) {
-                    burnHapticTick += 1
-                    Task {
-                        await coordinator.burnAllSessions()
-                        ZDRIntentRouter.wipeVolatileCaches()
-                    }
-                }
+                Button("Burn all local data", role: .destructive, action: performConfirmBurnLocalData)
                 Button("Cancel", role: .cancel) {}
             } message: {
                 Text("This permanently erases all locally stored conversations and memory buffers.")
@@ -130,10 +136,7 @@ struct SettingsSheetView: View {
                 isPresented: $showSignOutConfirmation,
                 titleVisibility: .visible
             ) {
-                Button("Sign out", role: .destructive) {
-                    selectionHapticTick += 1
-                    Task { await coordinator.signOutCloud() }
-                }
+                Button("Sign out", role: .destructive, action: performConfirmSignOut)
                 Button("Cancel", role: .cancel) {}
             } message: {
                 Text("This device forgets the account key until you sign in again.")
@@ -146,16 +149,8 @@ struct SettingsSheetView: View {
                 ),
                 titleVisibility: .visible
             ) {
-                Button("Revoke device", role: .destructive) {
-                    if let harness = harnessPendingRevoke {
-                        selectionHapticTick += 1
-                        Task { await coordinator.revokePairedHarness(id: harness.id) }
-                    }
-                    harnessPendingRevoke = nil
-                }
-                Button("Cancel", role: .cancel) {
-                    harnessPendingRevoke = nil
-                }
+                Button("Revoke device", role: .destructive, action: performConfirmRevokeHarness)
+                Button("Cancel", role: .cancel, action: performCancelRevokeHarness)
             } message: {
                 Text("Revoking removes this paired computer from this device and ends its remote access immediately.")
             }
@@ -168,26 +163,13 @@ struct SettingsSheetView: View {
                 titleVisibility: .visible
             ) {
                 if let targetPolicy = pendingHistoryPolicyDowngrade {
-                    Button(historyDowngradeConfirmLabel(for: targetPolicy), role: .destructive) {
-                        selectionHapticTick += 1
-                        coordinator.historyPolicy = targetPolicy
-                        pendingHistoryPolicyDowngrade = nil
-                    }
+                    Button(historyDowngradeConfirmLabel(for: targetPolicy), role: .destructive) { performConfirmHistoryDowngrade(targetPolicy) }
                 }
-                Button("Cancel", role: .cancel) {
-                    pendingHistoryPolicyDowngrade = nil
-                }
+                Button("Cancel", role: .cancel, action: performCancelHistoryDowngrade)
             } message: {
                 Text(historyDowngradeDialogMessage)
             }
-            .sheet(item: $activeAuthModal) { modal in
-                switch modal {
-                case .deviceLogin:
-                    DeviceLoginSheetView(coordinator: coordinator)
-                case .apiKey:
-                    ManualAPIKeySheetView(coordinator: coordinator)
-                }
-            }
+            .sheet(item: $activeAuthModal, content: authModalSheetView)
         }
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
@@ -202,18 +184,15 @@ struct SettingsSheetView: View {
         }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .active {
+                systemLiveActivitiesEnabled = areSystemLiveActivitiesEnabledProvider()
                 Task { await coordinator.refreshNotificationAuthorizationStatus() }
             }
         }
         .onChange(of: coordinator.appearance) { _, _ in
             selectionHapticTick += 1
         }
-        .sensoryFeedback(trigger: burnHapticTick) {
-            hapticsEnabled ? .impact(weight: .heavy, intensity: 0.78) : nil
-        }
-        .sensoryFeedback(trigger: selectionHapticTick) {
-            hapticsEnabled ? .selection : nil
-        }
+        .zdrSensoryFeedback(.impact(weight: .heavy, intensity: 0.78), trigger: burnHapticTick, enabled: hapticsEnabled)
+        .zdrSensoryFeedback(.selection, trigger: selectionHapticTick, enabled: hapticsEnabled)
         .onDisappear {
             biometricAuthTask?.cancel()
             biometricAuthTask = nil
@@ -227,14 +206,7 @@ struct SettingsSheetView: View {
             NavigationLink {
                 AccountHubView(
                     coordinator: coordinator,
-                    onOpenTargets: {
-                        let coord = coordinator
-                        dismiss()
-                        Task { @MainActor in
-                            try? await Task.sleep(for: .milliseconds(350))
-                            coord.activeSheet = .harnessSwitcher
-                        }
-                    }
+                    onOpenTargets: performOpenTargetsFromAccountHub
                 )
             } label: {
                 HStack(spacing: ZDRSpacing.sm) {
@@ -250,7 +222,8 @@ struct SettingsSheetView: View {
             NavigationLink {
                 HostedAgentView(
                     store: coordinator.hostedAgentStore(),
-                    onRequestSignIn: { activeAuthModal = .deviceLogin }
+                    onRequestSignIn: performOpenDeviceLoginModal,
+                    disableKeyboardLearning: coordinator.disableKeyboardLearning
                 )
                 .navigationTitle("Hosted agent")
                 .navigationBarTitleDisplayMode(.inline)
@@ -282,10 +255,7 @@ struct SettingsSheetView: View {
             case .authorizing(let userCode, _, _):
                 authorizingHeroRow(userCode: userCode)
 
-                Button(role: .destructive) {
-                    selectionHapticTick += 1
-                    coordinator.cancelCloudDeviceLogin()
-                } label: {
+                Button(role: .destructive, action: performCancelDeviceLogin) {
                     HStack(spacing: ZDRSpacing.sm) {
                         rowIcon("xmark.circle", color: ZDRColor.danger)
                         Text("Cancel sign-in")
@@ -298,10 +268,7 @@ struct SettingsSheetView: View {
             case .signedOut:
                 signedOutHeroRow
 
-                Button {
-                    selectionHapticTick += 1
-                    activeAuthModal = .deviceLogin
-                } label: {
+                Button(action: performOpenDeviceLoginModal) {
                     HStack(spacing: ZDRSpacing.sm) {
                         rowIcon("arrow.right.circle", color: ZDRColor.inkPrimary)
                         Text("Sign in with ZDR.sh")
@@ -312,10 +279,7 @@ struct SettingsSheetView: View {
                 .settingsIconSeparatorInset(iconSeparatorInset)
                 .accessibilityIdentifier("settings.signInButton")
 
-                Button {
-                    selectionHapticTick += 1
-                    activeAuthModal = .apiKey
-                } label: {
+                Button(action: performOpenAPIKeyModal) {
                     HStack(spacing: ZDRSpacing.sm) {
                         rowIcon("key")
                         Text("Enter API key")
@@ -353,6 +317,8 @@ struct SettingsSheetView: View {
                 .font(.headline)
                 .foregroundStyle(ZDRColor.inkPrimary)
                 .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                .minimumScaleFactor(dynamicTypeSize.isAccessibilitySize ? 0.72 : 1.0)
+                .allowsTightening(true)
                 .truncationMode(.middle)
                 .fixedSize(horizontal: false, vertical: dynamicTypeSize.isAccessibilitySize)
 
@@ -471,21 +437,36 @@ struct SettingsSheetView: View {
         }
     }
 
+    @ViewBuilder
+    internal func authModalSheetView(for modal: SettingsAuthModal) -> some View {
+        switch modal {
+        case .deviceLogin:
+            DeviceLoginSheetView(coordinator: coordinator)
+        case .apiKey:
+            ManualAPIKeySheetView(coordinator: coordinator)
+        }
+    }
+
+    @ViewBuilder
+    internal func reasoningEffortMenuContent(supportedEfforts: [ReasoningEffort], currentEffort: ReasoningEffort) -> some View {
+        ForEach(supportedEfforts, id: \.self) { effort in
+            Button {
+                selectionHapticTick += 1
+                Task { await coordinator.setReasoningEffort(effort) }
+            } label: {
+                if currentEffort == effort {
+                    Label(effort.displayName, systemImage: "checkmark")
+                } else {
+                    Text(effort.displayName)
+                }
+            }
+        }
+    }
+
     private func reasoningPickerRow(supportedEfforts: [ReasoningEffort]) -> some View {
         let currentEffort = coordinator.effectiveCloudReasoningEffort(for: coordinator.selectedModelID)
         return Menu {
-            ForEach(supportedEfforts, id: \.self) { effort in
-                Button {
-                    selectionHapticTick += 1
-                    Task { await coordinator.setReasoningEffort(effort) }
-                } label: {
-                    if currentEffort == effort {
-                        Label(effort.displayName, systemImage: "checkmark")
-                    } else {
-                        Text(effort.displayName)
-                    }
-                }
-            }
+            reasoningEffortMenuContent(supportedEfforts: supportedEfforts, currentEffort: currentEffort)
         } label: {
             menuValueRowLabel(
                 icon: "lightbulb",
@@ -509,18 +490,13 @@ struct SettingsSheetView: View {
                 .settingsIconSeparatorInset(iconSeparatorInset)
                 .accessibilityIdentifier("settings.pairedDevice.\(harness.id)")
                 .contextMenu {
-                    Button(role: .destructive) {
-                        harnessPendingRevoke = harness
-                    } label: {
+                    Button(role: .destructive) { harnessPendingRevoke = harness } label: {
                         Label("Revoke device", systemImage: "trash")
                     }
                 }
             }
 
-            Button {
-                selectionHapticTick += 1
-                coordinator.beginPairingSheet()
-            } label: {
+            Button(action: performOpenPairNewDevice) {
                 HStack(spacing: ZDRSpacing.sm) {
                     rowIcon("qrcode.viewfinder")
                     Text("Pair new device")
@@ -580,26 +556,35 @@ struct SettingsSheetView: View {
 
     // MARK: - Section 3: Privacy & Security
 
+    internal func performSelectHistoryPolicy(_ policy: SessionHistoryPolicy) {
+        if Self.isDestructiveHistoryDowngrade(from: coordinator.historyPolicy, to: policy) {
+            selectionHapticTick += 1
+            pendingHistoryPolicyDowngrade = policy
+        } else {
+            selectionHapticTick += 1
+            coordinator.historyPolicy = policy
+        }
+    }
+
+    @ViewBuilder
+    internal var historyPolicyMenuContent: some View {
+        ForEach(SessionHistoryPolicy.allCases, id: \.self) { policy in
+            Button {
+                performSelectHistoryPolicy(policy)
+            } label: {
+                if coordinator.historyPolicy == policy {
+                    Label(historyPolicyMenuLabel(policy), systemImage: "checkmark")
+                } else {
+                    Text(historyPolicyMenuLabel(policy))
+                }
+            }
+        }
+    }
+
     private var privacyAndSecuritySection: some View {
         Section {
             Menu {
-                ForEach(SessionHistoryPolicy.allCases, id: \.self) { policy in
-                    Button {
-                        if Self.isDestructiveHistoryDowngrade(from: coordinator.historyPolicy, to: policy) {
-                            selectionHapticTick += 1
-                            pendingHistoryPolicyDowngrade = policy
-                        } else {
-                            selectionHapticTick += 1
-                            coordinator.historyPolicy = policy
-                        }
-                    } label: {
-                        if coordinator.historyPolicy == policy {
-                            Label(historyPolicyMenuLabel(policy), systemImage: "checkmark")
-                        } else {
-                            Text(historyPolicyMenuLabel(policy))
-                        }
-                    }
-                }
+                historyPolicyMenuContent
             } label: {
                 menuValueRowLabel(
                     icon: "clock.arrow.circlepath",
@@ -672,6 +657,9 @@ struct SettingsSheetView: View {
             .tint(ZDRColor.positive)
             .settingsIconSeparatorInset(iconSeparatorInset)
 
+            errorDiagnosticsRow
+                .settingsIconSeparatorInset(iconSeparatorInset)
+
             Button(role: .destructive) {
                 selectionHapticTick += 1
                 showBurnLocalConfirmation = true
@@ -731,7 +719,7 @@ struct SettingsSheetView: View {
         }
     }
 
-    private var historyDowngradeDialogTitle: String {
+    internal var historyDowngradeDialogTitle: String {
         switch pendingHistoryPolicyDowngrade {
         case .ephemeralRAMOnly:
             return "Switch to temporary session history?"
@@ -742,7 +730,7 @@ struct SettingsSheetView: View {
         }
     }
 
-    private var historyDowngradeDialogMessage: String {
+    internal var historyDowngradeDialogMessage: String {
         switch pendingHistoryPolicyDowngrade {
         case .ephemeralRAMOnly:
             return "Saved conversations on this device will be erased now. Future chats stay in temporary memory only."
@@ -753,7 +741,7 @@ struct SettingsSheetView: View {
         }
     }
 
-    private func historyDowngradeConfirmLabel(for policy: SessionHistoryPolicy) -> String {
+    internal func historyDowngradeConfirmLabel(for policy: SessionHistoryPolicy) -> String {
         switch policy {
         case .ephemeralRAMOnly:
             return "Use Temporary"
@@ -764,21 +752,83 @@ struct SettingsSheetView: View {
         }
     }
 
+    @ViewBuilder
+    private var errorDiagnosticsRow: some View {
+        if coordinator.isTelemetryRequiredByPolicy {
+            if dynamicTypeSize.isAccessibilitySize {
+                HStack(alignment: .top, spacing: ZDRSpacing.sm) {
+                    rowIcon("waveform.path.ecg")
+                        .padding(.top, 2)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Error diagnostics")
+                            .font(.body)
+                            .foregroundStyle(ZDRColor.inkPrimary)
+                        Text("Required for beta")
+                            .font(.subheadline)
+                            .foregroundStyle(ZDRColor.inkSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("settings.telemetryRequiredRow")
+            } else {
+                HStack(spacing: ZDRSpacing.xs) {
+                    HStack(spacing: ZDRSpacing.sm) {
+                        rowIcon("waveform.path.ecg")
+                        Text("Error diagnostics")
+                            .font(.body)
+                            .foregroundStyle(ZDRColor.inkPrimary)
+                            .lineLimit(1)
+                    }
+                    .layoutPriority(1)
+                    Spacer(minLength: 0)
+                    Text("Required for beta")
+                        .font(.subheadline)
+                        .foregroundStyle(ZDRColor.inkSecondary)
+                        .lineLimit(1)
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("settings.telemetryRequiredRow")
+            }
+        } else {
+            Toggle(isOn: $coordinator.telemetryEnabled) {
+                HStack(spacing: ZDRSpacing.sm) {
+                    rowIcon("waveform.path.ecg")
+                    Text("Error diagnostics")
+                        .font(.body)
+                        .foregroundStyle(ZDRColor.inkPrimary)
+                }
+            }
+            .tint(ZDRColor.positive)
+            .accessibilityIdentifier("settings.telemetryToggle")
+        }
+    }
+
     private var privacyFooterCopy: String {
+        let baseCopy: String
         switch coordinator.historyPolicy {
         case .encryptedOnDevice:
             if coordinator.isVaultHardwareProtected {
-                return "Conversations are encrypted on this device using hardware security and never backed up to iCloud."
+                baseCopy = "Conversations are encrypted on this device using hardware security and never backed up to iCloud."
+            } else {
+                baseCopy = "Conversations are encrypted on this device and never backed up to iCloud."
             }
-            return "Conversations are encrypted on this device and never backed up to iCloud."
         case .autoBurn24Hours:
             if coordinator.isVaultHardwareProtected {
-                return "Conversations are encrypted on this device using hardware security, never backed up to iCloud, and erased after 24 hours."
+                baseCopy = "Conversations are encrypted on this device using hardware security, never backed up to iCloud, and erased after 24 hours."
+            } else {
+                baseCopy = "Conversations are encrypted on this device, never backed up to iCloud, and erased after 24 hours."
             }
-            return "Conversations are encrypted on this device, never backed up to iCloud, and erased after 24 hours."
         case .ephemeralRAMOnly:
-            return "Conversations stay in temporary memory only and are erased when you close ZDR."
+            baseCopy = "Conversations stay in temporary memory only and are erased when you close ZDR."
         }
+        if coordinator.isTelemetryRequiredByPolicy {
+            return baseCopy + " Beta builds send scrubbed crash and error diagnostics without prompts, replies, keys, or files."
+        }
+        if coordinator.telemetryEnabled {
+            return baseCopy + " Error diagnostics send scrubbed crash and error codes without prompts, replies, keys, or files."
+        }
+        return baseCopy
     }
 
     // MARK: - Section 3b: Voice and Dictation
@@ -797,32 +847,33 @@ struct SettingsSheetView: View {
         }
     }
 
+    @ViewBuilder
+    internal func voiceLanguageMenuContent() -> some View {
+        Button {
+            performSelectVoiceLanguage(.automatic)
+        } label: {
+            if coordinator.voiceLanguageSelection == .automatic {
+                Label("Automatic (All languages)", systemImage: "checkmark")
+            } else {
+                Text("Automatic (All languages)")
+            }
+        }
+
+        ForEach(availableVoiceLanguages) { option in
+            Button { performSelectVoiceLanguage(.fixed(option.id)) } label: {
+                if coordinator.voiceLanguageSelection == .fixed(option.id) {
+                    Label(option.displayName, systemImage: "checkmark")
+                } else {
+                    Text(option.displayName)
+                }
+            }
+        }
+    }
+
     private var voiceAndDictationSection: some View {
         Section {
             Menu {
-                Button {
-                    selectionHapticTick += 1
-                    coordinator.setVoiceLanguage(.automatic)
-                } label: {
-                    if coordinator.voiceLanguageSelection == .automatic {
-                        Label("Automatic (All languages)", systemImage: "checkmark")
-                    } else {
-                        Text("Automatic (All languages)")
-                    }
-                }
-
-                ForEach(availableVoiceLanguages) { option in
-                    Button {
-                        selectionHapticTick += 1
-                        coordinator.setVoiceLanguage(.fixed(option.id))
-                    } label: {
-                        if coordinator.voiceLanguageSelection == .fixed(option.id) {
-                            Label(option.displayName, systemImage: "checkmark")
-                        } else {
-                            Text(option.displayName)
-                        }
-                    }
-                }
+                voiceLanguageMenuContent()
             } label: {
                 menuValueRowLabel(
                     icon: "mic",
@@ -843,15 +894,17 @@ struct SettingsSheetView: View {
 
     // MARK: - Section 3c: Notifications
 
+    internal func handleNotificationsEnabledToggle(_ newValue: Bool) {
+        selectionHapticTick += 1
+        Task { await coordinator.setNotificationsEnabled(newValue) }
+    }
+
     private var notificationsSection: some View {
         Section {
             Toggle(
                 isOn: Binding(
                     get: { coordinator.notificationPreferences.isEnabled },
-                    set: { newValue in
-                        selectionHapticTick += 1
-                        Task { await coordinator.setNotificationsEnabled(newValue) }
-                    }
+                    set: handleNotificationsEnabledToggle
                 )
             ) {
                 HStack(spacing: ZDRSpacing.sm) {
@@ -866,25 +919,11 @@ struct SettingsSheetView: View {
             .accessibilityIdentifier("settings.notificationsToggle")
 
             if coordinator.notificationAuthorizationState == .denied {
-                HStack(alignment: .center, spacing: ZDRSpacing.sm) {
-                    rowIcon("bell.slash", color: ZDRColor.warning)
-                    Text("Notifications are turned off in Settings.")
-                        .font(.footnote)
-                        .foregroundStyle(ZDRColor.inkSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: ZDRSpacing.xs)
-                    #if canImport(UIKit)
-                    Button("Open Settings") {
-                        selectionHapticTick += 1
-                        if let settingsURL = URL(string: UIApplication.openSettingsURLString) {
-                            openURL(settingsURL)
-                        }
-                    }
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(ZDRColor.inkPrimary)
-                    .accessibilityIdentifier("settings.openNotificationSettingsButton")
-                    #endif
-                }
+                systemDisabledNoticeRow(
+                    icon: "bell.slash",
+                    message: "Notifications are turned off in Settings.",
+                    buttonIdentifier: "settings.openNotificationSettingsButton"
+                )
                 .settingsIconSeparatorInset(iconSeparatorInset)
             }
 
@@ -949,17 +988,69 @@ struct SettingsSheetView: View {
             .tint(ZDRColor.positive)
             .settingsIconSeparatorInset(iconSeparatorInset)
             .accessibilityIdentifier("settings.liveActivitiesToggle")
+
+            if coordinator.liveActivitiesEnabled && !systemLiveActivitiesEnabled {
+                systemDisabledNoticeRow(
+                    icon: "rectangle.slash",
+                    message: "Live Activities are turned off in Settings.",
+                    buttonIdentifier: "settings.openLiveActivitySettingsButton"
+                )
+                .settingsIconSeparatorInset(iconSeparatorInset)
+                .accessibilityIdentifier("settings.liveActivitiesDisabledNotice")
+            }
         } header: {
             sectionHeader("Notifications")
         } footer: {
             if coordinator.notificationPreferences.isEnabled {
-                sectionFooter("Local notifications only. Lock screen previews are off by default so message content stays hidden on the lock screen. Active replies, Hosted Agent runs, and approvals appear in the Dynamic Island while backgrounded and clear automatically when idle.")
+                sectionFooter("Local notifications only. Lock screen previews are off by default so message content stays hidden on the lock screen. Active replies, Hosted Agent runs, and approvals appear on the Lock Screen and Dynamic Island while backgrounded and clear automatically when idle.")
             } else {
-                sectionFooter("Local alerts notify you on this device when replies finish, approvals wait, or updates are available. Active replies, Hosted Agent runs, and approvals appear in the Dynamic Island while backgrounded and clear automatically when idle.")
+                sectionFooter("Local alerts notify you on this device when replies finish, approvals wait, or updates are available. Active replies, Hosted Agent runs, and approvals appear on the Lock Screen and Dynamic Island while backgrounded and clear automatically when idle.")
             }
         }
         .listRowBackground(groupedRowBackground)
         .listRowSeparatorTint(ZDRColor.hairline)
+    }
+
+    @ViewBuilder
+    private func systemDisabledNoticeRow(
+        icon: String,
+        message: String,
+        buttonIdentifier: String
+    ) -> some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: ZDRSpacing.xs) {
+                HStack(alignment: .top, spacing: ZDRSpacing.sm) {
+                    rowIcon(icon, color: ZDRColor.warning)
+                        .padding(.top, 2)
+                    Text(message)
+                        .font(.footnote)
+                        .foregroundStyle(ZDRColor.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                #if canImport(UIKit)
+                Button("Open Settings", action: performOpenSystemAppSettings)
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(ZDRColor.inkPrimary)
+                    .accessibilityIdentifier(buttonIdentifier)
+                #endif
+            }
+            .padding(.vertical, 2)
+        } else {
+            HStack(alignment: .center, spacing: ZDRSpacing.sm) {
+                rowIcon(icon, color: ZDRColor.warning)
+                Text(message)
+                    .font(.footnote)
+                    .foregroundStyle(ZDRColor.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: ZDRSpacing.xs)
+                #if canImport(UIKit)
+                Button("Open Settings", action: performOpenSystemAppSettings)
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(ZDRColor.inkPrimary)
+                    .accessibilityIdentifier(buttonIdentifier)
+                #endif
+            }
+        }
     }
 
     // MARK: - Section 4: Appearance
@@ -1159,12 +1250,7 @@ struct SettingsSheetView: View {
     }
 
     private func externalLinkRow(icon: String, title: String, urlString: String) -> some View {
-        Button {
-            selectionHapticTick += 1
-            if let validated = SafeURLValidator.validateExternalLink(urlString) {
-                openURL(validated.url)
-            }
-        } label: {
+        Button { performOpenExternalLink(urlString) } label: {
             HStack(spacing: ZDRSpacing.sm) {
                 rowIcon(icon)
                 Text(title)
@@ -1180,25 +1266,122 @@ struct SettingsSheetView: View {
         .settingsIconSeparatorInset(iconSeparatorInset)
     }
 
+    internal func performConfirmBurnLocalData() {
+        burnHapticTick += 1
+        Task {
+            await coordinator.burnAllSessions()
+            ZDRIntentRouter.wipeVolatileCaches()
+        }
+    }
+
+    internal func performConfirmSignOut() {
+        selectionHapticTick += 1
+        Task { await coordinator.signOutCloud() }
+    }
+
+    internal func performConfirmRevokeHarness() {
+        if let harness = harnessPendingRevoke {
+            selectionHapticTick += 1
+            Task { await coordinator.revokePairedHarness(id: harness.id) }
+        }
+        harnessPendingRevoke = nil
+    }
+
+    internal func performCancelRevokeHarness() {
+        harnessPendingRevoke = nil
+    }
+
+    internal func performConfirmHistoryDowngrade(_ targetPolicy: SessionHistoryPolicy) {
+        selectionHapticTick += 1
+        coordinator.historyPolicy = targetPolicy
+        pendingHistoryPolicyDowngrade = nil
+    }
+
+    internal func performCancelHistoryDowngrade() {
+        pendingHistoryPolicyDowngrade = nil
+    }
+
+    internal func performOpenTargetsFromAccountHub() {
+        if let onRequestSheetTransition {
+            onRequestSheetTransition(.harnessSwitcher)
+        } else {
+            dismiss()
+            coordinator.activeSheet = .harnessSwitcher
+        }
+    }
+
+    internal func performCancelDeviceLogin() {
+        selectionHapticTick += 1
+        coordinator.cancelCloudDeviceLogin()
+    }
+
+    internal func performPullToRefresh() async {
+        await coordinator.refreshAccountAndUsage()
+    }
+
+    internal func performOpenDeviceLoginModal() {
+        selectionHapticTick += 1
+        activeAuthModal = .deviceLogin
+    }
+
+    internal func performOpenAPIKeyModal() {
+        selectionHapticTick += 1
+        activeAuthModal = .apiKey
+    }
+
+    internal func performOpenPairNewDevice() {
+        selectionHapticTick += 1
+        if let onRequestSheetTransition {
+            onRequestSheetTransition(.pairing)
+        } else {
+            coordinator.beginPairingSheet()
+        }
+    }
+
+    internal func performSelectVoiceLanguage(_ selection: ZDRVoiceLanguageSelection) {
+        selectionHapticTick += 1
+        coordinator.setVoiceLanguage(selection)
+    }
+
+    internal func performOpenSystemAppSettings() { performOpenSystemAppSettings(urlOpener: nil) }
+    internal func performOpenSystemAppSettings(urlOpener: ((URL) -> Void)?) {
+        selectionHapticTick += 1
+        #if canImport(UIKit)
+        if let settingsURL = URL(string: UIApplication.openSettingsURLString) {
+            ZDRURLOpening.open(settingsURL, using: openURL, override: urlOpener)
+        }
+        #endif
+    }
+
+    internal func performOpenExternalLink(_ urlString: String, urlOpener: ((URL) -> Void)? = nil) {
+        selectionHapticTick += 1
+        if let validated = SafeURLValidator.validateExternalLink(urlString) {
+            ZDRURLOpening.open(validated.url, using: openURL, override: urlOpener)
+        }
+    }
+
+    internal func performUpdatesStatusAction() { performUpdatesStatusAction(urlOpener: nil) }
+    internal func performUpdatesStatusAction(urlOpener: ((URL) -> Void)?) {
+        selectionHapticTick += 1
+        if let updateURL = coordinator.appUpdateStatus.updateURL {
+            ZDRURLOpening.open(updateURL, using: openURL, override: urlOpener)
+        } else {
+            didCheckUpdatesUpToDate = false
+            Task {
+                await coordinator.checkForAppUpdates(force: true)
+                if coordinator.appUpdateStatus == .upToDate && coordinator.lastUpdateCheckError == nil {
+                    didCheckUpdatesUpToDate = true
+                }
+            }
+        }
+    }
+
     private var updatesStatusRow: some View {
         let updateManifest = coordinator.appUpdateStatus.manifest
         let updateURL = coordinator.appUpdateStatus.updateURL
         let title = updateManifest.map { "Update available · \($0.latestVersion)" } ?? "Check for updates"
 
-        return Button {
-            selectionHapticTick += 1
-            if let updateURL {
-                openURL(updateURL)
-            } else {
-                didCheckUpdatesUpToDate = false
-                Task {
-                    await coordinator.checkForAppUpdates(force: true)
-                    if coordinator.appUpdateStatus == .upToDate && coordinator.lastUpdateCheckError == nil {
-                        didCheckUpdatesUpToDate = true
-                    }
-                }
-            }
-        } label: {
+        return Button(action: performUpdatesStatusAction) {
             HStack(spacing: ZDRSpacing.sm) {
                 rowIcon(
                     "arrow.down.circle",
@@ -1463,6 +1646,22 @@ struct CloudModelPickerView: View {
         colorScheme == .dark ? ZDRColor.surfaceElevated : ZDRColor.surface
     }
 
+    @ViewBuilder
+    internal func reasoningEffortMenuContent(supportedEfforts: [ReasoningEffort], currentEffort: ReasoningEffort) -> some View {
+        ForEach(supportedEfforts, id: \.self) { effort in
+            Button {
+                selectionHapticTick += 1
+                Task { await coordinator.setReasoningEffort(effort) }
+            } label: {
+                if currentEffort == effort {
+                    Label(effort.displayName, systemImage: "checkmark")
+                } else {
+                    Text(effort.displayName)
+                }
+            }
+        }
+    }
+
     var body: some View {
         List {
             let supportedEfforts = coordinator.activeModelSupportedReasoningEfforts
@@ -1470,18 +1669,7 @@ struct CloudModelPickerView: View {
                 let currentEffort = coordinator.effectiveCloudReasoningEffort(for: coordinator.selectedModelID)
                 Section {
                     Menu {
-                        ForEach(supportedEfforts, id: \.self) { effort in
-                            Button {
-                                selectionHapticTick += 1
-                                Task { await coordinator.setReasoningEffort(effort) }
-                            } label: {
-                                if currentEffort == effort {
-                                    Label(effort.displayName, systemImage: "checkmark")
-                                } else {
-                                    Text(effort.displayName)
-                                }
-                            }
-                        }
+                        reasoningEffortMenuContent(supportedEfforts: supportedEfforts, currentEffort: currentEffort)
                     } label: {
                         reasoningMenuRowLabel(value: currentEffort.displayName)
                     }
@@ -1524,9 +1712,7 @@ struct CloudModelPickerView: View {
         .zdrSoftScrollEdge()
         .navigationTitle("Models")
         .navigationBarTitleDisplayMode(.inline)
-        .sensoryFeedback(trigger: selectionHapticTick) {
-            hapticsEnabled ? .selection : nil
-        }
+        .zdrSensoryFeedback(.selection, trigger: selectionHapticTick, enabled: hapticsEnabled)
     }
 
     @ViewBuilder

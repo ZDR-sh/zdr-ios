@@ -300,20 +300,41 @@ public struct ZDRAgentControlBar: View {
                 VStack(alignment: .leading, spacing: 0) {
                     contextCluster
                         .padding(.horizontal, ZDRSpacing.sm)
-                        .padding(.vertical, ZDRSpacing.xs)
+                        .padding(.vertical, 6)
 
                     ZDRHairlineDivider()
 
                     if dynamicTypeSize.isAccessibilitySize {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: ZDRSpacing.xs) {
-                                trailingControlChips
+                        VStack(alignment: .leading, spacing: ZDRSpacing.xxs) {
+                            ViewThatFits(in: .horizontal) {
+                                HStack(spacing: ZDRSpacing.xs) {
+                                    if let onSelectExecutionMode {
+                                        executionModeMenu(onSelect: onSelectExecutionMode)
+                                    }
+                                    if let onSelectPermissionMode {
+                                        permissionModeMenu(onSelect: onSelectPermissionMode)
+                                    }
+                                }
+                                .fixedSize(horizontal: true, vertical: false)
+
+                                VStack(alignment: .leading, spacing: ZDRSpacing.xxs) {
+                                    if let onSelectExecutionMode {
+                                        executionModeMenu(onSelect: onSelectExecutionMode)
+                                    }
+                                    if let onSelectPermissionMode {
+                                        permissionModeMenu(onSelect: onSelectPermissionMode)
+                                    }
+                                }
                             }
                             .padding(.horizontal, ZDRSpacing.sm)
                             .padding(.vertical, 2)
+
+                            if let changesLabel, let onTapChanges {
+                                changesButton(title: changesLabel, action: onTapChanges)
+                                    .padding(.horizontal, ZDRSpacing.sm)
+                                    .padding(.bottom, 4)
+                            }
                         }
-                        .scrollEdgeEffectStyle(.soft, for: .horizontal)
-                        .fixedSize(horizontal: false, vertical: true)
                     } else {
                         HStack(spacing: ZDRSpacing.xs) {
                             if let onSelectExecutionMode {
@@ -344,26 +365,9 @@ public struct ZDRAgentControlBar: View {
         .background(ZDRColor.surface, in: shape)
         .clipShape(shape)
         .zdrHairlineBorder(in: shape)
-        .sensoryFeedback(trigger: selectionTick) {
-            hapticsEnabled ? .selection : nil
-        }
+        .zdrSensoryFeedback(.selection, trigger: selectionTick, enabled: hapticsEnabled)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("agent.controlBar")
-    }
-
-    @ViewBuilder
-    private var trailingControlChips: some View {
-        if let onSelectExecutionMode {
-            executionModeMenu(onSelect: onSelectExecutionMode)
-        }
-
-        if let onSelectPermissionMode {
-            permissionModeMenu(onSelect: onSelectPermissionMode)
-        }
-
-        if let changesLabel, let onTapChanges {
-            changesButton(title: changesLabel, action: onTapChanges)
-        }
     }
 
     private var hasTrailingControls: Bool {
@@ -557,14 +561,11 @@ public struct ZDRAgentControlBar: View {
             }
         }
 
-        if let onManageSandbox {
+        if onManageSandbox != nil {
             let labelText = name.isEmpty
                 ? "Manage cloud sandbox, \(state.statusLabel)"
                 : "Manage cloud sandbox \(name), \(state.statusLabel)"
-            Button {
-                selectionTick += 1
-                onManageSandbox()
-            } label: {
+            Button(action: performManageSandbox) {
                 identityRow
                     .frame(minHeight: ZDRSpacing.minTouchTarget, alignment: .leading)
                     .contentShape(Rectangle())
@@ -608,17 +609,11 @@ public struct ZDRAgentControlBar: View {
             .accessibilityLabel(Text(state.statusLabel))
         } else if state == .running, let secondaryStopAction {
             Menu {
-                Button {
-                    selectionTick += 1
-                    primaryAction()
-                } label: {
+                Button(action: { triggerAction(primaryAction) }) {
                     Label("Suspend", systemImage: "pause.fill")
                 }
 
-                Button(role: .destructive) {
-                    selectionTick += 1
-                    secondaryStopAction()
-                } label: {
+                Button(role: .destructive, action: { triggerAction(secondaryStopAction) }) {
                     Label("Stop", systemImage: "stop.fill")
                 }
             } label: {
@@ -638,10 +633,7 @@ public struct ZDRAgentControlBar: View {
             let label = state.lifecycleActionLabel ?? state.statusLabel
             let symbol = state.lifecycleActionSymbol
             let isSubtleAction = state == .running
-            Button {
-                selectionTick += 1
-                primaryAction()
-            } label: {
+            Button(action: { triggerAction(primaryAction) }) {
                 chipChrome(
                     systemImage: symbol,
                     label: label,
@@ -704,20 +696,24 @@ public struct ZDRAgentControlBar: View {
         }
     }
 
+    @ViewBuilder
+    internal func executionModeMenuContent(
+        onSelect: @escaping (ZDRAgentExecutionMode) -> Void
+    ) -> some View {
+        let options = Self.executionModeMenuOptions(current: executionMode)
+        ForEach(options) { option in
+            Button(action: { selectExecutionMode(option.mode, via: onSelect) }) {
+                Label(option.title, systemImage: option.systemImage)
+            }
+        }
+    }
+
     private func executionModeMenu(
         onSelect: @escaping (ZDRAgentExecutionMode) -> Void
     ) -> some View {
         let isPlan = executionMode == .plan
-        let options = Self.executionModeMenuOptions(current: executionMode)
         return Menu {
-            ForEach(options) { option in
-                Button {
-                    selectionTick += 1
-                    onSelect(option.mode)
-                } label: {
-                    Label(option.title, systemImage: option.systemImage)
-                }
-            }
+            executionModeMenuContent(onSelect: onSelect)
         } label: {
             chipChrome(
                 systemImage: executionMode.systemImage,
@@ -733,25 +729,29 @@ public struct ZDRAgentControlBar: View {
         .accessibilityLabel(Text("Execution mode, \(executionMode.displayName)"))
     }
 
-    private func permissionModeMenu(
+    @ViewBuilder
+    internal func permissionModeMenuContent(
         onSelect: @escaping (ZDRAgentPermissionMode) -> Void
     ) -> some View {
-        let effective = displayedPermissionMode
         let options = Self.permissionModeMenuOptions(
             executionMode: executionMode,
             permissionMode: permissionMode
         )
+        ForEach(options) { option in
+            Button(action: { selectPermissionMode(option.mode, via: onSelect) }) {
+                Label(option.title, systemImage: option.systemImage)
+            }
+            .disabled(!option.isEnabled)
+        }
+    }
+
+    private func permissionModeMenu(
+        onSelect: @escaping (ZDRAgentPermissionMode) -> Void
+    ) -> some View {
+        let effective = displayedPermissionMode
 
         return Menu {
-            ForEach(options) { option in
-                Button {
-                    selectionTick += 1
-                    onSelect(option.mode)
-                } label: {
-                    Label(option.title, systemImage: option.systemImage)
-                }
-                .disabled(!option.isEnabled)
-            }
+            permissionModeMenuContent(onSelect: onSelect)
         } label: {
             chipChrome(
                 systemImage: effective.systemImage,
@@ -768,10 +768,7 @@ public struct ZDRAgentControlBar: View {
     }
 
     private func changesButton(title: String, action: @escaping () -> Void) -> some View {
-        Button {
-            selectionTick += 1
-            action()
-        } label: {
+        Button(action: { triggerAction(action) }) {
             chipChrome(
                 systemImage: "doc.text.magnifyingglass",
                 label: title,
@@ -784,6 +781,32 @@ public struct ZDRAgentControlBar: View {
         .buttonStyle(ZDRPressScaleButtonStyle())
         .accessibilityIdentifier("agent.changesButton")
         .accessibilityLabel(Text(title))
+    }
+
+    internal func triggerAction(_ action: () -> Void) {
+        selectionTick += 1
+        action()
+    }
+
+    internal func performManageSandbox() {
+        guard let onManageSandbox else { return }
+        triggerAction(onManageSandbox)
+    }
+
+    internal func selectExecutionMode(
+        _ mode: ZDRAgentExecutionMode,
+        via onSelect: (ZDRAgentExecutionMode) -> Void
+    ) {
+        selectionTick += 1
+        onSelect(mode)
+    }
+
+    internal func selectPermissionMode(
+        _ mode: ZDRAgentPermissionMode,
+        via onSelect: (ZDRAgentPermissionMode) -> Void
+    ) {
+        selectionTick += 1
+        onSelect(mode)
     }
 
     private func chipChrome(
@@ -1060,19 +1083,14 @@ public struct ZDRWorkspaceFileBar: View {
             .background(ZDRColor.surfaceElevated, in: shape)
             .clipShape(shape)
             .zdrHairlineBorder(in: shape)
-            .sensoryFeedback(trigger: selectionTick) {
-                hapticsEnabled ? .selection : nil
-            }
+            .zdrSensoryFeedback(.selection, trigger: selectionTick, enabled: hapticsEnabled)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("composer.workspaceFileBar")
         }
     }
 
     private func fileRow(for item: ZDRWorkspaceFileItem) -> some View {
-        Button {
-            selectionTick += 1
-            onSelect(item)
-        } label: {
+        Button(action: { performSelectFile(item) }) {
             HStack(spacing: ZDRSpacing.sm) {
                 Image(systemName: item.systemImage)
                     .font(.subheadline.weight(.medium))
@@ -1107,5 +1125,10 @@ public struct ZDRWorkspaceFileBar: View {
         .accessibilityElement(children: .combine)
         .accessibilityLabel(Text(Self.rowAccessibilityLabel(for: item)))
         .accessibilityHint(Text("Double tap to mention file."))
+    }
+
+    internal func performSelectFile(_ item: ZDRWorkspaceFileItem) {
+        selectionTick += 1
+        onSelect(item)
     }
 }

@@ -19,10 +19,10 @@ struct PairingSheetView: View {
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
 
     @FocusState private var isManualFieldFocused: Bool
-    @State private var manualCode = ""
+    @State private var manualCode: String
     @State private var manualEntryError: String?
     @State private var submittedFromManualEntry = false
-    @State private var clipboardEmptyNotice = false
+    @State private var clipboardEmptyNotice: Bool
     @State private var clipboardNoticeResetTask: Task<Void, Never>?
     @State private var copiedPairCommand = false
     @State private var copyCommandResetTask: Task<Void, Never>?
@@ -31,6 +31,18 @@ struct PairingSheetView: View {
     @State private var cameraAuthStatus = AVCaptureDevice.authorizationStatus(for: .video)
     @State private var successHapticTick = 0
     @State private var errorHapticTick = 0
+
+    init(
+        coordinator: HarnessCoordinator,
+        initialManualCode: String = "",
+        initialManualEntryError: String? = nil,
+        initialClipboardEmptyNotice: Bool = false
+    ) {
+        self.coordinator = coordinator
+        _manualCode = State(initialValue: initialManualCode)
+        _manualEntryError = State(initialValue: initialManualEntryError)
+        _clipboardEmptyNotice = State(initialValue: initialClipboardEmptyNotice)
+    }
 
     private var pairingStateTransitionKey: String {
         switch coordinator.pairingState {
@@ -121,15 +133,9 @@ struct PairingSheetView: View {
                 break
             }
         }
-        .sensoryFeedback(trigger: successHapticTick) {
-            hapticsEnabled ? .success : nil
-        }
-        .sensoryFeedback(trigger: errorHapticTick) {
-            hapticsEnabled ? .error : nil
-        }
-        .sensoryFeedback(trigger: selectionHapticTick) {
-            hapticsEnabled ? .selection : nil
-        }
+        .zdrSensoryFeedback(.success, trigger: successHapticTick, enabled: hapticsEnabled)
+        .zdrSensoryFeedback(.error, trigger: errorHapticTick, enabled: hapticsEnabled)
+        .zdrSensoryFeedback(.selection, trigger: selectionHapticTick, enabled: hapticsEnabled)
         .onDisappear {
             copyCommandResetTask?.cancel()
             copyCommandResetTask = nil
@@ -271,6 +277,64 @@ struct PairingSheetView: View {
         .background(ZDRColor.codeWell)
     }
 
+    internal func handleOpenAppSettings() { handleOpenAppSettings(urlOpener: nil) }
+    internal func handleOpenAppSettings(urlOpener: ((URL) -> Void)?) {
+        #if canImport(UIKit)
+        if let settingsURL = URL(string: UIApplication.openSettingsURLString) {
+            ZDRURLOpening.open(settingsURL, using: openURL, override: urlOpener)
+        }
+        #endif
+    }
+
+    internal func handleManualCodeChanged() {
+        if manualEntryError != nil {
+            manualEntryError = nil
+        }
+        if clipboardEmptyNotice {
+            clipboardEmptyNotice = false
+        }
+    }
+
+    internal func handlePastePairingURI(readPasteboard: (() -> String?)? = nil) {
+        let pasted: String?
+        if let readPasteboard {
+            pasted = Self.trimmedClipboardPairingURI(from: readPasteboard)
+        } else {
+            pasted = Self.trimmedClipboardPairingURI()
+        }
+        if let pasted {
+            selectionHapticTick += 1
+            clipboardEmptyNotice = false
+            manualEntryError = nil
+            manualCode = pasted
+        } else {
+            clipboardEmptyNotice = true
+            clipboardNoticeResetTask?.cancel()
+            clipboardNoticeResetTask = Task { @MainActor in
+                try? await Task.sleep(for: .seconds(2.5))
+                guard !Task.isCancelled else { return }
+                clipboardEmptyNotice = false
+            }
+        }
+    }
+
+    internal func handleSubmitManualPairingURI() async {
+        isManualFieldFocused = false
+        manualEntryError = nil
+        clipboardEmptyNotice = false
+        submittedFromManualEntry = true
+        let value = manualCode
+        await coordinator.submitPairingURI(value, deviceName: currentDeviceName)
+        if case .failed(let message) = coordinator.pairingState, submittedFromManualEntry {
+            manualEntryError = message
+            coordinator.pairingState = .manualEntry
+        } else if case .verifying = coordinator.pairingState {
+            manualCode = ""
+            manualEntryError = nil
+            submittedFromManualEntry = false
+        }
+    }
+
     var cameraDeniedPlaceholder: some View {
         VStack(spacing: ZDRSpacing.sm) {
             Image(systemName: "video.slash")
@@ -284,12 +348,10 @@ struct PairingSheetView: View {
                 .foregroundStyle(ZDRColor.inkSecondary)
                 .multilineTextAlignment(.center)
             #if canImport(UIKit)
-            if let settingsURL = URL(string: UIApplication.openSettingsURLString) {
-                Button("Open Settings") {
-                    openURL(settingsURL)
-                }
-                .zdrSecondaryGlassButton()
-                .padding(.top, ZDRSpacing.xxs)
+            if URL(string: UIApplication.openSettingsURLString) != nil {
+                Button("Open Settings", action: handleOpenAppSettings)
+                    .zdrSecondaryGlassButton()
+                    .padding(.top, ZDRSpacing.xxs)
             }
             #endif
         }
@@ -322,31 +384,11 @@ struct PairingSheetView: View {
                         .textInputAutocapitalization(.never)
                         .focused($isManualFieldFocused)
                         .onChange(of: manualCode) { _, _ in
-                            if manualEntryError != nil {
-                                manualEntryError = nil
-                            }
-                            if clipboardEmptyNotice {
-                                clipboardEmptyNotice = false
-                            }
+                            handleManualCodeChanged()
                         }
                         .accessibilityIdentifier("pairing.manualTextField")
 
-                    Button {
-                        if let pasted = Self.trimmedClipboardPairingURI() {
-                            selectionHapticTick += 1
-                            clipboardEmptyNotice = false
-                            manualEntryError = nil
-                            manualCode = pasted
-                        } else {
-                            clipboardEmptyNotice = true
-                            clipboardNoticeResetTask?.cancel()
-                            clipboardNoticeResetTask = Task { @MainActor in
-                                try? await Task.sleep(for: .seconds(2.5))
-                                guard !Task.isCancelled else { return }
-                                clipboardEmptyNotice = false
-                            }
-                        }
-                    } label: {
+                    Button { handlePastePairingURI() } label: {
                         Text("Paste")
                             .font(ZDRTypography.micro.weight(.medium))
                             .foregroundStyle(ZDRColor.inkPrimary)
@@ -381,22 +423,7 @@ struct PairingSheetView: View {
 
                 VStack(spacing: ZDRSpacing.xs) {
                     Button {
-                        isManualFieldFocused = false
-                        manualEntryError = nil
-                        clipboardEmptyNotice = false
-                        submittedFromManualEntry = true
-                        let value = manualCode
-                        Task {
-                            await coordinator.submitPairingURI(value, deviceName: currentDeviceName)
-                            if case .failed(let message) = coordinator.pairingState, submittedFromManualEntry {
-                                manualEntryError = message
-                                coordinator.pairingState = .manualEntry
-                            } else if case .verifying = coordinator.pairingState {
-                                manualCode = ""
-                                manualEntryError = nil
-                                submittedFromManualEntry = false
-                            }
-                        }
+                        Task { await handleSubmitManualPairingURI() }
                     } label: {
                         Text("Continue")
                             .font(ZDRTypography.control)
@@ -477,7 +504,7 @@ struct PairingSheetView: View {
         }
     }
 
-    private func copyPairCommand() {
+    internal func copyPairCommand() {
         SafePasteboard.copySensitive("zdr remote pair")
         copiedPairCommand = true
         copyCommandResetTask?.cancel()
@@ -522,9 +549,7 @@ struct PairingSheetView: View {
                 tone: .danger
             )
 
-            Button {
-                coordinator.pairingState = .scanning
-            } label: {
+            Button { coordinator.pairingState = .scanning } label: {
                 Text("Try again")
                     .font(ZDRTypography.control)
                     .frame(maxWidth: .infinity, minHeight: 50)
@@ -828,7 +853,7 @@ private final class QRCodeScannerController: UIViewController, AVCaptureMetadata
 
 /// Isolated pairing verification body (`P1.5`) confining the 1 Hz countdown tick strictly to
 /// `PairingCountdownLabelLeaf` instead of re-rendering the entire `ScrollView` and `safeAreaBar`.
-private struct PairingVerificationBodyView: View {
+internal struct PairingVerificationBodyView: View {
     let coordinator: HarnessCoordinator
     let pending: PendingPairingVerification
 
@@ -912,11 +937,7 @@ private struct PairingVerificationBodyView: View {
         .safeAreaBar(edge: .bottom, spacing: 0) {
             VStack(spacing: ZDRSpacing.xs) {
                 if isExpired {
-                    Button {
-                        Task {
-                            await coordinator.resetPendingPairingToScan()
-                        }
-                    } label: {
+                    Button(action: handleScanNewCode) {
                         Text("Scan a new code")
                             .font(ZDRTypography.control)
                             .frame(maxWidth: .infinity, minHeight: 50)
@@ -924,9 +945,7 @@ private struct PairingVerificationBodyView: View {
                     .zdrPrimaryGlassButton()
                     .accessibilityIdentifier("pairing.scanNewCodeButton")
                 } else {
-                    Button {
-                        Task { await coordinator.confirmPendingPairing() }
-                    } label: {
+                    Button(action: handleConfirmPairing) {
                         Text("Confirm and pair")
                             .font(ZDRTypography.control)
                             .frame(maxWidth: .infinity, minHeight: 50)
@@ -934,9 +953,7 @@ private struct PairingVerificationBodyView: View {
                     .zdrPrimaryGlassButton()
                     .accessibilityIdentifier("pairing.confirmButton")
 
-                    Button {
-                        Task { await coordinator.cancelPendingPairing() }
-                    } label: {
+                    Button(action: handleMismatchCancel) {
                         Text("Codes do not match")
                             .font(ZDRTypography.control)
                             .foregroundStyle(ZDRColor.dangerText)
@@ -962,6 +979,18 @@ private struct PairingVerificationBodyView: View {
                 isExpired = true
             }
         }
+    }
+
+    internal func handleScanNewCode() {
+        Task { await coordinator.resetPendingPairingToScan() }
+    }
+
+    internal func handleConfirmPairing() {
+        Task { await coordinator.confirmPendingPairing() }
+    }
+
+    internal func handleMismatchCancel() {
+        Task { await coordinator.cancelPendingPairing() }
     }
 }
 

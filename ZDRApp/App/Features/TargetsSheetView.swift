@@ -24,14 +24,22 @@ struct TargetsSheetView: View {
     @State private var pendingDeleteSandbox: CloudSandboxSummary?
     @State private var sandboxActionFeedback: String?
 
+    private let onRequestSheetTransition: ((ActiveCoordinatorSheet) -> Void)?
+
     init(
         coordinator: HarnessCoordinator,
         initialShowAllModels: Bool = false,
-        initialSandboxFeedback: String? = nil
+        initialSandboxFeedback: String? = nil,
+        initialPendingStopSandbox: CloudSandboxSummary? = nil,
+        initialPendingDeleteSandbox: CloudSandboxSummary? = nil,
+        onRequestSheetTransition: ((ActiveCoordinatorSheet) -> Void)? = nil
     ) {
         self.coordinator = coordinator
+        self.onRequestSheetTransition = onRequestSheetTransition
         _showAllModels = State(initialValue: initialShowAllModels)
         _sandboxActionFeedback = State(initialValue: initialSandboxFeedback)
+        _pendingStopSandbox = State(initialValue: initialPendingStopSandbox)
+        _pendingDeleteSandbox = State(initialValue: initialPendingDeleteSandbox)
     }
 
     private var groupedListBackground: Color {
@@ -89,32 +97,26 @@ struct TargetsSheetView: View {
             .listSectionSpacing(ZDRSpacing.xs)
             .scrollContentBackground(.hidden)
             .background(groupedListBackground)
+            .contentMargins(.bottom, ZDRSpacing.md, for: .scrollContent)
             .zdrSoftScrollEdge()
-            .refreshable {
-                await refreshAllTargets()
-            }
+            .refreshable(action: refreshAllTargets)
             .navigationTitle("Targets")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        dismiss()
-                    } label: {
+                    Button(action: performDismiss) {
                         Image(systemName: "xmark")
                     }
                     .accessibilityLabel(Text("Close"))
                 }
             }
             .safeAreaBar(edge: .bottom, spacing: 0) {
-                Button {
-                    selectionTick += 1
-                    coordinator.beginPairingSheet()
-                } label: {
+                Button(action: performOpenPairingFromBottomBar) {
                     Label("Pair new device", systemImage: "qrcode.viewfinder")
                         .font(ZDRTypography.control)
                         .frame(maxWidth: .infinity, minHeight: ZDRSpacing.minTouchTarget)
                 }
-                .zdrPrimaryGlassButton()
+                .zdrSecondaryGlassButton()
                 .accessibilityIdentifier("targets.pairNewButton")
                 .padding(.horizontal, ZDRSpacing.screenMargin)
                 .padding(.vertical, ZDRSpacing.sm)
@@ -131,14 +133,7 @@ struct TargetsSheetView: View {
             titleVisibility: .visible,
             presenting: pendingStopSandbox
         ) { sandbox in
-            Button("Stop \(sandbox.name)", role: .destructive) {
-                pendingStopSandbox = nil
-                selectionTick += 1
-                Task { await coordinator.performCloudSandboxLifecycle(identifier: sandbox.id, action: .stop) }
-            }
-            Button("Cancel", role: .cancel) {
-                pendingStopSandbox = nil
-            }
+            stopSandboxDialogActions(for: sandbox)
         } message: { sandbox in
             Text("Stopping \(sandbox.name) ends any running processes in the sandbox. Your files on disk are kept.")
         }
@@ -151,20 +146,11 @@ struct TargetsSheetView: View {
             titleVisibility: .visible,
             presenting: pendingDeleteSandbox
         ) { sandbox in
-            Button("Delete \(sandbox.name)", role: .destructive) {
-                pendingDeleteSandbox = nil
-                selectionTick += 1
-                Task { await performDeleteSandbox(sandbox) }
-            }
-            Button("Cancel", role: .cancel) {
-                pendingDeleteSandbox = nil
-            }
+            deleteSandboxDialogActions(for: sandbox)
         } message: { sandbox in
             Text("This permanently deletes \(sandbox.name) and its local disk contents.")
         }
-        .sensoryFeedback(trigger: selectionTick) {
-            hapticsEnabled ? .selection : nil
-        }
+        .zdrSensoryFeedback(.selection, trigger: selectionTick, enabled: hapticsEnabled)
     }
 
     // MARK: - Section 1: Where It Runs
@@ -231,7 +217,7 @@ struct TargetsSheetView: View {
                     message: feedback,
                     tone: .neutral,
                     actionTitle: "Dismiss",
-                    onAction: { sandboxActionFeedback = nil }
+                    onAction: dismissSandboxFeedback
                 )
                 .listRowInsets(EdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14))
             }
@@ -253,64 +239,88 @@ struct TargetsSheetView: View {
                 }
             }
         } header: {
-            HStack(spacing: ZDRSpacing.xxs) {
-                sectionHeader("Cloud sandboxes")
-                Spacer(minLength: ZDRSpacing.xs)
-                Button {
-                    selectionTick += 1
-                    Task {
-                        isRefreshingSandboxes = true
-                        await coordinator.refreshCloudSandboxes()
-                        isRefreshingSandboxes = false
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        if isRefreshingSandboxes {
-                            ProgressView()
-                                .controlSize(.mini)
-                                .tint(ZDRColor.inkSecondary)
-                        } else {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.caption2.weight(.semibold))
-                        }
-                        Text("Refresh")
-                            .font(.footnote.weight(.medium))
-                    }
-                    .foregroundStyle(ZDRColor.inkSecondary)
-                    .textCase(nil)
-                    .padding(.horizontal, ZDRSpacing.xxs)
-                    .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: ZDRSpacing.minTouchTarget)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(isRefreshingSandboxes)
-                .accessibilityIdentifier("targets.refreshSandboxesButton")
-
-                if coordinator.cloudBetaEnabled {
-                    Button {
-                        selectionTick += 1
-                        coordinator.openCreateCloudSandbox()
-                    } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: "plus")
-                                .font(.caption2.weight(.semibold))
-                            Text("New")
-                                .font(.footnote.weight(.semibold))
-                        }
-                        .foregroundStyle(ZDRColor.positive)
-                        .textCase(nil)
-                        .padding(.horizontal, ZDRSpacing.xxs)
-                        .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: ZDRSpacing.minTouchTarget)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("targets.newSandboxButton")
-                    .accessibilityLabel(Text("New cloud sandbox"))
-                }
-            }
+            cloudSandboxesSectionHeader
         }
         .listRowBackground(groupedRowBackground)
         .listRowSeparatorTint(ZDRColor.hairline)
+    }
+
+    internal func performRefreshCloudSandboxes() {
+        selectionTick += 1
+        Task {
+            isRefreshingSandboxes = true
+            await coordinator.refreshCloudSandboxes()
+            isRefreshingSandboxes = false
+        }
+    }
+
+    @ViewBuilder
+    private var cloudSandboxesSectionHeader: some View {
+        let refreshButton = Button(action: performRefreshCloudSandboxes) {
+            HStack(spacing: 4) {
+                if isRefreshingSandboxes {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(ZDRColor.inkSecondary)
+                } else {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.caption2.weight(.semibold))
+                }
+                Text("Refresh")
+                    .font(.footnote.weight(.medium))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .foregroundStyle(ZDRColor.inkSecondary)
+            .textCase(nil)
+            .padding(.horizontal, ZDRSpacing.xxs)
+            .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: ZDRSpacing.minTouchTarget)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isRefreshingSandboxes)
+        .accessibilityIdentifier("targets.refreshSandboxesButton")
+
+        let newButton = Button(action: handleTapNewSandbox) {
+            HStack(spacing: 3) {
+                Image(systemName: "plus")
+                    .font(.caption2.weight(.semibold))
+                Text("New")
+                    .font(.footnote.weight(.semibold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .foregroundStyle(ZDRColor.positive)
+            .textCase(nil)
+            .padding(.horizontal, ZDRSpacing.xxs)
+            .frame(minWidth: ZDRSpacing.minTouchTarget, minHeight: ZDRSpacing.minTouchTarget)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("targets.newSandboxButton")
+        .accessibilityLabel(Text("New cloud sandbox"))
+
+        if dynamicTypeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: ZDRSpacing.xxs) {
+                sectionHeader("Cloud sandboxes")
+                HStack(spacing: ZDRSpacing.sm) {
+                    refreshButton
+                    if coordinator.cloudBetaEnabled {
+                        newButton
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+        } else {
+            HStack(spacing: ZDRSpacing.xxs) {
+                sectionHeader("Cloud sandboxes")
+                Spacer(minLength: ZDRSpacing.xs)
+                refreshButton
+                if coordinator.cloudBetaEnabled {
+                    newButton
+                }
+            }
+        }
     }
 
     private func cloudSandboxRow(_ box: CloudSandboxSummary) -> some View {
@@ -372,6 +382,7 @@ struct TargetsSheetView: View {
                                     Text(detailSubtitle)
                                         .font(.caption)
                                         .foregroundStyle(ZDRColor.inkSecondary)
+                                        .fixedSize(horizontal: false, vertical: true)
                                 }
                             }
                         } else {
@@ -399,10 +410,7 @@ struct TargetsSheetView: View {
             .buttonStyle(.plain)
             .accessibilityIdentifier("targets.sandbox.\(box.name)")
 
-            Button {
-                selectionTick += 1
-                coordinator.openCloudSandboxDetail(boxID: box.id)
-            } label: {
+            Button { performOpenSandboxDetail(box.id) } label: {
                 Image(systemName: "info.circle")
                     .font(.body)
                     .foregroundStyle(ZDRColor.inkSecondary)
@@ -415,65 +423,49 @@ struct TargetsSheetView: View {
         }
         .listRowInsets(EdgeInsets(top: 8, leading: 14, bottom: 8, trailing: 10))
         .contextMenu {
-            Button {
-                selectionTick += 1
-                coordinator.openCloudSandboxDetail(boxID: box.id)
-            } label: {
-                Label("Manage sandbox", systemImage: "slider.horizontal.3")
+            sandboxContextMenuContent(for: box, canSnapshotOrFork: canSnapshotOrFork)
+        }
+    }
+
+    @ViewBuilder
+    internal func sandboxContextMenuContent(
+        for box: CloudSandboxSummary,
+        canSnapshotOrFork: Bool
+    ) -> some View {
+        Button { performOpenSandboxDetail(box.id) } label: {
+            Label("Manage sandbox", systemImage: "slider.horizontal.3")
+        }
+
+        if box.isSuspended {
+            Button { performSandboxLifecycle(box.id, action: .resume) } label: {
+                Label("Resume", systemImage: "play.circle")
+            }
+        } else if box.isStopped || box.isFailed {
+            Button { performSandboxLifecycle(box.id, action: .start) } label: {
+                Label("Start", systemImage: "play.circle")
+            }
+        } else if box.isRunning {
+            Button { performSandboxLifecycle(box.id, action: .suspend) } label: {
+                Label("Suspend", systemImage: "pause.circle")
             }
 
-            if box.isSuspended {
-                Button {
-                    selectionTick += 1
-                    Task { await coordinator.performCloudSandboxLifecycle(identifier: box.id, action: .resume) }
-                } label: {
-                    Label("Resume", systemImage: "play.circle")
-                }
-            } else if box.isStopped || box.isFailed {
-                Button {
-                    selectionTick += 1
-                    Task { await coordinator.performCloudSandboxLifecycle(identifier: box.id, action: .start) }
-                } label: {
-                    Label("Start", systemImage: "play.circle")
-                }
-            } else if box.isRunning {
-                Button {
-                    selectionTick += 1
-                    Task { await coordinator.performCloudSandboxLifecycle(identifier: box.id, action: .suspend) }
-                } label: {
-                    Label("Suspend", systemImage: "pause.circle")
-                }
+            Button(role: .destructive) { performRequestStopSandbox(box) } label: {
+                Label("Stop", systemImage: "stop.circle")
+            }
+        }
 
-                Button(role: .destructive) {
-                    selectionTick += 1
-                    pendingStopSandbox = box
-                } label: {
-                    Label("Stop", systemImage: "stop.circle")
-                }
+        if canSnapshotOrFork {
+            Button { performTriggerSnapshot(box) } label: {
+                Label("Take snapshot", systemImage: "square.stack")
             }
 
-            if canSnapshotOrFork {
-                Button {
-                    selectionTick += 1
-                    Task { await performSnapshotSandbox(box) }
-                } label: {
-                    Label("Take snapshot", systemImage: "square.stack")
-                }
-
-                Button {
-                    selectionTick += 1
-                    Task { await performForkSandbox(box) }
-                } label: {
-                    Label("Fork sandbox", systemImage: "doc.on.doc")
-                }
+            Button { performTriggerFork(box) } label: {
+                Label("Fork sandbox", systemImage: "doc.on.doc")
             }
+        }
 
-            Button(role: .destructive) {
-                selectionTick += 1
-                pendingDeleteSandbox = box
-            } label: {
-                Label("Delete", systemImage: "trash")
-            }
+        Button(role: .destructive) { performRequestDeleteSandbox(box) } label: {
+            Label("Delete", systemImage: "trash")
         }
     }
 
@@ -515,11 +507,7 @@ struct TargetsSheetView: View {
         let iconColor = harness.isOnline ? ZDRColor.positive : ZDRColor.inkSecondary
         let statusColor = harness.isOnline ? ZDRColor.positive : ZDRColor.inkTertiary
 
-        return Button {
-            selectionTick += 1
-            Task { await coordinator.selectTarget(.pairedHarness(id: harness.id)) }
-            dismiss()
-        } label: {
+        return Button { performSelectHarness(harness.id) } label: {
             HStack(alignment: .top, spacing: ZDRSpacing.sm) {
                 rowIcon(iconName, color: iconColor)
                     .padding(.top, 2)
@@ -602,13 +590,15 @@ struct TargetsSheetView: View {
 
     // MARK: - Section 1d: Nearby on Wi-Fi
 
+    internal func handleNearbyPeerTap() {
+        selectionTick += 1
+        openPairingSheet()
+    }
+
     private var nearbyPeersSection: some View {
         Section {
             ForEach(unpairedPeers) { peer in
-                Button {
-                    selectionTick += 1
-                    coordinator.beginPairingSheet()
-                } label: {
+                Button(action: handleNearbyPeerTap) {
                     HStack(spacing: ZDRSpacing.sm) {
                         rowIcon(peer.kind == .desktop ? "desktopcomputer" : "terminal")
 
@@ -733,19 +723,93 @@ struct TargetsSheetView: View {
         }
     }
 
-    private func performSnapshotSandbox(_ box: CloudSandboxSummary) async {
+    internal func performDismiss() {
+        dismiss()
+    }
+
+    internal func performOpenPairingFromBottomBar() {
+        selectionTick += 1
+        openPairingSheet()
+    }
+
+    internal func performOpenSandboxDetail(_ boxID: String) {
+        selectionTick += 1
+        openSandboxDetailSheet(boxID: boxID)
+    }
+
+    internal func performSandboxLifecycle(_ boxID: String, action: CloudSandboxLifecycleAction) {
+        selectionTick += 1
+        Task { await coordinator.performCloudSandboxLifecycle(identifier: boxID, action: action) }
+    }
+
+    internal func performRequestStopSandbox(_ box: CloudSandboxSummary) {
+        selectionTick += 1
+        pendingStopSandbox = box
+    }
+
+    internal func performConfirmStopSandbox(_ sandbox: CloudSandboxSummary) {
+        pendingStopSandbox = nil
+        selectionTick += 1
+        Task { await coordinator.performCloudSandboxLifecycle(identifier: sandbox.id, action: .stop) }
+    }
+
+    internal func performCancelStopSandbox() {
+        pendingStopSandbox = nil
+    }
+
+    internal func performRequestDeleteSandbox(_ box: CloudSandboxSummary) {
+        selectionTick += 1
+        pendingDeleteSandbox = box
+    }
+
+    internal func performConfirmDeleteSandbox(_ sandbox: CloudSandboxSummary) {
+        pendingDeleteSandbox = nil
+        selectionTick += 1
+        Task { await performDeleteSandbox(sandbox) }
+    }
+
+    internal func performCancelDeleteSandbox() {
+        pendingDeleteSandbox = nil
+    }
+
+    internal func performTriggerSnapshot(_ box: CloudSandboxSummary) {
+        selectionTick += 1
+        Task { await performSnapshotSandbox(box) }
+    }
+
+    internal func performTriggerFork(_ box: CloudSandboxSummary) {
+        selectionTick += 1
+        Task { await performForkSandbox(box) }
+    }
+
+    internal func performSelectHarness(_ harnessID: String) {
+        selectionTick += 1
+        Task { await coordinator.selectTarget(.pairedHarness(id: harnessID)) }
+        dismiss()
+    }
+
+    internal func performSnapshotSandbox(_ box: CloudSandboxSummary) async {
         sandboxActionFeedback = await Self.executeSandboxSnapshot(box, coordinator: coordinator)
     }
 
-    private func performForkSandbox(_ box: CloudSandboxSummary) async {
+    internal func performForkSandbox(_ box: CloudSandboxSummary) async {
         sandboxActionFeedback = await Self.executeSandboxFork(box, coordinator: coordinator)
     }
 
-    private func performDeleteSandbox(_ box: CloudSandboxSummary) async {
+    internal func performDeleteSandbox(_ box: CloudSandboxSummary) async {
         sandboxActionFeedback = await Self.executeSandboxDelete(box, coordinator: coordinator)
     }
 
     @MainActor
+    internal func dismissSandboxFeedback() {
+        sandboxActionFeedback = nil
+    }
+
+    internal func handleTapNewSandbox() {
+        selectionTick += 1
+        openCreateSandboxSheet()
+    }
+
     func refreshAllTargets() async {
         async let sandboxes: Void = coordinator.refreshCloudSandboxes()
         async let metadata: Void = coordinator.refreshAccountAndUsage()
@@ -759,21 +823,38 @@ struct TargetsSheetView: View {
         await coordinator.reloadPairedHarnesses()
     }
 
+    @ViewBuilder
+    internal func stopSandboxDialogActions(for sandbox: CloudSandboxSummary) -> some View {
+        Button("Stop \(sandbox.name)", role: .destructive) { performConfirmStopSandbox(sandbox) }
+        Button("Cancel", role: .cancel, action: performCancelStopSandbox)
+    }
+
+    @ViewBuilder
+    internal func deleteSandboxDialogActions(for sandbox: CloudSandboxSummary) -> some View {
+        Button("Delete \(sandbox.name)", role: .destructive) { performConfirmDeleteSandbox(sandbox) }
+        Button("Cancel", role: .cancel, action: performCancelDeleteSandbox)
+    }
+
+    @ViewBuilder
+    internal func reasoningEffortMenuContent(supportedEfforts: [ReasoningEffort], currentEffort: ReasoningEffort) -> some View {
+        ForEach(supportedEfforts, id: \.self) { effort in
+            Button {
+                selectionTick += 1
+                Task { await coordinator.setReasoningEffort(effort) }
+            } label: {
+                if currentEffort == effort {
+                    Label(effort.displayName, systemImage: "checkmark")
+                } else {
+                    Text(effort.displayName)
+                }
+            }
+        }
+    }
+
     private func reasoningPickerRow(supportedEfforts: [ReasoningEffort]) -> some View {
         let currentEffort = coordinator.effectiveCloudReasoningEffort(for: coordinator.selectedModelID)
         return Menu {
-            ForEach(supportedEfforts, id: \.self) { effort in
-                Button {
-                    selectionTick += 1
-                    Task { await coordinator.setReasoningEffort(effort) }
-                } label: {
-                    if currentEffort == effort {
-                        Label(effort.displayName, systemImage: "checkmark")
-                    } else {
-                        Text(effort.displayName)
-                    }
-                }
-            }
+            reasoningEffortMenuContent(supportedEfforts: supportedEfforts, currentEffort: currentEffort)
         } label: {
             HStack(spacing: ZDRSpacing.sm) {
                 rowIcon("lightbulb")
@@ -932,6 +1013,30 @@ struct TargetsSheetView: View {
         Text(text)
             .font(.footnote)
             .foregroundStyle(ZDRColor.inkTertiary)
+    }
+
+    private func openPairingSheet() {
+        if let onRequestSheetTransition {
+            onRequestSheetTransition(.pairing)
+        } else {
+            coordinator.beginPairingSheet()
+        }
+    }
+
+    internal func openCreateSandboxSheet() {
+        if let onRequestSheetTransition {
+            onRequestSheetTransition(.createCloudSandbox)
+        } else {
+            coordinator.openCreateCloudSandbox()
+        }
+    }
+
+    private func openSandboxDetailSheet(boxID: String) {
+        if let onRequestSheetTransition {
+            onRequestSheetTransition(.cloudSandboxDetail(boxID: boxID))
+        } else {
+            coordinator.openCloudSandboxDetail(boxID: boxID)
+        }
     }
 
     private func rowIcon(_ systemName: String, color: Color = ZDRColor.inkSecondary) -> some View {

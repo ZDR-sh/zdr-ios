@@ -509,48 +509,37 @@ public struct StreamingTextRevealView: View {
             }
         }
         .onAppear {
-            controller.sync(
-                totalLength: totalLength,
-                isStreaming: isStreaming,
-                reduceMotion: reduceMotion,
-                isSceneActive: scenePhase == .active
-            )
+            syncReveal(totalLength: totalLength, isStreaming: isStreaming, reduceMotion: reduceMotion, isSceneActive: scenePhase == .active)
         }
         .onChange(of: totalLength) { _, newLength in
-            controller.sync(
-                totalLength: newLength,
-                isStreaming: isStreaming,
-                reduceMotion: reduceMotion,
-                isSceneActive: scenePhase == .active
-            )
+            syncReveal(totalLength: newLength, isStreaming: isStreaming, reduceMotion: reduceMotion, isSceneActive: scenePhase == .active)
         }
         .onChange(of: isStreaming) { _, nowStreaming in
-            controller.sync(
-                totalLength: attributedText.characters.count,
-                isStreaming: nowStreaming,
-                reduceMotion: reduceMotion,
-                isSceneActive: scenePhase == .active
-            )
+            syncReveal(totalLength: attributedText.characters.count, isStreaming: nowStreaming, reduceMotion: reduceMotion, isSceneActive: scenePhase == .active)
         }
         .onChange(of: reduceMotion) { _, reduced in
-            controller.sync(
-                totalLength: attributedText.characters.count,
-                isStreaming: isStreaming,
-                reduceMotion: reduced,
-                isSceneActive: scenePhase == .active
-            )
+            syncReveal(totalLength: attributedText.characters.count, isStreaming: isStreaming, reduceMotion: reduced, isSceneActive: scenePhase == .active)
         }
         .onChange(of: scenePhase) { _, phase in
-            controller.sync(
-                totalLength: attributedText.characters.count,
-                isStreaming: isStreaming,
-                reduceMotion: reduceMotion,
-                isSceneActive: phase == .active
-            )
+            syncReveal(totalLength: attributedText.characters.count, isStreaming: isStreaming, reduceMotion: reduceMotion, isSceneActive: phase == .active)
         }
         .onDisappear {
             controller.stopAll()
         }
+    }
+
+    internal func syncReveal(
+        totalLength: Int,
+        isStreaming: Bool,
+        reduceMotion: Bool,
+        isSceneActive: Bool
+    ) {
+        controller.sync(
+            totalLength: totalLength,
+            isStreaming: isStreaming,
+            reduceMotion: reduceMotion,
+            isSceneActive: isSceneActive
+        )
     }
 }
 

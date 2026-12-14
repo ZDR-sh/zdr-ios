@@ -3666,6 +3666,8 @@ public struct ZdrAccountProfile: Codable, Sendable, Equatable {
     public let balanceMicros: Int64
     public let spentMicros: Int64
     public let offlineFallback: Bool
+    public let isBeta: Bool
+    public let telemetryRequired: Bool
 
     private enum CodingKeys: String, CodingKey {
         case email
@@ -3674,6 +3676,8 @@ public struct ZdrAccountProfile: Codable, Sendable, Equatable {
         case balanceMicros = "balance_micros"
         case spentMicros = "spent_micros"
         case offlineFallback = "offline_fallback"
+        case isBeta = "beta"
+        case telemetryRequired = "telemetry_required"
     }
 
     public init(
@@ -3682,7 +3686,9 @@ public struct ZdrAccountProfile: Codable, Sendable, Equatable {
         name: String = "",
         balanceMicros: Int64 = 0,
         spentMicros: Int64 = 0,
-        offlineFallback: Bool = false
+        offlineFallback: Bool = false,
+        isBeta: Bool = false,
+        telemetryRequired: Bool = false
     ) {
         self.email = email
         self.slug = slug
@@ -3690,6 +3696,8 @@ public struct ZdrAccountProfile: Codable, Sendable, Equatable {
         self.balanceMicros = balanceMicros
         self.spentMicros = spentMicros
         self.offlineFallback = offlineFallback
+        self.isBeta = isBeta
+        self.telemetryRequired = telemetryRequired
     }
 
     public init(from decoder: Decoder) throws {
@@ -3700,6 +3708,8 @@ public struct ZdrAccountProfile: Codable, Sendable, Equatable {
         balanceMicros = try c.decodeIfPresent(Int64.self, forKey: .balanceMicros) ?? 0
         spentMicros = try c.decodeIfPresent(Int64.self, forKey: .spentMicros) ?? 0
         offlineFallback = try c.decodeIfPresent(Bool.self, forKey: .offlineFallback) ?? false
+        isBeta = try c.decodeIfPresent(Bool.self, forKey: .isBeta) ?? false
+        telemetryRequired = try c.decodeIfPresent(Bool.self, forKey: .telemetryRequired) ?? false
     }
 
     public var balanceEur: Double {

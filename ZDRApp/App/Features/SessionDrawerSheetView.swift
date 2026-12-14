@@ -14,6 +14,7 @@ struct SessionSidebarView: View {
     let onNewSession: () -> Void
     let onOpenSettings: () -> Void
     let onOpenSignIn: () -> Void
+    let onOpenAccount: (() -> Void)?
     let onOpenAgent: (() -> Void)?
     let onCloseDragChanged: (CGFloat) -> Void
     let onCloseDragEnded: (CGFloat, CGFloat) -> Void
@@ -43,6 +44,7 @@ struct SessionSidebarView: View {
         onNewSession: @escaping () -> Void,
         onOpenSettings: @escaping () -> Void,
         onOpenSignIn: @escaping () -> Void,
+        onOpenAccount: (() -> Void)? = nil,
         onOpenAgent: (() -> Void)? = nil,
         onCloseDragChanged: @escaping (CGFloat) -> Void,
         onCloseDragEnded: @escaping (CGFloat, CGFloat) -> Void,
@@ -55,6 +57,7 @@ struct SessionSidebarView: View {
         self.onNewSession = onNewSession
         self.onOpenSettings = onOpenSettings
         self.onOpenSignIn = onOpenSignIn
+        self.onOpenAccount = onOpenAccount
         self.onOpenAgent = onOpenAgent
         self.onCloseDragChanged = onCloseDragChanged
         self.onCloseDragEnded = onCloseDragEnded
@@ -223,17 +226,7 @@ struct SessionSidebarView: View {
             isPresented: $showBurnAllConfirmation,
             titleVisibility: .visible
         ) {
-            Button("Burn all sessions", role: .destructive) {
-                isSearchFocused = false
-                searchQuery = ""
-                renameDraft = ""
-                burnHapticTick += 1
-                Task {
-                    await coordinator.burnAllSessions()
-                    ZDRIntentRouter.wipeVolatileCaches()
-                    onClose()
-                }
-            }
+            Button("Burn all sessions", role: .destructive, action: performConfirmBurnAllSessions)
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("This permanently erases all local conversation history and clears memory buffers.")
@@ -247,17 +240,7 @@ struct SessionSidebarView: View {
             titleVisibility: .visible,
             presenting: pendingDeleteSession
         ) { session in
-            Button("Delete conversation", role: .destructive) {
-                pendingDeleteSession = nil
-                burnHapticTick += 1
-                Task {
-                    await coordinator.burnSession(id: session.id)
-                    ZDRIntentRouter.wipeVolatileCaches()
-                }
-            }
-            Button("Cancel", role: .cancel) {
-                pendingDeleteSession = nil
-            }
+            deleteSessionDialogActions(for: session)
         } message: { session in
             Text("This permanently erases \"\(session.title)\" from this device.")
         }
@@ -270,16 +253,7 @@ struct SessionSidebarView: View {
             titleVisibility: .visible,
             presenting: pendingDeleteRemoteSession
         ) { remote in
-            Button("Delete conversation", role: .destructive) {
-                pendingDeleteRemoteSession = nil
-                burnHapticTick += 1
-                Task {
-                    await coordinator.deleteRemoteSession(id: remote.id)
-                }
-            }
-            Button("Cancel", role: .cancel) {
-                pendingDeleteRemoteSession = nil
-            }
+            deleteRemoteSessionDialogActions(for: remote)
         } message: { remote in
             let title = remote.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? "Untitled session"
@@ -299,19 +273,7 @@ struct SessionSidebarView: View {
             ),
             presenting: renamingSession
         ) { session in
-            TextField("Conversation title", text: $renameDraft)
-            Button("Save") {
-                let updated = renameDraft
-                renamingSession = nil
-                renameDraft = ""
-                Task {
-                    await coordinator.renameSession(id: session.id, title: updated)
-                }
-            }
-            Button("Cancel", role: .cancel) {
-                renamingSession = nil
-                renameDraft = ""
-            }
+            renameSessionAlertActions(for: session)
         }
         .alert(
             "Rename remote session",
@@ -326,26 +288,44 @@ struct SessionSidebarView: View {
             ),
             presenting: renamingRemoteSession
         ) { remote in
-            TextField("Session title", text: $renameDraft)
-            Button("Save") {
-                let updated = renameDraft
-                renamingRemoteSession = nil
-                renameDraft = ""
-                Task {
-                    await coordinator.renameRemoteSession(id: remote.id, title: updated)
-                }
-            }
-            Button("Cancel", role: .cancel) {
-                renamingRemoteSession = nil
-                renameDraft = ""
-            }
+            renameRemoteSessionAlertActions(for: remote)
         }
-        .sensoryFeedback(trigger: burnHapticTick) {
-            hapticsEnabled ? .impact(weight: .heavy, intensity: 0.78) : nil
+        .zdrSensoryFeedback(.impact(weight: .heavy, intensity: 0.78), trigger: burnHapticTick, enabled: hapticsEnabled)
+        .zdrSensoryFeedback(.selection, trigger: selectionHapticTick, enabled: hapticsEnabled)
+    }
+
+    @ViewBuilder
+    internal func deleteSessionDialogActions(for session: ConversationSession) -> some View {
+        Button("Delete conversation", role: .destructive) {
+            performConfirmDeleteSession(session)
         }
-        .sensoryFeedback(trigger: selectionHapticTick) {
-            hapticsEnabled ? .selection : nil
+        Button("Cancel", role: .cancel, action: performCancelDeleteSession)
+    }
+
+    @ViewBuilder
+    internal func deleteRemoteSessionDialogActions(for remote: SessionSummaryView) -> some View {
+        Button("Delete conversation", role: .destructive) {
+            performConfirmDeleteRemoteSession(remote)
         }
+        Button("Cancel", role: .cancel, action: performCancelDeleteRemoteSession)
+    }
+
+    @ViewBuilder
+    internal func renameSessionAlertActions(for session: ConversationSession) -> some View {
+        TextField("Conversation title", text: $renameDraft)
+        Button("Save") {
+            performConfirmRenameSession(session)
+        }
+        Button("Cancel", role: .cancel, action: performCancelRenameSession)
+    }
+
+    @ViewBuilder
+    internal func renameRemoteSessionAlertActions(for remote: SessionSummaryView) -> some View {
+        TextField("Session title", text: $renameDraft)
+        Button("Save") {
+            performConfirmRenameRemoteSession(remote)
+        }
+        Button("Cancel", role: .cancel, action: performCancelRenameRemoteSession)
     }
 
     // MARK: - 1. Top Bar
@@ -486,6 +466,8 @@ struct SessionSidebarView: View {
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
             .scrollDismissesKeyboard(.interactively)
+            .contentMargins(.bottom, ZDRSpacing.sm, for: .scrollContent)
+            .zdrSoftScrollEdge()
             .background(Color.clear)
             .environment(\.defaultMinListHeaderHeight, 24)
         }
@@ -514,16 +496,7 @@ struct SessionSidebarView: View {
             ZDRColor.inkSecondary
         }
 
-        return Button {
-            isSearchFocused = false
-            selectionHapticTick += 1
-            if let onSelectRemoteSession {
-                onSelectRemoteSession(summary)
-            } else {
-                Task { await coordinator.openRemoteSession(summary) }
-                onClose()
-            }
-        } label: {
+        return Button { performSelectRemoteSession(summary) } label: {
             HStack(spacing: 10) {
                 Image(systemName: iconName)
                     .font(.callout)
@@ -667,10 +640,7 @@ struct SessionSidebarView: View {
         }
         .buttonStyle(.plain)
         .swipeActions(edge: .leading, allowsFullSwipe: true) {
-            Button {
-                selectionHapticTick += 1
-                Task { await coordinator.togglePinSession(id: session.id) }
-            } label: {
+            Button { performTogglePinSession(session) } label: {
                 Label(
                     session.isPinned ? "Unpin" : "Pin",
                     systemImage: session.isPinned ? "pin.slash" : "pin"
@@ -679,52 +649,51 @@ struct SessionSidebarView: View {
             .tint(ZDRColor.brandAccent)
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            Button(role: .destructive) {
-                selectionHapticTick += 1
-                pendingDeleteSession = session
-            } label: {
+            Button(role: .destructive) { performRequestDeleteSession(session) } label: {
                 Label("Delete", systemImage: "trash")
             }
         }
         .contextMenu {
-            Button {
-                selectionHapticTick += 1
-                Task { await coordinator.togglePinSession(id: session.id) }
-            } label: {
-                Label(
-                    session.isPinned ? "Unpin" : "Pin",
-                    systemImage: session.isPinned ? "pin.slash" : "pin"
-                )
-            }
-
-            Button {
-                renameDraft = session.title
-                renamingSession = session
-            } label: {
-                Label("Rename", systemImage: "pencil")
-            }
-
-            ShareLink(
-                item: ZDRSessionMarkdownTransferable(
-                    sessionID: session.id,
-                    sessionTitle: session.title,
-                    coordinator: coordinator
-                ),
-                preview: SharePreview(session.title)
-            ) {
-                Label("Share Markdown", systemImage: "square.and.arrow.up")
-            }
-
-            Button(role: .destructive) {
-                selectionHapticTick += 1
-                pendingDeleteSession = session
-            } label: {
-                Label("Delete", systemImage: "trash")
-            }
+            sessionContextMenuContent(for: session)
         }
         .accessibilityIdentifier("sessions.row.\(session.id)")
         .accessibilityLabel(Text("\(session.isPinned ? "Pinned, " : "")\(session.title), \(preview)"))
         .accessibilityAddTraits(isActive ? [.isSelected] : [])
+    }
+
+    @ViewBuilder
+    internal func sessionContextMenuContent(for session: ConversationSession) -> some View {
+        Button {
+            performTogglePinSession(session)
+        } label: {
+            Label(
+                session.isPinned ? "Unpin" : "Pin",
+                systemImage: session.isPinned ? "pin.slash" : "pin"
+            )
+        }
+
+        Button {
+            performBeginRenameSession(session)
+        } label: {
+            Label("Rename", systemImage: "pencil")
+        }
+
+        ShareLink(
+            item: ZDRSessionMarkdownTransferable(
+                sessionID: session.id,
+                sessionTitle: session.title,
+                coordinator: coordinator
+            ),
+            preview: SharePreview(session.title)
+        ) {
+            Label("Share Markdown", systemImage: "square.and.arrow.up")
+        }
+
+        Button(role: .destructive) {
+            performRequestDeleteSession(session)
+        } label: {
+            Label("Delete", systemImage: "trash")
+        }
     }
 
     static func iconName(
@@ -747,18 +716,29 @@ struct SessionSidebarView: View {
         Self.iconName(for: session, pairedHarnesses: coordinator.pairedHarnesses)
     }
 
+    internal func performChromeCloseDragChanged(translation: CGSize) {
+        guard translation.width < 0,
+              abs(translation.width) > abs(translation.height) * 1.4 else {
+            return
+        }
+        isSearchFocused = false
+        onCloseDragChanged(translation.width)
+    }
+
+    internal func performChromeCloseDragEnded(translationX: CGFloat, predictedX: CGFloat) {
+        onCloseDragEnded(translationX, predictedX)
+    }
+
     private var chromeCloseDragGesture: some Gesture {
         DragGesture(minimumDistance: 16, coordinateSpace: .global)
             .onChanged { value in
-                guard value.translation.width < 0,
-                      abs(value.translation.width) > abs(value.translation.height) * 1.4 else {
-                    return
-                }
-                isSearchFocused = false
-                onCloseDragChanged(value.translation.width)
+                performChromeCloseDragChanged(translation: value.translation)
             }
             .onEnded { value in
-                onCloseDragEnded(value.translation.width, value.predictedEndTranslation.width)
+                performChromeCloseDragEnded(
+                    translationX: value.translation.width,
+                    predictedX: value.predictedEndTranslation.width
+                )
             }
     }
 
@@ -794,10 +774,7 @@ struct SessionSidebarView: View {
             Text("No matching conversations")
                 .font(ZDRTypography.control)
                 .foregroundStyle(ZDRColor.inkPrimary)
-            Button("Clear search") {
-                selectionHapticTick += 1
-                searchQuery = ""
-            }
+            Button("Clear search", action: performClearSearch)
             .font(ZDRTypography.metadata.weight(.medium))
             .foregroundStyle(ZDRColor.inkSecondary)
             .frame(minHeight: ZDRSpacing.minTouchTarget)
@@ -836,17 +813,7 @@ struct SessionSidebarView: View {
             ZDRHairlineDivider()
 
             HStack(spacing: 6) {
-                Button {
-                    isSearchFocused = false
-                    selectionHapticTick += 1
-                    if coordinator.isCloudSignedIn {
-                        withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
-                            coordinator.activeSheet = .accountHub
-                        }
-                    } else {
-                        onOpenSignIn()
-                    }
-                } label: {
+                Button(action: performAccountRowTap) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(accountPrimaryLabel)
                             .font(.subheadline.weight(.medium))
@@ -877,11 +844,7 @@ struct SessionSidebarView: View {
                 )
 
                 if !coordinator.sessions.isEmpty {
-                    Button {
-                        isSearchFocused = false
-                        selectionHapticTick += 1
-                        showBurnAllConfirmation = true
-                    } label: {
+                    Button(action: performRequestBurnAll) {
                         Image(systemName: "flame")
                             .font(.footnote.weight(.medium))
                             .foregroundStyle(ZDRColor.dangerText)
@@ -896,12 +859,8 @@ struct SessionSidebarView: View {
                     .accessibilityLabel(Text("Burn all sessions"))
                 }
 
-                if coordinator.isCloudSignedIn, let onOpenAgent {
-                    Button {
-                        isSearchFocused = false
-                        selectionHapticTick += 1
-                        onOpenAgent()
-                    } label: {
+                if coordinator.isCloudSignedIn, onOpenAgent != nil {
+                    Button(action: performOpenAgent) {
                         Image(systemName: "sparkles")
                             .font(.footnote.weight(.medium))
                             .foregroundStyle(ZDRColor.inkPrimary)
@@ -939,6 +898,132 @@ struct SessionSidebarView: View {
             .padding(.vertical, ZDRSpacing.xs)
         }
         .background(ZDRColor.rail)
+    }
+
+    // MARK: - Internal Action Helpers
+
+    internal func performConfirmBurnAllSessions() {
+        isSearchFocused = false
+        searchQuery = ""
+        renameDraft = ""
+        burnHapticTick += 1
+        Task {
+            await coordinator.burnAllSessions()
+            ZDRIntentRouter.wipeVolatileCaches()
+            onClose()
+        }
+    }
+
+    internal func performConfirmDeleteSession(_ session: ConversationSession) {
+        pendingDeleteSession = nil
+        burnHapticTick += 1
+        Task {
+            await coordinator.burnSession(id: session.id)
+            ZDRIntentRouter.wipeVolatileCaches()
+        }
+    }
+
+    internal func performCancelDeleteSession() {
+        pendingDeleteSession = nil
+    }
+
+    internal func performConfirmDeleteRemoteSession(_ remote: SessionSummaryView) {
+        pendingDeleteRemoteSession = nil
+        burnHapticTick += 1
+        Task {
+            await coordinator.deleteRemoteSession(id: remote.id)
+        }
+    }
+
+    internal func performCancelDeleteRemoteSession() {
+        pendingDeleteRemoteSession = nil
+    }
+
+    internal func performConfirmRenameSession(_ session: ConversationSession) {
+        let updated = renameDraft
+        renamingSession = nil
+        renameDraft = ""
+        Task {
+            await coordinator.renameSession(id: session.id, title: updated)
+        }
+    }
+
+    internal func performCancelRenameSession() {
+        renamingSession = nil
+        renameDraft = ""
+    }
+
+    internal func performConfirmRenameRemoteSession(_ remote: SessionSummaryView) {
+        let updated = renameDraft
+        renamingRemoteSession = nil
+        renameDraft = ""
+        Task {
+            await coordinator.renameRemoteSession(id: remote.id, title: updated)
+        }
+    }
+
+    internal func performCancelRenameRemoteSession() {
+        renamingRemoteSession = nil
+        renameDraft = ""
+    }
+
+    internal func performSelectRemoteSession(_ summary: SessionSummaryView) {
+        isSearchFocused = false
+        selectionHapticTick += 1
+        if let onSelectRemoteSession {
+            onSelectRemoteSession(summary)
+        } else {
+            Task { await coordinator.openRemoteSession(summary) }
+            onClose()
+        }
+    }
+
+    internal func performTogglePinSession(_ session: ConversationSession) {
+        selectionHapticTick += 1
+        Task { await coordinator.togglePinSession(id: session.id) }
+    }
+
+    internal func performBeginRenameSession(_ session: ConversationSession) {
+        renameDraft = session.title
+        renamingSession = session
+    }
+
+    internal func performRequestDeleteSession(_ session: ConversationSession) {
+        selectionHapticTick += 1
+        pendingDeleteSession = session
+    }
+
+    internal func performClearSearch() {
+        selectionHapticTick += 1
+        searchQuery = ""
+    }
+
+    internal func performAccountRowTap() {
+        isSearchFocused = false
+        selectionHapticTick += 1
+        if coordinator.isCloudSignedIn {
+            if let onOpenAccount {
+                onOpenAccount()
+            } else {
+                withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+                    coordinator.activeSheet = .accountHub
+                }
+            }
+        } else {
+            onOpenSignIn()
+        }
+    }
+
+    internal func performRequestBurnAll() {
+        isSearchFocused = false
+        selectionHapticTick += 1
+        showBurnAllConfirmation = true
+    }
+
+    internal func performOpenAgent() {
+        isSearchFocused = false
+        selectionHapticTick += 1
+        onOpenAgent?()
     }
 
     // MARK: - Compact Timestamp Formatting

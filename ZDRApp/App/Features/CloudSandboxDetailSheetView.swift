@@ -155,6 +155,9 @@ final class CloudSandboxDetailViewModel {
         await coordinator.selectTarget(.cloudSandbox(id: forked.id, name: forked.name))
     }
 
+    func dismissError() { operationError = nil }
+    func dismissStatusBanner() { statusBannerMessage = nil }
+
     func refreshBox() async {
         guard !coordinator.isRunningQAScene, let box else { return }
         _ = await coordinator.refreshCloudSandbox(identifier: box.id)
@@ -235,30 +238,17 @@ struct CloudSandboxDetailSheetView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button { dismiss() } label: { Image(systemName: "xmark") }
+                    Button(action: handleClose) { Image(systemName: "xmark") }
                         .accessibilityLabel(Text("Close"))
                         .accessibilityIdentifier("sandbox.detail.closeButton")
                 }
             }
-            .sheet(isPresented: $model.showRenameSheet) {
-                if let box = model.box {
-                    SandboxRenameSheet(currentName: box.name) { newName in
-                        try await model.coordinator.renameCloudSandbox(identifier: box.id, newName: newName)
-                    }
-                }
-            }
+            .sheet(isPresented: $model.showRenameSheet, content: renameSheetContent)
             .sheet(
                 isPresented: $model.showResizeSheet,
-                onDismiss: {
-                    model.handleResizeSheetDismissed()
-                }
-            ) {
-                if let box = model.box {
-                    SandboxUpgradeSizeSheet(currentBox: box) { targetSize in
-                        model.queueResizeFromSheet(targetSize)
-                    }
-                }
-            }
+                onDismiss: model.handleResizeSheetDismissed,
+                content: resizeSheetContent
+            )
             .confirmationDialog(
                 "Upgrade sandbox size?",
                 isPresented: Binding(
@@ -268,10 +258,7 @@ struct CloudSandboxDetailSheetView: View {
                 titleVisibility: .visible,
                 presenting: model.pendingResizeTarget
             ) { targetSize in
-                Button("Upgrade to \(targetSize.displayName) and restart") {
-                    Task { await model.performResize(to: targetSize) }
-                }
-                Button("Cancel", role: .cancel) { model.pendingResizeTarget = nil }
+                resizeConfirmationDialogActions(for: targetSize)
             } message: { targetSize in
                 Text("Resizing to \(targetSize.displayName) (\(targetSize.specLabel)) restarts the sandbox and cannot be shrunk later.")
             }
@@ -280,14 +267,7 @@ struct CloudSandboxDetailSheetView: View {
                 isPresented: $model.showDeleteConfirmation,
                 titleVisibility: .visible
             ) {
-                Button("Delete sandbox", role: .destructive) {
-                    Task {
-                        if await model.performDelete() {
-                            dismiss()
-                        }
-                    }
-                }
-                Button("Cancel", role: .cancel) {}
+                deleteConfirmationDialogActions
             } message: {
                 Text("This permanently deletes \(model.box?.name ?? "this sandbox") and its local disk contents.")
             }
@@ -299,13 +279,7 @@ struct CloudSandboxDetailSheetView: View {
                 ),
                 presenting: model.forkedBoxToSwitch
             ) { forked in
-                Button("Switch to \(forked.name)") {
-                    Task {
-                        await model.switchToForkedSandbox(forked)
-                        dismiss()
-                    }
-                }
-                Button("Keep current", role: .cancel) { model.forkedBoxToSwitch = nil }
+                forkedAlertActions(for: forked)
             } message: { forked in
                 Text("Created a copy named \(forked.name).")
             }
@@ -314,12 +288,97 @@ struct CloudSandboxDetailSheetView: View {
         .presentationDragIndicator(.visible)
         .task(id: model.boxID) { await model.subscribeToLifecycleEvents() }
         .onDisappear { model.cancelCopyReset() }
-        .sensoryFeedback(trigger: model.selectionTick) {
-            hapticsEnabled ? .selection : nil
+        .zdrSensoryFeedback(.selection, trigger: model.selectionTick, enabled: hapticsEnabled)
+    }
+
+    @ViewBuilder
+    internal func renameSheetContent() -> some View {
+        if let box = model.box {
+            SandboxRenameSheet(currentName: box.name) { try await handleRenameSave(boxID: box.id, newName: $0) }
+        }
+    }
+
+    @ViewBuilder
+    internal func resizeSheetContent() -> some View {
+        if let box = model.box {
+            SandboxUpgradeSizeSheet(currentBox: box, onSelectSize: model.queueResizeFromSheet)
         }
     }
 
     // MARK: - Overview List
+
+    internal func handleClose() {
+        dismiss()
+    }
+
+    internal func handleRenameSave(boxID: String, newName: String) async throws -> CloudSandboxSummary {
+        try await model.coordinator.renameCloudSandbox(identifier: boxID, newName: newName)
+    }
+
+    internal func handleConfirmResize(to targetSize: CloudSandboxSize) {
+        Task { await model.performResize(to: targetSize) }
+    }
+
+    internal func handleCancelResize() {
+        model.pendingResizeTarget = nil
+    }
+
+    internal func handleConfirmDelete() {
+        Task {
+            if await model.performDelete() {
+                dismiss()
+            }
+        }
+    }
+
+    internal func handleSwitchToForked(_ forked: CloudSandboxSummary) {
+        Task {
+            await model.switchToForkedSandbox(forked)
+            dismiss()
+        }
+    }
+
+    internal func handleKeepCurrentAfterFork() {
+        model.forkedBoxToSwitch = nil
+    }
+
+    internal func handleTriggerLifecycle(_ action: CloudSandboxLifecycleAction) {
+        Task { await model.triggerLifecycle(action: action) }
+    }
+
+    internal func handleSetKeepAwake(_ value: Bool) {
+        Task { await model.applyPowerPatch(CloudSandboxPatchRequest(keepAwake: value)) }
+    }
+
+    internal func handleSetAutoSleepSeconds(_ seconds: Int) {
+        Task { await model.applyPowerPatch(CloudSandboxPatchRequest(keepAwake: false, idleTimeout: .seconds(seconds))) }
+    }
+
+    internal func handleSetWakeOnStopped(_ value: Bool) {
+        Task { await model.applyPowerPatch(CloudSandboxPatchRequest(wakeOnStopped: value)) }
+    }
+
+    internal func handleForkSandbox() {
+        Task { await model.performFork() }
+    }
+
+    @ViewBuilder
+    internal func resizeConfirmationDialogActions(for targetSize: CloudSandboxSize) -> some View {
+        Button("Upgrade to \(targetSize.displayName) and restart") { handleConfirmResize(to: targetSize) }
+        Button("Cancel", role: .cancel, action: handleCancelResize)
+    }
+
+    @ViewBuilder
+    internal var deleteConfirmationDialogActions: some View {
+        Button("Delete sandbox", role: .destructive, action: handleConfirmDelete)
+        Button("Cancel", role: .cancel) {}
+    }
+
+    @ViewBuilder
+    internal func forkedAlertActions(for forked: CloudSandboxSummary) -> some View {
+        Button("Switch to \(forked.name)") { handleSwitchToForked(forked) }
+        Button("Keep current", role: .cancel, action: handleKeepCurrentAfterFork)
+    }
 
     private func detailList(for box: CloudSandboxSummary) -> some View {
         let typedState = ZDRCloudSandboxState(rawState: box.state, errorMessage: box.stopReason)
@@ -332,7 +391,7 @@ struct CloudSandboxDetailSheetView: View {
                         message: operationError,
                         tone: .danger,
                         actionTitle: "Dismiss",
-                        onAction: { model.operationError = nil }
+                        onAction: model.dismissError
                     )
                     .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
                     .listRowBackground(Color.clear)
@@ -346,7 +405,7 @@ struct CloudSandboxDetailSheetView: View {
                         message: statusBanner,
                         tone: .positive,
                         actionTitle: "Dismiss",
-                        onAction: { model.statusBannerMessage = nil }
+                        onAction: model.dismissStatusBanner
                     )
                     .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
                     .listRowBackground(Color.clear)
@@ -365,7 +424,7 @@ struct CloudSandboxDetailSheetView: View {
         .scrollDismissesKeyboard(.interactively)
         .background(groupedListBackground)
         .zdrSoftScrollEdge()
-        .refreshable { await model.refreshBox() }
+        .refreshable(action: model.refreshBox)
     }
 
     private func statusAndLifecycleSection(box: CloudSandboxSummary, state: ZDRCloudSandboxState) -> some View {
@@ -404,9 +463,7 @@ struct CloudSandboxDetailSheetView: View {
                     .fixedSize(horizontal: false, vertical: true)
 
                 if let hostname = box.hostname, !hostname.isEmpty {
-                    Button {
-                        model.copyHostname(hostname)
-                    } label: {
+                    Button { model.copyHostname(hostname) } label: {
                         HStack(alignment: .firstTextBaseline, spacing: 5) {
                             Text(hostname)
                                 .font(.caption.monospaced())
@@ -513,9 +570,7 @@ struct CloudSandboxDetailSheetView: View {
         role: ButtonRole? = nil,
         action: CloudSandboxLifecycleAction
     ) -> some View {
-        Button(role: role) {
-            Task { await model.triggerLifecycle(action: action) }
-        } label: {
+        Button(role: role) { handleTriggerLifecycle(action) } label: {
             HStack(spacing: ZDRSpacing.sm) {
                 rowIcon(icon, color: color)
                 Text(title)
@@ -531,15 +586,15 @@ struct CloudSandboxDetailSheetView: View {
     private func powerSection(box: CloudSandboxSummary) -> some View {
         let keepAwakeBinding = Binding<Bool>(
             get: { box.keepAwake },
-            set: { val in Task { await model.applyPowerPatch(CloudSandboxPatchRequest(keepAwake: val)) } }
+            set: handleSetKeepAwake
         )
         let autoSleepBinding = Binding<Int>(
             get: { Self.normalizedIdleTimeoutSelection(box.idleTimeoutSeconds) },
-            set: { sec in Task { await model.applyPowerPatch(CloudSandboxPatchRequest(keepAwake: false, idleTimeout: .seconds(sec))) } }
+            set: handleSetAutoSleepSeconds
         )
         let wakeBinding = Binding<Bool>(
             get: { box.wakeOnStopped },
-            set: { val in Task { await model.applyPowerPatch(CloudSandboxPatchRequest(wakeOnStopped: val)) } }
+            set: handleSetWakeOnStopped
         )
 
         return Section {
@@ -701,9 +756,7 @@ struct CloudSandboxDetailSheetView: View {
                 .accessibilityIdentifier("sandbox.detail.resizeButton")
             }
 
-            Button {
-                Task { await model.performFork() }
-            } label: {
+            Button(action: handleForkSandbox) {
                 HStack(spacing: ZDRSpacing.sm) {
                     rowIcon("doc.on.doc")
                     Text("Fork sandbox")
@@ -865,6 +918,8 @@ final class SandboxRenameViewModel {
         CloudSandboxValidator.isValidCreateOrRenameName(trimmedDraft) && trimmedDraft != currentName
     }
 
+    func dismissError() { errorMessage = nil }
+
     func save() async -> Bool {
         guard isValid, !isSaving else { return false }
         isSaving = true
@@ -904,6 +959,10 @@ struct SandboxRenameSheet: View {
         colorScheme == .dark ? ZDRColor.surfaceElevated : ZDRColor.surface
     }
 
+    internal func handleSaveRename() {
+        Task { if await model.save() { dismiss() } }
+    }
+
     var body: some View {
         let invalidDraft = !model.trimmedDraft.isEmpty
             && !CloudSandboxValidator.isValidCreateOrRenameName(model.trimmedDraft)
@@ -917,7 +976,7 @@ struct SandboxRenameSheet: View {
                             message: errorMessage,
                             tone: .danger,
                             actionTitle: "Dismiss",
-                            onAction: { model.errorMessage = nil }
+                            onAction: model.dismissError
                         )
                         .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
                         .listRowBackground(Color.clear)
@@ -948,11 +1007,9 @@ struct SandboxRenameSheet: View {
                     Button("Cancel") { dismiss() }.disabled(model.isSaving)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") {
-                        Task { if await model.save() { dismiss() } }
-                    }
-                    .disabled(!model.isValid || model.isSaving)
-                    .accessibilityIdentifier("sandbox.rename.saveButton")
+                    Button("Save", action: handleSaveRename)
+                        .disabled(!model.isValid || model.isSaving)
+                        .accessibilityIdentifier("sandbox.rename.saveButton")
                 }
             }
         }
@@ -1065,6 +1122,10 @@ final class SandboxShellViewModel {
         self.exitCode = initialExitCode
         self.durationMs = initialDurationMs
     }
+
+    func dismissError() { errorMessage = nil }
+    func runCurrentCommand() { run(commandInput) }
+    func copyOutputDefault() { copyOutput() }
 
     func copyOutput(resetDelay: Duration = .milliseconds(1800)) {
         guard !outputText.isEmpty else { return }
@@ -1186,6 +1247,10 @@ struct SandboxShellSubView: View {
         colorScheme == .dark ? ZDRColor.surfaceElevated : ZDRColor.surface
     }
 
+    internal func handleToggleRunOrStop() {
+        if model.isRunning { model.cancel() } else { model.run(model.commandInput) }
+    }
+
     var body: some View {
         List {
             Section {
@@ -1201,12 +1266,10 @@ struct SandboxShellSubView: View {
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled(true)
                             .submitLabel(.go)
-                            .onSubmit { model.run(model.commandInput) }
+                            .onSubmit(model.runCurrentCommand)
                             .accessibilityIdentifier("sandbox.shell.commandField")
 
-                        Button {
-                            if model.isRunning { model.cancel() } else { model.run(model.commandInput) }
-                        } label: {
+                        Button(action: handleToggleRunOrStop) {
                             Text(model.isRunning ? "Stop" : "Run")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(model.isRunning ? ZDRColor.dangerText : ZDRColor.primaryActionInk)
@@ -1254,7 +1317,7 @@ struct SandboxShellSubView: View {
                         message: errorMessage,
                         tone: .danger,
                         actionTitle: "Dismiss",
-                        onAction: { model.errorMessage = nil }
+                        onAction: model.dismissError
                     )
                     .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
                     .listRowBackground(Color.clear)
@@ -1287,7 +1350,7 @@ struct SandboxShellSubView: View {
                         Spacer()
 
                         if !model.outputText.isEmpty {
-                            Button { model.copyOutput() } label: {
+                            Button(action: model.copyOutputDefault) {
                                 Label(model.copiedOutput ? "Copied" : "Copy", systemImage: model.copiedOutput ? "checkmark" : "doc.on.doc")
                                     .font(.caption.weight(.medium))
                                     .foregroundStyle(model.copiedOutput ? ZDRColor.positive : ZDRColor.inkSecondary)
@@ -1322,9 +1385,7 @@ struct SandboxShellSubView: View {
         .navigationTitle("Quick Shell")
         .navigationBarTitleDisplayMode(.inline)
         .onDisappear { model.cancel() }
-        .sensoryFeedback(trigger: model.selectionTick) {
-            hapticsEnabled ? .selection : nil
-        }
+        .zdrSensoryFeedback(.selection, trigger: model.selectionTick, enabled: hapticsEnabled)
     }
 
     nonisolated static func appendingBoundedOutput(existing: String, chunk: String, maxBytes: Int = maxOutputBytes) -> String {
@@ -1380,6 +1441,14 @@ final class SandboxFilesViewModel {
         selectionTick += 1
         currentDirectory = path
         await loadDirectory(path)
+    }
+
+    func reloadCurrentDirectory() async {
+        await loadDirectory(currentDirectory)
+    }
+
+    func triggerReloadCurrentDirectory() {
+        Task { await loadDirectory(currentDirectory) }
     }
 
     func loadDirectory(_ path: String) async {
@@ -1449,6 +1518,19 @@ struct SandboxFilesSubView: View {
         colorScheme == .dark ? ZDRColor.surfaceElevated : ZDRColor.surface
     }
 
+    internal func handleNavigateBreadcrumb(_ path: String) {
+        guard path != model.currentDirectory else { return }
+        Task { await model.navigate(to: path) }
+    }
+
+    internal func handleOpenDirectoryEntry(_ path: String) {
+        Task { await model.navigate(to: path) }
+    }
+
+    internal func handleCreateNewFile(name: String, content: String) async throws {
+        try await model.createNewFile(name: name, content: content)
+    }
+
     var body: some View {
         let breadcrumbs = Self.breadcrumbs(for: model.currentDirectory)
 
@@ -1460,10 +1542,7 @@ struct SandboxFilesSubView: View {
                             if index > 0 {
                                 Text("/").font(.caption.monospaced()).foregroundStyle(ZDRColor.inkTertiary).accessibilityHidden(true)
                             }
-                            Button {
-                                guard crumb.path != model.currentDirectory else { return }
-                                Task { await model.navigate(to: crumb.path) }
-                            } label: {
+                            Button { handleNavigateBreadcrumb(crumb.path) } label: {
                                 Text(crumb.label)
                                     .font(.caption.monospaced().weight(crumb.path == model.currentDirectory ? .semibold : .regular))
                                     .foregroundStyle(crumb.path == model.currentDirectory ? ZDRColor.inkPrimary : ZDRColor.inkSecondary)
@@ -1486,7 +1565,7 @@ struct SandboxFilesSubView: View {
                         message: errorMessage,
                         tone: .danger,
                         actionTitle: "Retry",
-                        onAction: { Task { await model.loadDirectory(model.currentDirectory) } }
+                        onAction: model.triggerReloadCurrentDirectory
                     )
                     .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
                     .listRowBackground(Color.clear)
@@ -1506,9 +1585,7 @@ struct SandboxFilesSubView: View {
                 } else {
                     ForEach(model.entries) { entry in
                         if entry.isDirectory {
-                            Button {
-                                Task { await model.navigate(to: entry.path) }
-                            } label: {
+                            Button { handleOpenDirectoryEntry(entry.path) } label: {
                                 HStack(spacing: ZDRSpacing.sm) {
                                     Image(systemName: "folder.fill").font(.body).foregroundStyle(ZDRColor.inkSecondary).frame(width: 24, alignment: .center)
                                     Text(entry.name).font(.body.monospaced()).foregroundStyle(ZDRColor.inkPrimary).lineLimit(1)
@@ -1540,7 +1617,7 @@ struct SandboxFilesSubView: View {
         .scrollDismissesKeyboard(.interactively)
         .background(groupedListBackground)
         .zdrSoftScrollEdge()
-        .refreshable { await model.loadDirectory(model.currentDirectory) }
+        .refreshable(action: model.reloadCurrentDirectory)
         .navigationTitle("Files")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -1551,18 +1628,14 @@ struct SandboxFilesSubView: View {
             }
         }
         .sheet(isPresented: $model.showNewFileSheet) {
-            SandboxNewFileSheet(directory: model.currentDirectory) { name, content in
-                try await model.createNewFile(name: name, content: content)
-            }
+            SandboxNewFileSheet(directory: model.currentDirectory, onCreate: handleCreateNewFile)
         }
         .task {
             if model.entries.isEmpty {
                 await model.loadDirectory(model.currentDirectory)
             }
         }
-        .sensoryFeedback(trigger: model.selectionTick) {
-            hapticsEnabled ? .selection : nil
-        }
+        .zdrSensoryFeedback(.selection, trigger: model.selectionTick, enabled: hapticsEnabled)
     }
 
     struct Breadcrumb: Equatable, Sendable {
@@ -1634,6 +1707,9 @@ final class SandboxFileEditorViewModel {
         content = originalContent
         showDiscardConfirmation = false
     }
+
+    func dismissError() { errorMessage = nil }
+    func dismissStatus() { statusMessage = nil }
 
     func copyContent() {
         guard !isBinary, !content.isEmpty else { return }
@@ -1714,6 +1790,25 @@ struct SandboxFileEditorSubView: View {
         colorScheme == .dark ? ZDRColor.canvas : ZDRColor.rail
     }
 
+    internal func handleRequestDiscardBack() {
+        model.showDiscardConfirmation = true
+    }
+
+    internal func handleSaveFile() {
+        Task { await model.saveFile() }
+    }
+
+    internal func handleConfirmDiscardChanges() {
+        model.discardChanges()
+        dismiss()
+    }
+
+    @ViewBuilder
+    internal var discardDialogActions: some View {
+        Button("Discard changes", role: .destructive, action: handleConfirmDiscardChanges)
+        Button("Keep editing", role: .cancel) {}
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             if let errorMessage = model.errorMessage {
@@ -1722,7 +1817,7 @@ struct SandboxFileEditorSubView: View {
                     message: errorMessage,
                     tone: .danger,
                     actionTitle: "Dismiss",
-                    onAction: { model.errorMessage = nil }
+                    onAction: model.dismissError
                 )
                 .padding(.horizontal, ZDRSpacing.screenMargin)
                 .padding(.top, ZDRSpacing.xs)
@@ -1734,7 +1829,7 @@ struct SandboxFileEditorSubView: View {
                     message: statusMessage,
                     tone: .positive,
                     actionTitle: "Dismiss",
-                    onAction: { model.statusMessage = nil }
+                    onAction: model.dismissStatus
                 )
                 .padding(.horizontal, ZDRSpacing.screenMargin)
                 .padding(.top, ZDRSpacing.xs)
@@ -1782,9 +1877,7 @@ struct SandboxFileEditorSubView: View {
         .toolbar {
             if model.hasUnsavedChanges {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        model.showDiscardConfirmation = true
-                    } label: {
+                    Button(action: handleRequestDiscardBack) {
                         HStack(spacing: 4) {
                             Image(systemName: "chevron.backward")
                                 .font(.body.weight(.semibold))
@@ -1797,12 +1890,10 @@ struct SandboxFileEditorSubView: View {
             }
             ToolbarItemGroup(placement: .topBarTrailing) {
                 if !model.isBinary && !model.content.isEmpty {
-                    Button { model.copyContent() } label: { Image(systemName: "doc.on.doc") }
+                    Button(action: model.copyContent) { Image(systemName: "doc.on.doc") }
                         .accessibilityLabel(Text("Copy file content"))
                 }
-                Button {
-                    Task { await model.saveFile() }
-                } label: {
+                Button(action: handleSaveFile) {
                     if model.isSaving {
                         HStack(spacing: 6) {
                             ProgressView()
@@ -1822,11 +1913,7 @@ struct SandboxFileEditorSubView: View {
             isPresented: $model.showDiscardConfirmation,
             titleVisibility: .visible
         ) {
-            Button("Discard changes", role: .destructive) {
-                model.discardChanges()
-                dismiss()
-            }
-            Button("Keep editing", role: .cancel) {}
+            discardDialogActions
         } message: {
             Text("Your edits to \((model.filePath as NSString).lastPathComponent) have not been saved.")
         }
@@ -1835,9 +1922,7 @@ struct SandboxFileEditorSubView: View {
                 await model.loadFile()
             }
         }
-        .sensoryFeedback(trigger: model.selectionTick) {
-            hapticsEnabled ? .selection : nil
-        }
+        .zdrSensoryFeedback(.selection, trigger: model.selectionTick, enabled: hapticsEnabled)
     }
 }
 
@@ -1899,6 +1984,10 @@ struct SandboxNewFileSheet: View {
         colorScheme == .dark ? ZDRColor.surfaceElevated : ZDRColor.surface
     }
 
+    internal func handleCreateFile() {
+        Task { if await model.create() { dismiss() } }
+    }
+
     var body: some View {
         NavigationStack {
             List {
@@ -1944,9 +2033,7 @@ struct SandboxNewFileSheet: View {
                     Button("Cancel") { dismiss() }.disabled(model.isSaving)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button {
-                        Task { if await model.create() { dismiss() } }
-                    } label: {
+                    Button(action: handleCreateFile) {
                         if model.isSaving {
                             HStack(spacing: 6) {
                                 ProgressView()
@@ -2001,6 +2088,10 @@ final class SandboxTelemetryViewModel {
         let query = logSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return logLines }
         return logLines.filter { $0.localizedCaseInsensitiveContains(query) }
+    }
+
+    func triggerRefreshTelemetry() {
+        Task { await refreshTelemetry() }
     }
 
     func refreshTelemetry() async {
@@ -2080,7 +2171,7 @@ struct SandboxTelemetrySubView: View {
                         message: errorMessage,
                         tone: .danger,
                         actionTitle: "Retry",
-                        onAction: { Task { await model.refreshTelemetry() } }
+                        onAction: model.triggerRefreshTelemetry
                     )
                     .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
                     .listRowBackground(Color.clear)
@@ -2149,12 +2240,12 @@ struct SandboxTelemetrySubView: View {
         .scrollDismissesKeyboard(.interactively)
         .background(groupedListBackground)
         .zdrSoftScrollEdge()
-        .refreshable { await model.refreshTelemetry() }
+        .refreshable(action: model.refreshTelemetry)
         .navigationTitle("Activity and Logs")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                Button { Task { await model.refreshTelemetry() } } label: { Image(systemName: "arrow.clockwise") }
+                Button(action: model.triggerRefreshTelemetry) { Image(systemName: "arrow.clockwise") }
                     .disabled(model.isLoading)
                     .accessibilityLabel(Text("Refresh activity and logs"))
             }
@@ -2266,6 +2357,10 @@ final class SandboxDesktopPreviewViewModel {
         )
     }
 
+    func triggerRefreshScreenshot() {
+        Task { await refreshScreenshot() }
+    }
+
     func refreshScreenshot() async {
         guard !coordinator.isRunningQAScene else { return }
         isLoading = true
@@ -2314,7 +2409,7 @@ struct SandboxDesktopPreviewSubView: View {
                         message: errorMessage,
                         tone: .danger,
                         actionTitle: "Retry",
-                        onAction: { Task { await model.refreshScreenshot() } }
+                        onAction: model.triggerRefreshScreenshot
                     )
                 }
 
@@ -2322,7 +2417,7 @@ struct SandboxDesktopPreviewSubView: View {
                 if (model.isLoading && decodedImage == nil) || (model.pngData != nil && decodedImage == nil && isDecodingPreview) {
                     ProgressView("Capturing desktop preview...").padding(.vertical, ZDRSpacing.xl)
                 } else if let image = decodedImage {
-                    Button { model.openZoomLightbox() } label: {
+                    Button(action: model.openZoomLightbox) {
                         Image(uiImage: image)
                             .resizable()
                             .scaledToFit()
@@ -2357,14 +2452,12 @@ struct SandboxDesktopPreviewSubView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                Button { Task { await model.refreshScreenshot() } } label: { Image(systemName: "arrow.clockwise") }
+                Button(action: model.triggerRefreshScreenshot) { Image(systemName: "arrow.clockwise") }
                     .disabled(model.isLoading)
                     .accessibilityLabel(Text("Refresh desktop preview"))
             }
         }
-        .fullScreenCover(item: $model.lightboxPayload) { payload in
-            ImageLightboxView(payload: payload)
-        }
+        .fullScreenCover(item: $model.lightboxPayload) { ImageLightboxView(payload: $0) }
         .task {
             if model.pngData == nil {
                 await model.refreshScreenshot()
@@ -2422,6 +2515,8 @@ final class SandboxSnapshotsViewModel {
     var otherAccountSnapshots: [CloudSandboxSnapshot] {
         coordinator.cloudSandboxSnapshots.filter { $0.sourceBox != boxName && $0.sourceBox != boxID }
     }
+
+    func dismissError() { errorMessage = nil }
 
     func loadSnapshotsIfNeeded() async {
         guard !coordinator.isRunningQAScene else { return }
@@ -2500,7 +2595,7 @@ struct SandboxSnapshotsSubView: View {
                         message: errorMessage,
                         tone: .danger,
                         actionTitle: "Dismiss",
-                        onAction: { model.errorMessage = nil }
+                        onAction: model.dismissError
                     )
                     .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
                     .listRowBackground(Color.clear)
@@ -2565,7 +2660,7 @@ struct SandboxSnapshotsSubView: View {
         .scrollDismissesKeyboard(.interactively)
         .background(groupedListBackground)
         .zdrSoftScrollEdge()
-        .refreshable { await model.loadSnapshotsIfNeeded() }
+        .refreshable(action: model.loadSnapshotsIfNeeded)
         .navigationTitle("Snapshots")
         .navigationBarTitleDisplayMode(.inline)
         .alert("Take snapshot", isPresented: $model.showCreateSnapshotAlert) {
@@ -2585,22 +2680,55 @@ struct SandboxSnapshotsSubView: View {
             ),
             presenting: model.renamingSnapshot
         ) { snapshot in
-            TextField("Snapshot name", text: $model.renameSnapshotDraft)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled(true)
-            Button("Save") { Task { await model.renameSnapshot(snapshot, newName: model.renameSnapshotDraft) } }
-            Button("Cancel", role: .cancel) { model.renamingSnapshot = nil }
+            renameSnapshotAlertActions(for: snapshot)
         }
-        .sheet(item: $model.restoreSnapshotTarget) { snapshot in
-            CreateCloudSandboxSheetView(coordinator: model.coordinator, initialFromSnapshot: snapshot)
-        }
+        .sheet(item: $model.restoreSnapshotTarget, content: restoreSnapshotSheet)
         .task {
             if model.coordinator.cloudSandboxSnapshots.isEmpty {
                 await model.loadSnapshotsIfNeeded()
             }
         }
-        .sensoryFeedback(trigger: model.selectionTick) {
-            hapticsEnabled ? .selection : nil
+        .zdrSensoryFeedback(.selection, trigger: model.selectionTick, enabled: hapticsEnabled)
+    }
+
+    internal func restoreSnapshotSheet(_ snapshot: CloudSandboxSnapshot) -> some View {
+        CreateCloudSandboxSheetView(coordinator: model.coordinator, initialFromSnapshot: snapshot)
+    }
+
+    internal func handleBeginRenameSnapshot(_ snapshot: CloudSandboxSnapshot) {
+        model.renameSnapshotDraft = snapshot.name
+        model.renamingSnapshot = snapshot
+    }
+
+    internal func handleSaveRenamedSnapshot(_ snapshot: CloudSandboxSnapshot) {
+        Task { await model.renameSnapshot(snapshot, newName: model.renameSnapshotDraft) }
+    }
+
+    internal func handleDeleteSnapshot(_ snapshot: CloudSandboxSnapshot) {
+        Task { await model.deleteSnapshot(snapshot) }
+    }
+
+    @ViewBuilder
+    internal func renameSnapshotAlertActions(for snapshot: CloudSandboxSnapshot) -> some View {
+        TextField("Snapshot name", text: $model.renameSnapshotDraft)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled(true)
+        Button("Save") { handleSaveRenamedSnapshot(snapshot) }
+        Button("Cancel", role: .cancel) { model.renamingSnapshot = nil }
+    }
+
+    @ViewBuilder
+    internal func snapshotMenuContent(for snapshot: CloudSandboxSnapshot, allowMutate: Bool) -> some View {
+        Button { model.restoreSnapshotTarget = snapshot } label: {
+            Label("New sandbox from snapshot", systemImage: "plus.square.on.square")
+        }
+        if allowMutate {
+            Button { handleBeginRenameSnapshot(snapshot) } label: {
+                Label("Rename", systemImage: "pencil")
+            }
+            Button(role: .destructive) { handleDeleteSnapshot(snapshot) } label: {
+                Label("Delete", systemImage: "trash")
+            }
         }
     }
 
@@ -2617,20 +2745,7 @@ struct SandboxSnapshotsSubView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
 
             Menu {
-                Button { model.restoreSnapshotTarget = snapshot } label: {
-                    Label("New sandbox from snapshot", systemImage: "plus.square.on.square")
-                }
-                if allowMutate {
-                    Button {
-                        model.renameSnapshotDraft = snapshot.name
-                        model.renamingSnapshot = snapshot
-                    } label: {
-                        Label("Rename", systemImage: "pencil")
-                    }
-                    Button(role: .destructive) { Task { await model.deleteSnapshot(snapshot) } } label: {
-                        Label("Delete", systemImage: "trash")
-                    }
-                }
+                snapshotMenuContent(for: snapshot, allowMutate: allowMutate)
             } label: {
                 Image(systemName: "ellipsis.circle")
                     .font(.body)
@@ -2690,6 +2805,8 @@ final class SandboxPortsViewModel {
         copiedPortResetTask?.cancel()
         copiedPortResetTask = nil
     }
+
+    func dismissError() { errorMessage = nil }
 
     func refreshPorts() async {
         guard !coordinator.isRunningQAScene else { return }
@@ -2776,7 +2893,7 @@ struct SandboxPortsSubView: View {
                         message: errorMessage,
                         tone: .danger,
                         actionTitle: "Dismiss",
-                        onAction: { model.errorMessage = nil }
+                        onAction: model.dismissError
                     )
                     .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
                     .listRowBackground(Color.clear)
@@ -2817,19 +2934,26 @@ struct SandboxPortsSubView: View {
         .scrollDismissesKeyboard(.interactively)
         .background(groupedListBackground)
         .zdrSoftScrollEdge()
-        .refreshable { await model.refreshPorts() }
+        .refreshable(action: model.refreshPorts)
         .navigationTitle("Ports")
         .navigationBarTitleDisplayMode(.inline)
-        .sheet(isPresented: $model.showExposeSheet) {
-            SandboxExposePortSheet { portNumber, access in
-                try await model.exposePort(portNumber, access: access)
-            }
-        }
+        .sheet(isPresented: $model.showExposeSheet, content: exposePortSheet)
         .task { await model.refreshPorts() }
         .onDisappear { model.cancelCopyReset() }
-        .sensoryFeedback(trigger: model.selectionTick) {
-            hapticsEnabled ? .selection : nil
-        }
+        .zdrSensoryFeedback(.selection, trigger: model.selectionTick, enabled: hapticsEnabled)
+    }
+
+    internal func exposePortSheet() -> some View {
+        SandboxExposePortSheet(onExpose: model.exposePort)
+    }
+
+    internal func handleOpenPublicPortURL(_ url: URL, urlOpener: ((URL) -> Void)? = nil) {
+        model.selectionTick += 1
+        ZDRURLOpening.open(url, using: openURL, override: urlOpener)
+    }
+
+    internal func handleDeletePort(_ portNumber: Int) {
+        Task { await model.deletePort(portNumber) }
     }
 
     private func portRow(_ port: CloudSandboxPort) -> some View {
@@ -2904,10 +3028,7 @@ struct SandboxPortsSubView: View {
                     .accessibilityIdentifier("sandbox.ports.copy.\(port.port)")
 
                     if let validated = validatedPublicURL {
-                        Button {
-                            model.selectionTick += 1
-                            openURL(validated.url)
-                        } label: {
+                        Button { handleOpenPublicPortURL(validated.url) } label: {
                             HStack(spacing: 4) {
                                 Text("Open")
                                     .font(.caption.weight(.medium))
@@ -2931,7 +3052,7 @@ struct SandboxPortsSubView: View {
         .padding(.vertical, 2)
         .listRowBackground(groupedRowBackground)
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            Button(role: .destructive) { Task { await model.deletePort(port.port) } } label: {
+            Button(role: .destructive) { handleDeletePort(port.port) } label: {
                 Label("Remove", systemImage: "trash")
             }
         }
@@ -3005,6 +3126,10 @@ struct SandboxExposePortSheet: View {
         colorScheme == .dark ? ZDRColor.surfaceElevated : ZDRColor.surface
     }
 
+    internal func handleSubmitExposePort() {
+        Task { if await model.submit() { dismiss() } }
+    }
+
     var body: some View {
         NavigationStack {
             List {
@@ -3047,11 +3172,9 @@ struct SandboxExposePortSheet: View {
                     Button("Cancel") { dismiss() }.disabled(model.isSubmitting)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Expose") {
-                        Task { if await model.submit() { dismiss() } }
-                    }
-                    .disabled(!model.isPortValid || model.isSubmitting)
-                    .accessibilityIdentifier("sandbox.exposePort.submitButton")
+                    Button("Expose", action: handleSubmitExposePort)
+                        .disabled(!model.isPortValid || model.isSubmitting)
+                        .accessibilityIdentifier("sandbox.exposePort.submitButton")
                 }
             }
             .onChange(of: model.portText) { _, _ in model.reconcilePrivateOnly() }
@@ -3089,6 +3212,9 @@ final class SandboxNetworkViewModel {
             self.denyEntries = initialPolicy.deny
         }
     }
+
+    func dismissError() { errorMessage = nil }
+    func dismissStatus() { statusMessage = nil }
 
     func appendAllowEntry() {
         let cleaned = newAllowEntry.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3199,7 +3325,7 @@ struct SandboxNetworkSubView: View {
                         message: errorMessage,
                         tone: .danger,
                         actionTitle: "Dismiss",
-                        onAction: { model.errorMessage = nil }
+                        onAction: model.dismissError
                     )
                     .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
                     .listRowBackground(Color.clear)
@@ -3213,7 +3339,7 @@ struct SandboxNetworkSubView: View {
                         message: statusMessage,
                         tone: .positive,
                         actionTitle: "Dismiss",
-                        onAction: { model.statusMessage = nil }
+                        onAction: model.dismissStatus
                     )
                     .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
                     .listRowBackground(Color.clear)
@@ -3243,9 +3369,9 @@ struct SandboxNetworkSubView: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled(true)
                         .submitLabel(.done)
-                        .onSubmit { model.appendAllowEntry() }
+                        .onSubmit(model.appendAllowEntry)
                         .accessibilityIdentifier("sandbox.network.allowField")
-                    Button("Add") { model.appendAllowEntry() }
+                    Button("Add", action: model.appendAllowEntry)
                         .disabled(model.newAllowEntry.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
                 .listRowBackground(groupedRowBackground)
@@ -3272,9 +3398,9 @@ struct SandboxNetworkSubView: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled(true)
                         .submitLabel(.done)
-                        .onSubmit { model.appendDenyEntry() }
+                        .onSubmit(model.appendDenyEntry)
                         .accessibilityIdentifier("sandbox.network.denyField")
-                    Button("Add") { model.appendDenyEntry() }
+                    Button("Add", action: model.appendDenyEntry)
                         .disabled(model.newDenyEntry.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
                 .listRowBackground(groupedRowBackground)
@@ -3313,8 +3439,6 @@ struct SandboxNetworkSubView: View {
                 await model.loadPolicy()
             }
         }
-        .sensoryFeedback(trigger: model.selectionTick) {
-            hapticsEnabled ? .selection : nil
-        }
+        .zdrSensoryFeedback(.selection, trigger: model.selectionTick, enabled: hapticsEnabled)
     }
 }

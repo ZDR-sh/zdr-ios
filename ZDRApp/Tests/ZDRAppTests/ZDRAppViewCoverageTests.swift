@@ -2654,7 +2654,10 @@ struct ZDRAppViewCoverageTests {
         ) {
             didDismiss = true
         }
-        try? await Task.sleep(for: .milliseconds(60))
+        for _ in 0..<80 {
+            if didDismiss { break }
+            try? await Task.sleep(for: .milliseconds(15))
+        }
         #expect(didDismiss)
 
         final class DeviceOfflineProto: URLProtocol {
@@ -5214,35 +5217,60 @@ struct ZDRAppViewCoverageTests {
         // Toggle -> start -> stream started, audioLevel, partial, final, stopped
         controller.toggle(into: store)
         #expect(controller.isDictating)
-        try? await Task.sleep(for: .milliseconds(20))
+        for _ in 0..<60 {
+            if await engine.startCallCount >= 1 { break }
+            try? await Task.sleep(for: .milliseconds(15))
+        }
         await engine.emit(.started)
         await engine.emit(.audioLevel(0.65))
         await engine.emit(.partialTranscript("check build"))
         await engine.emit(.finalTranscript("check build 16."))
         await engine.emit(.stopped)
         await engine.finish()
-        try? await Task.sleep(for: .milliseconds(40))
+        for _ in 0..<80 {
+            if !controller.isDictating && store.draft.contains("check build 16.") { break }
+            try? await Task.sleep(for: .milliseconds(15))
+        }
         #expect(!controller.isDictating)
         #expect(controller.audioLevel == 0)
         #expect(store.draft.contains("check build 16."))
 
         // Toggle start then toggle stop mid-stream
         store.draft = ""
+        let startsBeforeSecond = await engine.startCallCount
         controller.toggle(into: store)
-        try? await Task.sleep(for: .milliseconds(20))
+        for _ in 0..<60 {
+            if await engine.startCallCount > startsBeforeSecond { break }
+            try? await Task.sleep(for: .milliseconds(15))
+        }
         await engine.emit(.partialTranscript("mid stream note"))
-        try? await Task.sleep(for: .milliseconds(20))
+        for _ in 0..<60 {
+            if store.draft.contains("mid stream note") { break }
+            try? await Task.sleep(for: .milliseconds(15))
+        }
         controller.toggle(into: store)
-        try? await Task.sleep(for: .milliseconds(40))
+        for _ in 0..<80 {
+            let stopCount = await engine.stopCallCount
+            if !controller.isDictating && stopCount >= 1 { break }
+            try? await Task.sleep(for: .milliseconds(15))
+        }
         #expect(!controller.isDictating)
         #expect(await engine.stopCallCount >= 1)
         #expect(store.draft.contains("mid stream note"))
 
         // Cancel while dictating
+        let startsBeforeCancel = await engine.startCallCount
         controller.start(into: store)
-        try? await Task.sleep(for: .milliseconds(20))
+        for _ in 0..<60 {
+            if await engine.startCallCount > startsBeforeCancel { break }
+            try? await Task.sleep(for: .milliseconds(15))
+        }
         controller.cancel()
-        try? await Task.sleep(for: .milliseconds(40))
+        for _ in 0..<80 {
+            let cancelCount = await engine.cancelCallCount
+            if !controller.isDictating && cancelCount >= 1 { break }
+            try? await Task.sleep(for: .milliseconds(15))
+        }
         #expect(!controller.isDictating)
         #expect(await engine.cancelCallCount >= 1)
         // Idempotent cancel when idle
@@ -5251,21 +5279,30 @@ struct ZDRAppViewCoverageTests {
         // Permission-denied error -> errorRequiresSettings == true
         await engine.setErrorToThrow(ZDRVoiceDictationError.microphonePermissionDenied)
         controller.start(into: store)
-        try? await Task.sleep(for: .milliseconds(50))
+        for _ in 0..<80 {
+            if controller.errorMessage != nil && controller.errorRequiresSettings { break }
+            try? await Task.sleep(for: .milliseconds(15))
+        }
         #expect(controller.errorMessage != nil)
         #expect(controller.errorRequiresSettings == true)
 
         // General error -> errorRequiresSettings == false
         await engine.setErrorToThrow(ZDRVoiceDictationError.audioSessionFailed)
         controller.start(into: store)
-        try? await Task.sleep(for: .milliseconds(50))
+        for _ in 0..<80 {
+            if !controller.isDictating && controller.errorMessage != nil && !controller.errorRequiresSettings { break }
+            try? await Task.sleep(for: .milliseconds(15))
+        }
         #expect(controller.errorMessage != nil)
         #expect(controller.errorRequiresSettings == false)
 
         // Cancelled error -> clears errorMessage
         await engine.setErrorToThrow(ZDRVoiceDictationError.cancelled)
         controller.start(into: store)
-        try? await Task.sleep(for: .milliseconds(50))
+        for _ in 0..<80 {
+            if !controller.isDictating && controller.errorMessage == nil { break }
+            try? await Task.sleep(for: .milliseconds(15))
+        }
         #expect(controller.errorMessage == nil)
         #expect(controller.errorRequiresSettings == false)
 
@@ -6033,7 +6070,10 @@ struct ZDRAppViewCoverageTests {
         #expect(onbCoord.lockWithFaceID == true)
         #expect(allowPasscodeFlow.faceIDNoticeMessage == nil)
         allowPasscodeFlow.setLockWithFaceID(false, coordinator: onbCoord)
-        try? await Task.sleep(for: .milliseconds(40))
+        for _ in 0..<80 {
+            if !onbCoord.lockWithFaceID { break }
+            try? await Task.sleep(for: .milliseconds(15))
+        }
         #expect(onbCoord.lockWithFaceID == false)
         allowPasscodeFlow.cleanup()
 
@@ -6151,6 +6191,7 @@ private actor CoverageMockVoiceDictationEngine: ZDRVoiceDictationEngine {
     nonisolated let isOnDeviceRecognitionAvailable = true
     private var continuation: AsyncThrowingStream<ZDRVoiceDictationEvent, Error>.Continuation?
     private var errorToThrow: Error?
+    private(set) var startCallCount = 0
     private(set) var stopCallCount = 0
     private(set) var cancelCallCount = 0
 
@@ -6167,6 +6208,7 @@ private actor CoverageMockVoiceDictationEngine: ZDRVoiceDictationEngine {
     }
 
     private func attach(continuation: AsyncThrowingStream<ZDRVoiceDictationEvent, Error>.Continuation) {
+        startCallCount += 1
         if let error = errorToThrow {
             errorToThrow = nil
             continuation.finish(throwing: error)
@@ -6457,7 +6499,7 @@ private final class ZDRAppTestAtomicFlag: @unchecked Sendable {
     }
 }
 
-private final class ZDRAppMockURLProtocol: URLProtocol, @unchecked Sendable {
+private final class ZDRAppMockURLProtocol: URLProtocol {
     typealias Handler = @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)
     private static let lock = NSLock()
     private nonisolated(unsafe) static var handlers: [String: Handler] = [:]

@@ -432,6 +432,7 @@ struct OnboardingSetupView: View {
         initialIsVerifyingAPIKey: Bool = false,
         initialAPIKeyError: String? = nil,
         initialDeviceLoginError: String? = nil,
+        initialFlow: OnboardingFlowController? = nil,
         biometricGate: any BiometricAuthenticating = BiometricApprovalGate(),
         canEvaluateDevicePasscode: @escaping @Sendable () -> Bool = {
             LAContext().canEvaluatePolicy(.deviceOwnerAuthentication, error: nil)
@@ -441,7 +442,7 @@ struct OnboardingSetupView: View {
         self.onPairComputer = onPairComputer
         self.onComplete = onComplete
         _flow = State(
-            initialValue: OnboardingFlowController(
+            initialValue: initialFlow ?? OnboardingFlowController(
                 initialStep: initialStep,
                 initialHasAppeared: initialHasAppeared,
                 initialShowInlineAPIKey: initialShowInlineAPIKey,
@@ -576,18 +577,27 @@ struct OnboardingSetupView: View {
             }
         }
         .onChange(of: scenePhase) { _, newPhase in
-            if newPhase == .background {
-                apiKeyFocusTask?.cancel()
-                apiKeyFocusTask = nil
-                isAPIKeyFocused = false
-            }
-            flow.handleScenePhaseChange(newPhase)
+            handleScenePhaseChanged(newPhase)
         }
-        .sensoryFeedback(trigger: flow.selectionHapticTick) {
-            hapticsEnabled ? .selection : nil
+        .zdrSensoryFeedback(.selection, trigger: flow.selectionHapticTick, enabled: hapticsEnabled)
+        .zdrSensoryFeedback(.success, trigger: flow.successHapticTick, enabled: hapticsEnabled)
+    }
+
+    internal func handleScenePhaseChanged(_ newPhase: ScenePhase) {
+        if newPhase == .background {
+            apiKeyFocusTask?.cancel()
+            apiKeyFocusTask = nil
+            isAPIKeyFocused = false
         }
-        .sensoryFeedback(trigger: flow.successHapticTick) {
-            hapticsEnabled ? .success : nil
+        flow.handleScenePhaseChange(newPhase)
+    }
+
+    internal func handleBackTap() {
+        apiKeyFocusTask?.cancel()
+        apiKeyFocusTask = nil
+        isAPIKeyFocused = false
+        withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+            flow.goBack(coordinator: coordinator)
         }
     }
 
@@ -597,14 +607,7 @@ struct OnboardingSetupView: View {
         GlassEffectContainer(spacing: ZDRSpacing.sm) {
             HStack(spacing: ZDRSpacing.xs) {
                 if flow.step != .welcome {
-                    Button {
-                        apiKeyFocusTask?.cancel()
-                        apiKeyFocusTask = nil
-                        isAPIKeyFocused = false
-                        withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
-                            flow.goBack(coordinator: coordinator)
-                        }
-                    } label: {
+                    Button(action: handleBackTap) {
                         Image(systemName: "chevron.left")
                             .font(.body.weight(.medium))
                             .foregroundStyle(ZDRColor.inkPrimary)
@@ -697,7 +700,7 @@ struct OnboardingSetupView: View {
                 ZDRHairlineDivider(leadingInset: rowDividerInset)
 
                 welcomePillarRow(
-                    systemImage: "lock.iphone",
+                    systemImage: Self.onDeviceLockSymbol,
                     iconColor: ZDRColor.inkPrimary,
                     title: "Encrypted on this device",
                     subtitle: "Conversation history stays locked with hardware security."
@@ -718,6 +721,14 @@ struct OnboardingSetupView: View {
             .clipShape(cardShape)
             .zdrHairlineBorder(in: cardShape)
         }
+    }
+
+    private static var onDeviceLockSymbol: String {
+        #if canImport(UIKit)
+        UIDevice.current.userInterfaceIdiom == .pad ? "lock.ipad" : "lock.iphone"
+        #else
+        "lock.shield"
+        #endif
     }
 
     private func welcomePillarRow(
@@ -793,6 +804,120 @@ struct OnboardingSetupView: View {
         }
     }
 
+    internal func handleSignedInContinue() {
+        withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+            flow.goToReady()
+        }
+    }
+
+    internal func handlePairComputerTap() {
+        isAPIKeyFocused = false
+        flow.selectionHapticTick += 1
+        onPairComputer()
+    }
+
+    internal func handleRequestNewCode() {
+        flow.beginDeviceLogin(coordinator: coordinator)
+    }
+
+    internal func handleCopyAndOpenVerification(userCode: String, verificationURL: URL) {
+        flow.copyCodeAndOpenVerificationURL(
+            userCode: userCode,
+            verificationURL: verificationURL,
+            coordinator: coordinator
+        )
+    }
+
+    internal func handleCopyUserCode(_ userCode: String) {
+        flow.copyUserCode(userCode)
+    }
+
+    internal func handleCancelDeviceLogin() {
+        withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+            flow.cancelDeviceLogin(coordinator: coordinator)
+        }
+    }
+
+    internal func handleStartDeviceLoginFromChoices() {
+        apiKeyFocusTask?.cancel()
+        apiKeyFocusTask = nil
+        isAPIKeyFocused = false
+        flow.beginDeviceLogin(coordinator: coordinator)
+    }
+
+    internal func handleToggleInlineAPIKey() {
+        apiKeyFocusTask?.cancel()
+        apiKeyFocusTask = nil
+        withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+            flow.toggleInlineAPIKey()
+        }
+        if flow.showInlineAPIKey {
+            apiKeyFocusTask = Task { @MainActor in
+                await Task.yield()
+                guard !Task.isCancelled, flow.showInlineAPIKey else { return }
+                isAPIKeyFocused = true
+            }
+        } else {
+            isAPIKeyFocused = false
+        }
+    }
+
+    internal func handleSubmitAPIKey() {
+        guard flow.canVerifyAPIKey else { return }
+        isAPIKeyFocused = false
+        flow.beginVerifyAPIKey(coordinator: coordinator)
+    }
+
+    internal func handlePasteAPIKey() {
+        _ = flow.pasteAPIKey()
+    }
+
+    internal func handleVerifyAPIKeyTap() {
+        isAPIKeyFocused = false
+        flow.beginVerifyAPIKey(coordinator: coordinator)
+    }
+
+    internal func handleContinueWithoutSignIn() {
+        isAPIKeyFocused = false
+        withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+            flow.continueWithoutSigningIn(coordinator: coordinator)
+        }
+    }
+
+    internal func handleSelectReadyModel(_ modelID: String) {
+        flow.selectionHapticTick += 1
+        Task { await coordinator.selectModel(modelID) }
+    }
+
+    internal func handleSetFaceID(_ newValue: Bool) {
+        flow.setLockWithFaceID(newValue, coordinator: coordinator)
+    }
+
+    internal func handleGoToConnect() {
+        withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
+            flow.goToConnect()
+        }
+    }
+
+    internal func handleSkipToApp() {
+        flow.skipToApp(coordinator: coordinator, onComplete: onComplete)
+    }
+
+    @ViewBuilder
+    internal var readyModelMenuContent: some View {
+        ForEach(chatModels) { model in
+            Button { handleSelectReadyModel(model.id) } label: {
+                let contextLabel = CloudModelPickerView.compactContextLabel(model.contextWindow)
+                let title = "\(model.displayName) (\(contextLabel))"
+                if model.id == coordinator.selectedModelID {
+                    Label(title, systemImage: "checkmark")
+                } else {
+                    Text(title)
+                }
+            }
+        }
+    }
+
     private func signedInConnectStack(email: String) -> some View {
         let cardShape = RoundedRectangle(cornerRadius: ZDRRadius.sheetCard, style: .continuous)
 
@@ -825,11 +950,7 @@ struct OnboardingSetupView: View {
             .accessibilityElement(children: .combine)
             .accessibilityIdentifier("onboarding.signedInStatusCard")
 
-            Button {
-                withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
-                    flow.goToReady()
-                }
-            } label: {
+            Button(action: handleSignedInContinue) {
                 Text("Continue")
                     .font(ZDRTypography.control)
                     .frame(maxWidth: .infinity, minHeight: 50)
@@ -841,11 +962,7 @@ struct OnboardingSetupView: View {
                 nearbyPeersCard
             }
 
-            Button {
-                isAPIKeyFocused = false
-                flow.selectionHapticTick += 1
-                onPairComputer()
-            } label: {
+            Button(action: handlePairComputerTap) {
                 HStack(spacing: ZDRSpacing.sm) {
                     Image(systemName: "qrcode.viewfinder")
                         .font(.body.weight(.medium))
@@ -929,9 +1046,7 @@ struct OnboardingSetupView: View {
                 }
 
                 if remaining <= 0 {
-                    Button {
-                        flow.beginDeviceLogin(coordinator: coordinator)
-                    } label: {
+                    Button(action: handleRequestNewCode) {
                         HStack(spacing: ZDRSpacing.xs) {
                             if flow.isStartingDeviceLogin {
                                 ProgressView()
@@ -947,13 +1062,7 @@ struct OnboardingSetupView: View {
                     .disabled(flow.isStartingDeviceLogin)
                     .accessibilityIdentifier("onboarding.requestNewCodeButton")
                 } else {
-                    Button {
-                        flow.copyCodeAndOpenVerificationURL(
-                            userCode: userCode,
-                            verificationURL: verificationURL,
-                            coordinator: coordinator
-                        )
-                    } label: {
+                    Button { handleCopyAndOpenVerification(userCode: userCode, verificationURL: verificationURL) } label: {
                         HStack(spacing: ZDRSpacing.xs) {
                             Image(systemName: flow.copiedUserCode ? "checkmark" : "doc.on.doc")
                                 .font(.footnote.weight(.medium))
@@ -987,9 +1096,7 @@ struct OnboardingSetupView: View {
     }
 
     private func copyCodeButton(_ userCode: String) -> some View {
-        Button {
-            flow.copyUserCode(userCode)
-        } label: {
+        Button { handleCopyUserCode(userCode) } label: {
             HStack(spacing: 6) {
                 Image(systemName: flow.copiedUserCode ? "checkmark" : "doc.on.doc")
                     .font(.footnote.weight(.medium))
@@ -1005,11 +1112,7 @@ struct OnboardingSetupView: View {
     }
 
     private var cancelDeviceLoginButton: some View {
-        Button {
-            withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
-                flow.cancelDeviceLogin(coordinator: coordinator)
-            }
-        } label: {
+        Button(action: handleCancelDeviceLogin) {
             Text("Cancel")
                 .font(ZDRTypography.control)
                 .foregroundStyle(ZDRColor.dangerText)
@@ -1024,12 +1127,7 @@ struct OnboardingSetupView: View {
         let fieldShape = RoundedRectangle(cornerRadius: ZDRRadius.tool, style: .continuous)
 
         return VStack(spacing: ZDRSpacing.sm) {
-            Button {
-                apiKeyFocusTask?.cancel()
-                apiKeyFocusTask = nil
-                isAPIKeyFocused = false
-                flow.beginDeviceLogin(coordinator: coordinator)
-            } label: {
+            Button(action: handleStartDeviceLoginFromChoices) {
                 HStack(spacing: ZDRSpacing.xs) {
                     if flow.isStartingDeviceLogin {
                         ProgressView()
@@ -1056,22 +1154,7 @@ struct OnboardingSetupView: View {
 
             // Inline API key disclosure card (zero nested sheet pileups)
             VStack(alignment: .leading, spacing: 0) {
-                Button {
-                    apiKeyFocusTask?.cancel()
-                    apiKeyFocusTask = nil
-                    withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
-                        flow.toggleInlineAPIKey()
-                    }
-                    if flow.showInlineAPIKey {
-                        apiKeyFocusTask = Task { @MainActor in
-                            await Task.yield()
-                            guard !Task.isCancelled, flow.showInlineAPIKey else { return }
-                            isAPIKeyFocused = true
-                        }
-                    } else {
-                        isAPIKeyFocused = false
-                    }
-                } label: {
+                Button(action: handleToggleInlineAPIKey) {
                     HStack(spacing: ZDRSpacing.sm) {
                         Image(systemName: "key")
                             .font(.body.weight(.medium))
@@ -1124,19 +1207,13 @@ struct OnboardingSetupView: View {
                                 .textInputAutocapitalization(.never)
                                 .submitLabel(.go)
                                 .focused($isAPIKeyFocused)
-                                .onSubmit {
-                                    guard flow.canVerifyAPIKey else { return }
-                                    isAPIKeyFocused = false
-                                    flow.beginVerifyAPIKey(coordinator: coordinator)
-                                }
+                                .onSubmit(handleSubmitAPIKey)
                                 .onChange(of: flow.apiKey) { _, _ in
                                     flow.handleAPIKeyEdited()
                                 }
                                 .accessibilityIdentifier("onboarding.apiKeyField")
 
-                            Button {
-                                _ = flow.pasteAPIKey()
-                            } label: {
+                            Button(action: handlePasteAPIKey) {
                                 Text("Paste")
                                     .font(ZDRTypography.metadata.weight(.medium))
                                     .foregroundStyle(ZDRColor.inkPrimary)
@@ -1170,10 +1247,7 @@ struct OnboardingSetupView: View {
                             .accessibilityIdentifier("onboarding.apiKeyError")
                         }
 
-                        Button {
-                            isAPIKeyFocused = false
-                            flow.beginVerifyAPIKey(coordinator: coordinator)
-                        } label: {
+                        Button(action: handleVerifyAPIKeyTap) {
                             HStack(spacing: ZDRSpacing.xs) {
                                 if flow.isVerifyingAPIKey {
                                     ProgressView()
@@ -1202,11 +1276,7 @@ struct OnboardingSetupView: View {
             }
 
             // Pair a computer instead
-            Button {
-                isAPIKeyFocused = false
-                flow.selectionHapticTick += 1
-                onPairComputer()
-            } label: {
+            Button(action: handlePairComputerTap) {
                 HStack(spacing: ZDRSpacing.sm) {
                     Image(systemName: "qrcode.viewfinder")
                         .font(.body.weight(.medium))
@@ -1241,12 +1311,7 @@ struct OnboardingSetupView: View {
             .buttonStyle(ZDRPressScaleButtonStyle())
             .accessibilityIdentifier("onboarding.pairComputerButton")
 
-            Button {
-                isAPIKeyFocused = false
-                withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
-                    flow.continueWithoutSigningIn(coordinator: coordinator)
-                }
-            } label: {
+            Button(action: handleContinueWithoutSignIn) {
                 Text("Continue without signing in")
                     .font(ZDRTypography.metadata.weight(.medium))
                     .foregroundStyle(ZDRColor.inkSecondary)
@@ -1275,11 +1340,7 @@ struct OnboardingSetupView: View {
                 if index > 0 {
                     ZDRHairlineDivider(leadingInset: rowDividerInset)
                 }
-                Button {
-                    isAPIKeyFocused = false
-                    flow.selectionHapticTick += 1
-                    onPairComputer()
-                } label: {
+                Button(action: handlePairComputerTap) {
                     HStack(spacing: ZDRSpacing.sm) {
                         Image(systemName: peer.kind == .desktop ? "desktopcomputer" : "terminal")
                             .font(.body.weight(.medium))
@@ -1434,20 +1495,7 @@ struct OnboardingSetupView: View {
 
     private var readyModelPickerRow: some View {
         Menu {
-            ForEach(chatModels) { model in
-                Button {
-                    flow.selectionHapticTick += 1
-                    Task { await coordinator.selectModel(model.id) }
-                } label: {
-                    let contextLabel = CloudModelPickerView.compactContextLabel(model.contextWindow)
-                    let title = "\(model.displayName) (\(contextLabel))"
-                    if model.id == coordinator.selectedModelID {
-                        Label(title, systemImage: "checkmark")
-                    } else {
-                        Text(title)
-                    }
-                }
-            }
+            readyModelMenuContent
         } label: {
             let stacked = HStack(alignment: .top, spacing: ZDRSpacing.sm) {
                 Image(systemName: "cpu")
@@ -1534,9 +1582,7 @@ struct OnboardingSetupView: View {
     private var readyFaceIDRow: some View {
         let faceIDBinding = Binding<Bool>(
             get: { coordinator.lockWithFaceID },
-            set: { newValue in
-                flow.setLockWithFaceID(newValue, coordinator: coordinator)
-            }
+            set: handleSetFaceID
         )
 
         return Toggle(isOn: faceIDBinding) {
@@ -1584,11 +1630,7 @@ struct OnboardingSetupView: View {
         switch flow.step {
         case .welcome:
             VStack(spacing: ZDRSpacing.xs) {
-                Button {
-                    withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
-                        flow.goToConnect()
-                    }
-                } label: {
+                Button(action: handleGoToConnect) {
                     Text("Get started")
                         .font(ZDRTypography.control)
                         .frame(maxWidth: .infinity, minHeight: 50)
@@ -1596,9 +1638,7 @@ struct OnboardingSetupView: View {
                 .zdrPrimaryGlassButton()
                 .accessibilityIdentifier("onboarding.getStartedButton")
 
-                Button {
-                    flow.skipToApp(coordinator: coordinator, onComplete: onComplete)
-                } label: {
+                Button(action: handleSkipToApp) {
                     Text("Skip for now")
                         .font(ZDRTypography.metadata.weight(.medium))
                         .foregroundStyle(ZDRColor.inkSecondary)
@@ -1616,9 +1656,7 @@ struct OnboardingSetupView: View {
             EmptyView()
 
         case .ready:
-            Button {
-                flow.finishSetup(onComplete: onComplete)
-            } label: {
+            Button { flow.finishSetup(onComplete: onComplete) } label: {
                 Text("Start chatting")
                     .font(ZDRTypography.control)
                     .frame(maxWidth: .infinity, minHeight: 50)

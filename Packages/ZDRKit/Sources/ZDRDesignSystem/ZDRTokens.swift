@@ -396,3 +396,16 @@ internal final class ZDRTransientFeedbackState {
         resetTask = nil
     }
 }
+
+// MARK: - Unified Haptics Modifier
+
+public extension View {
+    /// Emits `feedback` on `trigger` changes only when app haptics are enabled.
+    func zdrSensoryFeedback<T: Equatable>(
+        _ feedback: SensoryFeedback,
+        trigger: T,
+        enabled: Bool
+    ) -> some View {
+        sensoryFeedback(feedback, trigger: trigger) { _, _ in enabled }
+    }
+}

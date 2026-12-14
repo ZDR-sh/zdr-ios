@@ -39,6 +39,7 @@ public final class HostedAgentStore {
 
     @ObservationIgnored public var onTurnCompleted: (@MainActor @Sendable (_ agentName: String, _ turnID: String) -> Void)?
     @ObservationIgnored public var onApprovalRequested: (@MainActor @Sendable (_ agentName: String, _ approval: HostedAgentApproval) -> Void)?
+    @ObservationIgnored public var onTelemetryError: (@MainActor (_ category: ZDRTelemetryCategory, _ errorCode: String, _ summary: String, _ context: [String: ZDRTelemetryContextValue]) -> Void)?
 
     /// Live assistant text for the active turn. Deltas land here, never in
     /// `messages`, so a 60 Hz stream does not invalidate settled rows.
@@ -601,9 +602,6 @@ public final class HostedAgentStore {
                 return
             }
         }
-        if burnGeneration == generation {
-            connection = .offline
-        }
     }
 
     private func finishAssistantTurn(id: String, turnID: String, state: HostedAgentMessageState) {
@@ -779,6 +777,7 @@ public final class HostedAgentStore {
         } catch {
             guard burnGeneration == generation else { return }
             lastError = (error as? HostedAgentError)?.errorDescription ?? error.localizedDescription
+            emitTelemetryError(error, operation: "decide_approval")
         }
     }
 
@@ -966,6 +965,12 @@ public final class HostedAgentStore {
             // dropped when the platform answered.
             turnFailure = message.isEmpty ? code : message
             lastError = turnFailure
+            onTelemetryError?(
+                .network,
+                "network.hosted_agent_error",
+                "Hosted agent turn failed",
+                ["operation": .string("turn_stream"), "code": .string(code)]
+            )
 
         case .unsupported:
             break
@@ -980,7 +985,8 @@ public final class HostedAgentStore {
         }
     }
 
-    private func applyConnectionError(_ error: Error) {
+    private func applyConnectionError(_ error: Error, operation: String = "request") {
+        emitTelemetryError(error, operation: operation)
         guard let agentError = error as? HostedAgentError else {
             lastError = error.localizedDescription
             connection = .failed(error.localizedDescription, nil)
@@ -1003,6 +1009,44 @@ public final class HostedAgentStore {
             connection = .offline
         case .paymentRequired, .notFound, .conflict, .gone, .invalidResponse, .turn:
             connection = .failed(agentError.errorDescription ?? "Something went wrong.", agentError.requestID)
+        }
+    }
+
+    private func emitTelemetryError(_ error: Error, operation: String) {
+        guard let onTelemetryError else { return }
+        if let agentError = error as? HostedAgentError {
+            var context: [String: ZDRTelemetryContextValue] = [
+                "operation": .string(operation),
+                "kind": .string(agentError.kind.rawValue)
+            ]
+            if let status = agentError.status {
+                context["status"] = .int(Int64(status))
+            }
+            if let code = agentError.code, !code.isEmpty {
+                context["code"] = .string(code)
+            }
+            if agentError.kind == .notSignedIn {
+                onTelemetryError(
+                    .auth,
+                    "auth.hosted_agent_unauthorized",
+                    "Hosted agent unauthorized",
+                    context
+                )
+            } else {
+                onTelemetryError(
+                    .network,
+                    "network.hosted_agent_error",
+                    "Hosted agent request failed",
+                    context
+                )
+            }
+        } else {
+            onTelemetryError(
+                .network,
+                "network.hosted_agent_error",
+                "Hosted agent operation failed",
+                ["operation": .string(operation)]
+            )
         }
     }
 

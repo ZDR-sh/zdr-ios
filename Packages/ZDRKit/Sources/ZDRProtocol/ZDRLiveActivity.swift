@@ -279,6 +279,23 @@ public struct ZDRAgentActivityAttributes: Codable, Hashable, Sendable {
             return canonical
         }
 
+        private static let toolExecutionStatusVerbs: Set<String> = [
+            "running tools",
+            "running command",
+            "running tests",
+            "reading file",
+            "editing file",
+            "searching web",
+            "reading webpage",
+            "searching workspace"
+        ]
+
+        internal static func isToolExecutionStatusVerb(_ raw: String?) -> Bool {
+            guard let raw else { return false }
+            let key = normalizeAllowlistKey(raw, stripTrailingEllipsis: true)
+            return toolExecutionStatusVerbs.contains(key)
+        }
+
         private static func normalizeAllowlistKey(_ raw: String, stripTrailingEllipsis: Bool) -> String {
             var scalars = String.UnicodeScalarView()
             scalars.reserveCapacity(raw.unicodeScalars.count)
@@ -452,7 +469,10 @@ public enum ZDRLiveActivitySnapshotBuilder: Sendable {
             )
         }
 
-        if input.isGenerating && input.hasActiveToolCalls {
+        let indicatesToolVerb = ZDRAgentActivityAttributes.ContentState.isToolExecutionStatusVerb(
+            input.activeStatusVerb
+        )
+        if input.isGenerating && (input.hasActiveToolCalls || indicatesToolVerb) {
             let candidateVerb: String?
             if let verb = input.activeStatusVerb,
                verb.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "thinking" {
@@ -530,8 +550,79 @@ public enum ZDRLiveActivityDismissalPolicy: Sendable, Equatable {
     #endif
 }
 
+// MARK: - Live Activity Presentation Spec
+
+/// Semantic accent palette category shared across Lock Screen, StandBy, and Dynamic Island surfaces.
+public enum ZDRLiveActivityAccentTone: String, Sendable, Equatable, CaseIterable {
+    case violet
+    case emerald
+    case amber
+}
+
+/// Pure, privacy-safe layout and semantic styling helpers shared by the Live Activity widget extension
+/// and unit tests. Contains zero user content and zero PII.
+public enum ZDRLiveActivityPresentationSpec: Sendable {
+    public static let compactTimerMaxWidth: Double = 46
+    public static let expandedTimerMaxWidth: Double = 58
+    public static let lockScreenTimerMaxWidth: Double = 68
+
+    public static func showsLiveTimer(for phase: ZDRLiveActivityPhase) -> Bool {
+        phase.isActiveWork && phase != .waitingApproval
+    }
+
+    public static func expandedTrailingLabel(for phase: ZDRLiveActivityPhase) -> String {
+        switch phase {
+        case .waitingApproval:
+            return "Review"
+        case .completed:
+            return "Done"
+        case .failed:
+            return "Alert"
+        case .thinking, .runningTools, .streaming, .generatingImage, .agentWorking:
+            return phase.defaultStatusVerb
+        }
+    }
+
+    public static func accentTone(for phase: ZDRLiveActivityPhase) -> ZDRLiveActivityAccentTone {
+        switch phase {
+        case .completed:
+            return .emerald
+        case .waitingApproval, .failed:
+            return .amber
+        case .thinking, .runningTools, .streaming, .generatingImage, .agentWorking:
+            return .violet
+        }
+    }
+
+    public static func railFillFraction(for phase: ZDRLiveActivityPhase) -> Double {
+        switch phase {
+        case .thinking:
+            return 0.34
+        case .runningTools:
+            return 0.56
+        case .agentWorking:
+            return 0.58
+        case .generatingImage:
+            return 0.64
+        case .streaming:
+            return 0.78
+        case .waitingApproval:
+            return 0.72
+        case .completed, .failed:
+            return 1.0
+        }
+    }
+
+    public static func extraTaskBadgeText(activeTaskCount: Int, suffix: String = "") -> String? {
+        guard activeTaskCount > 1 else { return nil }
+        return "+\(activeTaskCount - 1)\(suffix)"
+    }
+}
+
 public protocol ZDRLiveActivityDriver: Sendable {
     var areActivitiesEnabled: Bool { get }
+    var hasAnyActiveActivities: Bool { get }
+    func isActivityActive(id: String) -> Bool
     func start(
         attributes: ZDRAgentActivityAttributes,
         state: ZDRAgentActivityAttributes.ContentState,
@@ -549,6 +640,11 @@ public protocol ZDRLiveActivityDriver: Sendable {
     ) async
 }
 
+public extension ZDRLiveActivityDriver {
+    var hasAnyActiveActivities: Bool { false }
+    func isActivityActive(id: String) -> Bool { true }
+}
+
 /// System ActivityKit bridge using strictly local updates (`pushType: nil` — zero remote push tokens).
 public struct SystemZDRLiveActivityDriver: ZDRLiveActivityDriver {
     public init() {}
@@ -556,6 +652,24 @@ public struct SystemZDRLiveActivityDriver: ZDRLiveActivityDriver {
     public var areActivitiesEnabled: Bool {
         #if canImport(ActivityKit)
         ActivityAuthorizationInfo().areActivitiesEnabled
+        #else
+        false
+        #endif
+    }
+
+    public var hasAnyActiveActivities: Bool {
+        #if canImport(ActivityKit)
+        Activity<ZDRAgentActivityAttributes>.activities.contains { $0.activityState != .dismissed }
+        #else
+        false
+        #endif
+    }
+
+    public func isActivityActive(id: String) -> Bool {
+        #if canImport(ActivityKit)
+        Activity<ZDRAgentActivityAttributes>.activities.contains {
+            $0.id == id && ($0.activityState == .active || $0.activityState == .stale)
+        }
         #else
         false
         #endif
@@ -586,7 +700,8 @@ public struct SystemZDRLiveActivityDriver: ZDRLiveActivityDriver {
     ) async {
         #if canImport(ActivityKit)
         let content = ActivityContent(state: state, staleDate: staleDate)
-        for activity in Activity<ZDRAgentActivityAttributes>.activities where activity.id == activityID {
+        for activity in Activity<ZDRAgentActivityAttributes>.activities
+        where activity.id == activityID && (activity.activityState == .active || activity.activityState == .stale) {
             await activity.update(content)
         }
         #endif
@@ -609,12 +724,21 @@ public struct SystemZDRLiveActivityDriver: ZDRLiveActivityDriver {
 
 // MARK: - Live Activity Lifecycle Controller
 
-/// Coordinates background-only, zero-permanence Live Activity lifecycle transitions.
+/// Coordinates zero-permanence Live Activity lifecycle transitions in compliance with iOS ActivityKit rules.
 ///
-/// Guarantees:
-/// - Never starts a Live Activity when idle or while in the foreground.
-/// - Deduplicates identical state updates to stay well within ActivityKit budgets.
-/// - Ends all Live Activities immediately on foreground return, opt-out, or Burn All.
+/// Why foreground-started while active work runs:
+/// - iOS ActivityKit rejects `Activity.request(...)` called after entering `.background` with
+///   `ActivityAuthorizationError.visibility`. Starting the activity in the foreground the moment
+///   work or an approval becomes active ensures Dynamic Island and Lock Screen render immediately
+///   when the user switches apps or locks the device (while iOS hides the Dynamic Island pill
+///   whenever ZDR.sh itself is frontmost).
+///
+/// Zero-permanence guarantees:
+/// - Never starts a Live Activity while idle.
+/// - Immediately ends the Live Activity when work finishes in the foreground, on idle foreground
+///   return, on user opt-out, or on Burn All.
+/// - Respects Lock Screen swipe-dismissal for the remainder of the current work cycle.
+/// - Deduplicates identical state updates to stay well within ActivityKit update budgets.
 @MainActor
 public final class ZDRLiveActivityController {
     private let driver: any ZDRLiveActivityDriver
@@ -623,14 +747,14 @@ public final class ZDRLiveActivityController {
     private let staleIntervalSeconds: TimeInterval
 
     private var pendingDisableTask: Task<Void, Never>?
+    private var dismissedByUserForCurrentWork = false
 
     public var isEnabled: Bool {
         didSet {
             guard !isEnabled else { return }
             let hadActive = activeActivityID != nil
-            activeActivityID = nil
-            lastPublishedState = nil
-            activeWorkStartedAt = nil
+            dismissedByUserForCurrentWork = false
+            clearLocalState()
             if hadActive || oldValue {
                 let previousTask = pendingDisableTask
                 let currentDriver = driver
@@ -645,28 +769,85 @@ public final class ZDRLiveActivityController {
     public private(set) var activeActivityID: String?
     public private(set) var lastPublishedState: ZDRAgentActivityAttributes.ContentState?
     public private(set) var activeWorkStartedAt: Date?
+    public private(set) var lastStartErrorDescription: String?
+    public var onStartFailed: (@Sendable (String) -> Void)?
 
     public init(
         driver: any ZDRLiveActivityDriver = SystemZDRLiveActivityDriver(),
         nowProvider: @escaping @Sendable () -> Date = { Date() },
         completionDisplaySeconds: TimeInterval = 4.0,
         staleIntervalSeconds: TimeInterval = 900.0,
-        isEnabled: Bool = true
+        isEnabled: Bool = true,
+        onStartFailed: (@Sendable (String) -> Void)? = nil
     ) {
         self.driver = driver
         self.nowProvider = nowProvider
         self.completionDisplaySeconds = max(0, completionDisplaySeconds)
         self.staleIntervalSeconds = max(30, staleIntervalSeconds)
         self.isEnabled = isEnabled
+        self.onStartFailed = onStartFailed
+    }
+
+    /// Synchronizes Live Activity state while the app is in the foreground (`.active`).
+    ///
+    /// - When `activeState` is non-nil, starts or updates the Activity while foreground so
+    ///   `Activity.request` succeeds on real iOS hardware and Simulator.
+    /// - When `activeState` is `nil` (idle or finished in foreground), ends any active or
+    ///   orphaned Activity immediately so no idle Live Activity ever lingers.
+    public func handleForegroundSync(activeState: ZDRAgentActivityAttributes.ContentState?) async {
+        await flushPendingDisableCleanup()
+        guard isEnabled else {
+            dismissedByUserForCurrentWork = false
+            let needsEnd = activeActivityID != nil || driver.hasAnyActiveActivities
+            clearLocalState()
+            if needsEnd {
+                await driver.end(activityID: nil, finalState: nil, dismissal: .immediate)
+            }
+            return
+        }
+
+        guard let activeState else {
+            dismissedByUserForCurrentWork = false
+            let needsEnd = activeActivityID != nil || driver.hasAnyActiveActivities
+            clearLocalState()
+            if needsEnd {
+                await driver.end(activityID: nil, finalState: nil, dismissal: .immediate)
+            }
+            return
+        }
+
+        if let existingID = activeActivityID, !driver.isActivityActive(id: existingID) {
+            dismissedByUserForCurrentWork = true
+            clearLocalState()
+            return
+        }
+
+        guard !dismissedByUserForCurrentWork else {
+            return
+        }
+
+        await startOrUpdateActivity(with: activeState)
     }
 
     public func handleEnterBackground(activeState: ZDRAgentActivityAttributes.ContentState?) async {
         await flushPendingDisableCleanup()
         guard isEnabled, let activeState else {
+            dismissedByUserForCurrentWork = false
             clearLocalState()
             await driver.end(activityID: nil, finalState: nil, dismissal: .immediate)
             return
         }
+
+        if let existingID = activeActivityID, !driver.isActivityActive(id: existingID) {
+            dismissedByUserForCurrentWork = true
+            clearLocalState()
+            return
+        }
+
+        guard !dismissedByUserForCurrentWork else {
+            return
+        }
+
         await startOrUpdateActivity(with: activeState)
     }
 
@@ -676,16 +857,26 @@ public final class ZDRLiveActivityController {
     ) async {
         await flushPendingDisableCleanup()
         guard isEnabled else {
+            dismissedByUserForCurrentWork = false
             clearLocalState()
             await driver.end(activityID: nil, finalState: nil, dismissal: .immediate)
             return
         }
 
         if let activeState {
+            if let existingID = activeActivityID, !driver.isActivityActive(id: existingID) {
+                dismissedByUserForCurrentWork = true
+                clearLocalState()
+                return
+            }
+            guard !dismissedByUserForCurrentWork else {
+                return
+            }
             await startOrUpdateActivity(with: activeState)
             return
         }
 
+        dismissedByUserForCurrentWork = false
         guard let activityID = activeActivityID else {
             clearLocalState()
             return
@@ -719,14 +910,34 @@ public final class ZDRLiveActivityController {
         }
     }
 
+    /// Reconciles Live Activity state when returning to the foreground.
+    ///
+    /// - When work is still active (`activeState != nil`), keeps or starts the foreground Activity
+    ///   so re-backgrounding shows Dynamic Island seamlessly.
+    /// - When idle (`activeState == nil`), immediately dismisses any `"Ready"`, `"Needs attention"`,
+    ///   or orphaned Activity.
+    public func handleEnterForeground(activeState: ZDRAgentActivityAttributes.ContentState?) async {
+        await flushPendingDisableCleanup()
+        guard isEnabled, let activeState else {
+            dismissedByUserForCurrentWork = false
+            clearLocalState()
+            await driver.end(activityID: nil, finalState: nil, dismissal: .immediate)
+            return
+        }
+        await handleForegroundSync(activeState: activeState)
+    }
+
     public func handleEnterForeground() async {
         await flushPendingDisableCleanup()
+        dismissedByUserForCurrentWork = false
         clearLocalState()
         await driver.end(activityID: nil, finalState: nil, dismissal: .immediate)
     }
 
     public func endAllImmediatelyForBurn() async {
         await flushPendingDisableCleanup()
+        dismissedByUserForCurrentWork = false
+        lastStartErrorDescription = nil
         clearLocalState()
         await driver.end(activityID: nil, finalState: nil, dismissal: .immediate)
     }
@@ -745,14 +956,9 @@ public final class ZDRLiveActivityController {
     }
 
     private func startOrUpdateActivity(with state: ZDRAgentActivityAttributes.ContentState) async {
-        guard driver.areActivitiesEnabled else {
-            clearLocalState()
-            return
-        }
-
         let now = nowProvider()
-        let workStartedAt = activeWorkStartedAt ?? now
-        activeWorkStartedAt = workStartedAt
+        let existingWorkStartedAt = activeWorkStartedAt
+        let workStartedAt = existingWorkStartedAt ?? now
 
         let normalizedState = ZDRAgentActivityAttributes.ContentState(
             phase: state.phase,
@@ -763,17 +969,34 @@ public final class ZDRLiveActivityController {
             route: state.route,
             activeTaskCount: state.activeTaskCount
         )
-        let staleDate = now.addingTimeInterval(staleIntervalSeconds)
 
         if let existingID = activeActivityID {
             guard lastPublishedState != normalizedState else {
                 return
             }
+            guard driver.areActivitiesEnabled else {
+                clearLocalState()
+                return
+            }
+            activeWorkStartedAt = workStartedAt
+            let staleDate = now.addingTimeInterval(staleIntervalSeconds)
             await driver.update(activityID: existingID, state: normalizedState, staleDate: staleDate)
             if activeActivityID == existingID {
                 lastPublishedState = normalizedState
             }
             return
+        }
+
+        guard driver.areActivitiesEnabled else {
+            clearLocalState()
+            return
+        }
+
+        activeWorkStartedAt = workStartedAt
+        let staleDate = now.addingTimeInterval(staleIntervalSeconds)
+
+        if driver.hasAnyActiveActivities {
+            await driver.end(activityID: nil, finalState: nil, dismissal: .immediate)
         }
 
         let attributes = ZDRAgentActivityAttributes()
@@ -783,10 +1006,14 @@ public final class ZDRLiveActivityController {
                 state: normalizedState,
                 staleDate: staleDate
             )
+            lastStartErrorDescription = nil
             activeActivityID = newID
             lastPublishedState = normalizedState
         } catch {
+            let description = String(describing: error)
+            lastStartErrorDescription = description
             clearLocalState()
+            onStartFailed?(description)
         }
     }
 }
