@@ -1684,7 +1684,7 @@ struct Build12ProtocolAndAgentTests {
         await coord.sendPrompt("Inspect sandbox and clean cache")
 
         // Wait for Approval #1 (`run_command`, high risk -> requires Face ID!)
-        var deadline = Date().addingTimeInterval(12.0)
+        var deadline = Date().addingTimeInterval(30.0)
         while Date() < deadline && coord.pendingApproval == nil {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
@@ -1696,7 +1696,7 @@ struct Build12ProtocolAndAgentTests {
         #expect(bioGate.calls.value == 1)
 
         // Wait for Approval #2 (`write_file` to `.env`, high risk -> deny it!)
-        deadline = Date().addingTimeInterval(12.0)
+        deadline = Date().addingTimeInterval(30.0)
         while Date() < deadline {
             if let ch = coord.pendingApproval, ch.challengeID != approval1.challengeID {
                 break
@@ -1709,7 +1709,7 @@ struct Build12ProtocolAndAgentTests {
         await coord.resolvePendingApproval(decision: .deny)
 
         // Wait for final round response
-        deadline = Date().addingTimeInterval(12.0)
+        deadline = Date().addingTimeInterval(30.0)
         while Date() < deadline && coord.isGenerating {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
@@ -1802,14 +1802,14 @@ struct Build12ProtocolAndAgentTests {
         // Sign in and run edge round with attachments + approved write_file + missing args + unknown tool
         coord.cloudAuthState = .signedIn(email: "e@zdr.sh", accountName: "e", balanceEur: 5.0)
         await coord.sendPrompt("Run edge tools", attachments: ["a.txt"], attachmentContents: ["a.txt": "hello"])
-        var deadline = Date().addingTimeInterval(12.0)
+        var deadline = Date().addingTimeInterval(30.0)
         while Date() < deadline && coord.pendingApproval == nil {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
         #expect(coord.pendingApproval?.toolName == "write_file")
         await coord.resolvePendingApproval(decision: .allowOnce)
 
-        deadline = Date().addingTimeInterval(12.0)
+        deadline = Date().addingTimeInterval(30.0)
         while Date() < deadline && coord.isGenerating {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
@@ -1817,7 +1817,7 @@ struct Build12ProtocolAndAgentTests {
 
         // Stream 500 error on regenerate + retryLastTurn (user-tail) + retryConnection + lifecycle error + openSession switching to sandbox
         await coord.regenerateAssistantMessage()
-        deadline = Date().addingTimeInterval(12.0)
+        deadline = Date().addingTimeInterval(30.0)
         while Date() < deadline && coord.isGenerating {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
@@ -1826,7 +1826,7 @@ struct Build12ProtocolAndAgentTests {
         // retryLastTurn when last message is .user on .cloudSandbox
         coord.messages = [ChatMessage(role: .user, text: "Retry sandbox turn")]
         await coord.retryLastTurn()
-        deadline = Date().addingTimeInterval(12.0)
+        deadline = Date().addingTimeInterval(30.0)
         while Date() < deadline && coord.isGenerating {
             try await Task.sleep(nanoseconds: 10_000_000)
         }

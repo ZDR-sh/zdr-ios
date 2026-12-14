@@ -120,17 +120,39 @@ public enum ZDRVoiceLanguageCatalog: Sendable {
         "nl-NL"
     ]
 
-    private static let preferredRegionalDefaults: [String: [String]] = [
+    internal static let preferredRegionalDefaults: [String: [String]] = [
         "en": ["en-US", "en-GB", "en-AU", "en-CA"],
-        "it": ["it-IT", "it-CH"],
-        "es": ["es-ES", "es-US", "es-MX"],
+        "es": ["es-ES", "es-US", "es-MX", "es-419"],
+        "zh": ["zh-CN", "zh-TW", "zh-HK"],
+        "hi": ["hi-IN"],
+        "ar": ["ar-SA", "ar-AE", "ar-EG"],
+        "pt": ["pt-BR", "pt-PT"],
         "fr": ["fr-FR", "fr-CA", "fr-CH"],
         "de": ["de-DE", "de-AT", "de-CH"],
-        "pt": ["pt-BR", "pt-PT"],
-        "zh": ["zh-CN", "zh-TW", "zh-HK"],
+        "it": ["it-IT", "it-CH"],
         "ja": ["ja-JP"],
         "ko": ["ko-KR"],
-        "nl": ["nl-NL", "nl-BE"]
+        "ru": ["ru-RU"],
+        "tr": ["tr-TR"],
+        "nl": ["nl-NL", "nl-BE"],
+        "pl": ["pl-PL"],
+        "uk": ["uk-UA"],
+        "sv": ["sv-SE"],
+        "da": ["da-DK"],
+        "fi": ["fi-FI"],
+        "nb": ["nb-NO"],
+        "el": ["el-GR"],
+        "he": ["he-IL"],
+        "th": ["th-TH"],
+        "vi": ["vi-VN"],
+        "id": ["id-ID"],
+        "cs": ["cs-CZ"],
+        "ro": ["ro-RO"],
+        "hu": ["hu-HU"],
+        "sk": ["sk-SK"],
+        "hr": ["hr-HR"],
+        "ca": ["ca-ES"],
+        "ms": ["ms-MY"]
     ]
 
     public static func canonicalBCP47(_ identifier: String) -> String {
@@ -150,16 +172,36 @@ public enum ZDRVoiceLanguageCatalog: Sendable {
         return "EN"
     }
 
+    private static let systemInstalledLocalesLock = NSLock()
+    nonisolated(unsafe) private static var cachedSystemInstalledLocales: Set<Locale>?
+
+    internal static func systemInstalledOnDeviceLocales() -> Set<Locale> {
+        systemInstalledLocalesLock.withLock {
+            if let cached = cachedSystemInstalledLocales {
+                return cached
+            }
+            let installed = SFSpeechRecognizer.supportedLocales().filter { locale in
+                SFSpeechRecognizer(locale: locale)?.supportsOnDeviceRecognition == true
+            }
+            cachedSystemInstalledLocales = installed
+            return installed
+        }
+    }
+
     public static func availableOnDeviceOptions(
         supportedLocales: Set<Locale>? = nil,
         onDeviceCheck: ((Locale) -> Bool)? = nil
     ) -> [ZDRVoiceLanguageOption] {
-        let sourceLocales = supportedLocales ?? SFSpeechRecognizer.supportedLocales()
-        let checker: (Locale) -> Bool = onDeviceCheck ?? { locale in
-            SFSpeechRecognizer(locale: locale)?.supportsOnDeviceRecognition == true
+        var filtered: Set<Locale>
+        if supportedLocales == nil && onDeviceCheck == nil {
+            filtered = systemInstalledOnDeviceLocales()
+        } else {
+            let sourceLocales = supportedLocales ?? SFSpeechRecognizer.supportedLocales()
+            let checker: (Locale) -> Bool = onDeviceCheck ?? { locale in
+                SFSpeechRecognizer(locale: locale)?.supportsOnDeviceRecognition == true
+            }
+            filtered = sourceLocales.filter { checker($0) }
         }
-
-        var filtered = sourceLocales.filter { checker($0) }
         if filtered.isEmpty {
             filtered = Set(curatedFallbackIdentifiers.map { Locale(identifier: $0) })
         }
@@ -181,12 +223,16 @@ public enum ZDRVoiceLanguageCatalog: Sendable {
         supportedLocales: Set<Locale>? = nil,
         onDeviceCheck: (@Sendable (Locale) -> Bool)? = nil
     ) async -> [ZDRVoiceLanguageOption] {
-        await Task.detached(priority: .utility) {
-            availableOnDeviceOptions(
-                supportedLocales: supportedLocales,
-                onDeviceCheck: onDeviceCheck
-            )
-        }.value
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                continuation.resume(
+                    returning: availableOnDeviceOptions(
+                        supportedLocales: supportedLocales,
+                        onDeviceCheck: onDeviceCheck
+                    )
+                )
+            }
+        }
     }
 
     public static func resolveEffectiveLocale(
@@ -421,6 +467,14 @@ public struct ZDRVoiceTranscriptAccumulator: Sendable, Equatable {
     }
 
     @discardableResult
+    public mutating func replaceCurrentUtterance(_ text: String) -> String {
+        currentUtterance = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        lastSegmentStartTime = nil
+        lastSegmentEndTime = nil
+        return composedText
+    }
+
+    @discardableResult
     public mutating func commitCurrentSegment() -> String {
         let trimmed = currentUtterance.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
@@ -553,12 +607,18 @@ public enum ZDRVoiceDictationEvent: Sendable, Equatable {
     case audioLevel(Double)
     case partialTranscript(String)
     case finalTranscript(String)
+    case detectedLocale(Locale)
+    case revisedSegment(String)
     case stopped
 }
 
 public protocol ZDRVoiceDictationEngine: Sendable {
     var isOnDeviceRecognitionAvailable: Bool { get }
     func startDictation(locale: Locale) -> AsyncThrowingStream<ZDRVoiceDictationEvent, Error>
+    func startDictation(
+        locale: Locale,
+        automaticLanguageCandidates: [Locale]
+    ) -> AsyncThrowingStream<ZDRVoiceDictationEvent, Error>
     func stopDictation() async
     func cancelDictation() async
 }
@@ -566,6 +626,13 @@ public protocol ZDRVoiceDictationEngine: Sendable {
 public extension ZDRVoiceDictationEngine {
     func startDictation() -> AsyncThrowingStream<ZDRVoiceDictationEvent, Error> {
         startDictation(locale: .current)
+    }
+
+    func startDictation(
+        locale: Locale,
+        automaticLanguageCandidates: [Locale]
+    ) -> AsyncThrowingStream<ZDRVoiceDictationEvent, Error> {
+        startDictation(locale: locale)
     }
 }
 
@@ -578,6 +645,24 @@ public enum ZDRVoiceDictationHelpers: Sendable {
         request.shouldReportPartialResults = true
         request.addsPunctuation = true
         request.taskHint = .dictation
+    }
+
+    /// Computes the mean positive confidence (`> 0`) across `SFTranscriptionSegment` entries,
+    /// returning `nil` if no positive confidence values have been reported yet.
+    public static func averageSegmentConfidence(from segments: [SFTranscriptionSegment]?) -> Double? {
+        guard let segments, !segments.isEmpty else { return nil }
+        return averageSegmentConfidence(fromValues: segments.map { Double($0.confidence) })
+    }
+
+    internal static func averageSegmentConfidence(fromValues confidences: [Double]) -> Double? {
+        var sum = 0.0
+        var count = 0
+        for value in confidences where value > 0.0 {
+            sum += min(max(value, 0.0), 1.0)
+            count += 1
+        }
+        guard count > 0 else { return nil }
+        return sum / Double(count)
     }
 
     /// Computes a smooth normalized microphone level in `0.0 ... 1.0` from mono PCM float samples.
@@ -661,8 +746,30 @@ internal struct VoiceDictationCallbacks: Sendable {
     let onAudioLevel: @Sendable (Double) -> Void
     let onPartial: @Sendable (String) -> Void
     let onFinal: @Sendable (String) -> Void
+    let onDetectedLocale: @Sendable (Locale) -> Void
+    let onRevisedSegment: @Sendable (String) -> Void
     let onError: @Sendable (ZDRVoiceDictationError) -> Void
     let onFinished: @Sendable () -> Void
+
+    init(
+        onStarted: @escaping @Sendable () -> Void,
+        onAudioLevel: @escaping @Sendable (Double) -> Void,
+        onPartial: @escaping @Sendable (String) -> Void,
+        onFinal: @escaping @Sendable (String) -> Void,
+        onDetectedLocale: @escaping @Sendable (Locale) -> Void = { _ in },
+        onRevisedSegment: @escaping @Sendable (String) -> Void = { _ in },
+        onError: @escaping @Sendable (ZDRVoiceDictationError) -> Void,
+        onFinished: @escaping @Sendable () -> Void
+    ) {
+        self.onStarted = onStarted
+        self.onAudioLevel = onAudioLevel
+        self.onPartial = onPartial
+        self.onFinal = onFinal
+        self.onDetectedLocale = onDetectedLocale
+        self.onRevisedSegment = onRevisedSegment
+        self.onError = onError
+        self.onFinished = onFinished
+    }
 }
 
 internal protocol VoiceAudioSessionControlling: Sendable {
@@ -695,12 +802,25 @@ internal protocol VoiceDictationBackend: Sendable {
     func requestSpeechAuthorization() async -> Bool
     func requestMicrophoneAuthorization() async -> Bool
     func startCapture(locale: Locale, callbacks: VoiceDictationCallbacks) async throws
+    func startCapture(
+        locale: Locale,
+        automaticLanguageCandidates: [Locale],
+        callbacks: VoiceDictationCallbacks
+    ) async throws
     func finishAudioInput() async
     func tearDownCapture() async
     func tearDownCaptureDetached()
 }
 
 internal extension VoiceDictationBackend {
+    func startCapture(
+        locale: Locale,
+        automaticLanguageCandidates: [Locale],
+        callbacks: VoiceDictationCallbacks
+    ) async throws {
+        try await startCapture(locale: locale, callbacks: callbacks)
+    }
+
     func tearDownCaptureDetached() {
         Task.detached(priority: .utility) {
             await self.tearDownCapture()
@@ -708,9 +828,50 @@ internal extension VoiceDictationBackend {
     }
 }
 
+internal typealias VoiceTimedUpdateHandler = @Sendable (
+    _ transcript: String?,
+    _ isFinal: Bool,
+    _ segmentStartTime: TimeInterval?,
+    _ segmentEndTime: TimeInterval?,
+    _ averageConfidence: Double?,
+    _ error: Error?
+) -> Void
+
+internal struct SendablePCMBufferList: @unchecked Sendable {
+    let buffers: [AVAudioPCMBuffer]
+
+    init(_ buffers: [AVAudioPCMBuffer]) {
+        self.buffers = buffers
+    }
+
+    func zeroizeAll() {
+        for buffer in buffers {
+            ZDRVoiceUtteranceAudioBuffer.zeroize(buffer)
+        }
+    }
+}
+
 internal protocol VoiceActiveCaptureHandle: AnyObject, Sendable {
     func stopAudioAndEndInput()
     func cancelRecognitionTask()
+    func pauseRecognitionForProbe()
+    func resumeRecognitionAfterProbe(
+        locale: Locale,
+        replayBuffers: [AVAudioPCMBuffer],
+        onUpdate: @escaping VoiceTimedUpdateHandler
+    ) throws -> Bool
+}
+
+internal extension VoiceActiveCaptureHandle {
+    func pauseRecognitionForProbe() {}
+
+    func resumeRecognitionAfterProbe(
+        locale: Locale,
+        replayBuffers: [AVAudioPCMBuffer],
+        onUpdate: @escaping VoiceTimedUpdateHandler
+    ) throws -> Bool {
+        false
+    }
 }
 
 internal protocol VoiceSpeechCaptureDriver: Sendable {
@@ -730,6 +891,11 @@ internal protocol VoiceSpeechCaptureDriver: Sendable {
             _ segmentEndTime: TimeInterval?,
             _ error: Error?
         ) -> Void
+    ) throws -> any VoiceActiveCaptureHandle
+    func startHardwareCapture(
+        locale: Locale,
+        onAudioBuffer: @escaping @Sendable (AVAudioPCMBuffer, SFSpeechAudioBufferRecognitionRequest?) -> Void,
+        onDetailedUpdate: @escaping VoiceTimedUpdateHandler
     ) throws -> any VoiceActiveCaptureHandle
 }
 
@@ -753,25 +919,139 @@ internal extension VoiceSpeechCaptureDriver {
             }
         )
     }
+
+    func startHardwareCapture(
+        locale: Locale,
+        onAudioBuffer: @escaping @Sendable (AVAudioPCMBuffer, SFSpeechAudioBufferRecognitionRequest?) -> Void,
+        onDetailedUpdate: @escaping VoiceTimedUpdateHandler
+    ) throws -> any VoiceActiveCaptureHandle {
+        try startHardwareCapture(
+            locale: locale,
+            onBuffer: { buffer, request in
+                onAudioBuffer(buffer, request)
+            },
+            onTimedUpdate: { transcript, isFinal, startTime, endTime, error in
+                onDetailedUpdate(transcript, isFinal, startTime, endTime, nil, error)
+            }
+        )
+    }
 }
 
 internal final class AppleSpeechActiveCaptureHandle: VoiceActiveCaptureHandle, @unchecked Sendable {
+    internal typealias ResumeTaskStarter = @Sendable (
+        _ locale: Locale,
+        _ request: SFSpeechAudioBufferRecognitionRequest,
+        _ onUpdate: @escaping VoiceTimedUpdateHandler
+    ) throws -> @Sendable () -> Void
+
     private let lock = NSLock()
+    private let resumeTaskStarter: ResumeTaskStarter
     private var engine: AVAudioEngine?
+    private var isActive: Bool
     private var request: SFSpeechAudioBufferRecognitionRequest?
-    private var task: SFSpeechRecognitionTask?
+    private var cancelTaskAction: (@Sendable () -> Void)?
     private var hasTap: Bool
 
+    internal static let liveResumeTaskStarter: ResumeTaskStarter = { locale, request, onUpdate in
+        guard let recognizer = SFSpeechRecognizer(locale: locale),
+              recognizer.isAvailable,
+              recognizer.supportsOnDeviceRecognition else {
+            throw ZDRVoiceDictationError.onDeviceRecognitionUnavailable
+        }
+        let newTask = recognizer.recognitionTask(
+            with: request,
+            resultHandler: AppleSpeechCaptureDriver.makeRecognitionResultHandler(onUpdate)
+        )
+        let box = CancelableSpeechTaskBox(newTask)
+        return { box.cancel() }
+    }
+
     init(
-        engine: AVAudioEngine,
+        engine: AVAudioEngine?,
         request: SFSpeechAudioBufferRecognitionRequest,
         task: SFSpeechRecognitionTask?,
-        hasTap: Bool = true
+        hasTap: Bool = true,
+        resumeTaskStarter: @escaping ResumeTaskStarter = AppleSpeechActiveCaptureHandle.liveResumeTaskStarter
     ) {
         self.engine = engine
+        self.isActive = true
         self.request = request
-        self.task = task
+        if let task {
+            let box = CancelableSpeechTaskBox(task)
+            self.cancelTaskAction = { box.cancel() }
+        }
         self.hasTap = hasTap
+        self.resumeTaskStarter = resumeTaskStarter
+    }
+
+    func currentRequest() -> SFSpeechAudioBufferRecognitionRequest? {
+        lock.withLock { request }
+    }
+
+    func attachCancelTaskAction(_ cancelAction: @escaping @Sendable () -> Void) {
+        let shouldCancel = lock.withLock { () -> Bool in
+            guard isActive else { return true }
+            cancelTaskAction = cancelAction
+            return false
+        }
+        if shouldCancel {
+            cancelAction()
+        }
+    }
+
+    func pauseRecognitionForProbe() {
+        let (oldReq, oldCancel) = lock.withLock {
+            () -> (SFSpeechAudioBufferRecognitionRequest?, (@Sendable () -> Void)?) in
+            let r = request
+            let c = cancelTaskAction
+            request = nil
+            cancelTaskAction = nil
+            return (r, c)
+        }
+        oldReq?.endAudio()
+        oldCancel?()
+    }
+
+    func resumeRecognitionAfterProbe(
+        locale: Locale,
+        replayBuffers: [AVAudioPCMBuffer],
+        onUpdate: @escaping VoiceTimedUpdateHandler
+    ) throws -> Bool {
+        guard lock.withLock({ isActive }) else { return false }
+
+        let newRequest = SFSpeechAudioBufferRecognitionRequest()
+        ZDRVoiceDictationHelpers.configureOnDeviceRequest(newRequest)
+        guard newRequest.requiresOnDeviceRecognition else {
+            throw ZDRVoiceDictationError.onDeviceRecognitionUnavailable
+        }
+
+        for buffer in replayBuffers {
+            newRequest.append(buffer)
+        }
+
+        let attachedRequest = lock.withLock { () -> Bool in
+            guard isActive else { return false }
+            request = newRequest
+            return true
+        }
+        guard attachedRequest else {
+            newRequest.endAudio()
+            return false
+        }
+
+        do {
+            let cancelAction = try resumeTaskStarter(locale, newRequest, onUpdate)
+            attachCancelTaskAction(cancelAction)
+            return true
+        } catch {
+            lock.withLock {
+                if request === newRequest {
+                    request = nil
+                }
+            }
+            newRequest.endAudio()
+            throw error
+        }
     }
 
     func stopAudioAndEndInput() {
@@ -780,6 +1060,7 @@ internal final class AppleSpeechActiveCaptureHandle: VoiceActiveCaptureHandle, @
             let e = engine
             let r = request
             let t = hasTap
+            isActive = false
             engine = nil
             request = nil
             hasTap = false
@@ -793,16 +1074,35 @@ internal final class AppleSpeechActiveCaptureHandle: VoiceActiveCaptureHandle, @
     }
 
     func cancelRecognitionTask() {
-        let currentTask = lock.withLock { () -> SFSpeechRecognitionTask? in
-            let t = task
-            task = nil
-            return t
+        let currentCancel = lock.withLock { () -> (@Sendable () -> Void)? in
+            let c = cancelTaskAction
+            cancelTaskAction = nil
+            return c
         }
-        currentTask?.cancel()
+        currentCancel?()
     }
 }
 
 internal struct AppleSpeechCaptureDriver: VoiceSpeechCaptureDriver {
+    internal static func makeRecognitionResultHandler(
+        _ onDetailedUpdate: @escaping VoiceTimedUpdateHandler
+    ) -> @Sendable (SFSpeechRecognitionResult?, Error?) -> Void {
+        { result, error in
+            let segments = result?.bestTranscription.segments
+            let startTime = segments?.first?.timestamp
+            let endTime = segments?.last.map { $0.timestamp + $0.duration }
+            let avgConf = ZDRVoiceDictationHelpers.averageSegmentConfidence(from: segments)
+            onDetailedUpdate(
+                result?.bestTranscription.formattedString,
+                result?.isFinal ?? false,
+                startTime,
+                endTime,
+                avgConf,
+                error
+            )
+        }
+    }
+
     func isOnDeviceAvailable(locale: Locale) -> Bool {
         guard let recognizer = SFSpeechRecognizer(locale: locale) else { return false }
         return recognizer.isAvailable && recognizer.supportsOnDeviceRecognition
@@ -815,23 +1115,15 @@ internal struct AppleSpeechCaptureDriver: VoiceSpeechCaptureDriver {
     ) throws -> any VoiceActiveCaptureHandle {
         try startHardwareCapture(
             locale: locale,
-            onBuffer: onBuffer,
-            onTimedUpdate: { transcript, isFinal, _, _, error in
-                onUpdate(transcript, isFinal, error)
-            }
+            onAudioBuffer: { buf, req in if let req { onBuffer(buf, req) } },
+            onDetailedUpdate: { text, final, _, _, _, err in onUpdate(text, final, err) }
         )
     }
 
     func startHardwareCapture(
         locale: Locale,
-        onBuffer: @escaping @Sendable (AVAudioPCMBuffer, SFSpeechAudioBufferRecognitionRequest) -> Void,
-        onTimedUpdate: @escaping @Sendable (
-            _ transcript: String?,
-            _ isFinal: Bool,
-            _ segmentStartTime: TimeInterval?,
-            _ segmentEndTime: TimeInterval?,
-            _ error: Error?
-        ) -> Void
+        onAudioBuffer: @escaping @Sendable (AVAudioPCMBuffer, SFSpeechAudioBufferRecognitionRequest?) -> Void,
+        onDetailedUpdate: @escaping VoiceTimedUpdateHandler
     ) throws -> any VoiceActiveCaptureHandle {
         guard let recognizer = SFSpeechRecognizer(locale: locale),
               recognizer.isAvailable,
@@ -852,35 +1144,34 @@ internal struct AppleSpeechCaptureDriver: VoiceSpeechCaptureDriver {
             throw ZDRVoiceDictationError.audioSessionFailed
         }
 
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
-            onBuffer(buffer, request)
+        let handle = AppleSpeechActiveCaptureHandle(
+            engine: engine,
+            request: request,
+            task: nil,
+            hasTap: true
+        )
+
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak handle] buffer, _ in
+            onAudioBuffer(buffer, handle?.currentRequest())
         }
 
-        let task = recognizer.recognitionTask(with: request) { result, error in
-            let segments = result?.bestTranscription.segments
-            let startTime = segments?.first?.timestamp
-            let endTime = segments?.last.map { $0.timestamp + $0.duration }
-            onTimedUpdate(
-                result?.bestTranscription.formattedString,
-                result?.isFinal ?? false,
-                startTime,
-                endTime,
-                error
-            )
-        }
+        let task = recognizer.recognitionTask(
+            with: request,
+            resultHandler: Self.makeRecognitionResultHandler(onDetailedUpdate)
+        )
+        let box = CancelableSpeechTaskBox(task)
+        handle.attachCancelTaskAction { box.cancel() }
 
         engine.prepare()
         do {
             try engine.start()
         } catch {
-            inputNode.removeTap(onBus: 0)
-            engine.stop()
-            request.endAudio()
-            task.cancel()
+            handle.stopAudioAndEndInput()
+            handle.cancelRecognitionTask()
             throw ZDRVoiceDictationError.audioSessionFailed
         }
 
-        return AppleSpeechActiveCaptureHandle(engine: engine, request: request, task: task)
+        return handle
     }
 }
 
@@ -894,8 +1185,12 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
     )
     private let audioSessionController: any VoiceAudioSessionControlling
     private let captureDriver: any VoiceSpeechCaptureDriver
+    private let candidateProber: any VoiceLanguageCandidateProbing
+    private let perCandidateProbeTimeoutNanoseconds: UInt64
+    private let totalProbeBudgetNanoseconds: UInt64
     private let autoRestartOnFinal: Bool
     private let notificationCenter: NotificationCenter
+    private let utteranceBuffer = ZDRVoiceUtteranceAudioBuffer()
     private static let monotonicOrigin = ContinuousClock.now
 
     internal static func monotonicSeconds() -> TimeInterval {
@@ -906,10 +1201,17 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
     private var activeHandle: (any VoiceActiveCaptureHandle)?
     private var activeLocale: Locale?
     private var activeCallbacks: VoiceDictationCallbacks?
+    private var automaticCandidates: [Locale] = []
+    private var hasProbedCurrentUtterance = false
+    private var isProbingLanguage = false
+    private var latestUtteranceConfidence: Double?
+    private var activeProbeTask: Task<Void, Never>?
+    private var probeCompletionWaiters: [CheckedContinuation<Void, Never>] = []
     private var isAudioSessionActive = false
     private var isUserStopping = false
     private var captureGeneration: UInt64 = 0
     private var requestGeneration: UInt64 = 0
+    private var handleGeneration: UInt64 = 0
     private var lastLevelEmitTime: TimeInterval?
     private var accumulator = ZDRVoiceTranscriptAccumulator()
     private var interruptionObserver: NSObjectProtocol?
@@ -919,16 +1221,36 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
         audioSessionController: any VoiceAudioSessionControlling = SystemVoiceAudioSessionController(),
         captureDriver: any VoiceSpeechCaptureDriver = AppleSpeechCaptureDriver(),
         autoRestartOnFinal: Bool = false,
-        notificationCenter: NotificationCenter = .default
+        notificationCenter: NotificationCenter = .default,
+        candidateProber: any VoiceLanguageCandidateProbing = AppleSpeechLanguageCandidateProber(),
+        perCandidateProbeTimeoutNanoseconds: UInt64 = 650_000_000,
+        totalProbeBudgetNanoseconds: UInt64 = 2_600_000_000
     ) {
         self.audioSessionController = audioSessionController
         self.captureDriver = captureDriver
         self.autoRestartOnFinal = autoRestartOnFinal
         self.notificationCenter = notificationCenter
+        self.candidateProber = candidateProber
+        self.perCandidateProbeTimeoutNanoseconds = max(1_000_000, perCandidateProbeTimeoutNanoseconds)
+        self.totalProbeBudgetNanoseconds = max(1_000_000, totalProbeBudgetNanoseconds)
     }
 
     deinit {
         removeInterruptionObserver()
+        let (probeTask, waiters) = lock.withLock {
+            () -> (Task<Void, Never>?, [CheckedContinuation<Void, Never>]) in
+            let t = activeProbeTask
+            activeProbeTask = nil
+            isProbingLanguage = false
+            let w = probeCompletionWaiters
+            probeCompletionWaiters.removeAll()
+            return (t, w)
+        }
+        probeTask?.cancel()
+        for waiter in waiters {
+            waiter.resume()
+        }
+        utteranceBuffer.zeroizeAndClear()
     }
 
     func isOnDeviceAvailable(locale: Locale) -> Bool {
@@ -948,19 +1270,46 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
     }
 
     func startCapture(locale: Locale, callbacks: VoiceDictationCallbacks) async throws {
+        try await startCapture(
+            locale: locale,
+            automaticLanguageCandidates: [],
+            callbacks: callbacks
+        )
+    }
+
+    func startCapture(
+        locale: Locale,
+        automaticLanguageCandidates: [Locale],
+        callbacks: VoiceDictationCallbacks
+    ) async throws {
         guard isOnDeviceAvailable(locale: locale) else {
             throw ZDRVoiceDictationError.onDeviceRecognitionUnavailable
         }
 
-        let (generation, reqGen) = lock.withLock { () -> (UInt64, UInt64) in
+        let (generation, reqGen, handleGen, previousProbeTask, staleWaiters) = lock.withLock {
+            () -> (UInt64, UInt64, UInt64, Task<Void, Never>?, [CheckedContinuation<Void, Never>]) in
             captureGeneration &+= 1
             requestGeneration &+= 1
+            handleGeneration &+= 1
             isUserStopping = false
             activeLocale = locale
             activeCallbacks = callbacks
+            automaticCandidates = automaticLanguageCandidates
+            hasProbedCurrentUtterance = false
+            isProbingLanguage = false
+            latestUtteranceConfidence = nil
+            let prevProbe = activeProbeTask
+            activeProbeTask = nil
+            let waiters = probeCompletionWaiters
+            probeCompletionWaiters.removeAll()
             accumulator = ZDRVoiceTranscriptAccumulator()
-            return (captureGeneration, requestGeneration)
+            return (captureGeneration, requestGeneration, handleGeneration, prevProbe, waiters)
         }
+        previousProbeTask?.cancel()
+        for waiter in staleWaiters {
+            waiter.resume()
+        }
+        utteranceBuffer.zeroizeAndClear()
 
         installInterruptionObserver(generation: generation)
 
@@ -978,7 +1327,8 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
                         locale: locale,
                         callbacks: callbacks,
                         generation: generation,
-                        requestGeneration: reqGen
+                        requestGeneration: reqGen,
+                        handleGeneration: handleGen
                     )
                 } catch {
                     self.deactivateAudioSessionIfOwnedOffMain()
@@ -1002,6 +1352,7 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
             }
         } catch {
             removeInterruptionObserverIfCurrent(generation: generation)
+            utteranceBuffer.zeroizeAndClear()
             throw error
         }
 
@@ -1012,25 +1363,28 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
         locale: Locale,
         callbacks: VoiceDictationCallbacks,
         generation: UInt64,
-        requestGeneration reqGen: UInt64
+        requestGeneration reqGen: UInt64,
+        handleGeneration handleGen: UInt64
     ) throws -> any VoiceActiveCaptureHandle {
         try captureDriver.startHardwareCapture(
             locale: locale,
-            onBuffer: { [weak self] buffer, request in
+            onAudioBuffer: { [weak self] buffer, request in
                 self?.handleAudioBuffer(
                     buffer,
                     request: request,
                     callbacks: callbacks,
                     generation: generation,
-                    requestGeneration: reqGen
+                    requestGeneration: nil,
+                    handleGeneration: handleGen
                 )
             },
-            onTimedUpdate: { [weak self] transcript, isFinal, startTime, endTime, error in
+            onDetailedUpdate: { [weak self] transcript, isFinal, startTime, endTime, averageConfidence, error in
                 self?.handleRecognitionUpdate(
                     transcript: transcript,
                     isFinal: isFinal,
                     segmentStartTime: startTime,
                     segmentEndTime: endTime,
+                    averageConfidence: averageConfidence,
                     error: error,
                     callbacks: callbacks,
                     generation: generation,
@@ -1123,6 +1477,7 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
             return (callbacks, committed)
         }
         guard let outcome else { return }
+        utteranceBuffer.zeroizeAndClear()
         if !outcome.pendingFinal.isEmpty {
             outcome.callbacks.onFinal(outcome.pendingFinal)
         }
@@ -1146,6 +1501,7 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
             return (callbacks, committed)
         }
         guard let outcome else { return }
+        utteranceBuffer.zeroizeAndClear()
         if !outcome.pendingFinal.isEmpty {
             outcome.callbacks.onFinal(outcome.pendingFinal)
         }
@@ -1192,32 +1548,81 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
 
     internal func handleAudioBuffer(
         _ buffer: AVAudioPCMBuffer,
-        request: SFSpeechAudioBufferRecognitionRequest,
+        request: SFSpeechAudioBufferRecognitionRequest?,
         callbacks: VoiceDictationCallbacks,
         now: TimeInterval = AppleSpeechVoiceDictationBackend.monotonicSeconds(),
         generation: UInt64? = nil,
-        requestGeneration reqGen: UInt64? = nil
+        requestGeneration reqGen: UInt64? = nil,
+        handleGeneration handleGen: UInt64? = nil
     ) {
-        if !matchesGenerations(generation: generation, requestGeneration: reqGen) {
-            return
-        }
-        request.append(buffer)
-        let shouldEmit: Bool = lock.withLock {
+        let state = lock.withLock {
+            () -> (
+                valid: Bool,
+                shouldBuffer: Bool,
+                shouldAppendRequest: Bool,
+                shouldEmitLevel: Bool,
+                canCheckEmptySpeechProbe: Bool,
+                activeLocale: Locale?,
+                sessionGen: UInt64
+            ) in
             if let generation, captureGeneration != generation {
-                return false
+                return (false, false, false, false, false, nil, 0)
             }
             if let reqGen, requestGeneration != reqGen {
-                return false
+                return (false, false, false, false, false, nil, 0)
             }
+            if let handleGen, handleGeneration != handleGen {
+                return (false, false, false, false, false, nil, 0)
+            }
+            let emitLevel: Bool
             if let previous = lastLevelEmitTime, now - previous < 0.025 {
-                return false
+                emitLevel = false
+            } else {
+                lastLevelEmitTime = now
+                emitLevel = true
             }
-            lastLevelEmitTime = now
-            return true
+            let multiLang = automaticCandidates.count > 1
+            let emptyUtterance = accumulator.currentUtterance.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let canProbe = multiLang && !hasProbedCurrentUtterance && !isProbingLanguage && !isUserStopping && emptyUtterance
+            return (true, multiLang, !isProbingLanguage, emitLevel, canProbe, activeLocale, captureGeneration)
         }
-        if shouldEmit {
-            let level = ZDRVoiceDictationHelpers.normalizedAudioLevel(from: buffer)
+        guard state.valid else { return }
+
+        let level: Double?
+        if state.shouldBuffer || state.shouldEmitLevel {
+            level = ZDRVoiceDictationHelpers.normalizedAudioLevel(from: buffer)
+        } else {
+            level = nil
+        }
+
+        if state.shouldBuffer {
+            utteranceBuffer.append(buffer, normalizedLevel: level)
+        }
+        if state.shouldAppendRequest {
+            request?.append(buffer)
+        }
+        if state.shouldEmitLevel, let level {
             callbacks.onAudioLevel(level)
+        }
+
+        if state.canCheckEmptySpeechProbe,
+           let locale = state.activeLocale,
+           utteranceBuffer.speechActiveSeconds >= 1.2 {
+            let snapshot = ZDRVoiceRecognitionSnapshot(
+                locale: locale,
+                transcript: "",
+                averageSegmentConfidence: nil,
+                speechActiveSeconds: utteranceBuffer.speechActiveSeconds
+            )
+            let decision = ZDRVoiceLanguageScorer.evaluateProbeTrigger(current: snapshot, isStopCheck: false)
+            if decision.shouldProbe {
+                triggerLanguageProbeIfEligible(
+                    baselineSnapshot: snapshot,
+                    decision: decision,
+                    callbacks: callbacks,
+                    generation: state.sessionGen
+                )
+            }
         }
     }
 
@@ -1233,6 +1638,7 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
             isFinal: isFinal,
             segmentStartTime: nil,
             segmentEndTime: nil,
+            averageConfidence: nil,
             error: error,
             callbacks: callbacks,
             generation: generation,
@@ -1246,6 +1652,7 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
         isFinal: Bool,
         segmentStartTime: TimeInterval?,
         segmentEndTime: TimeInterval?,
+        averageConfidence: Double? = nil,
         error: Error?,
         callbacks: VoiceDictationCallbacks,
         generation: UInt64? = nil,
@@ -1264,6 +1671,7 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
                         locale: Locale?,
                         nextSessionGen: UInt64,
                         nextReqGen: UInt64,
+                        nextHandleGen: UInt64,
                         oldHandle: (any VoiceActiveCaptureHandle)?
                     ) in
                     let finalized = accumulator.applyFinal(
@@ -1271,6 +1679,8 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
                         segmentStartTime: segmentStartTime,
                         segmentEndTime: segmentEndTime
                     )
+                    hasProbedCurrentUtterance = false
+                    latestUtteranceConfidence = nil
                     let wantsContinue = continueListeningOnFinal ?? (autoRestartOnFinal && !isUserStopping)
                     if wantsContinue,
                        !isUserStopping,
@@ -1278,12 +1688,23 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
                        let existingHandle = activeHandle {
                         accumulator = ZDRVoiceTranscriptAccumulator()
                         requestGeneration &+= 1
+                        handleGeneration &+= 1
                         activeHandle = nil
-                        return (finalized, true, locale, captureGeneration, requestGeneration, existingHandle)
+                        return (
+                            finalized,
+                            true,
+                            locale,
+                            captureGeneration,
+                            requestGeneration,
+                            handleGeneration,
+                            existingHandle
+                        )
                     }
                     accumulator = ZDRVoiceTranscriptAccumulator()
-                    return (finalized, false, nil, captureGeneration, requestGeneration, nil)
+                    return (finalized, false, nil, captureGeneration, requestGeneration, handleGeneration, nil)
                 }
+
+                utteranceBuffer.zeroizeAndClear()
 
                 if !outcome.finalText.isEmpty {
                     callbacks.onFinal(outcome.finalText)
@@ -1295,7 +1716,8 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
                         locale: locale,
                         callbacks: callbacks,
                         generation: outcome.nextSessionGen,
-                        requestGeneration: outcome.nextReqGen
+                        requestGeneration: outcome.nextReqGen,
+                        handleGeneration: outcome.nextHandleGen
                     )
                     return
                 }
@@ -1304,15 +1726,56 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
                 callbacks.onFinished()
                 return
             } else {
-                let updated = lock.withLock {
-                    accumulator.applyPartial(
+                let partialState = lock.withLock {
+                    () -> (
+                        updated: String,
+                        probeContext: (locale: Locale, utterance: String, confidence: Double?, sessionGen: UInt64)?
+                    ) in
+                    guard !isProbingLanguage else {
+                        return ("", nil)
+                    }
+                    let priorCommittedCount = accumulator.committedSegments.count
+                    let updated = accumulator.applyPartial(
                         transcript,
                         segmentStartTime: segmentStartTime,
                         segmentEndTime: segmentEndTime
                     )
+                    if accumulator.committedSegments.count > priorCommittedCount {
+                        hasProbedCurrentUtterance = false
+                        latestUtteranceConfidence = averageConfidence
+                    } else if let averageConfidence {
+                        latestUtteranceConfidence = averageConfidence
+                    }
+                    if automaticCandidates.count > 1,
+                       !hasProbedCurrentUtterance,
+                       !isUserStopping,
+                       let locale = activeLocale {
+                        return (
+                            updated,
+                            (locale, accumulator.currentUtterance, latestUtteranceConfidence, captureGeneration)
+                        )
+                    }
+                    return (updated, nil)
                 }
-                if !updated.isEmpty {
-                    callbacks.onPartial(updated)
+                if !partialState.updated.isEmpty {
+                    callbacks.onPartial(partialState.updated)
+                }
+                if let ctx = partialState.probeContext, utteranceBuffer.bufferCount > 0 {
+                    let snapshot = ZDRVoiceRecognitionSnapshot(
+                        locale: ctx.locale,
+                        transcript: ctx.utterance,
+                        averageSegmentConfidence: ctx.confidence,
+                        speechActiveSeconds: utteranceBuffer.speechActiveSeconds
+                    )
+                    let decision = ZDRVoiceLanguageScorer.evaluateProbeTrigger(current: snapshot, isStopCheck: false)
+                    if decision.shouldProbe {
+                        triggerLanguageProbeIfEligible(
+                            baselineSnapshot: snapshot,
+                            decision: decision,
+                            callbacks: callbacks,
+                            generation: ctx.sessionGen
+                        )
+                    }
                 }
             }
         }
@@ -1323,6 +1786,7 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
                 accumulator = ZDRVoiceTranscriptAccumulator()
                 return committed
             }
+            utteranceBuffer.zeroizeAndClear()
             if !pendingText.isEmpty {
                 callbacks.onFinal(pendingText)
             }
@@ -1335,12 +1799,357 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
         }
     }
 
+    // MARK: - Automatic All-Language Probing & Seamless Task Switch
+
+    private func triggerLanguageProbeIfEligible(
+        baselineSnapshot: ZDRVoiceRecognitionSnapshot,
+        decision: ZDRVoiceProbeDecision,
+        callbacks: VoiceDictationCallbacks,
+        generation: UInt64
+    ) {
+        let probeSetup = lock.withLock {
+            () -> (
+                handle: (any VoiceActiveCaptureHandle)?,
+                activeLocale: Locale,
+                candidates: [Locale]
+            )? in
+            guard captureGeneration == generation,
+                  !hasProbedCurrentUtterance,
+                  !isProbingLanguage,
+                  !isUserStopping,
+                  automaticCandidates.count > 1,
+                  let locale = activeLocale else {
+                return nil
+            }
+            hasProbedCurrentUtterance = true
+            isProbingLanguage = true
+            requestGeneration &+= 1
+            return (activeHandle, locale, automaticCandidates)
+        }
+        guard let probeSetup else { return }
+
+        let probeTask = Task.detached(priority: .utility) { [weak self] in
+            guard let self else { return }
+            await self.executeMidUtteranceProbe(
+                baselineSnapshot: baselineSnapshot,
+                decision: decision,
+                activeLocale: probeSetup.activeLocale,
+                candidates: probeSetup.candidates,
+                handle: probeSetup.handle,
+                callbacks: callbacks,
+                generation: generation
+            )
+        }
+        let shouldCancel = lock.withLock { () -> Bool in
+            guard captureGeneration == generation, isProbingLanguage else { return true }
+            activeProbeTask = probeTask
+            return false
+        }
+        if shouldCancel {
+            probeTask.cancel()
+        }
+    }
+
+    private func orderedProbeCandidates(
+        from candidates: [Locale],
+        excluding activeLocale: Locale,
+        hintedLanguageCode: String?
+    ) -> [Locale] {
+        let activeLang = ZDRVoiceLanguageScorer.normalizeLanguageCode(
+            ZDRVoiceLanguageCatalog.languageCode(for: activeLocale)
+        )
+        let filtered = candidates.filter {
+            ZDRVoiceLanguageScorer.normalizeLanguageCode(ZDRVoiceLanguageCatalog.languageCode(for: $0)) != activeLang
+        }
+        guard let rawHint = hintedLanguageCode, !rawHint.isEmpty else {
+            return filtered
+        }
+        let hintLang = ZDRVoiceLanguageScorer.normalizeLanguageCode(rawHint)
+        guard let hintIdx = filtered.firstIndex(where: {
+            ZDRVoiceLanguageScorer.normalizeLanguageCode(ZDRVoiceLanguageCatalog.languageCode(for: $0)) == hintLang
+        }) else {
+            return filtered
+        }
+        var reordered = filtered
+        let hinted = reordered.remove(at: hintIdx)
+        reordered.insert(hinted, at: 0)
+        return reordered
+    }
+
+    private func runSequentialCandidateProbe(
+        baselineSnapshot: ZDRVoiceRecognitionSnapshot,
+        decision: ZDRVoiceProbeDecision,
+        activeLocale: Locale,
+        candidates: [Locale],
+        probeBufferList: SendablePCMBufferList,
+        generation: UInt64
+    ) async -> (winner: ZDRVoiceLanguageScore, switched: Bool) {
+        let baselineScore = ZDRVoiceLanguageScorer.score(baselineSnapshot)
+        let probeOrder = orderedProbeCandidates(
+            from: candidates,
+            excluding: activeLocale,
+            hintedLanguageCode: decision.hintedLanguageCode
+        )
+        guard !probeOrder.isEmpty, !probeBufferList.buffers.isEmpty else {
+            return (baselineScore, false)
+        }
+
+        var scoredCandidates: [ZDRVoiceLanguageScore] = []
+        let deadline = ContinuousClock.now.advanced(
+            by: .nanoseconds(Int64(totalProbeBudgetNanoseconds))
+        )
+
+        for candidateLocale in probeOrder {
+            if Task.isCancelled || !isCurrentGeneration(generation) {
+                break
+            }
+            let remaining = ContinuousClock.now.duration(to: deadline)
+            let remainingSeconds = Double(remaining.components.seconds)
+                + Double(remaining.components.attoseconds) / 1e18
+            if remainingSeconds <= 0.02, !scoredCandidates.isEmpty {
+                break
+            }
+            let clampedRemainingNanos = UInt64(max(20_000_000, remainingSeconds * 1_000_000_000))
+            let timeoutNanos = min(perCandidateProbeTimeoutNanoseconds, clampedRemainingNanos)
+
+            if let snapshot = await candidateProber.probe(
+                locale: candidateLocale,
+                buffers: probeBufferList.buffers,
+                timeoutNanoseconds: timeoutNanos
+            ) {
+                if Task.isCancelled || !isCurrentGeneration(generation) {
+                    break
+                }
+                let normalized = ZDRVoiceRecognitionSnapshot(
+                    locale: snapshot.locale,
+                    transcript: snapshot.transcript,
+                    averageSegmentConfidence: snapshot.averageSegmentConfidence,
+                    speechActiveSeconds: max(snapshot.speechActiveSeconds, baselineSnapshot.speechActiveSeconds)
+                )
+                let candidateScore = ZDRVoiceLanguageScorer.score(normalized)
+                scoredCandidates.append(candidateScore)
+
+                let beatsBaseline = baselineScore.transcript.isEmpty
+                    || candidateScore.compositeScore >= baselineScore.compositeScore + ZDRVoiceLanguageScorer.minimumImprovementMargin
+                if candidateScore.compositeScore >= ZDRVoiceLanguageScorer.earlyAcceptThreshold && beatsBaseline {
+                    break
+                }
+            }
+        }
+
+        let winner = ZDRVoiceLanguageScorer.selectBestCandidate(
+            baseline: baselineScore,
+            candidates: scoredCandidates
+        )
+        let activeLang = ZDRVoiceLanguageScorer.normalizeLanguageCode(
+            ZDRVoiceLanguageCatalog.languageCode(for: activeLocale)
+        )
+        let winnerLang = ZDRVoiceLanguageScorer.normalizeLanguageCode(
+            ZDRVoiceLanguageCatalog.languageCode(for: winner.locale)
+        )
+        return (winner, winnerLang != activeLang)
+    }
+
+    private func executeMidUtteranceProbe(
+        baselineSnapshot: ZDRVoiceRecognitionSnapshot,
+        decision: ZDRVoiceProbeDecision,
+        activeLocale: Locale,
+        candidates: [Locale],
+        handle: (any VoiceActiveCaptureHandle)?,
+        callbacks: VoiceDictationCallbacks,
+        generation: UInt64
+    ) async {
+        // 1. Pause live recognition task on audio queue while keeping AVAudioEngine tap running.
+        if let handle {
+            await runOnAudioQueue {
+                handle.pauseRecognitionForProbe()
+            }
+        }
+
+        guard isCurrentGeneration(generation), !Task.isCancelled else {
+            finishProbingAndWakeWaiters(generation: generation)
+            return
+        }
+
+        // 2. Probe candidate locales sequentially against a <= 5s deep-copied utterance snapshot.
+        let probeBuffers = SendablePCMBufferList(utteranceBuffer.snapshot(maxDurationSeconds: 5.0))
+        defer { probeBuffers.zeroizeAll() }
+
+        let (winner, switched) = await runSequentialCandidateProbe(
+            baselineSnapshot: baselineSnapshot,
+            decision: decision,
+            activeLocale: activeLocale,
+            candidates: candidates,
+            probeBufferList: probeBuffers,
+            generation: generation
+        )
+
+        // 3. Apply winner atomically and check if user stopped while probe was running.
+        let postProbe = lock.withLock {
+            () -> (
+                stillCurrent: Bool,
+                stopping: Bool,
+                targetLocale: Locale,
+                revisedText: String?,
+                finalTextIfStopping: String,
+                nextReqGen: UInt64,
+                nextHandleGen: UInt64,
+                currentHandle: (any VoiceActiveCaptureHandle)?
+            ) in
+            guard captureGeneration == generation else {
+                return (false, false, activeLocale, nil, "", requestGeneration, handleGeneration, nil)
+            }
+            var revised: String?
+            if switched {
+                self.activeLocale = winner.locale
+                if !winner.transcript.isEmpty {
+                    revised = accumulator.replaceCurrentUtterance(winner.transcript)
+                }
+            }
+            let target = self.activeLocale ?? activeLocale
+            if isUserStopping {
+                let committed = accumulator.commitCurrentSegment()
+                accumulator = ZDRVoiceTranscriptAccumulator()
+                return (true, true, target, revised, committed, requestGeneration, handleGeneration, activeHandle)
+            }
+            requestGeneration &+= 1
+            return (true, false, target, revised, "", requestGeneration, handleGeneration, activeHandle)
+        }
+
+        guard postProbe.stillCurrent else {
+            finishProbingAndWakeWaiters(generation: generation)
+            return
+        }
+
+        if switched {
+            callbacks.onDetectedLocale(postProbe.targetLocale)
+            if let revised = postProbe.revisedText, !revised.isEmpty {
+                callbacks.onRevisedSegment(revised)
+            }
+        }
+
+        if postProbe.stopping {
+            utteranceBuffer.zeroizeAndClear()
+            if !postProbe.finalTextIfStopping.isEmpty {
+                callbacks.onFinal(postProbe.finalTextIfStopping)
+            }
+            finishProbingAndWakeWaiters(generation: generation)
+            callbacks.onFinished()
+            return
+        }
+
+        // 4. Resume live recognition seamlessly on targetLocale, replaying full utterance buffer.
+        let replayList = SendablePCMBufferList(utteranceBuffer.snapshot())
+        defer { replayList.zeroizeAll() }
+
+        let resumeSucceeded: Bool
+        do {
+            resumeSucceeded = try await runOnAudioQueueReturning { [self] () throws -> Bool in
+                guard self.isCurrentGeneration(generation) else { return true }
+                guard let currentHandle = postProbe.currentHandle else { return false }
+                let nextReqGen = postProbe.nextReqGen
+                let inPlace = try currentHandle.resumeRecognitionAfterProbe(
+                    locale: postProbe.targetLocale,
+                    replayBuffers: replayList.buffers,
+                    onUpdate: { [weak self] transcript, isFinal, startTime, endTime, averageConfidence, error in
+                        self?.handleRecognitionUpdate(
+                            transcript: transcript,
+                            isFinal: isFinal,
+                            segmentStartTime: startTime,
+                            segmentEndTime: endTime,
+                            averageConfidence: averageConfidence,
+                            error: error,
+                            callbacks: callbacks,
+                            generation: generation,
+                            requestGeneration: nextReqGen
+                        )
+                    }
+                )
+                if inPlace {
+                    return true
+                }
+                // Fallback for mock drivers that don't support in-place task replacement: restart driver.
+                currentHandle.stopAudioAndEndInput()
+                currentHandle.cancelRecognitionTask()
+                let nextHandleGen = self.lock.withLock { () -> UInt64 in
+                    self.handleGeneration &+= 1
+                    return self.handleGeneration
+                }
+                let newHandle = try self.startDriverCapture(
+                    locale: postProbe.targetLocale,
+                    callbacks: callbacks,
+                    generation: generation,
+                    requestGeneration: nextReqGen,
+                    handleGeneration: nextHandleGen
+                )
+                let committed = self.lock.withLock { () -> Bool in
+                    guard self.captureGeneration == generation,
+                          self.requestGeneration == nextReqGen,
+                          !self.isUserStopping else {
+                        return false
+                    }
+                    self.activeHandle = newHandle
+                    return true
+                }
+                if !committed {
+                    newHandle.stopAudioAndEndInput()
+                    newHandle.cancelRecognitionTask()
+                }
+                return true
+            }
+        } catch {
+            finishProbingAndWakeWaiters(generation: generation)
+            let mapped = ZDRVoiceDictationHelpers.mapRecognitionError(error)
+            tearDownCaptureDetached()
+            if mapped == .cancelled {
+                callbacks.onFinished()
+            } else {
+                callbacks.onError(mapped)
+            }
+            return
+        }
+
+        _ = resumeSucceeded
+        finishProbingAndWakeWaiters(generation: generation)
+    }
+
+    private func finishProbingAndWakeWaiters(generation: UInt64) {
+        let waiters = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+            if captureGeneration == generation {
+                isProbingLanguage = false
+                activeProbeTask = nil
+            }
+            let current = probeCompletionWaiters
+            probeCompletionWaiters.removeAll()
+            return current
+        }
+        for waiter in waiters {
+            waiter.resume()
+        }
+    }
+
+    private func waitForActiveProbeToFinish() async {
+        let alreadyDone = lock.withLock { !isProbingLanguage }
+        guard !alreadyDone else { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let resumeImmediately = lock.withLock { () -> Bool in
+                guard isProbingLanguage else { return true }
+                probeCompletionWaiters.append(continuation)
+                return false
+            }
+            if resumeImmediately {
+                continuation.resume()
+            }
+        }
+    }
+
     private func restartRecognitionSegmentOffMain(
         oldHandle: (any VoiceActiveCaptureHandle)?,
         locale: Locale,
         callbacks: VoiceDictationCallbacks,
         generation: UInt64,
-        requestGeneration reqGen: UInt64
+        requestGeneration reqGen: UInt64,
+        handleGeneration handleGen: UInt64
     ) {
         audioSessionQueue.async { [self] in
             oldHandle?.stopAudioAndEndInput()
@@ -1358,7 +2167,8 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
                     locale: locale,
                     callbacks: callbacks,
                     generation: generation,
-                    requestGeneration: reqGen
+                    requestGeneration: reqGen,
+                    handleGeneration: handleGen
                 )
                 let committed = self.lock.withLock { () -> Bool in
                     guard self.captureGeneration == generation,
@@ -1386,19 +2196,126 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
     }
 
     func finishAudioInput() async {
-        lock.withLock {
+        let stopPlan = lock.withLock {
+            () -> (
+                awaitInFlightProbe: Bool,
+                stopProbe: (
+                    generation: UInt64,
+                    locale: Locale,
+                    candidates: [Locale],
+                    callbacks: VoiceDictationCallbacks,
+                    baselineSnapshot: ZDRVoiceRecognitionSnapshot,
+                    decision: ZDRVoiceProbeDecision,
+                    handle: (any VoiceActiveCaptureHandle)?
+                )?
+            ) in
             isUserStopping = true
+            if isProbingLanguage {
+                return (true, nil)
+            }
+            let speechSec = utteranceBuffer.speechActiveSeconds
+            if automaticCandidates.count > 1,
+               !hasProbedCurrentUtterance,
+               speechSec >= 0.45,
+               utteranceBuffer.bufferCount > 0,
+               let locale = activeLocale,
+               let callbacks = activeCallbacks {
+                let snapshot = ZDRVoiceRecognitionSnapshot(
+                    locale: locale,
+                    transcript: accumulator.currentUtterance,
+                    averageSegmentConfidence: latestUtteranceConfidence,
+                    speechActiveSeconds: speechSec
+                )
+                let decision = ZDRVoiceLanguageScorer.evaluateProbeTrigger(current: snapshot, isStopCheck: true)
+                if decision.shouldProbe {
+                    hasProbedCurrentUtterance = true
+                    isProbingLanguage = true
+                    requestGeneration &+= 1
+                    return (
+                        false,
+                        (captureGeneration, locale, automaticCandidates, callbacks, snapshot, decision, activeHandle)
+                    )
+                }
+            }
+            return (false, nil)
         }
+
+        if stopPlan.awaitInFlightProbe {
+            await waitForActiveProbeToFinish()
+            utteranceBuffer.zeroizeAndClear()
+            await stopAudioCapture(cancelTask: true)
+            return
+        }
+
+        if let stopProbe = stopPlan.stopProbe {
+            // Stop microphone and cancel old live recognition task before offline probing (zero code 209).
+            await runOnAudioQueue {
+                stopProbe.handle?.stopAudioAndEndInput()
+                stopProbe.handle?.cancelRecognitionTask()
+            }
+
+            let probeBuffers = SendablePCMBufferList(utteranceBuffer.snapshot(maxDurationSeconds: 5.0))
+            utteranceBuffer.zeroizeAndClear()
+            defer { probeBuffers.zeroizeAll() }
+
+            let (winner, switched) = await runSequentialCandidateProbe(
+                baselineSnapshot: stopProbe.baselineSnapshot,
+                decision: stopProbe.decision,
+                activeLocale: stopProbe.locale,
+                candidates: stopProbe.candidates,
+                probeBufferList: probeBuffers,
+                generation: stopProbe.generation
+            )
+
+            let finalOutcome = lock.withLock {
+                () -> (stillCurrent: Bool, revised: String?, finalText: String, winnerLocale: Locale) in
+                guard captureGeneration == stopProbe.generation else {
+                    return (false, nil, "", stopProbe.locale)
+                }
+                var revised: String?
+                if switched {
+                    activeLocale = winner.locale
+                    if !winner.transcript.isEmpty {
+                        revised = accumulator.replaceCurrentUtterance(winner.transcript)
+                    }
+                }
+                let committed = accumulator.commitCurrentSegment()
+                accumulator = ZDRVoiceTranscriptAccumulator()
+                return (true, revised, committed, winner.locale)
+            }
+
+            finishProbingAndWakeWaiters(generation: stopProbe.generation)
+            await runOnAudioQueue { [self] in
+                self.deactivateAudioSessionIfOwnedOffMain()
+            }
+
+            guard finalOutcome.stillCurrent else { return }
+            if switched {
+                stopProbe.callbacks.onDetectedLocale(finalOutcome.winnerLocale)
+                if let revised = finalOutcome.revised, !revised.isEmpty {
+                    stopProbe.callbacks.onRevisedSegment(revised)
+                }
+            }
+            if !finalOutcome.finalText.isEmpty {
+                stopProbe.callbacks.onFinal(finalOutcome.finalText)
+            }
+            stopProbe.callbacks.onFinished()
+            return
+        }
+
+        utteranceBuffer.zeroizeAndClear()
         await stopAudioCapture(cancelTask: false)
     }
 
     func tearDownCapture() async {
         removeInterruptionObserver()
+        utteranceBuffer.zeroizeAndClear()
         await stopAudioCapture(cancelTask: true)
     }
 
     func tearDownCaptureDetached() {
         removeInterruptionObserver()
+        utteranceBuffer.zeroizeAndClear()
         guard let snapshot = takeCaptureSnapshot(cancelTask: true) else {
             return
         }
@@ -1430,13 +2347,25 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
     }
 
     private func takeCaptureSnapshot(cancelTask: Bool) -> CaptureCleanupSnapshot? {
-        lock.withLock { () -> CaptureCleanupSnapshot? in
+        let (snapshot, probeTask, waiters) = lock.withLock {
+            () -> (CaptureCleanupSnapshot?, Task<Void, Never>?, [CheckedContinuation<Void, Never>]) in
+            var cancelledProbe: Task<Void, Never>?
+            var pendingWaiters: [CheckedContinuation<Void, Never>] = []
             if cancelTask {
                 captureGeneration &+= 1
                 requestGeneration &+= 1
+                handleGeneration &+= 1
                 isUserStopping = false
                 activeLocale = nil
                 activeCallbacks = nil
+                automaticCandidates = []
+                hasProbedCurrentUtterance = false
+                isProbingLanguage = false
+                latestUtteranceConfidence = nil
+                cancelledProbe = activeProbeTask
+                activeProbeTask = nil
+                pendingWaiters = probeCompletionWaiters
+                probeCompletionWaiters.removeAll()
                 accumulator = ZDRVoiceTranscriptAccumulator()
             }
             let currentHandle = activeHandle
@@ -1445,14 +2374,23 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
                 activeHandle = nil
             }
             guard currentHandle != nil || deactivate else {
-                return nil
+                return (nil, cancelledProbe, pendingWaiters)
             }
-            return CaptureCleanupSnapshot(
-                handle: currentHandle,
-                cancelTask: cancelTask,
-                shouldDeactivateSession: deactivate
+            return (
+                CaptureCleanupSnapshot(
+                    handle: currentHandle,
+                    cancelTask: cancelTask,
+                    shouldDeactivateSession: deactivate
+                ),
+                cancelledProbe,
+                pendingWaiters
             )
         }
+        probeTask?.cancel()
+        for waiter in waiters {
+            waiter.resume()
+        }
+        return snapshot
     }
 
     private func executeCleanup(snapshot: CaptureCleanupSnapshot) {
@@ -1477,6 +2415,17 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
         }
     }
 
+    private func runOnAudioQueue(
+        _ work: @escaping @Sendable () -> Void
+    ) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            audioSessionQueue.async {
+                work()
+                continuation.resume()
+            }
+        }
+    }
+
     private func runOnAudioQueueThrowing(
         _ work: @escaping @Sendable () throws -> Void
     ) async throws {
@@ -1485,6 +2434,20 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
                 do {
                     try work()
                     continuation.resume()
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private func runOnAudioQueueReturning<T: Sendable>(
+        _ work: @escaping @Sendable () throws -> T
+    ) async throws -> T {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<T, Error>) in
+            audioSessionQueue.async {
+                do {
+                    continuation.resume(returning: try work())
                 } catch {
                     continuation.resume(throwing: error)
                 }
@@ -1540,6 +2503,13 @@ public final class OnDeviceVoiceDictationEngine: ZDRVoiceDictationEngine, @unche
     }
 
     public func startDictation(locale: Locale = .current) -> AsyncThrowingStream<ZDRVoiceDictationEvent, Error> {
+        startDictation(locale: locale, automaticLanguageCandidates: [])
+    }
+
+    public func startDictation(
+        locale: Locale,
+        automaticLanguageCandidates: [Locale]
+    ) -> AsyncThrowingStream<ZDRVoiceDictationEvent, Error> {
         return AsyncThrowingStream { continuation in
             let (token, previousTask, previousContinuation, hadPreviousSession, staleWaiters) = self.lock.withLock {
                 () -> (
@@ -1581,7 +2551,11 @@ public final class OnDeviceVoiceDictationEngine: ZDRVoiceDictationEngine, @unche
                 if hadPreviousSession {
                     await self.backend.tearDownCapture()
                 }
-                await self.runStartSequence(token: token, locale: locale)
+                await self.runStartSequence(
+                    token: token,
+                    locale: locale,
+                    automaticLanguageCandidates: automaticLanguageCandidates
+                )
             }
 
             let shouldCancelImmediately = self.lock.withLock { () -> Bool in
@@ -1726,7 +2700,8 @@ public final class OnDeviceVoiceDictationEngine: ZDRVoiceDictationEngine, @unche
 
     private func runStartSequence(
         token: UInt64,
-        locale: Locale
+        locale: Locale,
+        automaticLanguageCandidates: [Locale]
     ) async {
         guard isCurrentSession(token), !Task.isCancelled else {
             finishStream(token: token, with: nil, emitStopped: true)
@@ -1778,6 +2753,12 @@ public final class OnDeviceVoiceDictationEngine: ZDRVoiceDictationEngine, @unche
                     self.signalStopFlush(token: token)
                 }
             },
+            onDetectedLocale: { [weak self] detected in
+                self?.yieldIfActive(token: token, .detectedLocale(detected))
+            },
+            onRevisedSegment: { [weak self] revised in
+                self?.yieldIfActive(token: token, .revisedSegment(revised))
+            },
             onError: { [weak self] err in
                 self?.finishStream(token: token, with: err, emitStopped: false)
             },
@@ -1787,7 +2768,11 @@ public final class OnDeviceVoiceDictationEngine: ZDRVoiceDictationEngine, @unche
         )
 
         do {
-            try await backend.startCapture(locale: locale, callbacks: callbacks)
+            try await backend.startCapture(
+                locale: locale,
+                automaticLanguageCandidates: automaticLanguageCandidates,
+                callbacks: callbacks
+            )
             lock.withLock {
                 if sessionToken == token {
                     activeStartTask = nil

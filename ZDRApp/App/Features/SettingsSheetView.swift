@@ -786,8 +786,7 @@ struct SettingsSheetView: View {
     private var selectedVoiceLanguageTitle: String {
         switch coordinator.voiceLanguageSelection {
         case .automatic:
-            let code = ZDRVoiceLanguageCatalog.languageCode(for: coordinator.resolvedVoiceLocale)
-            return "Automatic (\(code))"
+            return "Automatic (All languages)"
         case .fixed(let id):
             if let match = availableVoiceLanguages.first(where: {
                 $0.id.caseInsensitiveCompare(id) == .orderedSame
@@ -806,9 +805,9 @@ struct SettingsSheetView: View {
                     coordinator.setVoiceLanguage(.automatic)
                 } label: {
                     if coordinator.voiceLanguageSelection == .automatic {
-                        Label("Automatic", systemImage: "checkmark")
+                        Label("Automatic (All languages)", systemImage: "checkmark")
                     } else {
-                        Text("Automatic")
+                        Text("Automatic (All languages)")
                     }
                 }
 
@@ -836,7 +835,7 @@ struct SettingsSheetView: View {
         } header: {
             sectionHeader("Voice and dictation")
         } footer: {
-            sectionFooter("Speech is transcribed on this device. Audio never leaves your device.")
+            sectionFooter("Automatically detects your spoken language across all languages installed on this device. Audio stays on your device.")
         }
         .listRowBackground(groupedRowBackground)
         .listRowSeparatorTint(ZDRColor.hairline)
@@ -938,13 +937,25 @@ struct SettingsSheetView: View {
                 .settingsIconSeparatorInset(iconSeparatorInset)
                 .accessibilityIdentifier("settings.notifyPreviewsToggle")
             }
+
+            Toggle(isOn: $coordinator.liveActivitiesEnabled) {
+                HStack(spacing: ZDRSpacing.sm) {
+                    rowIcon("rectangle.topthird.inset.filled")
+                    Text("Live Activities")
+                        .font(.body)
+                        .foregroundStyle(ZDRColor.inkPrimary)
+                }
+            }
+            .tint(ZDRColor.positive)
+            .settingsIconSeparatorInset(iconSeparatorInset)
+            .accessibilityIdentifier("settings.liveActivitiesToggle")
         } header: {
             sectionHeader("Notifications")
         } footer: {
             if coordinator.notificationPreferences.isEnabled {
-                sectionFooter("Local notifications only. Lock screen previews are off by default so message content stays hidden on the lock screen.")
+                sectionFooter("Local notifications only. Lock screen previews are off by default so message content stays hidden on the lock screen. Active replies, Hosted Agent runs, and approvals appear in the Dynamic Island while backgrounded and clear automatically when idle.")
             } else {
-                sectionFooter("Local alerts notify you on this device when replies finish, approvals wait, or updates are available.")
+                sectionFooter("Local alerts notify you on this device when replies finish, approvals wait, or updates are available. Active replies, Hosted Agent runs, and approvals appear in the Dynamic Island while backgrounded and clear automatically when idle.")
             }
         }
         .listRowBackground(groupedRowBackground)

@@ -13,6 +13,8 @@
 		A00000000000000000000057 /* ZDRCrypto in Frameworks */ = {isa = PBXBuildFile; productRef = A0000000000000000000005A /* ZDRCrypto */; };
 		A00000000000000000000058 /* ZDRProtocol in Frameworks */ = {isa = PBXBuildFile; productRef = A0000000000000000000005B /* ZDRProtocol */; };
 		A00000000000000000000059 /* ZDRDesignSystem in Frameworks */ = {isa = PBXBuildFile; productRef = A0000000000000000000005C /* ZDRDesignSystem */; };
+		A0000000000000000000005E /* ZDRProtocol in Frameworks */ = {isa = PBXBuildFile; productRef = A0000000000000000000005D /* ZDRProtocol */; };
+		A0000000000000000000005F /* ZDRLiveActivityExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = A00000000000000000000013 /* ZDRLiveActivityExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -30,12 +32,34 @@
 			remoteGlobalIDString = A00000000000000000000030;
 			remoteInfo = ZDRApp;
 		};
+		A00000000000000000000064 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A00000000000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = A00000000000000000000033;
+			remoteInfo = ZDRLiveActivityExtension;
+		};
 /* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		A0000000000000000000004C /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				A0000000000000000000005F /* ZDRLiveActivityExtension.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
 		A00000000000000000000010 /* ZDRApp.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ZDRApp.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A00000000000000000000011 /* ZDRAppTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = ZDRAppTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		A00000000000000000000012 /* ZDRAppUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = ZDRAppUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		A00000000000000000000013 /* ZDRLiveActivityExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = ZDRLiveActivityExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -45,6 +69,13 @@
 				Info.plist,
 			);
 			target = A00000000000000000000030 /* ZDRApp */;
+		};
+		A00000000000000000000026 /* Exceptions for "ZDRLiveActivityExtension" folder in "ZDRLiveActivityExtension" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Info.plist,
+			);
+			target = A00000000000000000000033 /* ZDRLiveActivityExtension */;
 		};
 /* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
 
@@ -60,6 +91,14 @@
 				A00000000000000000000025 /* Exceptions for "Resources" folder in "ZDRApp" target */,
 			);
 			path = ZDRApp/Resources;
+			sourceTree = "<group>";
+		};
+		A00000000000000000000024 /* ZDRLiveActivityExtension */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				A00000000000000000000026 /* Exceptions for "ZDRLiveActivityExtension" folder in "ZDRLiveActivityExtension" target */,
+			);
+			path = ZDRLiveActivityExtension;
 			sourceTree = "<group>";
 		};
 		A00000000000000000000021 /* ZDRAppTests */ = {
@@ -102,6 +141,14 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		A0000000000000000000004A /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A0000000000000000000005E /* ZDRProtocol in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -110,6 +157,7 @@
 			children = (
 				A00000000000000000000020 /* App */,
 				A00000000000000000000023 /* Resources */,
+				A00000000000000000000024 /* ZDRLiveActivityExtension */,
 				A00000000000000000000021 /* ZDRAppTests */,
 				A00000000000000000000022 /* ZDRAppUITests */,
 				A00000000000000000000003 /* Products */,
@@ -122,6 +170,7 @@
 				A00000000000000000000010 /* ZDRApp.app */,
 				A00000000000000000000011 /* ZDRAppTests.xctest */,
 				A00000000000000000000012 /* ZDRAppUITests.xctest */,
+				A00000000000000000000013 /* ZDRLiveActivityExtension.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -136,10 +185,12 @@
 				A00000000000000000000040 /* Sources */,
 				A00000000000000000000041 /* Frameworks */,
 				A00000000000000000000042 /* Resources */,
+				A0000000000000000000004C /* Embed Foundation Extensions */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				A00000000000000000000065 /* PBXTargetDependency */,
 			);
 			fileSystemSynchronizedGroups = (
 				A00000000000000000000020 /* App */,
@@ -202,6 +253,29 @@
 			productReference = A00000000000000000000012 /* ZDRAppUITests.xctest */;
 			productType = "com.apple.product-type.bundle.ui-testing";
 		};
+		A00000000000000000000033 /* ZDRLiveActivityExtension */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A0000000000000000000007C /* Build configuration list for PBXNativeTarget "ZDRLiveActivityExtension" */;
+			buildPhases = (
+				A00000000000000000000049 /* Sources */,
+				A0000000000000000000004A /* Frameworks */,
+				A0000000000000000000004B /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				A00000000000000000000024 /* ZDRLiveActivityExtension */,
+			);
+			name = ZDRLiveActivityExtension;
+			packageProductDependencies = (
+				A0000000000000000000005D /* ZDRProtocol */,
+			);
+			productName = ZDRLiveActivityExtension;
+			productReference = A00000000000000000000013 /* ZDRLiveActivityExtension.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -222,6 +296,9 @@
 					A00000000000000000000032 = {
 						CreatedOnToolsVersion = 27.2;
 						TestTargetID = A00000000000000000000030;
+					};
+					A00000000000000000000033 = {
+						CreatedOnToolsVersion = 27.2;
 					};
 				};
 			};
@@ -245,6 +322,7 @@
 				A00000000000000000000030 /* ZDRApp */,
 				A00000000000000000000031 /* ZDRAppTests */,
 				A00000000000000000000032 /* ZDRAppUITests */,
+				A00000000000000000000033 /* ZDRLiveActivityExtension */,
 			);
 		};
 /* End PBXProject section */
@@ -265,6 +343,13 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		A00000000000000000000048 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A0000000000000000000004B /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -295,6 +380,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		A00000000000000000000049 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -308,6 +400,11 @@
 			target = A00000000000000000000030 /* ZDRApp */;
 			targetProxy = A00000000000000000000062 /* PBXContainerItemProxy */;
 		};
+		A00000000000000000000065 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = A00000000000000000000033 /* ZDRLiveActivityExtension */;
+			targetProxy = A00000000000000000000064 /* PBXContainerItemProxy */;
+		};
 /* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
@@ -319,7 +416,7 @@
 				CLANG_ENABLE_MODULES = YES;
 				CLANG_ENABLE_OBJC_ARC = YES;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 17;
+				CURRENT_PROJECT_VERSION = 18;
 				DEVELOPMENT_TEAM = NRS42SY5W7;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;
@@ -343,7 +440,7 @@
 				CLANG_ENABLE_MODULES = YES;
 				CLANG_ENABLE_OBJC_ARC = YES;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 17;
+				CURRENT_PROJECT_VERSION = 18;
 				DEVELOPMENT_TEAM = NRS42SY5W7;
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
@@ -382,7 +479,8 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
-				CODE_SIGN_STYLE = Automatic;
+				CODE_SIGN_IDENTITY = "Apple Distribution: Alessandro Viti (NRS42SY5W7)";
+				CODE_SIGN_STYLE = Manual;
 				DEVELOPMENT_TEAM = NRS42SY5W7;
 				ENABLE_PREVIEWS = NO;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -394,6 +492,7 @@
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = sh.zdr.ios;
 				PRODUCT_NAME = "$(TARGET_NAME)";
+				PROVISIONING_PROFILE_SPECIFIER = "ZDR iOS App Store";
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_VERSION = 6.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
@@ -464,6 +563,60 @@
 			};
 			name = Release;
 		};
+		A0000000000000000000007D /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 18;
+				DEVELOPMENT_TEAM = NRS42SY5W7;
+				ENABLE_PREVIEWS = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = ZDRLiveActivityExtension/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = sh.zdr.ios.live-activity;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		A0000000000000000000007E /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_IDENTITY = "Apple Distribution: Alessandro Viti (NRS42SY5W7)";
+				CODE_SIGN_STYLE = Manual;
+				CURRENT_PROJECT_VERSION = 18;
+				DEVELOPMENT_TEAM = NRS42SY5W7;
+				ENABLE_PREVIEWS = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = ZDRLiveActivityExtension/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = sh.zdr.ios.live-activity;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				PROVISIONING_PROFILE_SPECIFIER = "ZDR Live Activity App Store";
+				SKIP_INSTALL = YES;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -499,6 +652,15 @@
 			buildConfigurations = (
 				A0000000000000000000007A /* Debug */,
 				A0000000000000000000007B /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A0000000000000000000007C /* Build configuration list for PBXNativeTarget "ZDRLiveActivityExtension" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A0000000000000000000007D /* Debug */,
+				A0000000000000000000007E /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
@@ -542,6 +704,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = A00000000000000000000050 /* XCLocalSwiftPackageReference "Packages/ZDRKit" */;
 			productName = ZDRDesignSystem;
+		};
+		A0000000000000000000005D /* ZDRProtocol */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A00000000000000000000050 /* XCLocalSwiftPackageReference "Packages/ZDRKit" */;
+			productName = ZDRProtocol;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

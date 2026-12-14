@@ -14,6 +14,7 @@ import ZDRProtocol
 final class ZDRAppSessionController {
     let coordinator: HarnessCoordinator
     let intentRouter: ZDRIntentRouter
+    let liveActivityController: ZDRLiveActivityController
     private let appLockGate: any BiometricAuthenticating
     private let overlayPresenter: @MainActor (PrivacyOverlayMode, @escaping @MainActor () -> Void) -> Void
     private let processArgumentsProvider: () -> [String]
@@ -30,6 +31,9 @@ final class ZDRAppSessionController {
     @ObservationIgnored private var activeTurnBackgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     #endif
     @ObservationIgnored private var activeTurnBackgroundMonitorTask: Task<Void, Never>?
+    @ObservationIgnored private var activeTurnBackgroundGeneration: UInt64 = 0
+    @ObservationIgnored private var liveActivityTransitionTask: Task<Void, Never>?
+    @ObservationIgnored private let backgroundMonitorInterval: Duration
 
     init(
         coordinator: HarnessCoordinator,
@@ -38,19 +42,28 @@ final class ZDRAppSessionController {
         overlayPresenter: @escaping @MainActor (PrivacyOverlayMode, @escaping @MainActor () -> Void) -> Void = { mode, onUnlock in
             PrivacyOverlayWindowController.shared.update(mode: mode, onUnlock: onUnlock)
         },
-        processArgumentsProvider: @escaping () -> [String] = { ProcessInfo.processInfo.arguments }
+        processArgumentsProvider: @escaping () -> [String] = { ProcessInfo.processInfo.arguments },
+        liveActivityController: ZDRLiveActivityController = ZDRLiveActivityController(),
+        backgroundMonitorInterval: Duration = .milliseconds(500)
     ) {
         self.coordinator = coordinator
         self.intentRouter = intentRouter
+        self.liveActivityController = liveActivityController
         self.appLockGate = appLockGate
         self.overlayPresenter = overlayPresenter
         self.processArgumentsProvider = processArgumentsProvider
+        self.backgroundMonitorInterval = backgroundMonitorInterval
 
         let isQAScene = Self.isQASceneActive(arguments: processArgumentsProvider())
         self.isAppLocked = coordinator.lockWithFaceID && !isQAScene
+        liveActivityController.isEnabled = coordinator.liveActivitiesEnabled
         intentRouter.attachedCoordinator = coordinator
-        coordinator.onVaultBurned = {
+        coordinator.onVaultBurned = { [weak self] in
             ZDRIntentRouter.wipeVolatileCaches()
+            self?.endActiveTurnCompletionBackgroundTask()
+            self?.enqueueLiveActivityTransition { controller in
+                await controller.endAllImmediatelyForBurn()
+            }
         }
     }
 
@@ -160,6 +173,19 @@ final class ZDRAppSessionController {
     }
 
     func handleIncomingURL(_ url: URL) {
+        if let activityRoute = ZDRLiveActivityRoute.parse(url: url) {
+            let notificationRoute: ZDRNotificationRoute
+            switch activityRoute {
+            case .session:
+                notificationRoute = .session(id: coordinator.activeSessionID)
+            case .hostedAgent:
+                notificationRoute = .hostedAgent
+            case .approval:
+                notificationRoute = .approval
+            }
+            handleNotificationRoute(notificationRoute)
+            return
+        }
         guard url.scheme?.lowercased() == "zdr",
               url.host()?.lowercased() == "pair",
               url.absoluteString.utf8.count <= 512 else {
@@ -186,6 +212,13 @@ final class ZDRAppSessionController {
         switch newPhase {
         case .background:
             coordinator.setSceneActive(false)
+            liveActivityController.isEnabled = coordinator.liveActivitiesEnabled
+            let snapshot = coordinator.currentLiveActivityContentState(
+                startedAt: liveActivityController.activeWorkStartedAt ?? Date()
+            )
+            enqueueLiveActivityTransition { controller in
+                await controller.handleEnterBackground(activeState: snapshot)
+            }
             flushPendingVaultWritesWithBackgroundTask()
             beginActiveTurnCompletionBackgroundTaskIfNeeded()
             requiresManualUnlockRetry = false
@@ -200,6 +233,10 @@ final class ZDRAppSessionController {
         case .active:
             endActiveTurnCompletionBackgroundTask()
             coordinator.setSceneActive(true)
+            liveActivityController.isEnabled = coordinator.liveActivitiesEnabled
+            enqueueLiveActivityTransition { controller in
+                await controller.handleEnterForeground()
+            }
             syncPrivacyOverlay(scenePhase: newPhase)
             if isAppLocked {
                 if !requiresManualUnlockRetry {
@@ -222,38 +259,70 @@ final class ZDRAppSessionController {
         }
     }
 
+    private func enqueueLiveActivityTransition(
+        _ work: @escaping @MainActor (ZDRLiveActivityController) async -> Void
+    ) {
+        let previous = liveActivityTransitionTask
+        let controller = liveActivityController
+        liveActivityTransitionTask = Task { @MainActor in
+            await previous?.value
+            await work(controller)
+        }
+    }
+
     private func beginActiveTurnCompletionBackgroundTaskIfNeeded() {
         #if canImport(UIKit)
-        let isHostedStreaming = coordinator.hostedAgentStore().isStreaming
-        guard coordinator.isGenerating || isHostedStreaming else { return }
+        guard coordinator.currentLiveActivityContentState() != nil else { return }
 
         endActiveTurnCompletionBackgroundTask()
+        activeTurnBackgroundGeneration &+= 1
+        let generation = activeTurnBackgroundGeneration
         let taskID = UIApplication.shared.beginBackgroundTask(withName: "sh.zdr.ios.activeTurnCompletion") { [weak self] in
-            self?.endActiveTurnCompletionBackgroundTask()
+            self?.endActiveTurnCompletionBackgroundTask(matchingGeneration: generation)
         }
         guard taskID != .invalid else { return }
         activeTurnBackgroundTaskID = taskID
 
+        let initialTransitionTask = liveActivityTransitionTask
+        let pollInterval = backgroundMonitorInterval
         activeTurnBackgroundMonitorTask = Task { @MainActor [weak self] in
+            await initialTransitionTask?.value
             let maxWaitChecks = 56 // Bounded to ~28s well inside iOS background execution window.
             for _ in 0..<maxWaitChecks {
-                guard !Task.isCancelled, let self else { return }
-                let stillGenerating = self.coordinator.isGenerating || self.coordinator.hostedAgentStore().isStreaming
-                if !stillGenerating {
+                guard !Task.isCancelled, let self, self.activeTurnBackgroundGeneration == generation else { return }
+                self.liveActivityController.isEnabled = self.coordinator.liveActivitiesEnabled
+                let nextSnapshot = self.coordinator.currentLiveActivityContentState(
+                    startedAt: self.liveActivityController.activeWorkStartedAt ?? Date()
+                )
+                if let nextSnapshot {
+                    await self.liveActivityController.handleBackgroundUpdate(
+                        activeState: nextSnapshot,
+                        terminalPhase: nil
+                    )
+                } else {
+                    let terminalPhase: ZDRLiveActivityPhase = self.coordinator.bannerError != nil ? .failed : .completed
+                    await self.liveActivityController.handleBackgroundUpdate(
+                        activeState: nil,
+                        terminalPhase: terminalPhase
+                    )
                     await self.coordinator.flushPendingVaultWrites()
-                    self.endActiveTurnCompletionBackgroundTask()
+                    self.endActiveTurnCompletionBackgroundTask(matchingGeneration: generation)
                     return
                 }
-                try? await Task.sleep(for: .milliseconds(500))
+                try? await Task.sleep(for: pollInterval)
             }
-            guard let self else { return }
+            guard !Task.isCancelled, let self, self.activeTurnBackgroundGeneration == generation else { return }
             await self.coordinator.flushPendingVaultWrites()
-            self.endActiveTurnCompletionBackgroundTask()
+            self.endActiveTurnCompletionBackgroundTask(matchingGeneration: generation)
         }
         #endif
     }
 
-    private func endActiveTurnCompletionBackgroundTask() {
+    private func endActiveTurnCompletionBackgroundTask(matchingGeneration: UInt64? = nil) {
+        if let matchingGeneration, activeTurnBackgroundGeneration != matchingGeneration {
+            return
+        }
+        activeTurnBackgroundGeneration &+= 1
         activeTurnBackgroundMonitorTask?.cancel()
         activeTurnBackgroundMonitorTask = nil
         #if canImport(UIKit)
@@ -418,6 +487,9 @@ struct ZDRApp: App {
             }
             .onChange(of: sessionController.intentRouter.pendingAction) { _, _ in
                 Task { await sessionController.drainPendingIntentIfUnlocked() }
+            }
+            .onChange(of: sessionController.coordinator.liveActivitiesEnabled) { _, enabled in
+                sessionController.liveActivityController.isEnabled = enabled
             }
             .onReceive(
                 NotificationCenter.default.publisher(for: HostedAgentNotificationRouter.routeNotification)

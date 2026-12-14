@@ -1734,7 +1734,7 @@ final class ZDRAppUITests: XCTestCase {
         XCTAssertTrue(voicePicker.waitForExistence(timeout: 5))
         if voicePicker.isHittable {
             voicePicker.tap()
-            let autoOption = app.buttons["Automatic"].firstMatch
+            let autoOption = app.buttons["Automatic (All languages)"].firstMatch
             if autoOption.waitForExistence(timeout: 3) {
                 autoOption.tap()
             } else {
@@ -1747,6 +1747,12 @@ final class ZDRAppUITests: XCTestCase {
             if settingsList.exists { settingsList.swipeUp() } else { app.swipeUp() }
         }
         XCTAssertTrue(notificationsToggle.waitForExistence(timeout: 5))
+
+        let liveActivitiesToggle = app.switches["settings.liveActivitiesToggle"].firstMatch
+        for _ in 0..<4 where !liveActivitiesToggle.exists {
+            if settingsList.exists { settingsList.swipeUp() } else { app.swipeUp() }
+        }
+        XCTAssertTrue(liveActivitiesToggle.waitForExistence(timeout: 5))
 
         let checkUpdatesRow = app.buttons["settings.checkForUpdatesRow"]
         for _ in 0..<5 where !checkUpdatesRow.exists {

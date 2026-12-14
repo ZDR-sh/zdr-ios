@@ -2728,7 +2728,7 @@ private struct LiveDictationWaveformLeaf: View {
 
     var body: some View {
         let languageOptions: [(id: String, title: String, isSelected: Bool)] = [
-            ("auto", "Automatic", coordinator.voiceLanguageSelection == .automatic)
+            ("auto", "Automatic (All languages)", coordinator.voiceLanguageSelection == .automatic)
         ] + coordinator.availableVoiceLanguages.map { option in
             (option.id, option.displayName, coordinator.voiceLanguageSelection == .fixed(option.id))
         }

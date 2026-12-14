@@ -81,6 +81,8 @@
 	<string>Add reminders and tasks you confirm in chat to Apple Reminders.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>ZDR.sh transcribes your voice entirely on this device so audio never leaves your device.</string>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

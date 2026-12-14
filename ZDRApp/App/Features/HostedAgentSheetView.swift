@@ -43,6 +43,37 @@ struct HostedAgentSheetView: View {
 
 // MARK: - Local On-Device Voice Dictation Controller
 
+private enum HostedAgentVoiceLocaleCache {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var hasLoaded = false
+    nonisolated(unsafe) private static var cachedInstalledLocales: Set<Locale> = []
+
+    static func automaticCandidates(recentDetectedIdentifiers: [String]) -> [Locale] {
+        let cached: Set<Locale>? = lock.withLock { hasLoaded ? cachedInstalledLocales : nil }
+        if let cached {
+            return ZDRVoiceLanguageCatalog.automaticCandidateLocales(
+                recentDetectedIdentifiers: recentDetectedIdentifiers,
+                supportedLocales: cached,
+                onDeviceCheck: { _ in true }
+            )
+        }
+        let discovered = ZDRVoiceLanguageCatalog.automaticCandidateLocales(
+            recentDetectedIdentifiers: recentDetectedIdentifiers
+        )
+        lock.withLock {
+            cachedInstalledLocales = Set(discovered)
+            hasLoaded = true
+        }
+        return discovered
+    }
+
+    static func prewarmIfNeeded() {
+        let alreadyLoaded: Bool = lock.withLock { hasLoaded }
+        guard !alreadyLoaded else { return }
+        _ = automaticCandidates(recentDetectedIdentifiers: [])
+    }
+}
+
 @MainActor
 @Observable
 final class HostedAgentVoiceDictationController {
@@ -50,14 +81,61 @@ final class HostedAgentVoiceDictationController {
     var audioLevel: Double = 0
     var errorMessage: String?
     var errorRequiresSettings = false
+    var detectedLocale: Locale?
+    var languageSelection: ZDRVoiceLanguageSelection = .automatic
+    private(set) var resolvedLocale: Locale
 
     @ObservationIgnored private let engine: any ZDRVoiceDictationEngine
+    @ObservationIgnored private let userDefaults: UserDefaults
+    @ObservationIgnored private let candidatesProvider: @Sendable ([String]) -> [Locale]
     @ObservationIgnored private var accumulator = ZDRVoiceTranscriptAccumulator()
     @ObservationIgnored private var dictationTask: Task<Void, Never>?
     @ObservationIgnored private var generation: UInt64 = 0
+    @ObservationIgnored private var isStopping = false
 
-    init(engine: any ZDRVoiceDictationEngine = OnDeviceVoiceDictationEngine()) {
+    private static let voiceLanguageKey = "sh.zdr.voiceLanguageSelection"
+    private static let recentVoiceLocalesKey = "sh.zdr.recentVoiceLocales"
+
+    init(
+        engine: any ZDRVoiceDictationEngine = OnDeviceVoiceDictationEngine(),
+        userDefaults: UserDefaults = .standard,
+        candidatesProvider: (@Sendable ([String]) -> [Locale])? = nil
+    ) {
         self.engine = engine
+        self.userDefaults = userDefaults
+        self.candidatesProvider = candidatesProvider ?? { recent in
+            HostedAgentVoiceLocaleCache.automaticCandidates(
+                recentDetectedIdentifiers: recent
+            )
+        }
+        let savedSelection = ZDRVoiceLanguageSelection(
+            rawStorageValue: userDefaults.string(forKey: Self.voiceLanguageKey)
+        )
+        self.languageSelection = savedSelection
+        let recent = userDefaults.stringArray(forKey: Self.recentVoiceLocalesKey) ?? []
+        self.resolvedLocale = Self.resolveInitialLocale(selection: savedSelection, recent: recent)
+    }
+
+    var languageBadgeLabel: String {
+        ZDRVoiceLanguageCatalog.shortBadgeLabel(
+            for: languageSelection,
+            effectiveLocale: detectedLocale ?? resolvedLocale
+        )
+    }
+
+    private static func resolveInitialLocale(
+        selection: ZDRVoiceLanguageSelection,
+        recent: [String]
+    ) -> Locale {
+        switch selection {
+        case .fixed:
+            return ZDRVoiceLanguageCatalog.resolveEffectiveLocale(selection: selection)
+        case .automatic:
+            return ZDRVoiceLanguageCatalog.resolveEffectiveLocale(
+                selection: .automatic,
+                preferredLanguages: recent + Locale.preferredLanguages
+            )
+        }
     }
 
     func toggle(into store: HostedAgentStore) {
@@ -73,39 +151,72 @@ final class HostedAgentVoiceDictationController {
         let activeGen = generation
         dictationTask?.cancel()
         dictationTask = nil
+        isStopping = false
         errorMessage = nil
         errorRequiresSettings = false
         audioLevel = 0
+        detectedLocale = nil
         accumulator = ZDRVoiceTranscriptAccumulator(baseDraft: store.draft)
         isDictating = true
 
         let savedSelection = ZDRVoiceLanguageSelection(
-            rawStorageValue: UserDefaults.standard.string(forKey: "sh.zdr.voiceLanguageSelection")
+            rawStorageValue: userDefaults.string(forKey: Self.voiceLanguageKey)
         )
-        let locale = ZDRVoiceLanguageCatalog.resolveEffectiveLocale(selection: savedSelection)
+        languageSelection = savedSelection
+        let recent = userDefaults.stringArray(forKey: Self.recentVoiceLocalesKey) ?? []
+        let locale = Self.resolveInitialLocale(selection: savedSelection, recent: recent)
+        resolvedLocale = locale
         let activeEngine = engine
+        let loadCandidates = candidatesProvider
 
         dictationTask = Task { [weak self, weak store] in
             do {
-                let stream = activeEngine.startDictation(locale: locale)
+                let automaticCandidates: [Locale]
+                if savedSelection == .automatic {
+                    automaticCandidates = await Task.detached(priority: .utility) {
+                        loadCandidates(recent)
+                    }.value
+                    try Task.checkCancellation()
+                    guard let self, self.generation == activeGen else { return }
+                } else {
+                    automaticCandidates = []
+                }
+
+                let stream = activeEngine.startDictation(
+                    locale: locale,
+                    automaticLanguageCandidates: automaticCandidates
+                )
                 for try await event in stream {
                     try Task.checkCancellation()
                     guard let self, self.generation == activeGen else { return }
                     switch event {
                     case .started:
-                        self.isDictating = true
+                        if !self.isStopping {
+                            self.isDictating = true
+                        }
                     case .audioLevel(let level):
-                        self.audioLevel = min(max(level, 0.0), 1.0)
+                        if !self.isStopping {
+                            self.audioLevel = min(max(level, 0.0), 1.0)
+                        }
                     case .partialTranscript(let partial):
                         let composed = self.accumulator.applyPartial(partial)
                         store?.draft = composed
                     case .finalTranscript(let finalText):
                         let composed = self.accumulator.applyFinal(finalText)
                         store?.draft = composed
+                    case .detectedLocale(let detected):
+                        if self.languageSelection == .automatic {
+                            self.detectedLocale = detected
+                            self.rememberDetectedLocale(detected)
+                        }
+                    case .revisedSegment(let revised):
+                        let composed = self.accumulator.replaceCurrentUtterance(revised)
+                        store?.draft = composed
                     case .stopped:
                         let composed = self.accumulator.commitCurrentSegment()
                         store?.draft = composed
                         self.isDictating = false
+                        self.isStopping = false
                         self.audioLevel = 0
                     }
                 }
@@ -113,11 +224,13 @@ final class HostedAgentVoiceDictationController {
                     let composed = self.accumulator.commitCurrentSegment()
                     store?.draft = composed
                     self.isDictating = false
+                    self.isStopping = false
                     self.audioLevel = 0
                 }
             } catch is CancellationError {
                 if let self, self.generation == activeGen {
                     self.isDictating = false
+                    self.isStopping = false
                     self.audioLevel = 0
                 }
             } catch {
@@ -126,6 +239,7 @@ final class HostedAgentVoiceDictationController {
                 let composed = self.accumulator.commitCurrentSegment()
                 store?.draft = composed
                 self.isDictating = false
+                self.isStopping = false
                 self.audioLevel = 0
                 if mapped != .cancelled {
                     self.errorMessage = mapped.localizedDescription
@@ -139,14 +253,22 @@ final class HostedAgentVoiceDictationController {
         guard isDictating || dictationTask != nil else { return }
         let activeGen = generation
         isDictating = false
+        isStopping = true
         audioLevel = 0
         let activeEngine = engine
         let runningTask = dictationTask
         Task { @MainActor [weak self, weak store] in
             await activeEngine.stopDictation()
-            await Task.yield()
             guard let self, self.generation == activeGen else { return }
+            for _ in 0..<8 {
+                if !self.isStopping || self.generation != activeGen {
+                    break
+                }
+                await Task.yield()
+            }
+            guard self.generation == activeGen else { return }
             store?.draft = self.accumulator.commitCurrentSegment()
+            self.isStopping = false
             runningTask?.cancel()
             if self.dictationTask == runningTask {
                 self.dictationTask = nil
@@ -155,17 +277,31 @@ final class HostedAgentVoiceDictationController {
     }
 
     func cancel() {
-        let wasActive = isDictating || dictationTask != nil
+        let wasActive = isDictating || isStopping || dictationTask != nil
         generation &+= 1
         dictationTask?.cancel()
         dictationTask = nil
         isDictating = false
+        isStopping = false
         audioLevel = 0
         guard wasActive else { return }
         let activeEngine = engine
         Task.detached(priority: .utility) {
             await activeEngine.cancelDictation()
         }
+    }
+
+    private func rememberDetectedLocale(_ locale: Locale) {
+        let canonical = ZDRVoiceLanguageCatalog.canonicalBCP47(locale.identifier)
+        guard !canonical.isEmpty else { return }
+        let lower = canonical.lowercased()
+        var existing = userDefaults.stringArray(forKey: Self.recentVoiceLocalesKey) ?? []
+        existing.removeAll { $0.lowercased() == lower }
+        existing.insert(canonical, at: 0)
+        if existing.count > 8 {
+            existing = Array(existing.prefix(8))
+        }
+        userDefaults.set(existing, forKey: Self.recentVoiceLocalesKey)
     }
 }
 
@@ -237,6 +373,9 @@ struct HostedAgentView: View {
             .task {
                 await store.refreshIfIdle()
                 await refreshSystemNotificationStatus()
+                Task.detached(priority: .utility) {
+                    HostedAgentVoiceLocaleCache.prewarmIfNeeded()
+                }
             }
             .onChange(of: store.messages.count) { _, _ in
                 scrollToConversationBottom(using: scrollProxy)
@@ -893,14 +1032,32 @@ struct HostedAgentView: View {
             }
 
             if dictation.isDictating {
-                ZDRVoiceWaveformView(
-                    audioLevel: dictation.audioLevel,
-                    isListening: dictation.isDictating,
-                    onStop: { dictation.stop(into: store) }
-                )
+                Group {
+                    if dynamicTypeSize.isAccessibilitySize {
+                        VStack(alignment: .trailing, spacing: ZDRSpacing.xxs) {
+                            hostedDictationLanguageBadge
+                            ZDRVoiceWaveformView(
+                                audioLevel: dictation.audioLevel,
+                                isListening: dictation.isDictating,
+                                onStop: { dictation.stop(into: store) }
+                            )
+                            .accessibilityIdentifier("agent.voiceWaveform")
+                        }
+                    } else {
+                        HStack(spacing: ZDRSpacing.xs) {
+                            ZDRVoiceWaveformView(
+                                audioLevel: dictation.audioLevel,
+                                isListening: dictation.isDictating,
+                                onStop: { dictation.stop(into: store) }
+                            )
+                            .accessibilityIdentifier("agent.voiceWaveform")
+
+                            hostedDictationLanguageBadge
+                        }
+                    }
+                }
                 .padding(.horizontal, ZDRSpacing.screenMargin)
                 .padding(.vertical, ZDRSpacing.xs)
-                .accessibilityIdentifier("agent.voiceWaveform")
             } else {
                 HStack(alignment: .bottom, spacing: ZDRSpacing.xs) {
                     TextField("Message \(store.agent?.name ?? "your agent")", text: $store.draft, axis: .vertical)
@@ -959,6 +1116,19 @@ struct HostedAgentView: View {
             }
         }
         .background(groupedListBackground)
+    }
+
+    private var hostedDictationLanguageBadge: some View {
+        Text(dictation.languageBadgeLabel)
+            .font(ZDRTypography.metadata.weight(.medium))
+            .foregroundStyle(ZDRColor.inkSecondary)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, ZDRSpacing.xs)
+            .padding(.vertical, 6)
+            .background(ZDRColor.surfaceElevated, in: Capsule())
+            .zdrHairlineBorder(in: Capsule(), color: ZDRColor.hairline)
+            .accessibilityIdentifier("agent.voiceLanguageBadge")
     }
 
     private var canSend: Bool {

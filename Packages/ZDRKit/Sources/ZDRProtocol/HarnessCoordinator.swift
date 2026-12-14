@@ -1066,6 +1066,8 @@ public final class HarnessCoordinator {
             userDefaults.set(voiceLanguageSelection.rawStorageValue, forKey: PrefKey.voiceLanguageSelection)
         }
     }
+    public private(set) var detectedVoiceLocale: Locale?
+    public private(set) var recentDetectedVoiceLocales: [String] = []
 
     public var availableVoiceLanguages: [ZDRVoiceLanguageOption] {
         if let cachedVoiceLanguages {
@@ -1077,12 +1079,38 @@ public final class HarnessCoordinator {
     }
 
     public var resolvedVoiceLocale: Locale {
-        ZDRVoiceLanguageCatalog.resolveEffectiveLocale(
-            selection: voiceLanguageSelection,
-            keyboardLanguage: keyboardLanguageProvider(),
-            preferredLanguages: preferredLanguagesProvider(),
-            supportedLocales: supportedVoiceLocalesProvider()
-        )
+        switch voiceLanguageSelection {
+        case .fixed:
+            return ZDRVoiceLanguageCatalog.resolveEffectiveLocale(
+                selection: voiceLanguageSelection,
+                keyboardLanguage: keyboardLanguageProvider(),
+                preferredLanguages: preferredLanguagesProvider(),
+                supportedLocales: supportedVoiceLocalesProvider()
+            )
+        case .automatic:
+            if let detectedVoiceLocale {
+                let canonical = ZDRVoiceLanguageCatalog.canonicalBCP47(detectedVoiceLocale.identifier)
+                if !canonical.isEmpty {
+                    return ZDRVoiceLanguageCatalog.resolveEffectiveLocale(
+                        selection: .fixed(canonical),
+                        preferredLanguages: preferredLanguagesProvider(),
+                        supportedLocales: supportedVoiceLocalesProvider()
+                    )
+                }
+            }
+            var prioritized: [String] = []
+            prioritized.append(contentsOf: recentDetectedVoiceLocales)
+            if let keyboardLanguage = keyboardLanguageProvider() {
+                prioritized.append(keyboardLanguage)
+            }
+            prioritized.append(contentsOf: preferredLanguagesProvider())
+            return ZDRVoiceLanguageCatalog.resolveEffectiveLocale(
+                selection: .automatic,
+                keyboardLanguage: nil,
+                preferredLanguages: prioritized,
+                supportedLocales: supportedVoiceLocalesProvider()
+            )
+        }
     }
 
     public var voiceLanguageBadgeLabel: String {
@@ -1282,6 +1310,9 @@ public final class HarnessCoordinator {
     public var hapticsEnabled: Bool = true {
         didSet { savePreferences() }
     }
+    public var liveActivitiesEnabled: Bool = true {
+        didSet { savePreferences() }
+    }
     public var lockWithFaceID: Bool = false {
         didSet { savePreferences() }
     }
@@ -1393,6 +1424,45 @@ public final class HarnessCoordinator {
         pendingApproval.map { ApprovalSanitizer.sanitizeForDisplay($0.cwd) }
     }
 
+    /// Builds a privacy-safe Live Activity snapshot from live coordinator and
+    /// hosted-agent state without spawning a new `HostedAgentStore` if unused.
+    /// Returns `nil` whenever ZDR.sh has no active work or pending approval.
+    public func currentLiveActivityContentState(
+        startedAt: Date? = nil
+    ) -> ZDRAgentActivityAttributes.ContentState? {
+        let now = nowProvider()
+        let hasActiveApproval = pendingApproval.map { !$0.isExpired(at: now) } ?? false
+        let targetCategory: ZDRLiveActivityTargetCategory
+        switch activeTarget {
+        case .zdrCloud:
+            targetCategory = .zdrCloud
+        case .cloudSandbox:
+            targetCategory = .cloudSandbox
+        case .pairedHarness, .loopback:
+            targetCategory = .pairedComputer
+        }
+        let hasGeneratingImage = messages.last?.generatedImages.contains(where: \.isGenerating) == true
+        let hasActiveToolCalls = messages.last?.toolCalls.contains(where: \.isRunning) == true
+        let hasLiveStreamingText = !streamingDraft.text.isEmpty
+        let hostedStore = hostedAgentStoreStorage
+        let input = ZDRLiveActivityInput(
+            isGenerating: isGenerating,
+            hasGeneratingImage: hasGeneratingImage,
+            hasActiveToolCalls: hasActiveToolCalls,
+            hasLiveStreamingText: hasLiveStreamingText,
+            activeStatusVerb: activeStatusVerb,
+            activeTargetCategory: targetCategory,
+            hasPendingApproval: hasActiveApproval,
+            isHostedAgentStreaming: hostedStore?.isStreaming == true,
+            isHostedAgentProvisioning: hostedStore?.agent?.state.isProvisioning == true,
+            hasHostedAgentPendingApproval: hostedStore.map { !$0.pendingApprovals.isEmpty } ?? false
+        )
+        return ZDRLiveActivitySnapshotBuilder.buildContentState(
+            from: input,
+            startedAt: startedAt ?? now
+        )
+    }
+
     // MARK: - Private Dependencies & Tasks
 
     private let keychain: any KeychainStorage
@@ -1435,7 +1505,7 @@ public final class HarnessCoordinator {
     @ObservationIgnored private var sandboxWorkspaceFilesCache: [String: [WorkspaceFileEntry]] = [:]
     @ObservationIgnored private var activeSandboxEventSubscriptions: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var lastSyncedVaultMode: ZDRStorageMode?
-    @ObservationIgnored private var hostedAgentStoreStorage: HostedAgentStore?
+    @ObservationIgnored internal var hostedAgentStoreStorage: HostedAgentStore?
     @ObservationIgnored private var hostedAgentStoreKey: String?
     @ObservationIgnored private var cachedVoiceLanguages: [ZDRVoiceLanguageOption]?
     @ObservationIgnored private var deliveredNotificationDedupKeys: Set<String> = []
@@ -1520,10 +1590,11 @@ public final class HarnessCoordinator {
         self.appReleaseFetcher = appReleaseFetcher
         self.currentAppVersionProvider = currentAppVersionProvider
         self.nowProvider = nowProvider
+        let resolvedPreferredLanguagesProvider = preferredLanguagesProvider ?? { Locale.preferredLanguages }
+        self.preferredLanguagesProvider = resolvedPreferredLanguagesProvider
         self.keyboardLanguageProvider = keyboardLanguageProvider ?? {
-            Locale.preferredLanguages.first
+            resolvedPreferredLanguagesProvider().first
         }
-        self.preferredLanguagesProvider = preferredLanguagesProvider ?? { Locale.preferredLanguages }
         self.supportedVoiceLocalesProvider = supportedVoiceLocalesProvider ?? { nil }
         self.voiceLanguageOptionsProvider = voiceLanguageOptionsProvider ?? {
             ZDRVoiceLanguageCatalog.availableOnDeviceOptions()
@@ -2173,6 +2244,7 @@ public final class HarnessCoordinator {
     /// transcribed segments cleanly and restarts in the newly chosen language with zero text loss.
     public func setVoiceLanguage(_ selection: ZDRVoiceLanguageSelection) {
         let wasDictating = isDictating
+        detectedVoiceLocale = nil
         voiceLanguageSelection = selection
         guard wasDictating else { return }
 
@@ -2223,9 +2295,46 @@ public final class HarnessCoordinator {
 
         let engine = voiceDictationEngine
         let locale = resolvedVoiceLocale
+        let isAutomatic = voiceLanguageSelection == .automatic
+        let preferred = preferredLanguagesProvider()
+        let recent = recentDetectedVoiceLocales
+        let cachedLocales: Set<Locale>? = cachedVoiceLanguages.map { Set($0.map(\.locale)) }
+        let injectedSupported = supportedVoiceLocalesProvider()
+        let optionsProvider = voiceLanguageOptionsProvider
+
         dictationTask = Task { [weak self] in
             do {
-                let stream = engine.startDictation(locale: locale)
+                let automaticCandidates: [Locale]
+                if !isAutomatic {
+                    automaticCandidates = []
+                } else if let knownLocales = cachedLocales ?? injectedSupported {
+                    automaticCandidates = ZDRVoiceLanguageCatalog.automaticCandidateLocales(
+                        preferredLanguages: preferred,
+                        recentDetectedIdentifiers: recent,
+                        supportedLocales: knownLocales,
+                        onDeviceCheck: { _ in true }
+                    )
+                } else {
+                    let loadedOptions = await withCheckedContinuation { continuation in
+                        DispatchQueue.global(qos: .utility).async {
+                            continuation.resume(returning: optionsProvider())
+                        }
+                    }
+                    try Task.checkCancellation()
+                    guard let self, self.dictationGeneration == generation else { return }
+                    self.cachedVoiceLanguages = loadedOptions
+                    automaticCandidates = ZDRVoiceLanguageCatalog.automaticCandidateLocales(
+                        preferredLanguages: preferred,
+                        recentDetectedIdentifiers: recent,
+                        supportedLocales: Set(loadedOptions.map(\.locale)),
+                        onDeviceCheck: { _ in true }
+                    )
+                }
+
+                let stream = engine.startDictation(
+                    locale: locale,
+                    automaticLanguageCandidates: automaticCandidates
+                )
                 for try await event in stream {
                     try Task.checkCancellation()
                     guard let self, self.dictationGeneration == generation else { return }
@@ -2242,6 +2351,13 @@ public final class HarnessCoordinator {
                         self.composerDraft = self.voiceTranscriptAccumulator.applyPartial(partial)
                     case .finalTranscript(let finalText):
                         self.composerDraft = self.voiceTranscriptAccumulator.applyFinal(finalText)
+                    case .detectedLocale(let detected):
+                        if self.voiceLanguageSelection == .automatic {
+                            self.detectedVoiceLocale = detected
+                            self.recordRecentDetectedVoiceLocale(detected)
+                        }
+                    case .revisedSegment(let revised):
+                        self.composerDraft = self.voiceTranscriptAccumulator.replaceCurrentUtterance(revised)
                     case .stopped:
                         self.composerDraft = self.voiceTranscriptAccumulator.commitCurrentSegment()
                         self.stopDictationTimer()
@@ -2341,8 +2457,15 @@ public final class HarnessCoordinator {
         dictationStopTask = Task { [weak self] in
             await engine.stopDictation()
             guard let self, self.dictationGeneration == generation else { return }
-            // Allow any already-yielded trailing `.finalTranscript` event to be consumed on MainActor.
-            await Task.yield()
+            // Drain all already-yielded trailing events (`.detectedLocale`, `.revisedSegment`,
+            // `.finalTranscript`, `.stopped`) on MainActor before cancelling any stream that
+            // did not close automatically on `stopDictation()`.
+            for _ in 0..<16 {
+                if !self.isStoppingDictation || self.dictationGeneration != generation {
+                    break
+                }
+                await Task.yield()
+            }
             guard self.dictationGeneration == generation else { return }
             self.composerDraft = self.voiceTranscriptAccumulator.commitCurrentSegment()
             self.isStoppingDictation = false
@@ -2388,6 +2511,21 @@ public final class HarnessCoordinator {
             await dictationStopTask?.value
         }
         await sendDraft()
+    }
+
+    private func recordRecentDetectedVoiceLocale(_ locale: Locale) {
+        let canonical = ZDRVoiceLanguageCatalog.canonicalBCP47(locale.identifier)
+        guard !canonical.isEmpty else { return }
+        let lower = canonical.lowercased()
+        var updated = recentDetectedVoiceLocales.filter { $0.lowercased() != lower }
+        updated.insert(canonical, at: 0)
+        if updated.count > 8 {
+            updated = Array(updated.prefix(8))
+        }
+        recentDetectedVoiceLocales = updated
+        if !suppressPreferencePersistence {
+            userDefaults.set(updated, forKey: PrefKey.recentVoiceLocales)
+        }
     }
 
     private func startDictationTimer(generation: UInt64) {
@@ -7273,6 +7411,9 @@ public final class HarnessCoordinator {
         lastResponseMeta = nil
         bannerError = nil
         dictationError = nil
+        detectedVoiceLocale = nil
+        recentDetectedVoiceLocales = []
+        userDefaults.removeObject(forKey: PrefKey.recentVoiceLocales)
         activeHarnessSessionID = nil
         clearHarnessAgentState()
         clearApprovalState()
@@ -7672,7 +7813,9 @@ public final class HarnessCoordinator {
         static let connectionPreferences = "zdr.pref.connectionPreferencesByHarness"
         static let onboardingCompleted = "zdr.onboardingCompleted.v1"
         static let voiceLanguageSelection = "sh.zdr.voiceLanguageSelection"
+        static let recentVoiceLocales = "sh.zdr.recentVoiceLocales"
         static let notificationPreferences = "sh.zdr.notificationPreferences"
+        static let liveActivitiesEnabled = "sh.zdr.liveActivitiesEnabled"
         static let updateLastCheckedAt = "sh.zdr.appUpdate.lastCheckedAt"
         static let updateLastKnownAppVersion = "sh.zdr.appUpdate.lastKnownAppVersion"
         static let updateFirstObservedVersionKey = "sh.zdr.appUpdate.firstObservedVersionKey"
@@ -7715,6 +7858,9 @@ public final class HarnessCoordinator {
         if userDefaults.object(forKey: PrefKey.hapticsEnabled) != nil {
             hapticsEnabled = userDefaults.bool(forKey: PrefKey.hapticsEnabled)
         }
+        if userDefaults.object(forKey: PrefKey.liveActivitiesEnabled) != nil {
+            liveActivitiesEnabled = userDefaults.bool(forKey: PrefKey.liveActivitiesEnabled)
+        }
         if userDefaults.object(forKey: PrefKey.lockWithFaceID) != nil {
             lockWithFaceID = userDefaults.bool(forKey: PrefKey.lockWithFaceID)
         }
@@ -7742,6 +7888,19 @@ public final class HarnessCoordinator {
         if let rawVoiceLang = userDefaults.string(forKey: PrefKey.voiceLanguageSelection) {
             voiceLanguageSelection = ZDRVoiceLanguageSelection(rawStorageValue: rawVoiceLang)
         }
+        if let storedRecentVoiceLocales = userDefaults.stringArray(forKey: PrefKey.recentVoiceLocales) {
+            var cleaned: [String] = []
+            var seen: Set<String> = []
+            for raw in storedRecentVoiceLocales {
+                let canonical = ZDRVoiceLanguageCatalog.canonicalBCP47(raw)
+                let key = canonical.lowercased()
+                guard !canonical.isEmpty, !seen.contains(key) else { continue }
+                seen.insert(key)
+                cleaned.append(canonical)
+                if cleaned.count >= 8 { break }
+            }
+            recentDetectedVoiceLocales = cleaned
+        }
         if let notifData = userDefaults.data(forKey: PrefKey.notificationPreferences),
            let decodedPrefs = try? JSONDecoder().decode(ZDRNotificationPreferences.self, from: notifData) {
             notificationPreferences = decodedPrefs
@@ -7755,12 +7914,18 @@ public final class HarnessCoordinator {
         userDefaults.set(historyPolicy.rawValue, forKey: PrefKey.historyPolicy)
         userDefaults.set(appearance.rawValue, forKey: PrefKey.appearance)
         userDefaults.set(hapticsEnabled, forKey: PrefKey.hapticsEnabled)
+        userDefaults.set(liveActivitiesEnabled, forKey: PrefKey.liveActivitiesEnabled)
         userDefaults.set(lockWithFaceID, forKey: PrefKey.lockWithFaceID)
         userDefaults.set(requireBiometricsForHighRisk, forKey: PrefKey.requireBiometricsForHighRisk)
         userDefaults.set(disableKeyboardLearning, forKey: PrefKey.disableKeyboardLearning)
         let encodedPrefs = connectionPreferencesByHarness.mapValues(\.rawValue)
         userDefaults.set(encodedPrefs, forKey: PrefKey.connectionPreferences)
         userDefaults.set(voiceLanguageSelection.rawStorageValue, forKey: PrefKey.voiceLanguageSelection)
+        if recentDetectedVoiceLocales.isEmpty {
+            userDefaults.removeObject(forKey: PrefKey.recentVoiceLocales)
+        } else {
+            userDefaults.set(recentDetectedVoiceLocales, forKey: PrefKey.recentVoiceLocales)
+        }
         if let encodedNotif = try? JSONEncoder().encode(notificationPreferences) {
             userDefaults.set(encodedNotif, forKey: PrefKey.notificationPreferences)
         }

@@ -5205,7 +5205,10 @@ struct ZDRAppViewCoverageTests {
         store.draft = "Prefix"
 
         let engine = CoverageMockVoiceDictationEngine()
-        let controller = HostedAgentVoiceDictationController(engine: engine)
+        let controller = HostedAgentVoiceDictationController(
+            engine: engine,
+            candidatesProvider: { _ in [Locale(identifier: "en-US"), Locale(identifier: "it-IT")] }
+        )
         #expect(!controller.isDictating)
 
         // Toggle -> start -> stream started, audioLevel, partial, final, stopped

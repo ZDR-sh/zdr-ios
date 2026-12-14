@@ -1286,7 +1286,7 @@ struct Build17AppAuditFixesTests {
         // Now decline without throwing (false): also latches requiresManualUnlockRetry = true
         gate.setOutcome(.success(false))
         controller.handleScenePhaseChange(.active)
-        for _ in 0..<100 where gate.callCount < 2 {
+        for _ in 0..<100 where gate.callCount < 2 || !controller.requiresManualUnlockRetry {
             try? await Task.sleep(for: .milliseconds(20))
         }
         #expect(gate.callCount == 2)

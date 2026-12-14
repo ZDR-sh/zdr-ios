@@ -46,6 +46,7 @@ struct UITextComplianceTests {
         let repoRoot = try resolveRepoRoot()
         let uiRoots = [
             repoRoot.appendingPathComponent("ZDRApp/App"),
+            repoRoot.appendingPathComponent("ZDRLiveActivityExtension"),
             repoRoot.appendingPathComponent("Packages/ZDRKit/Sources/ZDRDesignSystem")
         ]
 
@@ -476,12 +477,14 @@ struct UITextComplianceTests {
         #expect(byType["NSPrivacyAccessedAPICategoryUserDefaults"]?.contains("CA92.1") == true)
         #expect(byType["NSPrivacyAccessedAPICategoryFileTimestamp"]?.contains("C617.1") == true)
 
-        // 3. Build 17 version verification in project.pbxproj, scheme test coverage, Required Reason API ban,
+        // 3. Build 18 version verification in project.pbxproj, scheme test coverage, Required Reason API ban,
         // lock-screen router guard & zero remote push registration without entitlement
         let pbxprojURL = repoRoot.appendingPathComponent("ZDRApp.xcodeproj/project.pbxproj")
         let pbxproj = try String(contentsOf: pbxprojURL, encoding: .utf8)
-        #expect(pbxproj.contains("CURRENT_PROJECT_VERSION = 17;"))
-        #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 16;"))
+        #expect(pbxproj.contains("CURRENT_PROJECT_VERSION = 18;"))
+        #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 17;"))
+        #expect(pbxproj.contains("sh.zdr.ios.live-activity"))
+        #expect(pbxproj.contains("ZDRLiveActivityExtension.appex"))
 
         let schemeURL = repoRoot.appendingPathComponent(
             "ZDRApp.xcodeproj/xcshareddata/xcschemes/ZDRApp.xcscheme"
@@ -562,6 +565,7 @@ struct UITextComplianceTests {
         let infoDict = try #require(infoObj as? [String: Any])
         #expect(infoDict["ITSAppUsesNonExemptEncryption"] as? Bool == false)
         #expect(infoDict["CADisableMinimumFrameDurationOnPhone"] as? Bool == true)
+        #expect(infoDict["NSSupportsLiveActivities"] as? Bool == true)
 
         let requiredUsageKeys = [
             "NSCameraUsageDescription",
@@ -661,6 +665,64 @@ struct UITextComplianceTests {
         #expect(actionExecutorSrc.contains("requestFullAccessToReminders()"))
         #expect(actionExecutorSrc.contains("requestWriteOnlyAccessToEvents()"))
         #expect(!actionExecutorSrc.contains("requestFullAccessToEvents"))
+
+        // 11. Build 18 ZDRLiveActivityExtension plist, privacy manifest, zero-PII & copy compliance
+        let extInfoURL = repoRoot.appendingPathComponent("ZDRLiveActivityExtension/Info.plist")
+        let extInfoData = try Data(contentsOf: extInfoURL)
+        let extInfoObj = try PropertyListSerialization.propertyList(from: extInfoData, format: nil)
+        let extInfoDict = try #require(extInfoObj as? [String: Any])
+        #expect(extInfoDict["CFBundlePackageType"] as? String == "XPC!")
+        #expect(extInfoDict["CFBundleShortVersionString"] as? String == "$(MARKETING_VERSION)")
+        #expect(extInfoDict["CFBundleVersion"] as? String == "$(CURRENT_PROJECT_VERSION)")
+        let extNSExtension = try #require(extInfoDict["NSExtension"] as? [String: Any])
+        #expect(extNSExtension["NSExtensionPointIdentifier"] as? String == "com.apple.widgetkit-extension")
+
+        let extPrivacyURL = repoRoot.appendingPathComponent("ZDRLiveActivityExtension/PrivacyInfo.xcprivacy")
+        let extPrivacyData = try Data(contentsOf: extPrivacyURL)
+        let extPrivacyObj = try PropertyListSerialization.propertyList(from: extPrivacyData, format: nil)
+        let extPrivacyDict = try #require(extPrivacyObj as? [String: Any])
+        #expect(extPrivacyDict["NSPrivacyTracking"] as? Bool == false)
+        #expect((extPrivacyDict["NSPrivacyTrackingDomains"] as? [Any])?.isEmpty == true)
+        #expect((extPrivacyDict["NSPrivacyCollectedDataTypes"] as? [Any])?.isEmpty == true)
+
+        let extSwiftFiles = collectFiles(
+            under: repoRoot.appendingPathComponent("ZDRLiveActivityExtension"),
+            pathExtension: "swift"
+        )
+        #expect(extSwiftFiles.count >= 2)
+        let forbiddenPrivateAccessTokens = [
+            "composerDraft",
+            "commandPreview",
+            "prompt",
+            "reply",
+            "email",
+            "UserDefaults",
+            "Keychain"
+        ]
+        for file in extSwiftFiles {
+            let source = try String(contentsOf: file, encoding: .utf8)
+            let codeOnly = stripLineComments(from: source)
+            #expect(!codeOnly.localizedCaseInsensitiveContains("iphone"), "Forbidden 'iPhone' in \(file.lastPathComponent)")
+            #expect(!source.contains("\u{2014}"), "Forbidden em dash in \(file.lastPathComponent)")
+            #expect(!source.contains("\u{2192}"), "Forbidden right arrow in \(file.lastPathComponent)")
+            for scalar in source.unicodeScalars {
+                #expect(
+                    !scalar.properties.isEmojiPresentation && !(0x1F300...0x1FAFF).contains(scalar.value),
+                    "Forbidden emoji scalar in \(file.lastPathComponent)"
+                )
+            }
+            for token in forbiddenPrivateAccessTokens {
+                #expect(
+                    !codeOnly.localizedCaseInsensitiveContains(token),
+                    "Forbidden private user data reference '\(token)' in \(file.lastPathComponent)"
+                )
+            }
+            for literal in extractStringLiterals(from: source) {
+                #expect(!literal.localizedCaseInsensitiveContains("iphone"), "Forbidden 'iPhone' literal in \(file.lastPathComponent): \(literal)")
+                let issues = auditUserText(literal, context: file.lastPathComponent)
+                #expect(issues.isEmpty, "Live Activity copy violations:\n\(issues.joined(separator: "\n"))")
+            }
+        }
     }
 
     // MARK: - Helpers
@@ -769,6 +831,18 @@ struct UITextComplianceTests {
             searchStart = source.index(after: closeBracket)
         }
         return phrases
+    }
+
+    private func stripLineComments(from source: String) -> String {
+        source
+            .components(separatedBy: .newlines)
+            .map { line in
+                if let range = line.range(of: "//") {
+                    return String(line[..<range.lowerBound])
+                }
+                return line
+            }
+            .joined(separator: "\n")
     }
 
     private func resolveRepoRoot() throws -> URL {
