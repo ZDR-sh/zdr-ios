@@ -976,7 +976,7 @@ struct Build17AuditFixesTests {
     @Test("HostedAgentStore enforces burnGeneration, statusSummary precedence, pagination, 3-attempt bounded resync, lifecycle 401 stop, and single notification auth")
     @MainActor
     func hostedAgentStoreAndTransportFixes() async throws {
-        let product = HostedAgentProduct(feeEUR: "20.00", allowanceTokens: 1_000_000, period: "month", model: "hermes")
+        let product = HostedAgentProduct(feeEUR: "20.00", period: "month", model: "hermes")
         let agent = HostedAgent(id: "ag-1", name: "Atlas", state: .ready, conversationID: "c1", health: .healthy)
         let home = HostedAgentHome(agent: agent, product: product, kinds: [], defaultKind: "hermes")
         let transport = B17MockHostedAgentTransport(home: home)
@@ -1217,7 +1217,7 @@ struct Build17AuditFixesTests {
     @MainActor
     func lifecyclePollSandboxSubscriptionAndCancellationFixes() async throws {
         // 1. HostedAgentStore pollLifecycleOnce: .starting -> .ready triggers refreshAll; 401 stops polling & signs out
-        let product = HostedAgentProduct(feeEUR: "20.00", allowanceTokens: 1_000_000, period: "month", model: "hermes")
+        let product = HostedAgentProduct(feeEUR: "20.00", period: "month", model: "hermes")
         let startingAgent = HostedAgent(id: "ag-boot", name: "Boot", state: .starting, conversationID: "c-boot", health: .healthy)
         let readyAgent = HostedAgent(id: "ag-boot", name: "Boot", state: .ready, conversationID: "c-boot", health: .healthy)
         let startingHome = HostedAgentHome(agent: startingAgent, product: product, kinds: [], defaultKind: "hermes")

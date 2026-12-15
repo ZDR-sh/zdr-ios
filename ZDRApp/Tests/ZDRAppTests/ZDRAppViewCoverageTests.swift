@@ -4070,9 +4070,6 @@ struct ZDRAppViewCoverageTests {
     @Test @MainActor func accountHubViewAndSheetAllStatesCoverage() async throws {
         #expect(AccountHubView.AuthModal.deviceLogin.id == "deviceLogin")
         #expect(AccountHubView.AuthModal.apiKey.id == "apiKey")
-        #expect(AccountHubView.formattedResetLabel("2027-01-01T00:00:00Z").hasPrefix("Resets "))
-        #expect(!AccountHubView.formattedResetLabel("2027-01-01T00:00:00Z").contains("T00:00:00Z"))
-        #expect(AccountHubView.formattedResetLabel("next month") == "Resets next month")
 
         // Verify RootCanvasUIState modal sheet routing for Build 14 sheets
         #expect(RootCanvasUIState.modalSheet(from: .accountHub) == .accountHub)
@@ -6259,7 +6256,7 @@ private actor CoverageNilAgentTransport: HostedAgentTransport {
     func fetchHome() async throws -> HostedAgentHome {
         HostedAgentHome(
             agent: nil,
-            product: HostedAgentProduct(feeEUR: "0.00", allowanceTokens: 1_000_000, period: "month", model: "glm-5.3"),
+            product: HostedAgentProduct(feeEUR: "0.00", period: "month", model: "glm-5.3"),
             kinds: [HostedAgentKind(id: "agent", name: "Hosted agent")],
             defaultKind: "agent"
         )
@@ -6276,7 +6273,7 @@ private actor CoverageNilAgentTransport: HostedAgentTransport {
         }
         return HostedAgentHome(
             agent: HostedAgent(id: "ag-new", name: name, purpose: purpose, state: .ready, kind: "agent", health: .healthy),
-            product: HostedAgentProduct(feeEUR: "0.00", allowanceTokens: 1_000_000, period: "month", model: "glm-5.3"),
+            product: HostedAgentProduct(feeEUR: "0.00", period: "month", model: "glm-5.3"),
             kinds: [HostedAgentKind(id: "agent", name: "Hosted agent")],
             defaultKind: "agent"
         )
@@ -6390,7 +6387,7 @@ private actor CoverageMockHostedAgentTransport: HostedAgentTransport {
         }
         return HostedAgentHome(
             agent: currentAgent,
-            product: HostedAgentProduct(feeEUR: "0.00", allowanceTokens: 1_000_000, period: "month", model: "glm-5.3"),
+            product: HostedAgentProduct(feeEUR: "0.00", period: "month", model: "glm-5.3"),
             kinds: [HostedAgentKind(id: "agent", name: "Hosted agent")],
             defaultKind: "agent"
         )
@@ -6418,7 +6415,7 @@ private actor CoverageMockHostedAgentTransport: HostedAgentTransport {
         currentAgent = created
         return HostedAgentHome(
             agent: created,
-            product: HostedAgentProduct(feeEUR: "0.00", allowanceTokens: 1_000_000, period: "month", model: "glm-5.3"),
+            product: HostedAgentProduct(feeEUR: "0.00", period: "month", model: "glm-5.3"),
             kinds: [HostedAgentKind(id: "agent", name: "Hosted agent")],
             defaultKind: "agent"
         )

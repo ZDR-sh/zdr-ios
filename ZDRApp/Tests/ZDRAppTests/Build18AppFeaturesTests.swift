@@ -182,7 +182,7 @@ private actor Build18StubHostedAgentTransport: HostedAgentTransport {
     func fetchHome() async throws -> HostedAgentHome {
         HostedAgentHome(
             agent: nil,
-            product: HostedAgentProduct(feeEUR: "0.00", allowanceTokens: 1_000_000, period: "month", model: "glm-5.3"),
+            product: HostedAgentProduct(feeEUR: "0.00", period: "month", model: "glm-5.3"),
             kinds: [HostedAgentKind(id: "agent", name: "Hosted agent")],
             defaultKind: "agent"
         )
@@ -192,7 +192,7 @@ private actor Build18StubHostedAgentTransport: HostedAgentTransport {
         let agent = HostedAgent(id: "ag-b18", name: name, purpose: purpose, state: .ready, kind: "agent", conversationID: "c-b18", health: .healthy)
         return HostedAgentHome(
             agent: agent,
-            product: HostedAgentProduct(feeEUR: "0.00", allowanceTokens: 1_000_000, period: "month", model: "glm-5.3"),
+            product: HostedAgentProduct(feeEUR: "0.00", period: "month", model: "glm-5.3"),
             kinds: [HostedAgentKind(id: "agent", name: "Hosted agent")],
             defaultKind: "agent"
         )

@@ -1754,7 +1754,7 @@ struct Build16VoiceNotificationsReleaseAndFixesTests {
         #expect(lowRiskChallenge.allowsSessionRuleGrant(isCloudSandbox: true) == false)
 
         // 7. [P1] HostedAgentStore: refreshIfIdle, transitions cleared on delete & nil agent, biometric ordering
-        let product = HostedAgentProduct(feeEUR: "29", allowanceTokens: 1_000_000, period: "month", model: "hermes")
+        let product = HostedAgentProduct(feeEUR: "29", period: "month", model: "hermes")
         let agent = HostedAgent(id: "ag-b16", name: "Hermes", state: .ready, health: .healthy)
         let home = HostedAgentHome(agent: agent, product: product, kinds: [], defaultKind: "hermes")
         let sampleTransitions = [HostedAgentTransition(at: "2026-12-12T00:00:00Z", state: "ready", reason: "ok", health: "healthy")]

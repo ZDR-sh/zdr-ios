@@ -81,7 +81,7 @@ public struct HostedAgentHome: Codable, Sendable, Equatable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         agent = try container.decodeIfPresent(HostedAgent.self, forKey: .agent)
         product = try container.decodeIfPresent(HostedAgentProduct.self, forKey: .product)
-            ?? HostedAgentProduct(feeEUR: "0.00", allowanceTokens: 0, period: "", model: "")
+            ?? HostedAgentProduct(feeEUR: "0.00", period: "", model: "")
         kinds = try container.decodeIfPresent([HostedAgentKind].self, forKey: .kinds) ?? []
         defaultKind = try container.decodeIfPresent(String.self, forKey: .defaultKind) ?? "hermes"
     }
@@ -89,20 +89,17 @@ public struct HostedAgentHome: Codable, Sendable, Equatable {
 
 public struct HostedAgentProduct: Codable, Sendable, Equatable {
     public var feeEUR: String
-    public var allowanceTokens: Int64
     public var period: String
     public var model: String
 
-    public init(feeEUR: String, allowanceTokens: Int64, period: String, model: String) {
+    public init(feeEUR: String, period: String, model: String) {
         self.feeEUR = feeEUR
-        self.allowanceTokens = allowanceTokens
         self.period = period
         self.model = model
     }
 
     private enum CodingKeys: String, CodingKey {
         case feeEUR = "fee_eur"
-        case allowanceTokens = "allowance_tokens"
         case period
         case model
     }
@@ -110,7 +107,6 @@ public struct HostedAgentProduct: Codable, Sendable, Equatable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         feeEUR = try container.decodeIfPresent(String.self, forKey: .feeEUR) ?? "0.00"
-        allowanceTokens = try container.decodeIfPresent(Int64.self, forKey: .allowanceTokens) ?? 0
         period = try container.decodeIfPresent(String.self, forKey: .period) ?? ""
         model = try container.decodeIfPresent(String.self, forKey: .model) ?? ""
     }

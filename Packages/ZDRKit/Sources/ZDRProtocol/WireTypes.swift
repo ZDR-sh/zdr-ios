@@ -3721,44 +3721,16 @@ public struct ZdrAccountProfile: Codable, Sendable, Equatable {
     }
 }
 
-public struct ZdrUsagePlanAllowance: Codable, Sendable, Equatable {
-    public let used: Int64
-    public let limit: Int64
-    public let resetAt: String
-
-    private enum CodingKeys: String, CodingKey {
-        case used
-        case limit
-        case resetAt = "reset_at"
-    }
-
-    public init(used: Int64 = 0, limit: Int64 = 0, resetAt: String = "") {
-        self.used = used
-        self.limit = limit
-        self.resetAt = resetAt
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        used = try c.decodeIfPresent(Int64.self, forKey: .used) ?? 0
-        limit = try c.decodeIfPresent(Int64.self, forKey: .limit) ?? 0
-        resetAt = try c.decodeIfPresent(String.self, forKey: .resetAt) ?? ""
-    }
-}
-
 public struct ZdrUsagePlan: Codable, Sendable, Equatable {
     public let code: String
-    public let allowance: ZdrUsagePlanAllowance
 
-    public init(code: String = "", allowance: ZdrUsagePlanAllowance = ZdrUsagePlanAllowance()) {
+    public init(code: String = "") {
         self.code = code
-        self.allowance = allowance
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         code = try c.decodeIfPresent(String.self, forKey: .code) ?? ""
-        allowance = try c.decodeIfPresent(ZdrUsagePlanAllowance.self, forKey: .allowance) ?? ZdrUsagePlanAllowance()
     }
 }
 

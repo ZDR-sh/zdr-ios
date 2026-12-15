@@ -1271,7 +1271,7 @@ struct Build13CloudSandboxAndPerfTests {
             connector: connectorFastLAN,
             allowLoopbackForTesting: true,
             autoReconnectEnabled: false,
-            happyEyeballsHeadStartSeconds: 0.4
+            happyEyeballsHeadStartSeconds: 1.5
         )
         try await fastLANTransport.connect()
         if case .remoteLAN = fastLANTransport.mode {} else {

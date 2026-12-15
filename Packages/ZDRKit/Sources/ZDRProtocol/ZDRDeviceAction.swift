@@ -246,6 +246,12 @@ public enum ZDRDeviceActionParser: Sendable {
         guard markdown.contains("```") else {
             return ZDRParsedMessageActions(cleanedMarkdown: markdown, actions: [])
         }
+        // Fast path: without a case-insensitive "zdr-" substring (or a streaming partial
+        // opening directive fence on the final line), no fenced directive can match.
+        if !containsCaseInsensitiveZDRDash(markdown)
+            && !(isStreaming && lastLineStartsPartialDirectiveFence(markdown)) {
+            return ZDRParsedMessageActions(cleanedMarkdown: markdown, actions: [])
+        }
 
         let lines = splitLinesPreservingStructure(markdown)
         var outputLines: [String] = []
@@ -307,18 +313,56 @@ public enum ZDRDeviceActionParser: Sendable {
             }
         }
 
+        if actions.isEmpty && activeDirective == nil && outputLines.count == lines.count {
+            return ZDRParsedMessageActions(cleanedMarkdown: markdown, actions: [])
+        }
         let joined = outputLines.joined(separator: "\n")
-        let cleaned = actions.isEmpty && activeDirective == nil && outputLines.count == lines.count
-            ? markdown
-            : collapseBlankLines(joined)
-        return ZDRParsedMessageActions(cleanedMarkdown: cleaned, actions: actions)
+        return ZDRParsedMessageActions(cleanedMarkdown: collapseBlankLines(joined), actions: actions)
     }
 
     // MARK: - Fence Line Scanning Helpers
 
+    private static func containsCaseInsensitiveZDRDash(_ text: String) -> Bool {
+        var copy = text
+        return copy.withUTF8 { bytes in
+            let count = bytes.count
+            guard count >= 4 else { return false }
+            let upper = count - 4
+            var i = 0
+            while i <= upper {
+                let b0 = bytes[i]
+                if (b0 == 0x7A || b0 == 0x5A)
+                    && (bytes[i + 1] == 0x64 || bytes[i + 1] == 0x44)
+                    && (bytes[i + 2] == 0x72 || bytes[i + 2] == 0x52)
+                    && bytes[i + 3] == 0x2D
+                {
+                    return true
+                }
+                i += 1
+            }
+            return false
+        }
+    }
+
+    private static func lastLineStartsPartialDirectiveFence(_ text: String) -> Bool {
+        let lastLine: String
+        if let breakIdx = text.lastIndex(where: { $0 == "\n" || $0 == "\r" }) {
+            lastLine = String(text[text.index(after: breakIdx)...])
+        } else {
+            lastLine = text
+        }
+        guard let opening = parseOpeningFence(lastLine) else { return false }
+        return isPartialDirectiveHeaderPrefix(opening.tag)
+    }
+
     private static func splitLinesPreservingStructure(_ text: String) -> [String] {
-        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
+        let normalized: String
+        if text.utf8.contains(0x0D) {
+            normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+        } else {
+            normalized = text
+        }
         return normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
     }
 

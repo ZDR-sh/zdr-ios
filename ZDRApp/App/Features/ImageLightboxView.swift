@@ -696,9 +696,21 @@ struct ImageLightboxView: View {
         }
     }
 
+    private nonisolated static let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+
+    nonisolated static func isPNGData(_ data: Data) -> Bool {
+        data.count >= 8 && data.starts(with: pngSignature)
+    }
+
     @discardableResult
     static func copyPNGToPasteboard(uiImage: UIImage?, fallbackData: Data) -> Bool {
-        guard let pngBytes = uiImage?.pngData() ?? (fallbackData.isEmpty ? nil : fallbackData) else {
+        let pngBytes: Data?
+        if isPNGData(fallbackData) {
+            pngBytes = fallbackData
+        } else {
+            pngBytes = uiImage?.pngData() ?? (fallbackData.isEmpty ? nil : fallbackData)
+        }
+        guard let pngBytes else {
             return false
         }
         let expiry = Date().addingTimeInterval(120)

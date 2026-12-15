@@ -223,7 +223,8 @@ struct SettingsSheetView: View {
                 HostedAgentView(
                     store: coordinator.hostedAgentStore(),
                     onRequestSignIn: performOpenDeviceLoginModal,
-                    disableKeyboardLearning: coordinator.disableKeyboardLearning
+                    disableKeyboardLearning: coordinator.disableKeyboardLearning,
+                    isSignedInWithAccountKey: coordinator.isCloudSignedIn
                 )
                 .navigationTitle("Hosted agent")
                 .navigationBarTitleDisplayMode(.inline)

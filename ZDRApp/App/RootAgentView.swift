@@ -478,7 +478,8 @@ struct RootAgentView: View {
                 onRequestSignIn: {
                     canvasState.queueDeviceLoginAfterSheetDismiss(on: coordinator)
                 },
-                disableKeyboardLearning: coordinator.disableKeyboardLearning
+                disableKeyboardLearning: coordinator.disableKeyboardLearning,
+                isSignedInWithAccountKey: coordinator.isCloudSignedIn
             )
         case .accountHub:
             AccountHubSheetView(
@@ -2222,10 +2223,13 @@ struct IsolatedComposerBarView: View {
                 ZDRSlashCommandBar(commands: matchedSlashCommands, onSelect: { handleExecuteSlashCommand($0) })
                     .padding(.horizontal, ZDRSpacing.screenMargin)
                     .transition(.opacity)
-            } else if !matchedWorkspaceFiles.isEmpty {
-                ZDRWorkspaceFileBar(files: matchedWorkspaceFiles, onSelect: { handleSelectWorkspaceFile($0) })
-                    .padding(.horizontal, ZDRSpacing.screenMargin)
-                    .transition(.opacity)
+            } else {
+                let matchedFiles = matchedWorkspaceFiles
+                if !matchedFiles.isEmpty {
+                    ZDRWorkspaceFileBar(files: matchedFiles, onSelect: { handleSelectWorkspaceFile($0) })
+                        .padding(.horizontal, ZDRSpacing.screenMargin)
+                        .transition(.opacity)
+                }
             }
 
             composerRow
@@ -3352,7 +3356,6 @@ struct IsolatedConversationStreamView: View {
         } == true
         let isFindPresented = canvasState.findState.isPresented
         let activeFindMatchID = isFindPresented ? canvasState.findState.activeMatchMessageID : nil
-        let matchedIDSet: Set<String> = isFindPresented ? Set(canvasState.findState.matchedMessageIDs) : []
         let activeFindQuery = isFindPresented ? canvasState.findState.query : ""
         let copiedMessageID = canvasState.copiedMessageID
         let allDeviceActionStates = canvasState.deviceActionStates
@@ -3388,7 +3391,7 @@ struct IsolatedConversationStreamView: View {
                 LazyVStack(alignment: .leading, spacing: ZDRSpacing.turnGap) {
                     ForEach(Array(messages.enumerated()), id: \.element.id) { index, message in
                         let isActiveMatch = activeFindMatchID == message.id
-                        let rowHighlightQuery: String? = (isFindPresented && matchedIDSet.contains(message.id))
+                        let rowHighlightQuery: String? = (isFindPresented && isActiveMatch)
                             ? activeFindQuery
                             : nil
                         let animateEntrance = message.role == .user
@@ -3610,8 +3613,14 @@ struct ConversationRowActionHandler {
     }
 
     func copyGeneratedImage(_ data: Data) {
+        if ImageLightboxView.isPNGData(data) {
+            if ImageLightboxView.copyPNGToPasteboard(uiImage: nil, fallbackData: data) {
+                onSelectionHaptic()
+            }
+            return
+        }
         let image = ZDRDecodedImageCache.shared.image(
-            forKey: "copy-gen-\(data.hashValue)",
+            forKey: "copy-gen-\(ZDRDecodedImageCache.fastFingerprint(for: data))",
             data: data,
             bucket: .full
         ) ?? UIImage(data: data)
@@ -4256,6 +4265,7 @@ struct StreamFloatingOverlayView: View {
     let onScrollToBottom: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
     @State private var isScrollOrbPulseBright = false
 
     private var hasMinimizedApprovalCandidate: Bool {
@@ -4271,7 +4281,10 @@ struct StreamFloatingOverlayView: View {
 
     var body: some View {
         if hasMinimizedApprovalCandidate {
-            TimelineView(.periodic(from: .now, by: 1.0)) { context in
+            let isPaused = scenePhase != .active
+                || !isMinimizedApprovalVisible(at: Date())
+                || ZDRMotion.isAnimationsDisabledForTesting
+            TimelineView(.animation(minimumInterval: 1.0, paused: isPaused)) { context in
                 overlayRow(showMinimizedApproval: isMinimizedApprovalVisible(at: context.date))
             }
         } else {

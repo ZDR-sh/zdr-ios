@@ -257,29 +257,109 @@ public enum SecretScanner: Sendable {
         let label: String
         let regex: NSRegularExpression
         let template: String
+        let triggers: [[UInt8]]
+        let caseInsensitiveTrigger: Bool
 
-        init(label: String, pattern: String, caseInsensitive: Bool) {
+        init(label: String, pattern: String, caseInsensitive: Bool, triggers: [String]) {
             self.label = label
             let options: NSRegularExpression.Options = caseInsensitive ? [.caseInsensitive] : []
             self.regex = try! NSRegularExpression(pattern: pattern, options: options)
             self.template = "[REDACTED:\(label)]"
+            self.triggers = triggers.map { Array((caseInsensitive ? $0.lowercased() : $0).utf8) }
+            self.caseInsensitiveTrigger = caseInsensitive
         }
     }
 
     private static let compiledRules: [CompiledRule] = [
-        CompiledRule(label: "zdr-key", pattern: #"\b(zdr[_-][A-Za-z0-9_\-]{20,}|duck-[A-Za-z0-9_\-]{20,})\b"#, caseInsensitive: false),
-        CompiledRule(label: "openai-or-anthropic", pattern: #"\bsk-[A-Za-z0-9_\-]{20,}\b"#, caseInsensitive: false),
-        CompiledRule(label: "github-token", pattern: #"\b(ghp_[A-Za-z0-9]{24,}|github_pat_[A-Za-z0-9_]{24,})\b"#, caseInsensitive: false),
-        CompiledRule(label: "aws-access-key", pattern: #"\bAKIA[0-9A-Z]{16}\b"#, caseInsensitive: false),
-        CompiledRule(label: "private-key-pem", pattern: #"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"#, caseInsensitive: false),
-        CompiledRule(label: "bearer-header", pattern: #"Authorization:\s*Bearer\s+[A-Za-z0-9._\-]{16,}"#, caseInsensitive: true)
+        CompiledRule(
+            label: "zdr-key",
+            pattern: #"\b(zdr[_-][A-Za-z0-9_\-]{20,}|duck-[A-Za-z0-9_\-]{20,})\b"#,
+            caseInsensitive: false,
+            triggers: ["zdr", "duck-"]
+        ),
+        CompiledRule(
+            label: "openai-or-anthropic",
+            pattern: #"\bsk-[A-Za-z0-9_\-]{20,}\b"#,
+            caseInsensitive: false,
+            triggers: ["sk-"]
+        ),
+        CompiledRule(
+            label: "github-token",
+            pattern: #"\b(ghp_[A-Za-z0-9]{24,}|github_pat_[A-Za-z0-9_]{24,})\b"#,
+            caseInsensitive: false,
+            triggers: ["ghp_", "github_pat_"]
+        ),
+        CompiledRule(
+            label: "aws-access-key",
+            pattern: #"\bAKIA[0-9A-Z]{16}\b"#,
+            caseInsensitive: false,
+            triggers: ["AKIA"]
+        ),
+        CompiledRule(
+            label: "private-key-pem",
+            pattern: #"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"#,
+            caseInsensitive: false,
+            triggers: ["PRIVATE KEY"]
+        ),
+        CompiledRule(
+            label: "bearer-header",
+            pattern: #"Authorization:\s*Bearer\s+[A-Za-z0-9._\-]{16,}"#,
+            caseInsensitive: true,
+            triggers: ["bearer"]
+        )
     ]
 
-    public static func redact(_ input: String) -> (redacted: String, matchedKinds: [String]) {
-        var current = input
-        var matchedKinds: [String] = []
+    private static func containsASCII(
+        _ haystack: UnsafeBufferPointer<UInt8>,
+        needle: [UInt8],
+        caseInsensitive: Bool
+    ) -> Bool {
+        let needleCount = needle.count
+        let upper = haystack.count - needleCount
+        let first = needle[0]
+        var i = 0
+        while i <= upper {
+            var b = haystack[i]
+            if caseInsensitive && b >= 0x41 && b <= 0x5A { b &+= 32 }
+            if b == first {
+                var j = 1
+                while j < needleCount {
+                    var hb = haystack[i + j]
+                    if caseInsensitive && hb >= 0x41 && hb <= 0x5A { hb &+= 32 }
+                    if hb != needle[j] { break }
+                    j += 1
+                }
+                if j == needleCount { return true }
+            }
+            i += 1
+        }
+        return false
+    }
 
-        for rule in compiledRules {
+    public static func redact(_ input: String) -> (redacted: String, matchedKinds: [String]) {
+        // Shortest possible secret match across all 6 rules is 20 ASCII bytes (AKIA + 16 chars).
+        guard input.utf8.count >= 20 else {
+            return (input, [])
+        }
+        var current = input
+        let candidateMask: UInt8 = current.withUTF8 { bytes in
+            var mask: UInt8 = 0
+            for (idx, rule) in compiledRules.enumerated() {
+                for trigger in rule.triggers {
+                    if containsASCII(bytes, needle: trigger, caseInsensitive: rule.caseInsensitiveTrigger) {
+                        mask |= (1 << UInt8(idx))
+                        break
+                    }
+                }
+            }
+            return mask
+        }
+        guard candidateMask != 0 else {
+            return (current, [])
+        }
+
+        var matchedKinds: [String] = []
+        for (idx, rule) in compiledRules.enumerated() where (candidateMask & (1 << UInt8(idx))) != 0 {
             let nsRange = NSRange(current.startIndex..<current.endIndex, in: current)
             if rule.regex.firstMatch(in: current, options: [], range: nsRange) != nil {
                 matchedKinds.append(rule.label)

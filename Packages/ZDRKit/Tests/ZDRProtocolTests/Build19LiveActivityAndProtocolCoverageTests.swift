@@ -239,7 +239,6 @@ private final class B19FakeCancelableTask: SpeechTaskCancelable, @unchecked Send
 
 private let b19DefaultProduct = HostedAgentProduct(
     feeEUR: "0.00",
-    allowanceTokens: 0,
     period: "month",
     model: "zdr-auto"
 )
@@ -837,7 +836,7 @@ struct Build19LiveActivityAndProtocolCoverageTests {
             // Device login endpoints
             if path.hasSuffix("/api/cli/device") {
                 let json = """
-                {"device_code":"dev-code-1","user_code":"ABCD-1234","verification_uri":"http://127.0.0.1:18883/app/device","verification_uri_complete":"http://127.0.0.1:18883/app/device?code=ABCD-1234","expires_in":120,"interval":1}
+                {"device_code":"dev-code-1","user_code":"ABCD-1234","verification_uri":"http://127.0.0.1:18883/app/device","verification_uri_complete":"http://127.0.0.1:18883/app/device?code=ABCD-1234","expires_in":120,"interval":0}
                 """
                 return .single(b19HTTPResponse(url: url, status: 200, headers: ["Content-Type": "application/json"]), Data(json.utf8))
             }
@@ -1292,7 +1291,7 @@ struct Build19LiveActivityAndProtocolCoverageTests {
         _ = try dec.decode(CloudSandboxSnapshotList.self, from: Data("{}".utf8))
         _ = try dec.decode(CloudSandboxSnapshot.self, from: Data("{}".utf8))
         _ = try dec.decode(CloudSandboxPort.self, from: Data("{\"port\":8080}".utf8))
-        _ = try dec.decode(ZdrUsagePlanAllowance.self, from: Data("{}".utf8))
+        _ = try dec.decode(ZdrUsagePlan.self, from: Data("{}".utf8))
         _ = try dec.decode(ActiveTurnToolCallSnapshot.self, from: Data("{\"call_id\":\"c1\",\"name\":\"bash\"}".utf8))
         _ = try dec.decode(ActiveTurnSnapshot.self, from: Data("{}".utf8))
         _ = try dec.decode(TranscriptItem.self, from: Data("{\"kind\":\"user\",\"text\":\"hi\",\"ts_ms\":1}".utf8))

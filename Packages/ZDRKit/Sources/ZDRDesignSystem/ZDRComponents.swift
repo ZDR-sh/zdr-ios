@@ -142,7 +142,7 @@ public struct ZDRThinkingPulseMark: View {
     }
 
     public var body: some View {
-        let shouldAnimate = isActive && !reduceMotion && scenePhase == .active
+        let shouldAnimate = isActive && !ZDRMotion.effectiveReduceMotion(reduceMotion) && scenePhase == .active
 
         TimelineView(
             .animation(
@@ -255,7 +255,7 @@ public struct ZDRThinkingShimmerText: View {
     }
 
     public var body: some View {
-        let shouldAnimate = isActive && !reduceMotion && scenePhase == .active
+        let shouldAnimate = isActive && !ZDRMotion.effectiveReduceMotion(reduceMotion) && scenePhase == .active
 
         TimelineView(
             .animation(
@@ -287,7 +287,7 @@ private struct ZDRThinkingAnimatedPair: View {
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
-        let shouldAnimate = isActive && !reduceMotion && scenePhase == .active
+        let shouldAnimate = isActive && !ZDRMotion.effectiveReduceMotion(reduceMotion) && scenePhase == .active
 
         TimelineView(
             .animation(
@@ -725,42 +725,44 @@ public struct UnifiedDiffWell: View {
 
     @ViewBuilder
     private func diffScrollBody(lines: [DiffLine]) -> some View {
-        let content = ScrollView(.horizontal, showsIndicators: true) {
-            LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(lines) { line in
-                    HStack(alignment: .top, spacing: ZDRSpacing.xs) {
-                        Text(line.lineNumberLabel)
-                            .font(ZDRTypography.micro.monospacedDigit())
-                            .foregroundStyle(ZDRColor.inkTertiary)
-                            .frame(minWidth: 28, alignment: .trailing)
-                            .accessibilityHidden(true)
+        let rows = LazyVStack(alignment: .leading, spacing: 0) {
+            ForEach(lines) { line in
+                HStack(alignment: .top, spacing: ZDRSpacing.xs) {
+                    Text(line.lineNumberLabel)
+                        .font(ZDRTypography.micro.monospacedDigit())
+                        .foregroundStyle(ZDRColor.inkTertiary)
+                        .frame(minWidth: 28, alignment: .trailing)
+                        .accessibilityHidden(true)
 
-                        Text(line.text)
-                            .font(ZDRTypography.codeBlock)
-                            .foregroundStyle(line.foreground)
-                            .fixedSize(horizontal: true, vertical: false)
+                    Text(line.text)
+                        .font(ZDRTypography.codeBlock)
+                        .foregroundStyle(line.foreground)
+                        .fixedSize(horizontal: true, vertical: false)
 
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.horizontal, ZDRSpacing.sm)
-                    .padding(.vertical, 2)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(line.background)
+                    Spacer(minLength: 0)
                 }
+                .padding(.horizontal, ZDRSpacing.sm)
+                .padding(.vertical, 2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(line.background)
             }
-            .frame(minWidth: wellWidth, alignment: .leading)
-            .padding(.vertical, ZDRSpacing.xs)
         }
-        .scrollEdgeEffectStyle(.soft, for: .horizontal)
-        .textSelection(.enabled)
+        .frame(minWidth: wellWidth, alignment: .leading)
+        .padding(.vertical, ZDRSpacing.xs)
 
         if let maxHeight {
-            ScrollView(.vertical, showsIndicators: true) {
-                content
+            ScrollView([.horizontal, .vertical], showsIndicators: true) {
+                rows
             }
+            .scrollEdgeEffectStyle(.soft, for: .horizontal)
+            .textSelection(.enabled)
             .frame(maxHeight: maxHeight)
         } else {
-            content
+            ScrollView(.horizontal, showsIndicators: true) {
+                rows
+            }
+            .scrollEdgeEffectStyle(.soft, for: .horizontal)
+            .textSelection(.enabled)
         }
     }
 
@@ -1448,6 +1450,52 @@ public struct ZDRReasoningDisclosure: View {
         .accessibilityValue(Text(isExpanded ? "Expanded" : "Compact preview"))
     }
 
+    /// Maximum trailing UTF-8 byte window rendered inside the compact live reasoning
+    /// viewport so multi-thousand-token thinking traces never run a 120 Hz `TextRenderer`
+    /// across tens of thousands of offscreen characters.
+    public nonisolated static let liveViewportMaxBytes: Int = 1_600
+
+    /// Returns a clean character/line/word-aligned trailing window of `text` bounded to
+    /// at most `maxBytes` UTF-8 bytes for the compact live reasoning preview.
+    public nonisolated static func liveReasoningViewportWindow(
+        for text: String,
+        maxBytes: Int = liveViewportMaxBytes
+    ) -> String {
+        let safeLimit = max(1, maxBytes)
+        let utf8 = text.utf8
+        guard utf8.count > safeLimit else {
+            return text
+        }
+        var start = utf8.index(utf8.endIndex, offsetBy: -safeLimit)
+        while start < text.endIndex && start.samePosition(in: text) == nil {
+            start = utf8.index(after: start)
+        }
+        guard start < text.endIndex else {
+            return String(text.suffix(1))
+        }
+        let remaining = utf8.distance(from: start, to: utf8.endIndex)
+        let searchBudget = min(160, remaining / 2)
+        if searchBudget > 0 {
+            let searchLimit = utf8.index(start, offsetBy: searchBudget)
+            var scan = start
+            var firstWhitespaceAfter: String.Index?
+            while scan < searchLimit {
+                let byte = utf8[scan]
+                if byte == 0x0A {
+                    return String(text[utf8.index(after: scan)...])
+                }
+                if firstWhitespaceAfter == nil && (byte == 0x20 || byte == 0x09) {
+                    firstWhitespaceAfter = utf8.index(after: scan)
+                }
+                scan = utf8.index(after: scan)
+            }
+            if let spaceBoundary = firstWhitespaceAfter {
+                return String(text[spaceBoundary...])
+            }
+        }
+        return String(text[start...])
+    }
+
     private var liveThoughtViewport: some View {
         let compactHeight: CGFloat = dynamicTypeSize.isAccessibilitySize ? 112 : 76
         let minHeight: CGFloat = isExpanded ? 120 : compactHeight
@@ -1456,10 +1504,17 @@ public struct ZDRReasoningDisclosure: View {
         return ScrollViewReader { scrollProxy in
             ScrollView(.vertical, showsIndicators: isExpanded) {
                 VStack(alignment: .leading, spacing: 0) {
-                    StreamingTextRevealView(
-                        text: reasoningText,
-                        isStreaming: isStreaming
-                    )
+                    Group {
+                        if isExpanded {
+                            Text(reasoningText)
+                                .textSelection(.enabled)
+                        } else {
+                            StreamingTextRevealView(
+                                text: Self.liveReasoningViewportWindow(for: reasoningText),
+                                isStreaming: isStreaming
+                            )
+                        }
+                    }
                     .font(ZDRTypography.metadata)
                     .lineSpacing(3)
                     .foregroundStyle(ZDRColor.inkSecondary)
@@ -1485,7 +1540,7 @@ public struct ZDRReasoningDisclosure: View {
                 lastAutoScrollAt = Date().timeIntervalSinceReferenceDate
                 scrollProxy.scrollTo("live-thought-bottom", anchor: .bottom)
             }
-            .onChange(of: reasoningText.count) { _, _ in
+            .onChange(of: reasoningText.utf8.count) { _, _ in
                 guard !isExpanded else { return }
                 let now = Date().timeIntervalSinceReferenceDate
                 guard ZDRReasoningViewportMath.shouldAutoScroll(now: now, lastScrollAt: lastAutoScrollAt) else {
@@ -2186,8 +2241,12 @@ public struct ZDRVoiceWaveformView: View {
         return trimmed
     }
 
+    private var effectiveReduceMotion: Bool {
+        ZDRMotion.effectiveReduceMotion(reduceMotion)
+    }
+
     public var body: some View {
-        let shouldAnimate = isActivelyRecording && !reduceMotion && scenePhase == .active
+        let shouldAnimate = isActivelyRecording && !effectiveReduceMotion && scenePhase == .active
 
         Group {
             if dynamicTypeSize.isAccessibilitySize {
@@ -2271,7 +2330,7 @@ public struct ZDRVoiceWaveformView: View {
             Circle()
                 .fill(isActivelyRecording ? ZDRColor.danger : ZDRColor.warning)
                 .frame(width: 7, height: 7)
-                .opacity(reduceMotion ? 0.9 : (isActivelyRecording ? (isDotBright ? 1.0 : 0.35) : 0.85))
+                .opacity(effectiveReduceMotion ? 0.9 : (isActivelyRecording ? (isDotBright ? 1.0 : 0.35) : 0.85))
                 .accessibilityHidden(true)
 
             Text(
@@ -2467,7 +2526,7 @@ public struct ZDRVoiceWaveformView: View {
             audioLevel: audioLevel,
             time: time,
             isListening: isActivelyRecording,
-            reduceMotion: reduceMotion,
+            reduceMotion: effectiveReduceMotion,
             minHeight: 3.0,
             maxHeight: max(6.0, size.height - 2.0)
         )

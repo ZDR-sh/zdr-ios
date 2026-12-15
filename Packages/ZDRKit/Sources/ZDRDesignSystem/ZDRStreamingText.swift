@@ -440,7 +440,7 @@ public struct StreamingTextRevealView: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
-    @State private var controller: ZDRStreamingRevealController
+    @State private var controller: ZDRStreamingRevealController?
 
     public init(
         attributedText: AttributedString,
@@ -454,14 +454,6 @@ public struct StreamingTextRevealView: View {
         self.revealDuration = revealDuration
         self.riseOffset = riseOffset
         self.featherWidth = max(1.0, featherWidth)
-
-        self._controller = State(
-            initialValue: ZDRStreamingRevealController(
-                initialLength: attributedText.characters.count,
-                isStreaming: isStreaming,
-                featherWidth: featherWidth
-            )
-        )
     }
 
     public init(
@@ -481,20 +473,28 @@ public struct StreamingTextRevealView: View {
     }
 
     public var body: some View {
-        let totalLength = attributedText.characters.count
+        let effectiveReduceMotion = ZDRMotion.effectiveReduceMotion(reduceMotion)
+        let shouldAnimateReveal = isStreaming && !effectiveReduceMotion
+        let totalLength = shouldAnimateReveal ? attributedText.characters.count : 0
 
         Group {
-            if isStreaming && !reduceMotion {
+            if shouldAnimateReveal {
+                let pacer = controller?.pacer ?? StreamingGlyphCursor(
+                    initialCount: totalLength,
+                    isStreaming: true,
+                    reduceMotion: false,
+                    featherWidth: featherWidth
+                )
                 Text(attributedText)
                     .textRenderer(
                         ZDRFluidRevealRenderer(
-                            revealedGlyphCursor: controller.pacer.revealedGlyphCursor,
-                            settledGlyphCount: controller.pacer.settledGlyphCount,
-                            tailBoundary: controller.pacer.tailBoundary,
-                            tailHead: controller.pacer.tailHead,
+                            revealedGlyphCursor: pacer.revealedGlyphCursor,
+                            settledGlyphCount: pacer.settledGlyphCount,
+                            tailBoundary: pacer.tailBoundary,
+                            tailHead: pacer.tailHead,
                             expectedGlyphCount: totalLength,
                             featherWidth: featherWidth,
-                            isFullyRevealed: controller.pacer.isCaughtUp
+                            isFullyRevealed: pacer.isCaughtUp
                         )
                     )
                     .textSelection(.disabled)
@@ -509,22 +509,22 @@ public struct StreamingTextRevealView: View {
             }
         }
         .onAppear {
-            syncReveal(totalLength: totalLength, isStreaming: isStreaming, reduceMotion: reduceMotion, isSceneActive: scenePhase == .active)
+            syncReveal(totalLength: totalLength, isStreaming: isStreaming, reduceMotion: effectiveReduceMotion, isSceneActive: scenePhase == .active)
         }
         .onChange(of: totalLength) { _, newLength in
-            syncReveal(totalLength: newLength, isStreaming: isStreaming, reduceMotion: reduceMotion, isSceneActive: scenePhase == .active)
+            syncReveal(totalLength: newLength, isStreaming: isStreaming, reduceMotion: effectiveReduceMotion, isSceneActive: scenePhase == .active)
         }
         .onChange(of: isStreaming) { _, nowStreaming in
-            syncReveal(totalLength: attributedText.characters.count, isStreaming: nowStreaming, reduceMotion: reduceMotion, isSceneActive: scenePhase == .active)
+            syncReveal(totalLength: totalLength, isStreaming: nowStreaming, reduceMotion: effectiveReduceMotion, isSceneActive: scenePhase == .active)
         }
-        .onChange(of: reduceMotion) { _, reduced in
-            syncReveal(totalLength: attributedText.characters.count, isStreaming: isStreaming, reduceMotion: reduced, isSceneActive: scenePhase == .active)
+        .onChange(of: effectiveReduceMotion) { _, reduced in
+            syncReveal(totalLength: totalLength, isStreaming: isStreaming, reduceMotion: reduced, isSceneActive: scenePhase == .active)
         }
         .onChange(of: scenePhase) { _, phase in
-            syncReveal(totalLength: attributedText.characters.count, isStreaming: isStreaming, reduceMotion: reduceMotion, isSceneActive: phase == .active)
+            syncReveal(totalLength: totalLength, isStreaming: isStreaming, reduceMotion: effectiveReduceMotion, isSceneActive: phase == .active)
         }
         .onDisappear {
-            controller.stopAll()
+            controller?.stopAll()
         }
     }
 
@@ -534,7 +534,24 @@ public struct StreamingTextRevealView: View {
         reduceMotion: Bool,
         isSceneActive: Bool
     ) {
-        controller.sync(
+        if let existing = controller {
+            existing.sync(
+                totalLength: totalLength,
+                isStreaming: isStreaming,
+                reduceMotion: reduceMotion,
+                isSceneActive: isSceneActive
+            )
+            return
+        }
+        guard isStreaming && !reduceMotion else { return }
+        let created = ZDRStreamingRevealController(
+            initialLength: totalLength,
+            isStreaming: isStreaming,
+            reduceMotion: reduceMotion,
+            featherWidth: featherWidth
+        )
+        controller = created
+        created.sync(
             totalLength: totalLength,
             isStreaming: isStreaming,
             reduceMotion: reduceMotion,

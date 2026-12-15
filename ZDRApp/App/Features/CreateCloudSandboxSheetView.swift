@@ -362,8 +362,9 @@ struct CreateCloudSandboxSheetView: View {
             }
 
             if model.startingPoint == .snapshot && !snapshots.isEmpty {
+                let selectedSnapshotID = model.selectedSnapshot?.id
                 ForEach(snapshots) { snapshot in
-                    snapshotRow(snapshot)
+                    snapshotRow(snapshot, isSelected: selectedSnapshotID == snapshot.id)
                 }
             } else {
                 ForEach(model.availableImages) { image in
@@ -430,8 +431,7 @@ struct CreateCloudSandboxSheetView: View {
         .accessibilityIdentifier("sandbox.create.image.\(image.name)")
     }
 
-    private func snapshotRow(_ snapshot: CloudSandboxSnapshot) -> some View {
-        let isSelected = model.selectedSnapshot?.id == snapshot.id
+    private func snapshotRow(_ snapshot: CloudSandboxSnapshot, isSelected: Bool) -> some View {
         let subtitle = Self.snapshotSubtitle(for: snapshot)
 
         return Button { model.selectSnapshot(snapshot.id) } label: {
@@ -657,12 +657,7 @@ struct CreateCloudSandboxSheetView: View {
 
     nonisolated static func relativeTimestamp(_ raw: String, now: Date = Date()) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let standard = ISO8601DateFormatter()
-        standard.formatOptions = [.withInternetDateTime]
-        guard let date = fractional.date(from: trimmed) ?? standard.date(from: trimmed) else {
+        guard !trimmed.isEmpty, let date = HostedAgentDateParsing.parse(trimmed) else {
             return nil
         }
         let elapsed = max(0, now.timeIntervalSince(date))

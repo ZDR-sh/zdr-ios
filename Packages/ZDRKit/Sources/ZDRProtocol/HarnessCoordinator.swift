@@ -756,6 +756,7 @@ public final class StreamingDraftStore {
 ///   any queued or in-flight write before calling `localVault.burnAll()`.
 public actor SessionVaultPersistenceQueue {
     public static let defaultDebounceNanoseconds: UInt64 = 250_000_000
+    internal static let mediaBlobPrefix = "media-"
 
     private let localVault: EphemeralLocalVault
     private let debounceNanoseconds: UInt64
@@ -766,9 +767,11 @@ public actor SessionVaultPersistenceQueue {
     private var dirtySessionsToRetry: [String: (session: ConversationSession, generation: UInt64)] = [:]
     private var scheduledTasks: [String: Task<Void, Never>] = [:]
     private var deletedSessionIDs: Set<String> = []
+    private var mediaBlobIDsBySessionID: [String: Set<String>] = [:]
     private var nextInFlightWriteID: UInt64 = 0
-    private var inFlightWrites: [UInt64: (sessionID: String, task: Task<Bool, Never>)] = [:]
+    private var inFlightWrites: [UInt64: (sessionID: String, task: Task<(succeeded: Bool, writtenBlobCount: Int), Never>)] = [:]
     internal private(set) var completedWriteCount: Int = 0
+    internal private(set) var completedMediaBlobWriteCount: Int = 0
 
     public init(
         localVault: EphemeralLocalVault,
@@ -826,7 +829,18 @@ public actor SessionVaultPersistenceQueue {
         for task in matchingInFlight {
             _ = await task.value
         }
+        var blobIDs = mediaBlobIDsBySessionID.removeValue(forKey: sessionID) ?? []
+        if blobIDs.isEmpty,
+           var raw = try? await localVault.load(id: sessionID) {
+            defer { zeroize(&raw) }
+            if let decoded = try? JSONDecoder().decode(ConversationSession.self, from: raw) {
+                blobIDs = Self.collectMediaBlobIDs(in: decoded)
+            }
+        }
         try? await localVault.delete(id: sessionID)
+        for blobID in blobIDs {
+            try? await localVault.delete(id: blobID)
+        }
     }
 
     /// Bumps the monotonic burn generation, cancels all pending debounced writes synchronously,
@@ -843,6 +857,7 @@ public actor SessionVaultPersistenceQueue {
         pendingSessions.removeAll()
         dirtySessionsToRetry.removeAll()
         deletedSessionIDs.removeAll()
+        mediaBlobIDsBySessionID.removeAll()
         let activeInFlight = Array(inFlightWrites.values.map(\.task))
         for task in activeInFlight {
             _ = await task.value
@@ -884,33 +899,42 @@ public actor SessionVaultPersistenceQueue {
         guard let ids = try? await localVault.listIDs(), !ids.isEmpty else {
             return []
         }
+        let sessionIDs = ids.filter { !$0.hasPrefix(Self.mediaBlobPrefix) }
+        guard !sessionIDs.isEmpty else {
+            return []
+        }
         let vault = localVault
         let maxConcurrent = 4
-        return await withTaskGroup(of: ConversationSession?.self) { group in
+        let restored: [ConversationSession] = await withTaskGroup(of: ConversationSession?.self) { group in
             var loaded: [ConversationSession] = []
-            loaded.reserveCapacity(ids.count)
+            loaded.reserveCapacity(sessionIDs.count)
             var nextIndex = 0
 
             func addNext() {
-                guard nextIndex < ids.count else { return }
-                let id = ids[nextIndex]
+                guard nextIndex < sessionIDs.count else { return }
+                let id = sessionIDs[nextIndex]
                 nextIndex += 1
                 group.addTask {
                     guard var data = try? await vault.load(id: id) else { return nil }
                     defer { zeroize(&data) }
                     let localDecoder = JSONDecoder()
-                    guard let session = try? localDecoder.decode(ConversationSession.self, from: data) else {
+                    guard var session = try? localDecoder.decode(ConversationSession.self, from: data) else {
                         return nil
                     }
                     if let cutoff = autoBurnCutoff, session.updatedAt < cutoff {
+                        let expiredBlobs = Self.collectMediaBlobIDs(in: session)
                         try? await vault.delete(id: id)
+                        for blobID in expiredBlobs {
+                            try? await vault.delete(id: blobID)
+                        }
                         return nil
                     }
+                    await Self.hydrateExternalMedia(in: &session, from: vault)
                     return session
                 }
             }
 
-            for _ in 0..<min(maxConcurrent, ids.count) {
+            for _ in 0..<min(maxConcurrent, sessionIDs.count) {
                 addNext()
             }
             for await maybeSession in group {
@@ -920,6 +944,88 @@ public actor SessionVaultPersistenceQueue {
                 addNext()
             }
             return loaded
+        }
+        for session in restored {
+            mediaBlobIDsBySessionID[session.id] = Self.collectMediaBlobIDs(in: session)
+        }
+        return restored
+    }
+
+    private static func collectMediaBlobIDs(in session: ConversationSession) -> Set<String> {
+        var ids: Set<String> = []
+        for msg in session.messages {
+            for img in msg.generatedImages {
+                if let blobID = img.mediaBlobID, !blobID.isEmpty {
+                    ids.insert(blobID)
+                }
+            }
+            for photo in msg.attachedPhotos {
+                if let blobID = photo.mediaBlobID, !blobID.isEmpty {
+                    ids.insert(blobID)
+                }
+            }
+        }
+        return ids
+    }
+
+    private static func prepareSessionForPersistence(
+        _ session: ConversationSession
+    ) -> (strippedSession: ConversationSession, blobsToEnsure: [(id: String, data: Data)], referencedBlobIDs: Set<String>) {
+        var stripped = session
+        var blobsToEnsure: [(id: String, data: Data)] = []
+        var referencedBlobIDs: Set<String> = []
+
+        for mIdx in stripped.messages.indices {
+            for iIdx in stripped.messages[mIdx].generatedImages.indices {
+                if let pngData = stripped.messages[mIdx].generatedImages[iIdx].pngData, !pngData.isEmpty {
+                    let blobID = stripped.messages[mIdx].generatedImages[iIdx].mediaBlobID
+                        ?? GeneratedImageItem.makeMediaBlobID()
+                    blobsToEnsure.append((id: blobID, data: pngData))
+                    referencedBlobIDs.insert(blobID)
+                    stripped.messages[mIdx].generatedImages[iIdx].stripInlineDataForExternalStorage(blobID: blobID)
+                } else if let existingBlobID = stripped.messages[mIdx].generatedImages[iIdx].mediaBlobID,
+                          !existingBlobID.isEmpty {
+                    referencedBlobIDs.insert(existingBlobID)
+                }
+            }
+            for pIdx in stripped.messages[mIdx].attachedPhotos.indices {
+                let jpegData = stripped.messages[mIdx].attachedPhotos[pIdx].jpegData
+                if !jpegData.isEmpty {
+                    let blobID = stripped.messages[mIdx].attachedPhotos[pIdx].mediaBlobID
+                        ?? GeneratedImageItem.makeMediaBlobID()
+                    blobsToEnsure.append((id: blobID, data: jpegData))
+                    referencedBlobIDs.insert(blobID)
+                    stripped.messages[mIdx].attachedPhotos[pIdx].stripInlineDataForExternalStorage(blobID: blobID)
+                } else if let existingBlobID = stripped.messages[mIdx].attachedPhotos[pIdx].mediaBlobID,
+                          !existingBlobID.isEmpty {
+                    referencedBlobIDs.insert(existingBlobID)
+                }
+            }
+        }
+        return (stripped, blobsToEnsure, referencedBlobIDs)
+    }
+
+    private static func hydrateExternalMedia(
+        in session: inout ConversationSession,
+        from vault: EphemeralLocalVault
+    ) async {
+        for mIdx in session.messages.indices {
+            for iIdx in session.messages[mIdx].generatedImages.indices {
+                if session.messages[mIdx].generatedImages[iIdx].pngData == nil,
+                   let blobID = session.messages[mIdx].generatedImages[iIdx].mediaBlobID,
+                   !blobID.isEmpty,
+                   let data = try? await vault.load(id: blobID) {
+                    session.messages[mIdx].generatedImages[iIdx].hydrateMediaData(data, blobID: blobID)
+                }
+            }
+            for pIdx in session.messages[mIdx].attachedPhotos.indices {
+                if session.messages[mIdx].attachedPhotos[pIdx].jpegData.isEmpty,
+                   let blobID = session.messages[mIdx].attachedPhotos[pIdx].mediaBlobID,
+                   !blobID.isEmpty,
+                   let data = try? await vault.load(id: blobID) {
+                    session.messages[mIdx].attachedPhotos[pIdx].hydrateMediaData(data, blobID: blobID)
+                }
+            }
         }
     }
 
@@ -937,28 +1043,48 @@ public actor SessionVaultPersistenceQueue {
 
         let vault = localVault
         let sessionID = session.id
+        let (strippedSession, blobsToEnsure, referencedBlobIDs) = Self.prepareSessionForPersistence(session)
+        let previousBlobIDs = mediaBlobIDsBySessionID[sessionID] ?? []
 
         nextInFlightWriteID &+= 1
         let writeID = nextInFlightWriteID
-        let writeTask = Task<Bool, Never> {
+        let writeTask = Task<(succeeded: Bool, writtenBlobCount: Int), Never> {
+            var writtenBlobCount = 0
+            do {
+                for blob in blobsToEnsure {
+                    let alreadyStored = (try? await vault.contains(id: blob.id)) ?? false
+                    if !alreadyStored {
+                        try await vault.save(id: blob.id, plaintext: blob.data)
+                        writtenBlobCount += 1
+                    }
+                }
+            } catch {
+                return (false, writtenBlobCount)
+            }
             let localEncoder = JSONEncoder()
-            guard var encoded = try? localEncoder.encode(session) else {
-                return false
+            guard var encoded = try? localEncoder.encode(strippedSession) else {
+                return (false, writtenBlobCount)
             }
             defer { zeroize(&encoded) }
             do {
                 try await vault.save(id: sessionID, plaintext: encoded)
-                return true
+                return (true, writtenBlobCount)
             } catch {
-                return false
+                return (false, writtenBlobCount)
             }
         }
         inFlightWrites[writeID] = (sessionID: sessionID, task: writeTask)
-        let succeeded = await writeTask.value
+        let outcome = await writeTask.value
         inFlightWrites.removeValue(forKey: writeID)
 
-        if succeeded {
+        completedMediaBlobWriteCount += outcome.writtenBlobCount
+        if outcome.succeeded {
             completedWriteCount += 1
+            mediaBlobIDsBySessionID[sessionID] = referencedBlobIDs
+            let staleBlobs = previousBlobIDs.subtracting(referencedBlobIDs)
+            for staleID in staleBlobs {
+                try? await localVault.delete(id: staleID)
+            }
             if let deferred = dirtySessionsToRetry[sessionID],
                deferred.session.updatedAt <= session.updatedAt {
                 dirtySessionsToRetry.removeValue(forKey: sessionID)
@@ -1052,7 +1178,13 @@ public final class HarnessCoordinator {
     // Sessions & conversation stream
     public var sessions: [ConversationSession] = []
     public var activeSessionID: String = ZDRBrandedID.makeSessionID()
-    public var messages: [ChatMessage] = []
+    public var messages: [ChatMessage] = [] {
+        didSet {
+            messagesRevision &+= 1
+        }
+    }
+    @ObservationIgnored public private(set) var messagesRevision: UInt64 = 0
+    @ObservationIgnored private var savedMessagesRevisionBySessionID: [String: UInt64] = [:]
     /// Isolated 120 Hz live streaming text/reasoning store (`P0.3`).
     public let streamingDraft = StreamingDraftStore()
     public var draftsBySessionID: [String: String] = [:]
@@ -1087,12 +1219,24 @@ public final class HarnessCoordinator {
     public var dictationErrorRequiresSettings: Bool = false
     public var voiceLanguageSelection: ZDRVoiceLanguageSelection = .automatic {
         didSet {
+            invalidateVoiceLocaleCache()
             guard !suppressPreferencePersistence else { return }
             userDefaults.set(voiceLanguageSelection.rawStorageValue, forKey: PrefKey.voiceLanguageSelection)
         }
     }
-    public private(set) var detectedVoiceLocale: Locale?
-    public private(set) var recentDetectedVoiceLocales: [String] = []
+    public private(set) var detectedVoiceLocale: Locale? {
+        didSet { invalidateVoiceLocaleCache() }
+    }
+    public private(set) var recentDetectedVoiceLocales: [String] = [] {
+        didSet { invalidateVoiceLocaleCache() }
+    }
+    @ObservationIgnored private var cachedVoiceLocale: Locale?
+    @ObservationIgnored private var cachedVoiceLanguageBadgeLabel: String?
+
+    private func invalidateVoiceLocaleCache() {
+        cachedVoiceLocale = nil
+        cachedVoiceLanguageBadgeLabel = nil
+    }
 
     public var availableVoiceLanguages: [ZDRVoiceLanguageOption] {
         if let cachedVoiceLanguages {
@@ -1103,7 +1247,7 @@ public final class HarnessCoordinator {
         return options
     }
 
-    public var resolvedVoiceLocale: Locale {
+    private func computeResolvedVoiceLocale() -> Locale {
         switch voiceLanguageSelection {
         case .fixed:
             return ZDRVoiceLanguageCatalog.resolveEffectiveLocale(
@@ -1138,8 +1282,34 @@ public final class HarnessCoordinator {
         }
     }
 
+    private func resolveAndCacheVoiceLocale() -> (locale: Locale, badgeLabel: String) {
+        if let locale = cachedVoiceLocale, let label = cachedVoiceLanguageBadgeLabel {
+            return (locale, label)
+        }
+        let resolved = computeResolvedVoiceLocale()
+        let label = ZDRVoiceLanguageCatalog.shortBadgeLabel(
+            for: voiceLanguageSelection,
+            effectiveLocale: resolved
+        )
+        cachedVoiceLocale = resolved
+        cachedVoiceLanguageBadgeLabel = label
+        return (resolved, label)
+    }
+
+    public var resolvedVoiceLocale: Locale {
+        let _ = (voiceLanguageSelection, detectedVoiceLocale, recentDetectedVoiceLocales)
+        if usesDefaultSupportedVoiceLocalesProvider {
+            return resolveAndCacheVoiceLocale().locale
+        }
+        return computeResolvedVoiceLocale()
+    }
+
     public var voiceLanguageBadgeLabel: String {
-        ZDRVoiceLanguageCatalog.shortBadgeLabel(
+        let _ = (voiceLanguageSelection, detectedVoiceLocale, recentDetectedVoiceLocales)
+        if usesDefaultSupportedVoiceLocalesProvider {
+            return resolveAndCacheVoiceLocale().badgeLabel
+        }
+        return ZDRVoiceLanguageCatalog.shortBadgeLabel(
             for: voiceLanguageSelection,
             effectiveLocale: resolvedVoiceLocale
         )
@@ -1545,6 +1715,7 @@ public final class HarnessCoordinator {
     private let keyboardLanguageProvider: @MainActor () -> String?
     private let preferredLanguagesProvider: @Sendable () -> [String]
     private let supportedVoiceLocalesProvider: @Sendable () -> Set<Locale>?
+    private let usesDefaultSupportedVoiceLocalesProvider: Bool
     private let voiceLanguageOptionsProvider: @Sendable () -> [ZDRVoiceLanguageOption]
     private let streamCoalesceNanoseconds: UInt64
     private let pairingClient: RemotePairingClient
@@ -1666,6 +1837,7 @@ public final class HarnessCoordinator {
         self.keyboardLanguageProvider = keyboardLanguageProvider ?? {
             resolvedPreferredLanguagesProvider().first
         }
+        self.usesDefaultSupportedVoiceLocalesProvider = (supportedVoiceLocalesProvider == nil)
         self.supportedVoiceLocalesProvider = supportedVoiceLocalesProvider ?? { nil }
         self.voiceLanguageOptionsProvider = voiceLanguageOptionsProvider ?? {
             ZDRVoiceLanguageCatalog.availableOnDeviceOptions()
@@ -2411,7 +2583,7 @@ public final class HarnessCoordinator {
                     )
                 } else {
                     let loadedOptions = await withCheckedContinuation { continuation in
-                        DispatchQueue.global(qos: .utility).async {
+                        DispatchQueue.global(qos: .userInitiated).async {
                             continuation.resume(returning: optionsProvider())
                         }
                     }
@@ -4760,24 +4932,29 @@ public final class HarnessCoordinator {
 
     private static let maxStreamingToolOutputBytes = 64 * 1024
 
+    internal static func trimTailBounded(_ buffer: inout String, limitBytes: Int = maxStreamingToolOutputBytes) {
+        guard buffer.utf8.count > limitBytes else { return }
+        let excess = buffer.utf8.count - limitBytes
+        var utf8Idx = buffer.utf8.index(
+            buffer.utf8.startIndex,
+            offsetBy: excess,
+            limitedBy: buffer.utf8.endIndex
+        ) ?? buffer.utf8.endIndex
+        while utf8Idx < buffer.utf8.endIndex, utf8Idx.samePosition(in: buffer) == nil {
+            utf8Idx = buffer.utf8.index(after: utf8Idx)
+        }
+        if let aligned = utf8Idx.samePosition(in: buffer) {
+            buffer = String(buffer[aligned...])
+        } else {
+            buffer = ""
+        }
+    }
+
     internal static func appendTailBounded(_ chunk: String, to buffer: inout String, limitBytes: Int = maxStreamingToolOutputBytes) {
         guard !chunk.isEmpty else { return }
         buffer.append(chunk)
-        if buffer.utf8.count > limitBytes {
-            let excess = buffer.utf8.count - limitBytes
-            var utf8Idx = buffer.utf8.index(
-                buffer.utf8.startIndex,
-                offsetBy: excess,
-                limitedBy: buffer.utf8.endIndex
-            ) ?? buffer.utf8.endIndex
-            while utf8Idx < buffer.utf8.endIndex, utf8Idx.samePosition(in: buffer) == nil {
-                utf8Idx = buffer.utf8.index(after: utf8Idx)
-            }
-            if let aligned = utf8Idx.samePosition(in: buffer) {
-                buffer = String(buffer[aligned...])
-            } else {
-                buffer = ""
-            }
+        if buffer.utf8.count > limitBytes * 2 {
+            trimTailBounded(&buffer, limitBytes: limitBytes)
         }
     }
 
@@ -4940,6 +5117,8 @@ public final class HarnessCoordinator {
             var lastUIUpdate = ContinuousClock.now
 
             func combinedLiveOutput(final: Bool) -> String {
+                Self.trimTailBounded(&liveStdout)
+                Self.trimTailBounded(&liveStderr)
                 var parts: [String] = []
                 if !liveStdout.isEmpty { parts.append(liveStdout) }
                 if !liveStderr.isEmpty { parts.append("stderr:\n\(liveStderr)") }
@@ -5385,7 +5564,9 @@ public final class HarnessCoordinator {
 
         case .textDelta(_, let delta):
             pendingTextBuffer.append(delta)
-            activeStatusVerb = nil
+            if activeStatusVerb != nil {
+                activeStatusVerb = nil
+            }
             // P1.3: stop thinking timer as soon as the first answer text token arrives.
             if thinkingTimerTask != nil {
                 stopThinkingTimer()
@@ -7146,29 +7327,35 @@ public final class HarnessCoordinator {
 
         var snapshotMessages: [ChatMessage] = []
         snapshotMessages.reserveCapacity(messages.count)
+        var snapshotModified = false
         for var msg in messages {
             if pruneEmptyAssistantPlaceholders && Self.isEmptyGhostAssistantMessage(msg) {
+                snapshotModified = true
                 continue
             }
             if msg.isStreaming {
                 msg.isStreaming = false
+                snapshotModified = true
                 if msg.reasoning != nil, msg.reasoningDurationSeconds == nil {
                     msg.reasoningDurationSeconds = max(thinkingElapsedSeconds, 1)
                 }
             }
             for iIdx in msg.generatedImages.indices where msg.generatedImages[iIdx].isGenerating {
                 msg.generatedImages[iIdx].isGenerating = false
+                snapshotModified = true
             }
             snapshotMessages.append(msg)
         }
 
-        if pruneEmptyAssistantPlaceholders && !isGenerating {
+        let appliedSnapshotToLiveMessages = pruneEmptyAssistantPlaceholders && !isGenerating && snapshotModified
+        if appliedSnapshotToLiveMessages {
             messages = snapshotMessages
         }
 
         guard let savedSession = updateCurrentSessionRecord(
             firstPromptHint: firstPromptHint,
-            messagesSnapshot: snapshotMessages
+            messagesSnapshot: snapshotMessages,
+            snapshotModified: snapshotModified && !appliedSnapshotToLiveMessages
         ) else {
             return
         }
@@ -7247,6 +7434,7 @@ public final class HarnessCoordinator {
         clearHarnessAgentState()
         activeSessionID = latest.id
         messages = latest.messages
+        savedMessagesRevisionBySessionID[latest.id] = messagesRevision
         selectedModelID = latest.modelID
         editingUserMessageID = nil
         preEditComposerDraft = ""
@@ -7490,6 +7678,7 @@ public final class HarnessCoordinator {
         }
         sessions.removeAll(where: { $0.id == sessionID })
         draftsBySessionID.removeValue(forKey: sessionID)
+        savedMessagesRevisionBySessionID.removeValue(forKey: sessionID)
         await persistenceQueue.cancelAndDelete(id: sessionID)
         sessions.removeAll(where: { $0.id == sessionID })
         draftsBySessionID.removeValue(forKey: sessionID)
@@ -7514,6 +7703,7 @@ public final class HarnessCoordinator {
         // P0.5 Burn-Safety Fence: synchronously bump generation and cancel active tasks BEFORE any await.
         vaultBurnGeneration &+= 1
         cloudAuthGeneration &+= 1
+        savedMessagesRevisionBySessionID.removeAll()
         cancelVoiceDictation()
         let shouldCancelHarnessTurn = isGenerating
         let harnessSessionToCancel = activeHarnessSessionID
@@ -7616,13 +7806,21 @@ public final class HarnessCoordinator {
     @discardableResult
     private func updateCurrentSessionRecord(
         firstPromptHint: String?,
-        messagesSnapshot: [ChatMessage]? = nil
+        messagesSnapshot: [ChatMessage]? = nil,
+        snapshotModified: Bool = false
     ) -> ConversationSession? {
         let effectiveMessages = messagesSnapshot ?? messages
         let now = Date()
         if let idx = sessions.firstIndex(where: { $0.id == activeSessionID }) {
-            let messagesChanged = sessions[idx].messages != effectiveMessages
-            if !effectiveMessages.isEmpty || !sessions[idx].messages.isEmpty {
+            let messagesChanged: Bool
+            if let lastSavedRevision = savedMessagesRevisionBySessionID[activeSessionID],
+               lastSavedRevision == messagesRevision,
+               !snapshotModified {
+                messagesChanged = false
+            } else {
+                messagesChanged = true
+            }
+            if messagesChanged, !effectiveMessages.isEmpty || !sessions[idx].messages.isEmpty {
                 sessions[idx].messages = effectiveMessages
             }
             sessions[idx].modelID = selectedModelID
@@ -7631,6 +7829,9 @@ public final class HarnessCoordinator {
                 if let derived = Self.deriveSessionTitle(firstPromptHint: firstPromptHint, messages: effectiveMessages) {
                     sessions[idx].title = derived
                 }
+            }
+            if !snapshotModified {
+                savedMessagesRevisionBySessionID[activeSessionID] = messagesRevision
             }
             if messagesChanged {
                 sessions[idx].updatedAt = now
@@ -7660,6 +7861,9 @@ public final class HarnessCoordinator {
                 messages: effectiveMessages
             )
             sessions.insert(newSession, at: 0)
+            if !snapshotModified {
+                savedMessagesRevisionBySessionID[activeSessionID] = messagesRevision
+            }
             sortSessions()
             return newSession
         }
@@ -7909,6 +8113,7 @@ public final class HarnessCoordinator {
         summary: String,
         context: [String: ZDRTelemetryContextValue] = [:]
     ) {
+        guard !isRunningQAScene else { return }
         telemetryReporter.record(
             category: category,
             errorCode: errorCode,
@@ -9230,7 +9435,6 @@ public final class HarnessCoordinator {
             )
             let previewProduct = HostedAgentProduct(
                 feeEUR: "0.00",
-                allowanceTokens: 2_000_000,
                 period: "month",
                 model: "glm-5.3"
             )
@@ -9346,14 +9550,7 @@ public final class HarnessCoordinator {
             )
             usageSummary = ZdrUsageSummary(
                 balanceEur: "24.50",
-                plan: ZdrUsagePlan(
-                    code: "pro",
-                    allowance: ZdrUsagePlanAllowance(
-                        used: 420_000,
-                        limit: 2_000_000,
-                        resetAt: "2027-01-01T00:00:00Z"
-                    )
-                ),
+                plan: ZdrUsagePlan(code: "pro"),
                 today: ZdrUsageToday(spendEur: "0.42", tokens: 18_450, requests: 14),
                 offlineFallback: false
             )

@@ -519,11 +519,16 @@ struct WireTypesFullCoverageTests {
 
         let usageSummary = ZdrUsageSummary(
             balanceEur: "12.00",
-            plan: ZdrUsagePlan(code: "pro", allowance: ZdrUsagePlanAllowance(used: 10, limit: 100, resetAt: "2027-01-01")),
+            plan: ZdrUsagePlan(code: "pro"),
             today: ZdrUsageToday(spendEur: "0.40", tokens: 5000, requests: 12),
             offlineFallback: false
         )
         #expect(try decoder.decode(ZdrUsageSummary.self, from: try encoder.encode(usageSummary)) == usageSummary)
+        let legacyPlanUsage = try decoder.decode(
+            ZdrUsageSummary.self,
+            from: Data("{\"balance_eur\":\"12.00\",\"plan\":{\"code\":\"pro\",\"allowance\":{\"used\":10,\"limit\":100}},\"today\":{}}".utf8)
+        )
+        #expect(legacyPlanUsage.plan?.code == "pro")
         let emptyUsage = try decoder.decode(ZdrUsageSummary.self, from: Data("{\"plan\":{},\"today\":{}}".utf8))
         #expect(emptyUsage.balanceEur == "0.00")
         #expect(emptyUsage.plan?.code == "")

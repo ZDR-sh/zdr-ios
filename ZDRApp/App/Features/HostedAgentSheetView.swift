@@ -19,6 +19,7 @@ struct HostedAgentSheetView: View {
     @Bindable var store: HostedAgentStore
     var onRequestSignIn: (() -> Void)? = nil
     var disableKeyboardLearning: Bool = false
+    var isSignedInWithAccountKey: Bool = false
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -26,7 +27,8 @@ struct HostedAgentSheetView: View {
             HostedAgentView(
                 store: store,
                 onRequestSignIn: onRequestSignIn,
-                disableKeyboardLearning: disableKeyboardLearning
+                disableKeyboardLearning: disableKeyboardLearning,
+                isSignedInWithAccountKey: isSignedInWithAccountKey
             )
                 .navigationTitle("Agent")
                 .navigationBarTitleDisplayMode(.inline)
@@ -468,6 +470,7 @@ struct HostedAgentView: View {
     @Bindable var store: HostedAgentStore
     var onRequestSignIn: (() -> Void)? = nil
     var disableKeyboardLearning: Bool = false
+    var isSignedInWithAccountKey: Bool = false
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
@@ -488,12 +491,14 @@ struct HostedAgentView: View {
         store: HostedAgentStore,
         onRequestSignIn: (() -> Void)? = nil,
         disableKeyboardLearning: Bool = false,
+        isSignedInWithAccountKey: Bool = false,
         initialSystemNotificationAuth: UNAuthorizationStatus = .notDetermined,
         initialDictation: HostedAgentVoiceDictationController? = nil
     ) {
         self.store = store
         self.onRequestSignIn = onRequestSignIn
         self.disableKeyboardLearning = disableKeyboardLearning
+        self.isSignedInWithAccountKey = isSignedInWithAccountKey
         _systemNotificationAuth = State(initialValue: initialSystemNotificationAuth)
         _dictation = State(initialValue: initialDictation ?? HostedAgentVoiceDictationController())
     }
@@ -712,14 +717,21 @@ struct HostedAgentView: View {
         if store.connection == .signedOut {
             Section {
                 ContentUnavailableView {
-                    Label("Sign in to ZDR.sh", systemImage: "person.crop.circle.badge.questionmark")
+                    Label(
+                        isSignedInWithAccountKey ? "Sign in with ZDR.sh" : "Sign in to ZDR.sh",
+                        systemImage: "person.crop.circle.badge.questionmark"
+                    )
                 } description: {
-                    Text("Your agent runs on your ZDR account. Sign in to see its state and talk to it.")
+                    Text(
+                        isSignedInWithAccountKey
+                            ? "Hosted agent requires signing in with your ZDR.sh account rather than a manual API key."
+                            : "Your agent runs on your ZDR account. Sign in to see its state and talk to it."
+                    )
                 } actions: {
                     if let onRequestSignIn {
-                        Button("Sign in", action: onRequestSignIn)
-                        .buttonStyle(Layer1PrimaryCapsuleButtonStyle())
-                        .accessibilityIdentifier("agent.signInButton")
+                        Button(isSignedInWithAccountKey ? "Sign in with ZDR.sh" : "Sign in", action: onRequestSignIn)
+                            .buttonStyle(Layer1PrimaryCapsuleButtonStyle())
+                            .accessibilityIdentifier("agent.signInButton")
                     } else {
                         Text("Settings, then Sign in with ZDR.sh.")
                             .font(.footnote)
@@ -1044,50 +1056,10 @@ struct HostedAgentView: View {
             }
 
             if store.isStreaming {
-                VStack(alignment: .leading, spacing: ZDRSpacing.xxs) {
-                    if !store.liveReasoning.isEmpty {
-                        ZDRReasoningDisclosure(
-                            reasoningText: store.liveReasoning,
-                            isStreaming: store.liveDraft.isEmpty,
-                            onCopy: SafePasteboard.copySensitiveDefault
-                        )
-                        .accessibilityIdentifier("agent.liveReasoning")
-                    }
-
-                    if let toolCaption = Self.toolEventCaption(for: store.lastToolEvent) {
-                        HStack(spacing: ZDRSpacing.xxs) {
-                            Image(systemName: "wrench.and.screwdriver")
-                                .font(.caption2)
-                                .foregroundStyle(ZDRColor.inkTertiary)
-                                .accessibilityHidden(true)
-                            Text(toolCaption)
-                                .font(.caption)
-                                .foregroundStyle(ZDRColor.inkSecondary)
-                                .lineLimit(2)
-                        }
-                        .accessibilityIdentifier("agent.liveToolEvent")
-                    }
-
-                    if store.liveDraft.isEmpty {
-                        if store.liveReasoning.isEmpty {
-                            HStack(alignment: .center, spacing: ZDRSpacing.xs) {
-                                ProgressView().controlSize(.small)
-                                Text("Thinking")
-                                    .font(ZDRTypography.prose)
-                                    .foregroundStyle(ZDRColor.inkSecondary)
-                            }
-                        }
-                    } else {
-                        EditorialMarkdownView(
-                            markdown: store.liveDraft,
-                            isStreaming: true,
-                            streamID: "hosted-live-\(store.agent?.id ?? store.conversationID ?? "agent")",
-                            onCopyCode: SafePasteboard.copySensitiveDefault,
-                            onOpenSafeURL: openValidatedExternalURL
-                        )
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
+                HostedAgentLiveStreamLeaf(
+                    store: store,
+                    onOpenSafeURL: openValidatedExternalURL
+                )
                 .listRowSeparator(.hidden)
                 .listRowInsets(EdgeInsets(top: 3, leading: ZDRSpacing.md, bottom: 3, trailing: ZDRSpacing.md))
                 .listRowBackground(Color.clear)
@@ -1268,44 +1240,17 @@ struct HostedAgentView: View {
             let inputShape = RoundedRectangle(cornerRadius: ZDRRadius.composer, style: .continuous)
 
             if isDictationActive {
-                let languageOptions: [(id: String, title: String, isSelected: Bool)] = [
-                    ("auto", "Automatic (All languages)", dictation.languageSelection == .automatic)
-                ] + dictation.availableVoiceLanguages.map { option in
-                    (option.id, option.displayName, dictation.languageSelection == .fixed(option.id))
-                }
-
-                VStack(alignment: .leading, spacing: ZDRSpacing.xs) {
-                    if hasDraft {
-                        Text(store.draft)
-                            .font(ZDRTypography.control)
-                            .foregroundStyle(ZDRColor.inkPrimary)
-                            .lineLimit(4)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, ZDRSpacing.sm)
-                            .padding(.vertical, ZDRSpacing.xs)
-                            .background(ZDRColor.surface, in: inputShape)
-                            .zdrHairlineBorder(in: inputShape, color: ZDRColor.hairline)
-                            .accessibilityIdentifier("agent.dictationPreview")
-                    }
-
-                    ZDRVoiceWaveformView(
-                        audioLevel: dictation.audioLevel,
-                        isListening: dictation.isDictating,
-                        isPaused: dictation.isPaused,
-                        elapsedSeconds: dictation.elapsedSeconds,
-                        languageBadge: dictation.languageBadgeLabel,
-                        languageOptions: languageOptions,
-                        onSelectLanguage: handleSelectVoiceLanguage,
-                        canSend: hasDraft && acceptsInput && !isBusy,
-                        onTogglePause: handleToggleDictationPause,
-                        onDiscard: handleDiscardDictation,
-                        onSend: handleSendDictatedDraft,
-                        onStop: handleStopDictation
-                    )
-                    .accessibilityIdentifier("agent.voiceWaveform")
-                }
-                .padding(.horizontal, ZDRSpacing.screenMargin)
-                .padding(.vertical, ZDRSpacing.xs)
+                HostedAgentDictationWaveformLeaf(
+                    store: store,
+                    dictation: dictation,
+                    acceptsInput: acceptsInput,
+                    isBusy: isBusy,
+                    onSelectLanguage: handleSelectVoiceLanguage,
+                    onTogglePause: handleToggleDictationPause,
+                    onDiscard: handleDiscardDictation,
+                    onSend: handleSendDictatedDraft,
+                    onStop: handleStopDictation
+                )
             } else {
                 let showAppendMic = !isBusy && hasDraft && acceptsInput
                 HStack(alignment: .bottom, spacing: ZDRSpacing.xs) {
@@ -1673,6 +1618,7 @@ struct HostedAgentMessageRow: View {
                             onCopyCode: SafePasteboard.copySensitiveDefault,
                             onOpenSafeURL: onOpenSafeURL
                         )
+                        .equatable()
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .contextMenu { assistantMessageContextMenu }
                     }
@@ -1691,6 +1637,118 @@ struct HostedAgentMessageRow: View {
                 .foregroundStyle(ZDRColor.inkSecondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+}
+
+/// Isolated leaf trapping live streaming draft & reasoning token updates so the
+/// outer `HostedAgentView` `List` never re-evaluates historical rows on every flush.
+private struct HostedAgentLiveStreamLeaf: View {
+    let store: HostedAgentStore
+    let onOpenSafeURL: (URL) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: ZDRSpacing.xxs) {
+            if !store.liveReasoning.isEmpty {
+                ZDRReasoningDisclosure(
+                    reasoningText: store.liveReasoning,
+                    isStreaming: store.liveDraft.isEmpty,
+                    onCopy: SafePasteboard.copySensitiveDefault
+                )
+                .accessibilityIdentifier("agent.liveReasoning")
+            }
+
+            if let toolCaption = HostedAgentView.toolEventCaption(for: store.lastToolEvent) {
+                HStack(spacing: ZDRSpacing.xxs) {
+                    Image(systemName: "wrench.and.screwdriver")
+                        .font(.caption2)
+                        .foregroundStyle(ZDRColor.inkTertiary)
+                        .accessibilityHidden(true)
+                    Text(toolCaption)
+                        .font(.caption)
+                        .foregroundStyle(ZDRColor.inkSecondary)
+                        .lineLimit(2)
+                }
+                .accessibilityIdentifier("agent.liveToolEvent")
+            }
+
+            if store.liveDraft.isEmpty {
+                if store.liveReasoning.isEmpty {
+                    HStack(alignment: .center, spacing: ZDRSpacing.xs) {
+                        ProgressView().controlSize(.small)
+                        Text("Thinking")
+                            .font(ZDRTypography.prose)
+                            .foregroundStyle(ZDRColor.inkSecondary)
+                    }
+                }
+            } else {
+                EditorialMarkdownView(
+                    markdown: store.liveDraft,
+                    isStreaming: true,
+                    streamID: "hosted-live-\(store.agent?.id ?? store.conversationID ?? "agent")",
+                    onCopyCode: SafePasteboard.copySensitiveDefault,
+                    onOpenSafeURL: onOpenSafeURL
+                )
+                .equatable()
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+}
+
+/// Isolated leaf trapping 40 Hz `dictation.audioLevel` updates so live voice dictation
+/// never invalidates the entire `HostedAgentView` `List`.
+private struct HostedAgentDictationWaveformLeaf: View {
+    let store: HostedAgentStore
+    let dictation: HostedAgentVoiceDictationController
+    let acceptsInput: Bool
+    let isBusy: Bool
+    let onSelectLanguage: (String) -> Void
+    let onTogglePause: () -> Void
+    let onDiscard: () -> Void
+    let onSend: () -> Void
+    let onStop: () -> Void
+
+    var body: some View {
+        let hasDraft = !store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let inputShape = RoundedRectangle(cornerRadius: ZDRRadius.composer, style: .continuous)
+        let languageOptions: [(id: String, title: String, isSelected: Bool)] = [
+            ("auto", "Automatic (All languages)", dictation.languageSelection == .automatic)
+        ] + dictation.availableVoiceLanguages.map { option in
+            (option.id, option.displayName, dictation.languageSelection == .fixed(option.id))
+        }
+
+        VStack(alignment: .leading, spacing: ZDRSpacing.xs) {
+            if hasDraft {
+                Text(store.draft)
+                    .font(ZDRTypography.control)
+                    .foregroundStyle(ZDRColor.inkPrimary)
+                    .lineLimit(4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, ZDRSpacing.sm)
+                    .padding(.vertical, ZDRSpacing.xs)
+                    .background(ZDRColor.surface, in: inputShape)
+                    .zdrHairlineBorder(in: inputShape, color: ZDRColor.hairline)
+                    .accessibilityIdentifier("agent.dictationPreview")
+            }
+
+            ZDRVoiceWaveformView(
+                audioLevel: dictation.audioLevel,
+                isListening: dictation.isDictating,
+                isPaused: dictation.isPaused,
+                elapsedSeconds: dictation.elapsedSeconds,
+                languageBadge: dictation.languageBadgeLabel,
+                languageOptions: languageOptions,
+                onSelectLanguage: onSelectLanguage,
+                canSend: hasDraft && acceptsInput && !isBusy,
+                onTogglePause: onTogglePause,
+                onDiscard: onDiscard,
+                onSend: onSend,
+                onStop: onStop
+            )
+            .accessibilityIdentifier("agent.voiceWaveform")
+        }
+        .padding(.horizontal, ZDRSpacing.screenMargin)
+        .padding(.vertical, ZDRSpacing.xs)
     }
 }
 

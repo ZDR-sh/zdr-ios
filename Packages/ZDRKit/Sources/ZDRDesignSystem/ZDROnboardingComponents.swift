@@ -288,7 +288,7 @@ public struct ZDROnboardingHeroView: View {
     }
 
     private var effectiveReduceMotion: Bool {
-        reduceMotionOverride ?? systemReduceMotion
+        ZDRMotion.effectiveReduceMotion(reduceMotionOverride ?? systemReduceMotion)
     }
 
     public var body: some View {

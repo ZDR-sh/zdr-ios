@@ -1296,12 +1296,24 @@ struct Build12ProtocolAndAgentTests {
         ]
 
         let activeModelBox = Build12Box("deepseek-v4.1-flash")
+        let includeActiveTurnBox = Build12Box(true)
         let transport = Build12MockHarnessTransport { cmd in
             switch cmd {
             case .setModel(_, let model, _):
                 activeModelBox.update { $0 = model }
                 return .extraMetadata(values: ["ok": "1"])
             case .getState:
+                let activeTurn: ActiveTurnSnapshot? = includeActiveTurnBox.value
+                    ? ActiveTurnSnapshot(
+                        turnID: "turn-live",
+                        mode: .plan,
+                        model: "deepseek-v4.1-flash",
+                        text: "Working on it",
+                        reasoning: "Analyzing",
+                        status: "Planning",
+                        toolCalls: [ActiveTurnToolCallSnapshot(callID: "tc-live", name: "read_file", arguments: .object(["path": .string("A.swift")]), isRunning: true)]
+                    )
+                    : nil
                 let active = ActiveSessionView(
                     id: "rem-1",
                     title: "Session One",
@@ -1321,15 +1333,7 @@ struct Build12ProtocolAndAgentTests {
                     activePlan: mockPlan,
                     activeGoal: mockGoal,
                     todos: [TodoItem(id: "t1", content: "Check plan", status: .inProgress)],
-                    activeTurn: ActiveTurnSnapshot(
-                        turnID: "turn-live",
-                        mode: .plan,
-                        model: "deepseek-v4.1-flash",
-                        text: "Working on it",
-                        reasoning: "Analyzing",
-                        status: "Planning",
-                        toolCalls: [ActiveTurnToolCallSnapshot(callID: "tc-live", name: "read_file", arguments: .object(["path": .string("A.swift")]), isRunning: true)]
-                    ),
+                    activeTurn: activeTurn,
                     lastEventSeq: 20,
                     lastTurnEndReason: "completed"
                 )
@@ -1369,6 +1373,7 @@ struct Build12ProtocolAndAgentTests {
         #expect(coord.messages.contains(where: { $0.role == .notice && $0.noticeTitle == "Error" }))
 
         // Finish active turn via durable events & verify ALL event handlers
+        includeActiveTurnBox.update { $0 = false }
         coord.handleServerEvent(.durableEvent(sessionID: "rem-1", event: SessionEvent(seq: 21, timeMs: 2000, data: .stepEnd(stepID: "st-1", usage: TokenUsage(outputTokens: 99), meta: ZdrResponseMeta(retention: "zdr")))))
         coord.handleServerEvent(.durableEvent(sessionID: "rem-1", event: SessionEvent(seq: 22, timeMs: 2100, data: .planUpdated(plan: mockPlan))))
         coord.handleServerEvent(.durableEvent(sessionID: "rem-1", event: SessionEvent(seq: 23, timeMs: 2200, data: .goalUpdated(goal: mockGoal))))
@@ -1515,7 +1520,7 @@ struct Build12ProtocolAndAgentTests {
             }
             switch url.path {
             case "/api/cli/device":
-                return resp(200, #"{"device_code":"dev-resilient","user_code":"ZXCV-9876","verification_uri":"https://zdr.sh/app/device","verification_uri_complete":"https://zdr.sh/app/device?code=ZXCV-9876","expires_in":300,"interval":1}"#)
+                return resp(200, #"{"device_code":"dev-resilient","user_code":"ZXCV-9876","verification_uri":"https://zdr.sh/app/device","verification_uri_complete":"https://zdr.sh/app/device?code=ZXCV-9876","expires_in":300,"interval":0}"#)
             case "/api/cli/device/token":
                 let n = pollAttempts.increment()
                 if n == 1 {

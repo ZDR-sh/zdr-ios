@@ -26,13 +26,31 @@ public enum ZDRTelemetryChannel: String, Codable, Sendable, CaseIterable {
             return false
             #endif
         }(),
-        receiptURL: URL? = nil
+        receiptURL: URL? = nil,
+        hasEmbeddedProvisioningProfile: Bool? = nil
     ) -> ZDRTelemetryChannel {
         if isDebug {
             return .beta
         }
         let resolvedReceiptURL = receiptURL ?? (bundle.value(forKey: "appStoreReceiptURL") as? URL)
-        return resolvedReceiptURL?.lastPathComponent == "sandboxReceipt" ? .beta : .stable
+        if resolvedReceiptURL?.lastPathComponent == "sandboxReceipt" {
+            return .beta
+        }
+        let embeddedProfile = hasEmbeddedProvisioningProfile
+            ?? (bundle.url(forResource: "embedded", withExtension: "mobileprovision") != nil)
+        return embeddedProfile ? .beta : .stable
+    }
+}
+
+public enum ZDRClientTelemetryEnvironment: Sendable {
+    public static func isAutomatedTestOrQARun(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        arguments: [String] = ProcessInfo.processInfo.arguments
+    ) -> Bool {
+        if environment["XCTestConfigurationFilePath"] != nil {
+            return true
+        }
+        return arguments.contains("--qa-scene")
     }
 }
 
@@ -309,12 +327,15 @@ public final class ZDRHTTPTelemetryTransport: ZDRTelemetryTransporting, @uncheck
     public let endpointURL: URL
     private let session: URLSession
     private let ownsSession: Bool
+    private let suppressInAutomatedTests: Bool
 
     public init(
         apiOrigin: URL = ZDRCloudTransport.defaultAPIOrigin,
-        session: URLSession? = nil
+        session: URLSession? = nil,
+        suppressInAutomatedTests: Bool = true
     ) {
         self.endpointURL = apiOrigin.appendingPathComponent("v1/telemetry/errors")
+        self.suppressInAutomatedTests = suppressInAutomatedTests
         if let session {
             self.session = session
             self.ownsSession = false
@@ -343,6 +364,9 @@ public final class ZDRHTTPTelemetryTransport: ZDRTelemetryTransporting, @uncheck
     }
 
     public func send(payload: Data, bearerToken: String?) async -> Int? {
+        if suppressInAutomatedTests && ownsSession && ZDRClientTelemetryEnvironment.isAutomatedTestOrQARun() {
+            return nil
+        }
         guard !payload.isEmpty, payload.count <= Self.maxPayloadBytes else {
             return nil
         }

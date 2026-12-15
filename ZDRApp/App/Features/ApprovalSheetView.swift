@@ -687,7 +687,7 @@ private struct ApprovalExpiryCountdownLeaf: View {
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0, paused: isPaused || scenePhase != .active)) { context in
+        TimelineView(.animation(minimumInterval: 1.0, paused: isPaused || scenePhase != .active || ZDRMotion.isAnimationsDisabledForTesting)) { context in
             let remaining = challenge.remainingSeconds(at: context.date)
             Text(formatRemaining(remaining))
                 .font(ZDRTypography.metadata.monospacedDigit())

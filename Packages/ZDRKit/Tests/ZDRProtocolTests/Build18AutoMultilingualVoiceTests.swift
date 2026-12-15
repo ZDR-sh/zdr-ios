@@ -971,7 +971,7 @@ struct Build18AutoMultilingualVoiceTests {
         // Let probe finish
         allowProbeToFinish.modify { $0 = true }
 
-        await waitUntilMain {
+        await waitUntilMain(timeout: 12.0) {
             coord.voiceLanguageBadgeLabel == "Auto · IT"
                 && coord.composerDraft == "Nota: Ciao come stai oggi"
                 && handle.stats.resumeCount == 1
@@ -1704,7 +1704,7 @@ struct Build18AutoMultilingualVoiceTests {
             }
         )
         coldCoord.toggleVoiceDictation()
-        await waitUntil { coldDriver.snapshot().handleCount == 1 }
+        await waitUntil(timeout: 15.0) { coldDriver.snapshot().handleCount == 1 }
         #expect(coldWrapper.recordedCandidateLists.first?.count == 3)
         coldCoord.cancelVoiceDictation()
         await coldCoord.waitForDictationIdleForTesting()

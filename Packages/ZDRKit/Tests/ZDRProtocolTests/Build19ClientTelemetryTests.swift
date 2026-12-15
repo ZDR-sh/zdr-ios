@@ -1098,7 +1098,7 @@ struct Build19ClientTelemetryTests {
         )
         let home = HostedAgentHome(
             agent: agent,
-            product: HostedAgentProduct(feeEUR: "0.00", allowanceTokens: 1000, period: "month", model: "hermes"),
+            product: HostedAgentProduct(feeEUR: "0.00", period: "month", model: "hermes"),
             kinds: [],
             defaultKind: "hermes"
         )

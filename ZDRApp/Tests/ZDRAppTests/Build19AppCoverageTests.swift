@@ -188,7 +188,7 @@ private final class B19AppMockHostedTransport: HostedAgentTransport, @unchecked 
                 health: .healthy,
                 lastCheckedAt: nil
             ),
-            product: HostedAgentProduct(feeEUR: "0.00", allowanceTokens: 1_000_000, period: "month", model: "gpt-5"),
+            product: HostedAgentProduct(feeEUR: "0.00", period: "month", model: "gpt-5"),
             kinds: [HostedAgentKind(id: "openclaw", name: "OpenClaw", summary: "", available: true)]
         )
     }

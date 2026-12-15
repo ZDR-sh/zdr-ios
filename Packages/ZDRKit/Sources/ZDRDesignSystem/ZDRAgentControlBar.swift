@@ -871,20 +871,41 @@ public struct ZDRWorkspaceFileItem: Identifiable, Equatable, Hashable, Sendable 
         self.sizeBytes = sizeBytes
     }
 
-    public var fileName: String {
-        let trimmed = path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard !trimmed.isEmpty else { return path }
-        if let lastSlash = trimmed.lastIndex(of: "/") {
-            return String(trimmed[trimmed.index(after: lastSlash)...])
+    internal nonisolated static func trimLeadingAndTrailingSlashes(_ raw: String) -> Substring {
+        let utf8 = raw.utf8
+        var start = utf8.startIndex
+        var end = utf8.endIndex
+        while start < end && utf8[start] == 0x2F {
+            start = utf8.index(after: start)
+        }
+        while end > start {
+            let prev = utf8.index(before: end)
+            if utf8[prev] == 0x2F {
+                end = prev
+            } else {
+                break
+            }
+        }
+        return raw[start..<end]
+    }
+
+    internal var fileNameSlice: Substring {
+        let trimmed = Self.trimLeadingAndTrailingSlashes(path)
+        guard !trimmed.isEmpty else { return path[...] }
+        if let lastSlash = trimmed.utf8.lastIndex(of: 0x2F) {
+            return trimmed[trimmed.utf8.index(after: lastSlash)...]
         }
         return trimmed
     }
 
+    public var fileName: String {
+        String(fileNameSlice)
+    }
+
     public var directoryPath: String? {
-        let trimmed = path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard let lastSlash = trimmed.lastIndex(of: "/") else { return nil }
-        let dir = String(trimmed[..<lastSlash])
-        return dir.isEmpty ? nil : dir
+        let trimmed = Self.trimLeadingAndTrailingSlashes(path)
+        guard let lastSlash = trimmed.utf8.lastIndex(of: 0x2F) else { return nil }
+        return String(trimmed[..<lastSlash])
     }
 
     public var fileExtension: String {
@@ -942,15 +963,7 @@ public enum ZDRWorkspaceFileMatcher: Sendable {
         limit: Int = 6
     ) -> [ZDRWorkspaceFileItem] {
         guard limit > 0, !files.isEmpty else { return [] }
-        let rawTrimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalizedQuery: String
-        if rawTrimmed.hasPrefix("./") {
-            normalizedQuery = String(rawTrimmed.dropFirst(2)).lowercased()
-        } else if rawTrimmed.hasPrefix("/") {
-            normalizedQuery = String(rawTrimmed.dropFirst()).lowercased()
-        } else {
-            normalizedQuery = rawTrimmed.lowercased()
-        }
+        let normalizedQuery = normalizedPathSlice(query).lowercased()
 
         if normalizedQuery.isEmpty {
             return Array(files.prefix(limit))
@@ -960,27 +973,65 @@ public enum ZDRWorkspaceFileMatcher: Sendable {
         var pathPrefixMatches: [ZDRWorkspaceFileItem] = []
         var fileNameSubstringMatches: [ZDRWorkspaceFileItem] = []
         var pathSubstringMatches: [ZDRWorkspaceFileItem] = []
+        fileNamePrefixMatches.reserveCapacity(min(limit, files.count))
+
+        let isASCIIQuery = normalizedQuery.utf8.allSatisfy { $0 < 0x80 }
+        let asciiNeedle = isASCIIQuery ? Array(normalizedQuery.utf8) : []
 
         for file in files {
-            let lowerName = file.fileName.lowercased()
-            let lowerPath = normalizedPath(file.path)
+            let nameSlice = file.fileNameSlice
+            let nameMatchesPrefix: Bool
+            if isASCIIQuery {
+                nameMatchesPrefix = matchesASCIIPrefix(nameSlice, lowercasedASCIIQuery: asciiNeedle)
+            } else {
+                nameMatchesPrefix = nameSlice.lowercased().hasPrefix(normalizedQuery)
+            }
 
-            if lowerName.hasPrefix(normalizedQuery) {
+            if nameMatchesPrefix {
                 fileNamePrefixMatches.append(file)
-            } else if lowerPath.hasPrefix(normalizedQuery) {
-                pathPrefixMatches.append(file)
-            } else if lowerName.contains(normalizedQuery) {
-                fileNameSubstringMatches.append(file)
-            } else if lowerPath.contains(normalizedQuery) {
-                pathSubstringMatches.append(file)
+                if fileNamePrefixMatches.count >= limit {
+                    return fileNamePrefixMatches
+                }
+                continue
+            }
+
+            let prefixTotal = fileNamePrefixMatches.count + pathPrefixMatches.count
+            guard prefixTotal < limit else {
+                continue
+            }
+            let needNameSubstring = prefixTotal + fileNameSubstringMatches.count < limit
+            let needPathSubstring = needNameSubstring
+                && (prefixTotal + fileNameSubstringMatches.count + pathSubstringMatches.count < limit)
+
+            let pathSlice = normalizedPathSlice(file.path)
+            if isASCIIQuery {
+                if matchesASCIIPrefix(pathSlice, lowercasedASCIIQuery: asciiNeedle) {
+                    pathPrefixMatches.append(file)
+                } else if needNameSubstring && containsASCIISubstring(nameSlice, lowercasedASCIIQuery: asciiNeedle) {
+                    fileNameSubstringMatches.append(file)
+                } else if needPathSubstring && containsASCIISubstring(pathSlice, lowercasedASCIIQuery: asciiNeedle) {
+                    pathSubstringMatches.append(file)
+                }
+            } else {
+                let lowerPath = pathSlice.lowercased()
+                if lowerPath.hasPrefix(normalizedQuery) {
+                    pathPrefixMatches.append(file)
+                } else if needNameSubstring && nameSlice.lowercased().contains(normalizedQuery) {
+                    fileNameSubstringMatches.append(file)
+                } else if needPathSubstring && lowerPath.contains(normalizedQuery) {
+                    pathSubstringMatches.append(file)
+                }
             }
         }
 
-        let ordered = fileNamePrefixMatches
-            + pathPrefixMatches
-            + fileNameSubstringMatches
-            + pathSubstringMatches
-        return Array(ordered.prefix(limit))
+        var ordered: [ZDRWorkspaceFileItem] = []
+        ordered.reserveCapacity(limit)
+        for bucket in [fileNamePrefixMatches, pathPrefixMatches, fileNameSubstringMatches, pathSubstringMatches] {
+            let remaining = limit - ordered.count
+            guard remaining > 0 else { break }
+            ordered.append(contentsOf: bucket.prefix(remaining))
+        }
+        return ordered
     }
 
     /// Cleanly replaces the trailing `@query` token in `draft` with `@<path> `.
@@ -1024,15 +1075,66 @@ public enum ZDRWorkspaceFileMatcher: Sendable {
         return idx
     }
 
-    private static func normalizedPath(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix("./") {
-            return String(trimmed.dropFirst(2)).lowercased()
+    private static func normalizedPathSlice(_ raw: String) -> Substring {
+        var slice = raw[...]
+        while let first = slice.first, first.isWhitespace || first.isNewline {
+            slice = slice.dropFirst()
         }
-        if trimmed.hasPrefix("/") {
-            return String(trimmed.dropFirst()).lowercased()
+        while let last = slice.last, last.isWhitespace || last.isNewline {
+            slice = slice.dropLast()
         }
-        return trimmed.lowercased()
+        if slice.hasPrefix("./") {
+            return slice.dropFirst(2)
+        }
+        if slice.hasPrefix("/") {
+            return slice.dropFirst()
+        }
+        return slice
+    }
+
+    private static func asciiLowercased(_ byte: UInt8) -> UInt8 {
+        (byte >= 0x41 && byte <= 0x5A) ? (byte &+ 32) : byte
+    }
+
+    private static func matchesASCIIPrefix(_ haystack: Substring, lowercasedASCIIQuery needle: [UInt8]) -> Bool {
+        let utf8 = haystack.utf8
+        guard utf8.count >= needle.count else { return false }
+        var idx = utf8.startIndex
+        for qByte in needle {
+            if asciiLowercased(utf8[idx]) != qByte {
+                return false
+            }
+            idx = utf8.index(after: idx)
+        }
+        return true
+    }
+
+    private static func containsASCIISubstring(_ haystack: Substring, lowercasedASCIIQuery needle: [UInt8]) -> Bool {
+        let utf8 = haystack.utf8
+        let needleCount = needle.count
+        let hayCount = utf8.count
+        guard hayCount >= needleCount else { return false }
+        let firstByte = needle[0]
+        let lastStartOffset = hayCount - needleCount
+        var startIdx = utf8.startIndex
+        for _ in 0...lastStartOffset {
+            if asciiLowercased(utf8[startIdx]) == firstByte {
+                var hIdx = utf8.index(after: startIdx)
+                var matched = true
+                for j in 1..<needleCount {
+                    if asciiLowercased(utf8[hIdx]) != needle[j] {
+                        matched = false
+                        break
+                    }
+                    hIdx = utf8.index(after: hIdx)
+                }
+                if matched {
+                    return true
+                }
+            }
+            startIdx = utf8.index(after: startIdx)
+        }
+        return false
     }
 }
 

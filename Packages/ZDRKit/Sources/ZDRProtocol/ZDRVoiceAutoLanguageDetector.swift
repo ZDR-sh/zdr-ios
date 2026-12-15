@@ -20,7 +20,8 @@ public final class ZDRVoiceUtteranceAudioBuffer: @unchecked Sendable {
     public let maxDurationSeconds: TimeInterval
     public let speechActivityThreshold: Double
 
-    private var slices: [StoredSlice] = []
+    private var slices: [StoredSlice?] = []
+    private var headIndex: Int = 0
     private var _totalDurationSeconds: TimeInterval = 0.0
     private var _speechActiveSeconds: TimeInterval = 0.0
 
@@ -45,7 +46,7 @@ public final class ZDRVoiceUtteranceAudioBuffer: @unchecked Sendable {
     }
 
     public var bufferCount: Int {
-        lock.withLock { slices.count }
+        lock.withLock { slices.count - headIndex }
     }
 
     /// Deep-copies `buffer` into an independent PCM buffer, updates duration & speech-activity
@@ -76,13 +77,19 @@ public final class ZDRVoiceUtteranceAudioBuffer: @unchecked Sendable {
             }
 
             var evicted: [AVAudioPCMBuffer] = []
-            while _totalDurationSeconds > maxDurationSeconds, slices.count > 1 {
-                let oldest = slices.removeFirst()
+            while _totalDurationSeconds > maxDurationSeconds, slices.count - headIndex > 1 {
+                let oldest = slices[headIndex]!
+                slices[headIndex] = nil
+                headIndex += 1
                 _totalDurationSeconds = max(0.0, _totalDurationSeconds - oldest.durationSeconds)
                 if oldest.isSpeechActive {
                     _speechActiveSeconds = max(0.0, _speechActiveSeconds - oldest.durationSeconds)
                 }
                 evicted.append(oldest.buffer)
+            }
+            if headIndex >= 64 && headIndex * 2 >= slices.count {
+                slices.removeFirst(headIndex)
+                headIndex = 0
             }
             return evicted
         }
@@ -100,14 +107,20 @@ public final class ZDRVoiceUtteranceAudioBuffer: @unchecked Sendable {
         }
 
         let selected: [AVAudioPCMBuffer] = lock.withLock {
-            guard !slices.isEmpty else { return [] }
+            guard slices.count > headIndex else { return [] }
             guard let cap = maxDurationSeconds else {
-                return slices.map(\.buffer)
+                var all: [AVAudioPCMBuffer] = []
+                all.reserveCapacity(slices.count - headIndex)
+                for idx in headIndex..<slices.count {
+                    all.append(slices[idx]!.buffer)
+                }
+                return all
             }
 
             var chosen: [AVAudioPCMBuffer] = []
             var accumulated: TimeInterval = 0.0
-            for slice in slices.reversed() {
+            for idx in stride(from: slices.count - 1, through: headIndex, by: -1) {
+                let slice = slices[idx]!
                 if !chosen.isEmpty, accumulated + slice.durationSeconds > cap + 0.000_001 {
                     break
                 }
@@ -127,8 +140,13 @@ public final class ZDRVoiceUtteranceAudioBuffer: @unchecked Sendable {
     /// and clears all retained buffers and counters immediately.
     public func zeroizeAndClear() {
         let toWipe: [AVAudioPCMBuffer] = lock.withLock {
-            let buffers = slices.map(\.buffer)
+            var buffers: [AVAudioPCMBuffer] = []
+            buffers.reserveCapacity(slices.count - headIndex)
+            for idx in headIndex..<slices.count {
+                buffers.append(slices[idx]!.buffer)
+            }
             slices.removeAll(keepingCapacity: false)
+            headIndex = 0
             _totalDurationSeconds = 0.0
             _speechActiveSeconds = 0.0
             return buffers
@@ -140,7 +158,14 @@ public final class ZDRVoiceUtteranceAudioBuffer: @unchecked Sendable {
 
     /// Exposes the internally retained buffers strictly for unit tests verifying in-place RAM zeroization.
     internal func retainedBuffersForTesting() -> [AVAudioPCMBuffer] {
-        lock.withLock { slices.map(\.buffer) }
+        lock.withLock {
+            var buffers: [AVAudioPCMBuffer] = []
+            buffers.reserveCapacity(slices.count - headIndex)
+            for idx in headIndex..<slices.count {
+                buffers.append(slices[idx]!.buffer)
+            }
+            return buffers
+        }
     }
 
     internal static func deepCopy(_ source: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {

@@ -1,4 +1,7 @@
 import AVFoundation
+#if canImport(Accelerate)
+import Accelerate
+#endif
 import Foundation
 import Speech
 import ZDRCrypto
@@ -13,11 +16,18 @@ public enum ZDRVoiceDictationError: Error, LocalizedError, Sendable, Equatable {
     case recognitionFailed(String)
     case cancelled
 
+    private static func isSystemDictationDisabledReason(_ reason: String) -> Bool {
+        let lower = reason.lowercased()
+        return lower.contains("disabled") && (lower.contains("dictation") || lower.contains("siri"))
+    }
+
     public var requiresSettingsPermission: Bool {
         switch self {
         case .speechPermissionDenied, .microphonePermissionDenied:
             return true
-        case .onDeviceRecognitionUnavailable, .audioSessionFailed, .recognitionFailed, .cancelled:
+        case .recognitionFailed(let reason):
+            return Self.isSystemDictationDisabledReason(reason)
+        case .onDeviceRecognitionUnavailable, .audioSessionFailed, .cancelled:
             return false
         }
     }
@@ -33,6 +43,9 @@ public enum ZDRVoiceDictationError: Error, LocalizedError, Sendable, Equatable {
         case .audioSessionFailed:
             return "Could not start the microphone right now. Try again in a moment."
         case .recognitionFailed(let reason):
+            if Self.isSystemDictationDisabledReason(reason) {
+                return "Dictation is turned off in Settings. Turn on Enable Dictation under Settings > General > Keyboard."
+            }
             let cleaned = reason.trimmingCharacters(in: .whitespacesAndNewlines)
             return cleaned.isEmpty
                 ? "Dictation stopped unexpectedly. Please try again."
@@ -280,18 +293,30 @@ public enum ZDRVoiceLanguageCatalog: Sendable {
         }
     }
 
+    private static let systemSupportedCandidatesLock = NSLock()
+    nonisolated(unsafe) private static var cachedSystemSupportedCandidates: [Locale]?
+
     private static func resolvedCandidates(from supportedLocales: Set<Locale>?) -> [Locale] {
-        let raw: Set<Locale>
         if let supportedLocales, !supportedLocales.isEmpty {
-            raw = supportedLocales
-        } else {
+            return supportedLocales
+                .map { (locale: $0, key: canonicalBCP47($0.identifier).lowercased()) }
+                .sorted { $0.key < $1.key }
+                .map(\.locale)
+        }
+        return systemSupportedCandidatesLock.withLock {
+            if let cached = cachedSystemSupportedCandidates {
+                return cached
+            }
             let systemSupported = SFSpeechRecognizer.supportedLocales()
-            raw = systemSupported.isEmpty
+            let raw = systemSupported.isEmpty
                 ? Set(curatedFallbackIdentifiers.map { Locale(identifier: $0) })
                 : systemSupported
-        }
-        return raw.sorted {
-            canonicalBCP47($0.identifier).lowercased() < canonicalBCP47($1.identifier).lowercased()
+            let sorted = raw
+                .map { (locale: $0, key: canonicalBCP47($0.identifier).lowercased()) }
+                .sorted { $0.key < $1.key }
+                .map(\.locale)
+            cachedSystemSupportedCandidates = sorted
+            return sorted
         }
     }
 
@@ -373,8 +398,18 @@ public enum ZDRVoiceLanguageCatalog: Sendable {
 /// Preserves pre-existing drafts and multi-utterance dictation across iOS `SFSpeechRecognizer`
 /// silence pauses, empty-partial resets, and silent utterance restarts.
 public struct ZDRVoiceTranscriptAccumulator: Sendable, Equatable {
-    public var baseDraft: String
-    public var committedSegments: [String]
+    public var baseDraft: String {
+        didSet { rebuildCommittedPrefix() }
+    }
+    public var committedSegments: [String] {
+        get { _committedSegments }
+        set {
+            _committedSegments = newValue
+            rebuildCommittedPrefix()
+        }
+    }
+    private var _committedSegments: [String]
+    private var cachedCommittedPrefix: String
     public var currentUtterance: String
     public var lastSegmentStartTime: TimeInterval?
     public var lastSegmentEndTime: TimeInterval?
@@ -387,18 +422,46 @@ public struct ZDRVoiceTranscriptAccumulator: Sendable, Equatable {
         lastSegmentEndTime: TimeInterval? = nil
     ) {
         self.baseDraft = baseDraft
-        self.committedSegments = committedSegments
+        self._committedSegments = committedSegments
+        self.cachedCommittedPrefix = Self.computeCommittedPrefix(
+            baseDraft: baseDraft,
+            committedSegments: committedSegments
+        )
         self.currentUtterance = currentUtterance
         self.lastSegmentStartTime = lastSegmentStartTime
         self.lastSegmentEndTime = lastSegmentEndTime
     }
 
     public var composedText: String {
+        ZDRVoiceDictationHelpers.mergeTranscript(
+            prefix: cachedCommittedPrefix,
+            liveTranscript: currentUtterance
+        )
+    }
+
+    private mutating func appendCommittedSegment(_ segment: String) {
+        _committedSegments.append(segment)
+        cachedCommittedPrefix = ZDRVoiceDictationHelpers.mergeTranscript(
+            prefix: cachedCommittedPrefix,
+            liveTranscript: segment
+        )
+    }
+
+    private mutating func rebuildCommittedPrefix() {
+        cachedCommittedPrefix = Self.computeCommittedPrefix(
+            baseDraft: baseDraft,
+            committedSegments: _committedSegments
+        )
+    }
+
+    private static func computeCommittedPrefix(
+        baseDraft: String,
+        committedSegments: [String]
+    ) -> String {
         var result = baseDraft
         for segment in committedSegments {
             result = ZDRVoiceDictationHelpers.mergeTranscript(prefix: result, liveTranscript: segment)
         }
-        result = ZDRVoiceDictationHelpers.mergeTranscript(prefix: result, liveTranscript: currentUtterance)
         return result
     }
 
@@ -459,7 +522,7 @@ public struct ZDRVoiceTranscriptAccumulator: Sendable, Equatable {
             commitCurrentSegment()
         }
 
-        committedSegments.append(trimmed)
+        appendCommittedSegment(trimmed)
         currentUtterance = ""
         lastSegmentStartTime = nil
         lastSegmentEndTime = nil
@@ -478,7 +541,7 @@ public struct ZDRVoiceTranscriptAccumulator: Sendable, Equatable {
     public mutating func commitCurrentSegment() -> String {
         let trimmed = currentUtterance.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
-            committedSegments.append(trimmed)
+            appendCommittedSegment(trimmed)
         }
         currentUtterance = ""
         lastSegmentStartTime = nil
@@ -488,7 +551,8 @@ public struct ZDRVoiceTranscriptAccumulator: Sendable, Equatable {
 
     @discardableResult
     public mutating func discardAndRestoreBase() -> String {
-        committedSegments.removeAll()
+        _committedSegments.removeAll()
+        cachedCommittedPrefix = baseDraft
         currentUtterance = ""
         lastSegmentStartTime = nil
         lastSegmentEndTime = nil
@@ -668,12 +732,21 @@ public enum ZDRVoiceDictationHelpers: Sendable {
     /// Computes a smooth normalized microphone level in `0.0 ... 1.0` from mono PCM float samples.
     public static func normalizedAudioLevel(from samples: [Float]) -> Double {
         guard !samples.isEmpty else { return 0.0 }
+        let rms: Double
+        #if canImport(Accelerate)
+        var rmsFloat: Float = 0.0
+        samples.withUnsafeBufferPointer { buf in
+            vDSP_rmsqv(buf.baseAddress!, 1, &rmsFloat, vDSP_Length(buf.count))
+        }
+        rms = Double(rmsFloat)
+        #else
         var sumSquares: Double = 0.0
         for sample in samples {
             let value = Double(sample)
             sumSquares += value * value
         }
-        let rms = sqrt(sumSquares / Double(samples.count))
+        rms = sqrt(sumSquares / Double(samples.count))
+        #endif
         guard rms > 0.00001 else { return 0.0 }
         let decibels = 20.0 * log10(rms)
         // Map -50 dB (quiet room) ... -6 dB (strong speech) cleanly onto 0.0 ... 1.0.
@@ -690,12 +763,19 @@ public enum ZDRVoiceDictationHelpers: Sendable {
             return 0.0
         }
         let channelPointer = channelData[0]
+        let rms: Double
+        #if canImport(Accelerate)
+        var rmsFloat: Float = 0.0
+        vDSP_rmsqv(channelPointer, 1, &rmsFloat, vDSP_Length(frameCount))
+        rms = Double(rmsFloat)
+        #else
         var sumSquares: Double = 0.0
         for index in 0..<frameCount {
             let value = Double(channelPointer[index])
             sumSquares += value * value
         }
-        let rms = sqrt(sumSquares / Double(frameCount))
+        rms = sqrt(sumSquares / Double(frameCount))
+        #endif
         guard rms > 0.00001 else { return 0.0 }
         let decibels = 20.0 * log10(rms)
         let normalized = (decibels + 50.0) / 44.0
@@ -1680,9 +1760,10 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
                 emitLevel = true
             }
             let multiLang = automaticCandidates.count > 1
+            let shouldBuffer = multiLang && (!hasProbedCurrentUtterance || isProbingLanguage)
             let emptyUtterance = accumulator.currentUtterance.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             let canProbe = multiLang && !hasProbedCurrentUtterance && !isProbingLanguage && !isUserStopping && emptyUtterance
-            return (true, multiLang, !isProbingLanguage, emitLevel, canProbe, activeLocale, captureGeneration)
+            return (true, shouldBuffer, !isProbingLanguage, emitLevel, canProbe, activeLocale, captureGeneration)
         }
         guard state.valid else { return }
 
@@ -1873,6 +1954,12 @@ internal final class AppleSpeechVoiceDictationBackend: VoiceDictationBackend, @u
                             callbacks: callbacks,
                             generation: ctx.sessionGen
                         )
+                    } else if decision.reason == "confident_match", snapshot.wordCount >= 4 {
+                        lock.withLock {
+                            if captureGeneration == ctx.sessionGen && !isProbingLanguage {
+                                hasProbedCurrentUtterance = true
+                            }
+                        }
                     }
                 }
             }

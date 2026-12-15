@@ -18,6 +18,7 @@ final class ZDRAppSessionController {
     let liveActivityController: ZDRLiveActivityController
     let crashSentinel: ZDRCrashSentinelStore
     let metricKitBridge: ZDRMetricKitCrashBridge
+    private let isCrashSentinelEnabled: Bool
     private let appLockGate: any BiometricAuthenticating
     private let overlayPresenter: @MainActor (PrivacyOverlayMode, @escaping @MainActor () -> Void) -> Void
     private let processArgumentsProvider: () -> [String]
@@ -55,7 +56,7 @@ final class ZDRAppSessionController {
         },
         processArgumentsProvider: @escaping () -> [String] = { ProcessInfo.processInfo.arguments },
         liveActivityController: ZDRLiveActivityController = ZDRLiveActivityController(),
-        crashSentinel: ZDRCrashSentinelStore = ZDRCrashSentinelStore(),
+        crashSentinel: ZDRCrashSentinelStore? = nil,
         metricKitBridge: ZDRMetricKitCrashBridge? = nil,
         backgroundMonitorInterval: Duration = .milliseconds(500),
         beginBackgroundTaskHandler: ((String, @escaping @MainActor @Sendable () -> Void) -> UIBackgroundTaskIdentifier)? = nil,
@@ -64,7 +65,11 @@ final class ZDRAppSessionController {
         self.coordinator = coordinator
         self.intentRouter = intentRouter
         self.liveActivityController = liveActivityController
-        self.crashSentinel = crashSentinel
+        let args = processArgumentsProvider()
+        let isQAScene = Self.isQASceneActive(arguments: args)
+        let isUnitHost = Self.isUnitTestingHost(arguments: args)
+        self.crashSentinel = crashSentinel ?? ZDRCrashSentinelStore()
+        self.isCrashSentinelEnabled = (crashSentinel != nil) || (!isQAScene && !isUnitHost)
         self.metricKitBridge = metricKitBridge ?? ZDRMetricKitCrashBridge(reporter: coordinator.telemetryReporter)
         self.appLockGate = appLockGate
         self.overlayPresenter = overlayPresenter
@@ -79,7 +84,6 @@ final class ZDRAppSessionController {
         }
         #endif
 
-        let isQAScene = Self.isQASceneActive(arguments: processArgumentsProvider())
         self.isAppLocked = coordinator.lockWithFaceID && !isQAScene
         liveActivityController.isEnabled = coordinator.liveActivitiesEnabled
         liveActivityController.onStartFailed = { [weak coordinator] reason in
@@ -105,6 +109,17 @@ final class ZDRAppSessionController {
     static func isQASceneActive(arguments: [String] = ProcessInfo.processInfo.arguments) -> Bool {
         #if DEBUG
         return ZDRQAScene.fromArguments(arguments) != nil
+        #else
+        return false
+        #endif
+    }
+
+    static func isUnitTestingHost(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        arguments: [String] = ProcessInfo.processInfo.arguments
+    ) -> Bool {
+        #if DEBUG
+        return environment["XCTestConfigurationFilePath"] != nil && !isQASceneActive(arguments: arguments)
         #else
         return false
         #endif
@@ -170,7 +185,7 @@ final class ZDRAppSessionController {
     }
 
     private func evaluatePreviousCrashSentinelIfNeeded() {
-        guard !hasEvaluatedCrashSentinel else { return }
+        guard isCrashSentinelEnabled, !hasEvaluatedCrashSentinel else { return }
         hasEvaluatedCrashSentinel = true
         guard let previous = crashSentinel.consumePreviousUncleanMarker() else { return }
         coordinator.recordTelemetryError(
@@ -186,6 +201,7 @@ final class ZDRAppSessionController {
     }
 
     private func markCrashSentinelActive(phase: String) {
+        guard isCrashSentinelEnabled else { return }
         crashSentinel.markActive(
             version: ZDRTelemetryErrorEvent.currentAppVersion(),
             channel: ZDRTelemetryChannel.detectCurrent().rawValue,
@@ -608,7 +624,8 @@ final class ZDRAppSessionController {
             let code = LAError.Code(rawValue: nsError.code)
             return code == .userCancel || code == .appCancel || code == .systemCancel
         }
-        return false
+        let message = error.localizedDescription.lowercased()
+        return message.contains("cancel")
     }
 }
 
@@ -626,6 +643,12 @@ struct ZDRApp: App {
         let allowLoopback = false
         #endif
         #if DEBUG
+        if ZDRAppSessionController.isQASceneActive() {
+            ZDRMotion.isAnimationsDisabledForTesting = true
+            #if canImport(UIKit)
+            UIView.setAnimationsEnabled(false)
+            #endif
+        }
         // A development deployment is served on loopback (the app host is the
         // Vite origin, the API host its sibling), and the build has no other way
         // to name it: the origins are constants so a production build cannot be
@@ -658,7 +681,11 @@ struct ZDRApp: App {
 
     var body: some Scene {
         WindowGroup {
-            ZDRRootWindowContent(sessionController: sessionController)
+            if ZDRAppSessionController.isUnitTestingHost() {
+                Color.clear
+            } else {
+                ZDRRootWindowContent(sessionController: sessionController)
+            }
         }
     }
 }

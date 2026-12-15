@@ -307,7 +307,7 @@ struct HostedAgentWireTests {
         #expect(emptyHome.defaultKind == "hermes")
 
         let emptyProduct = try JSONDecoder().decode(HostedAgentProduct.self, from: Data("{}".utf8))
-        #expect(emptyProduct.allowanceTokens == 0)
+        #expect(emptyProduct.feeEUR == "0.00")
         #expect(emptyProduct.period.isEmpty)
         #expect(emptyProduct.model.isEmpty)
 
@@ -2315,7 +2315,7 @@ struct HostedAgentCoordinatorIntegrationTests {
     func build15StoreBootstrapPollingAndDroppedStreamResync() async throws {
         let startingHome = HostedAgentHome(
             agent: HostedAgent(id: "ag-1", name: "Atlas", purpose: "Checks", state: .starting, conversationID: "conv-1", health: .unchecked),
-            product: HostedAgentProduct(feeEUR: "0.00", allowanceTokens: 2_000_000, period: "month", model: "glm-5.3")
+            product: HostedAgentProduct(feeEUR: "0.00", period: "month", model: "glm-5.3")
         )
         let checkingHome = HostedAgentHome(
             agent: HostedAgent(id: "ag-1", name: "Atlas", purpose: "Checks", state: .checking, conversationID: "conv-1", health: .unchecked),

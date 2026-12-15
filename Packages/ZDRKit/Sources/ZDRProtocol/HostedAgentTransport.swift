@@ -234,21 +234,48 @@ public actor HostedAgentHTTPTransport: HostedAgentTransport {
     }
 
     private nonisolated static func extractSetCookieValue(named name: String, from http: HTTPURLResponse) -> String? {
-        let header = http.allHeaderFields
-            .compactMap { key, value -> String? in
-                guard (key as? String)?.caseInsensitiveCompare("Set-Cookie") == .orderedSame else { return nil }
-                return value as? String
+        let prefix = "\(name)="
+        for (key, value) in http.allHeaderFields {
+            guard (key as? String)?.caseInsensitiveCompare("Set-Cookie") == .orderedSame,
+                  let header = value as? String,
+                  !header.isEmpty else {
+                continue
             }
-            .joined(separator: "\n")
-        guard !header.isEmpty else { return nil }
-        let escapedName = NSRegularExpression.escapedPattern(for: name)
-        let pattern = "(?:^|[\\n,;\\s])\(escapedName)=([^;,\\s]+)"
-        guard let regex = try? NSRegularExpression(pattern: pattern),
-              let match = regex.firstMatch(in: header, range: NSRange(header.startIndex..., in: header)),
-              let range = Range(match.range(at: 1), in: header) else {
-            return nil
+            if let found = scanCookieValue(prefix: prefix, in: header) {
+                return found
+            }
         }
-        return String(header[range])
+        return nil
+    }
+
+    private nonisolated static func scanCookieValue(prefix: String, in header: String) -> String? {
+        var searchStart = header.startIndex
+        while searchStart < header.endIndex,
+              let range = header.range(of: prefix, range: searchStart..<header.endIndex) {
+            let validBoundary: Bool
+            if range.lowerBound == header.startIndex {
+                validBoundary = true
+            } else {
+                let prev = header[header.index(before: range.lowerBound)]
+                validBoundary = prev == "," || prev == ";" || prev.isWhitespace || prev.isNewline
+            }
+            if validBoundary {
+                let valueStart = range.upperBound
+                var valueEnd = valueStart
+                while valueEnd < header.endIndex {
+                    let ch = header[valueEnd]
+                    if ch == ";" || ch == "," || ch.isWhitespace || ch.isNewline {
+                        break
+                    }
+                    valueEnd = header.index(after: valueEnd)
+                }
+                if valueEnd > valueStart {
+                    return String(header[valueStart..<valueEnd])
+                }
+            }
+            searchStart = range.upperBound
+        }
+        return nil
     }
 
     private func resolvedCSRFToken(for url: URL, response: HTTPURLResponse?) -> String? {

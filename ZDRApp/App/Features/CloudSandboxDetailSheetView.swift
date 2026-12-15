@@ -1184,21 +1184,50 @@ final class SandboxShellViewModel {
             command: command,
             cwd: cwd
         )
+        let clock = ContinuousClock()
+        var bufferedOutput = outputText
+        var hasUnflushedOutput = false
+        var lastFlush = clock.now
+        let flushInterval: Duration = .milliseconds(33)
+        let maxBytes = SandboxShellSubView.maxOutputBytes
+
+        func flushBuffered() {
+            guard hasUnflushedOutput else { return }
+            if bufferedOutput.utf8.count > maxBytes {
+                bufferedOutput = SandboxShellSubView.appendingBoundedOutput(existing: "", chunk: bufferedOutput, maxBytes: maxBytes)
+            }
+            outputText = bufferedOutput
+            hasUnflushedOutput = false
+        }
+
         do {
             for try await event in stream {
                 if Task.isCancelled { break }
                 switch event {
                 case .stdout(let chunk), .stderr(let chunk):
-                    outputText = SandboxShellSubView.appendingBoundedOutput(existing: outputText, chunk: chunk)
+                    guard !chunk.isEmpty else { continue }
+                    bufferedOutput.append(chunk)
+                    if bufferedOutput.utf8.count > maxBytes * 2 {
+                        bufferedOutput = SandboxShellSubView.appendingBoundedOutput(existing: "", chunk: bufferedOutput, maxBytes: maxBytes)
+                    }
+                    hasUnflushedOutput = true
+                    let now = clock.now
+                    if now - lastFlush >= flushInterval {
+                        flushBuffered()
+                        lastFlush = now
+                    }
                 case .exit(let code, let didTimeout, let duration, let outTrunc, let errTrunc):
+                    flushBuffered()
                     exitCode = code
                     timedOut = didTimeout
                     durationMs = duration
                     truncated = outTrunc || errTrunc
                 case .error(let message):
+                    flushBuffered()
                     errorMessage = message
                 }
             }
+            flushBuffered()
         } catch is CancellationError {
             // Cancelled cleanly.
         } catch {

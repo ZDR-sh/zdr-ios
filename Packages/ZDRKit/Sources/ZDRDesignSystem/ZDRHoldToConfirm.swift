@@ -580,7 +580,7 @@ public struct HoldToConfirmCapsule: View {
     }
 
     private var countdownLabel: some View {
-        TimelineView(.animation(minimumInterval: 0.1, paused: !controller.isActivelyTimingHold)) { _ in
+        TimelineView(.animation(minimumInterval: 0.1, paused: !controller.isActivelyTimingHold || ZDRMotion.isAnimationsDisabledForTesting)) { _ in
             let remaining = ZDRHoldToConfirmMath.remainingSeconds(
                 progress: controller.progress,
                 targetSeconds: effectiveDurationSeconds

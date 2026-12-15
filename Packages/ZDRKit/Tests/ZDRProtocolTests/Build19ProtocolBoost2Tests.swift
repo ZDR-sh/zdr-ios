@@ -201,7 +201,7 @@ private actor B19B2HostedMockTransport: HostedAgentTransport {
     ) {
         self.agentHome = HostedAgentHome(
             agent: agent,
-            product: HostedAgentProduct(feeEUR: "0.00", allowanceTokens: 1000, period: "month", model: "gpt-5")
+            product: HostedAgentProduct(feeEUR: "0.00", period: "month", model: "gpt-5")
         )
     }
 

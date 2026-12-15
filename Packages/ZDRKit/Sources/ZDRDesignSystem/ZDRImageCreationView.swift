@@ -306,10 +306,14 @@ public struct ZDRImageGeneratingCanvas: View {
         self.isGenerating = isGenerating
     }
 
+    private var effectiveReduceMotion: Bool {
+        ZDRMotion.effectiveReduceMotion(reduceMotion)
+    }
+
     public var body: some View {
         let shape = RoundedRectangle(cornerRadius: ZDRRadius.sheetCard, style: .continuous)
         let isSceneActive = scenePhase == .active
-        let shouldAnimate = isGenerating && !reduceMotion && isSceneActive
+        let shouldAnimate = isGenerating && !effectiveReduceMotion && isSceneActive
 
         VStack(alignment: .leading, spacing: ZDRSpacing.xs) {
             ZStack {
@@ -329,7 +333,7 @@ public struct ZDRImageGeneratingCanvas: View {
                 }
 
                 // Centered frosted Liquid Glass status pill (Layer 2 overlay control)
-                if isGenerating && isSceneActive {
+                if shouldAnimate {
                     TimelineView(.periodic(from: createdAt, by: 1.0)) { tick in
                         let elapsed = max(0, Int(tick.date.timeIntervalSince(createdAt)))
                         statusPill(elapsed: elapsed)
@@ -379,7 +383,7 @@ public struct ZDRImageGeneratingCanvas: View {
             Circle()
                 .fill(ZDRColor.positive.opacity(0.9))
                 .frame(width: 6, height: 6)
-                .opacity((!isGenerating || reduceMotion) ? 0.85 : (isDotBright ? 1.0 : 0.32))
+                .opacity((!isGenerating || effectiveReduceMotion) ? 0.85 : (isDotBright ? 1.0 : 0.32))
                 .accessibilityHidden(true)
 
             Text(elapsed > 0 ? "Creating image · \(elapsed)s" : "Creating image")
@@ -414,7 +418,7 @@ public struct ZDRImageGeneratingCanvas: View {
             size: size,
             time: time,
             isDark: colorScheme == .dark,
-            reduceMotion: reduceMotion
+            reduceMotion: effectiveReduceMotion
         )
         let buckets = ZDRImageLatticeMath.bucketDots(dots)
 

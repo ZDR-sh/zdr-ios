@@ -1,3 +1,4 @@
+import os
 import SwiftUI
 #if canImport(UIKit)
 import UIKit
@@ -246,6 +247,21 @@ public enum ZDRRadius: Sendable {
 
 /// Quiet, critically damped springs (bounce = 0) with Reduce Motion substitutes.
 public enum ZDRMotion: Sendable {
+    private static let testAnimationFreezeState = OSAllocatedUnfairLock(initialState: false)
+
+    /// When `true` (set by UI test harnesses such as `--qa-scene`), pauses all infinite
+    /// `TimelineView`, `CADisplayLink`, and `.repeatForever` animations across `ZDRDesignSystem`.
+    public static var isAnimationsDisabledForTesting: Bool {
+        get { testAnimationFreezeState.withLock { $0 } }
+        set { testAnimationFreezeState.withLock { $0 = newValue } }
+    }
+
+    /// Resolves effective Reduce Motion by combining the system accessibility preference
+    /// with `isAnimationsDisabledForTesting`.
+    public static func effectiveReduceMotion(_ systemReduceMotion: Bool) -> Bool {
+        systemReduceMotion || isAnimationsDisabledForTesting
+    }
+
     /// Presses, toggles, disclosure rows, chip dismissal.
     public static let snappy: Animation = .spring(duration: 0.26, bounce: 0.0)
 

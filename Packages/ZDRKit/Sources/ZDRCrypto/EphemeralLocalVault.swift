@@ -65,6 +65,7 @@ public actor EphemeralLocalVault {
     private var memoryRecords: [String: Data] = [:]
     private var cachedKEMKey: VaultKEMKey?
     private var directoryProtected = false
+    private var remainingV1RecordIDs: Set<String>?
 
     public init(
         mode: ZDRStorageMode = .encryptedOnDevice,
@@ -139,6 +140,17 @@ public actor EphemeralLocalVault {
 
         case .encryptedOnDevice:
             try saveV2(id: id, plaintext: plaintext)
+            remainingV1RecordIDs?.remove(id)
+        }
+    }
+
+    public func contains(id: String) throws -> Bool {
+        let fileURL = try safeRecordFileURL(for: id)
+        switch mode {
+        case .ephemeralInMemory:
+            return memoryRecords[id] != nil
+        case .encryptedOnDevice:
+            return fileManager.fileExists(atPath: fileURL.path)
         }
     }
 
@@ -191,6 +203,7 @@ public actor EphemeralLocalVault {
         if fileManager.fileExists(atPath: fileURL.path) {
             try fileManager.removeItem(at: fileURL)
         }
+        remainingV1RecordIDs?.remove(id)
     }
 
     /// Instant O(1) cryptographic Burn:
@@ -375,11 +388,24 @@ public actor EphemeralLocalVault {
 
         // Transparently re-encrypt record into Vault Format v2 ("ZDV2").
         try saveV2(id: id, plaintext: plaintext)
-        cleanupLegacyKeyIfMigrationComplete()
+        cleanupLegacyKeyIfMigrationComplete(migratedID: id)
         return plaintext
     }
 
-    private func cleanupLegacyKeyIfMigrationComplete() {
+    private func cleanupLegacyKeyIfMigrationComplete(migratedID: String) {
+        if var remaining = remainingV1RecordIDs, remaining.remove(migratedID) != nil {
+            if remaining.isEmpty {
+                remainingV1RecordIDs = nil
+                try? keychain.delete(
+                    service: ZDRKeychainService.localVault,
+                    account: ZDRVaultKeychainAccount.legacyV1MasterKey
+                )
+            } else {
+                remainingV1RecordIDs = remaining
+            }
+            return
+        }
+
         guard fileManager.fileExists(atPath: vaultDirectoryURL.path),
               let items = try? fileManager.contentsOfDirectory(
                   at: vaultDirectoryURL,
@@ -387,25 +413,34 @@ public actor EphemeralLocalVault {
               ) else {
             return
         }
-        let hasRemainingV1 = items.contains { url in
+        var remaining: Set<String> = []
+        for url in items {
             guard url.pathExtension == Self.fileExtension else {
-                return false
+                continue
             }
-            guard let handle = try? FileHandle(forReadingFrom: url) else {
-                // Transient read failure: treat as possibly still v1 so legacy key is never deleted prematurely.
-                return true
+            let stem = url.deletingPathExtension().lastPathComponent
+            if stem == migratedID {
+                continue
             }
-            defer { try? handle.close() }
-            guard let prefix = try? handle.read(upToCount: Self.v2Magic.count) else {
-                return true
+            let prefix: Data? = {
+                guard let handle = try? FileHandle(forReadingFrom: url) else {
+                    return nil
+                }
+                defer { try? handle.close() }
+                return try? handle.read(upToCount: Self.v2Magic.count)
+            }()
+            if prefix != Self.v2Magic {
+                remaining.insert(stem)
             }
-            return prefix != Self.v2Magic
         }
-        if !hasRemainingV1 {
+        if remaining.isEmpty {
+            remainingV1RecordIDs = nil
             try? keychain.delete(
                 service: ZDRKeychainService.localVault,
                 account: ZDRVaultKeychainAccount.legacyV1MasterKey
             )
+        } else {
+            remainingV1RecordIDs = remaining
         }
     }
 
@@ -541,6 +576,7 @@ public actor EphemeralLocalVault {
     private func burnOnDiskVaultOnly() throws {
         cachedKEMKey = nil
         directoryProtected = false
+        remainingV1RecordIDs = nil
         // Cryptographic erasure FIRST: delete tier lock BEFORE ML-KEM-768 key blobs so a partial
         // failure can never leave a dangling tier marker that bricks the vault with `.hardwareKeyUnavailable`.
         try keychain.delete(

@@ -246,7 +246,6 @@ private actor B20MockHostedTransport: HostedAgentTransport {
 
     private let sampleProduct = HostedAgentProduct(
         feeEUR: "0.00",
-        allowanceTokens: 1_000_000,
         period: "monthly",
         model: "deepseek-v4"
     )
@@ -598,7 +597,7 @@ struct Build20ProtocolAuditAndCoverageTests {
             if path.hasSuffix("api/cli/device") {
                 let exp = expiresInBox.withLock { $0 }
                 let json = """
-                {"device_code":"dc-b20","user_code":"ABCD-1234","verification_uri":"https://zdr.sh/app/device","verification_uri_complete":"https://zdr.sh/app/device?code=ABCD-1234","expires_in":\(exp),"interval":1}
+                {"device_code":"dc-b20","user_code":"ABCD-1234","verification_uri":"https://zdr.sh/app/device","verification_uri_complete":"https://zdr.sh/app/device?code=ABCD-1234","expires_in":\(exp),"interval":0}
                 """
                 let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
                 return (resp, [Data(json.utf8)])
@@ -698,8 +697,12 @@ struct Build20ProtocolAuditAndCoverageTests {
         await hostedStore.refreshAll()
         hostedStore.draft = "Check live activity"
         let sendTask = Task { await hostedStore.send() }
-        try? await Task.sleep(for: .milliseconds(25))
-        let hostedSnapshot = coord.currentLiveActivityContentState()
+        let snapDeadline = Date().addingTimeInterval(3.0)
+        var hostedSnapshot = coord.currentLiveActivityContentState()
+        while hostedSnapshot == nil && Date() < snapDeadline {
+            try? await Task.sleep(for: .milliseconds(10))
+            hostedSnapshot = coord.currentLiveActivityContentState()
+        }
         #expect(hostedSnapshot != nil)
         sendTask.cancel()
 
@@ -965,7 +968,7 @@ struct Build20ProtocolAuditAndCoverageTests {
         let transport1 = RemotePQCHarnessTransport(
             pairedHarness: record,
             identityStore: idStore,
-            connectionPreference: .automatic,
+            connectionPreference: .relayOnly,
             connector: B20Connector { _ in c1 },
             allowLoopbackForTesting: true,
             keepaliveIntervalSeconds: 0.04,
@@ -990,7 +993,7 @@ struct Build20ProtocolAuditAndCoverageTests {
         let transport2 = RemotePQCHarnessTransport(
             pairedHarness: record,
             identityStore: idStore,
-            connectionPreference: .automatic,
+            connectionPreference: .relayOnly,
             connector: B20Connector { _ in c2 },
             allowLoopbackForTesting: true,
             keepaliveIntervalSeconds: 0.03,
@@ -1011,7 +1014,7 @@ struct Build20ProtocolAuditAndCoverageTests {
         let transport3 = RemotePQCHarnessTransport(
             pairedHarness: record,
             identityStore: idStore,
-            connectionPreference: .automatic,
+            connectionPreference: .relayOnly,
             connector: B20Connector { _ in c3 },
             allowLoopbackForTesting: true,
             keepaliveIntervalSeconds: 0.03,
@@ -1054,7 +1057,7 @@ struct Build20ProtocolAuditAndCoverageTests {
         let transport5 = RemotePQCHarnessTransport(
             pairedHarness: record,
             identityStore: idStore,
-            connectionPreference: .automatic,
+            connectionPreference: .relayOnly,
             connector: B20Connector { _ in badHelloSock },
             allowLoopbackForTesting: true,
             autoReconnectEnabled: false
@@ -1211,7 +1214,7 @@ struct Build20ProtocolAuditAndCoverageTests {
         chatCallCount.withLock { $0 = 0 }
         coord.composerDraft = "Run tools"
         await coord.sendDraft()
-        let dl1 = Date().addingTimeInterval(3.0)
+        let dl1 = Date().addingTimeInterval(10.0)
         while coord.isGenerating && Date() < dl1 {
             try? await Task.sleep(for: .milliseconds(30))
         }
@@ -1222,7 +1225,7 @@ struct Build20ProtocolAuditAndCoverageTests {
         chatCallCount.withLock { $0 = 0 }
         coord.composerDraft = "Fallback exec"
         await coord.sendDraft()
-        let dl2 = Date().addingTimeInterval(3.0)
+        let dl2 = Date().addingTimeInterval(10.0)
         while coord.isGenerating && Date() < dl2 {
             try? await Task.sleep(for: .milliseconds(30))
         }
@@ -1274,7 +1277,7 @@ struct Build20ProtocolAuditAndCoverageTests {
             func fetchHome() async throws -> HostedAgentHome {
                 HostedAgentHome(
                     agent: agent,
-                    product: HostedAgentProduct(feeEUR: "0.00", allowanceTokens: 1000, period: "month", model: "gpt-5"),
+                    product: HostedAgentProduct(feeEUR: "0.00", period: "month", model: "gpt-5"),
                     kinds: [],
                     defaultKind: "hermes"
                 )

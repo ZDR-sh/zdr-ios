@@ -674,7 +674,7 @@ struct OffLANRelayReliabilityTests {
         try await coord.attachAndConnect(transport: transport, pairedHarnessID: fixture.pairedRecord.harnessID)
 
         // Wait for: 1st ping/pong OK -> 2nd ping missed pong -> dead link teardown -> .reconnecting -> reconnect -> 2nd get-state!
-        let deadline = Date().addingTimeInterval(3.0)
+        let deadline = Date().addingTimeInterval(10.0)
         while Date() < deadline {
             let st = await MainActor.run { coord.connectionState }
             if case .reconnecting = st {

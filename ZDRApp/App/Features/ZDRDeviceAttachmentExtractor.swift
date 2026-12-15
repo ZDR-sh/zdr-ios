@@ -405,7 +405,8 @@ enum ZDRDeviceAttachmentExtractor: Sendable {
     static func extractPDF(
         data: Data,
         fallbackURL: URL? = nil,
-        maxTextBytes: Int = maxAttachmentTextBytes
+        maxTextBytes: Int = maxAttachmentTextBytes,
+        ocrRecognizer: (@Sendable (CGImage) -> String)? = nil
     ) -> ZDRDeviceAttachmentExtractionResult {
         guard let document = PDFDocument(data: data) ?? fallbackURL.flatMap({ PDFDocument(url: $0) }) else {
             return .emptyOrUnreadableDocument
@@ -473,6 +474,9 @@ enum ZDRDeviceAttachmentExtractor: Sendable {
             guard let page = document.page(at: pageIndex) else { continue }
             let recognizedText: String = autoreleasepool {
                 guard let cgImage = renderPDFPageForOCR(page) else { return "" }
+                if let ocrRecognizer {
+                    return ocrRecognizer(cgImage)
+                }
                 return recognizeTextOnDevice(from: cgImage)
             }
             let trimmed = recognizedText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -976,7 +980,8 @@ enum ZDRDeviceAttachmentExtractor: Sendable {
         guard let decoded = decodeTextBytes(data, wasInputTruncated: false) else {
             return .emptyOrUnreadableDocument
         }
-        let plain = stripHTMLToPlainText(decoded)
+        let scanBudget = maxTextBytes > 0 ? maxTextBytes + 1024 : 0
+        let plain = stripHTMLToPlainText(decoded, maxOutputBytes: scanBudget)
         guard !plain.isEmpty else {
             return .emptyOrUnreadableDocument
         }
@@ -988,108 +993,274 @@ enum ZDRDeviceAttachmentExtractor: Sendable {
         )
     }
 
-    static func stripHTMLToPlainText(_ html: String) -> String {
-        var text = html
-        // Remove comments and non-visible blocks safely in pure Swift (no WebKit).
-        let stripPatterns = [
-            "<!--[\\s\\S]*?-->",
-            "<script\\b[^>]*>[\\s\\S]*?</script>",
-            "<style\\b[^>]*>[\\s\\S]*?</style>",
-            "<noscript\\b[^>]*>[\\s\\S]*?</noscript>",
-            "<head\\b[^>]*>[\\s\\S]*?</head>"
-        ]
-        for pattern in stripPatterns {
-            if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
-                let range = NSRange(text.startIndex..., in: text)
-                text = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: " ")
+    private static let htmlBlockEndTags: Set<String> = [
+        "p", "div", "section", "article", "header", "footer",
+        "h1", "h2", "h3", "h4", "h5", "h6", "tr", "li", "blockquote", "pre"
+    ]
+
+    private static let htmlSkippedContainers: Set<String> = [
+        "script", "style", "noscript", "head"
+    ]
+
+    /// Single-pass O(N) streaming HTML-to-plain-text tokenizer and forward entity decoder.
+    /// Avoids regex compilation, catastrophic backtracking, and quadratic `replaceSubrange`
+    /// shifts, and stops scanning early once `maxOutputBytes` of normalized plain text is reached.
+    static func stripHTMLToPlainText(_ html: String, maxOutputBytes: Int? = nil) -> String {
+        guard !html.isEmpty else { return "" }
+        let limit = maxOutputBytes ?? Int.max
+        let bytes = Array(html.utf8)
+        let count = bytes.count
+
+        var outputBytes: [UInt8] = []
+        outputBytes.reserveCapacity(min(count, max(256, min(limit, 65_536))))
+
+        var i = 0
+        var skippingTag: [UInt8]? = nil
+        var pendingSpace = false
+        var consecutiveNewlines = 0
+        var hasEmittedNonWhitespace = false
+
+        @inline(__always)
+        func emitNewline() {
+            guard hasEmittedNonWhitespace else { return }
+            pendingSpace = false
+            if consecutiveNewlines < 2 {
+                outputBytes.append(0x0A)
+                consecutiveNewlines += 1
             }
         }
 
-        let blockReplacements: [(String, String)] = [
-            ("<br\\s*/?>", "\n"),
-            ("<li\\b[^>]*>", "\n- "),
-            ("</(p|div|section|article|header|footer|h[1-6]|tr|li|blockquote|pre)>", "\n")
-        ]
-        for (pattern, replacement) in blockReplacements {
-            if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
-                let range = NSRange(text.startIndex..., in: text)
-                text = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: replacement)
-            }
-        }
-
-        // Strip remaining tags.
-        if let tagRegex = try? NSRegularExpression(pattern: "<[^>]+>", options: []) {
-            let range = NSRange(text.startIndex..., in: text)
-            text = tagRegex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "")
-        }
-
-        text = decodeHTMLEntities(text)
-
-        let normalizedLines = text
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
-            .split(separator: "\n", omittingEmptySubsequences: false)
-            .map { line -> String in
-                line.split(whereSeparator: { $0 == " " || $0 == "\t" }).joined(separator: " ")
-            }
-
-        var collapsed: [String] = []
-        var blankRun = 0
-        for line in normalizedLines {
-            if line.isEmpty {
-                blankRun += 1
-                if blankRun <= 1 && !collapsed.isEmpty {
-                    collapsed.append("")
+        @inline(__always)
+        func emitTextBytes<S: Sequence>(_ seq: S) where S.Element == UInt8 {
+            for b in seq {
+                if b == 0x0D {
+                    continue
                 }
-            } else {
-                blankRun = 0
-                collapsed.append(line)
+                if b == 0x0A {
+                    emitNewline()
+                    continue
+                }
+                if b == 0x20 || b == 0x09 {
+                    if hasEmittedNonWhitespace && consecutiveNewlines == 0 {
+                        pendingSpace = true
+                    }
+                    continue
+                }
+                if pendingSpace {
+                    outputBytes.append(0x20)
+                    pendingSpace = false
+                }
+                outputBytes.append(b)
+                hasEmittedNonWhitespace = true
+                consecutiveNewlines = 0
             }
         }
-        while collapsed.last?.isEmpty == true {
-            collapsed.removeLast()
-        }
-        return collapsed.joined(separator: "\n")
-    }
 
-    private static func decodeHTMLEntities(_ input: String) -> String {
-        guard input.contains("&") else { return input }
-        var result = input
-        let named: [(String, String)] = [
-            ("&nbsp;", " "),
-            ("&lt;", "<"),
-            ("&gt;", ">"),
-            ("&quot;", "\""),
-            ("&#39;", "'"),
-            ("&apos;", "'"),
-            ("&amp;", "&")
-        ]
-        // Decode numeric entities first (decimal & hex).
-        if let numericRegex = try? NSRegularExpression(pattern: "&#(x[0-9A-Fa-f]{1,6}|[0-9]{1,7});", options: []) {
-            let nsString = result as NSString
-            let matches = numericRegex.matches(in: result, options: [], range: NSRange(location: 0, length: nsString.length))
-            for match in matches.reversed() {
-                let codeRange = match.range(at: 1)
-                let token = nsString.substring(with: codeRange)
-                let scalarValue: UInt32?
-                if token.hasPrefix("x") || token.hasPrefix("X") {
-                    scalarValue = UInt32(token.dropFirst(), radix: 16)
-                } else {
-                    scalarValue = UInt32(token, radix: 10)
+        @inline(__always)
+        func emitLiteralASCII(_ ascii: StaticString) {
+            ascii.withUTF8Buffer { buf in
+                for b in buf {
+                    outputBytes.append(b)
                 }
-                if let value = scalarValue, let scalar = Unicode.Scalar(value),
-                   !CharacterSet.controlCharacters.contains(scalar) || scalar == "\n" || scalar == "\t" {
-                    let replacement = String(scalar)
-                    if let swiftRange = Range(match.range, in: result) {
-                        result.replaceSubrange(swiftRange, with: replacement)
+            }
+        }
+
+        @inline(__always)
+        func asciiLower(_ b: UInt8) -> UInt8 {
+            (b >= 0x41 && b <= 0x5A) ? (b + 32) : b
+        }
+
+        @inline(__always)
+        func isASCIIAlphaNum(_ b: UInt8) -> Bool {
+            (b >= 0x61 && b <= 0x7A) || (b >= 0x41 && b <= 0x5A) || (b >= 0x30 && b <= 0x39)
+        }
+
+        @inline(__always)
+        func matchCI(at pos: Int, lowerBytes: [UInt8]) -> Bool {
+            guard pos + lowerBytes.count <= count else { return false }
+            for k in 0..<lowerBytes.count {
+                if asciiLower(bytes[pos + k]) != lowerBytes[k] {
+                    return false
+                }
+            }
+            return true
+        }
+
+        while i < count && outputBytes.count < limit {
+            if let skipTag = skippingTag {
+                if bytes[i] == 0x3C && i + 2 + skipTag.count <= count && bytes[i + 1] == 0x2F {
+                    if matchCI(at: i + 2, lowerBytes: skipTag) {
+                        var j = i + 2 + skipTag.count
+                        while j < count && (bytes[j] == 0x20 || bytes[j] == 0x09 || bytes[j] == 0x0A || bytes[j] == 0x0D) {
+                            j += 1
+                        }
+                        if j < count && bytes[j] == 0x3E {
+                            skippingTag = nil
+                            i = j + 1
+                            if hasEmittedNonWhitespace && consecutiveNewlines == 0 {
+                                pendingSpace = true
+                            }
+                            continue
+                        }
                     }
                 }
+                i += 1
+                continue
+            }
+
+            let b = bytes[i]
+            if b == 0x3C { // '<'
+                // HTML comment <!-- ... -->
+                if i + 3 < count && bytes[i + 1] == 0x21 && bytes[i + 2] == 0x2D && bytes[i + 3] == 0x2D {
+                    var j = i + 4
+                    var closed = false
+                    while j + 2 < count {
+                        if bytes[j] == 0x2D && bytes[j + 1] == 0x2D && bytes[j + 2] == 0x3E {
+                            i = j + 3
+                            closed = true
+                            break
+                        }
+                        j += 1
+                    }
+                    if !closed {
+                        // Unclosed comment: stop scanning safely without catastrophic backtracking
+                        break
+                    }
+                    if hasEmittedNonWhitespace && consecutiveNewlines == 0 {
+                        pendingSpace = true
+                    }
+                    continue
+                }
+
+                // Locate closing '>' of tag
+                var tagEnd = i + 1
+                while tagEnd < count && bytes[tagEnd] != 0x3E {
+                    tagEnd += 1
+                }
+                if tagEnd < count {
+                    var nameStart = i + 1
+                    let isClosing = nameStart < tagEnd && bytes[nameStart] == 0x2F
+                    if isClosing { nameStart += 1 }
+                    var nameEnd = nameStart
+                    while nameEnd < tagEnd && isASCIIAlphaNum(bytes[nameEnd]) {
+                        nameEnd += 1
+                    }
+                    if nameEnd > nameStart {
+                        var tagNameBytes: [UInt8] = []
+                        tagNameBytes.reserveCapacity(nameEnd - nameStart)
+                        for k in nameStart..<nameEnd {
+                            tagNameBytes.append(asciiLower(bytes[k]))
+                        }
+                        let tagName = String(decoding: tagNameBytes, as: UTF8.self)
+                        if !isClosing && htmlSkippedContainers.contains(tagName) {
+                            let isSelfClosing = tagEnd > i + 1 && bytes[tagEnd - 1] == 0x2F
+                            if !isSelfClosing {
+                                skippingTag = tagNameBytes
+                            }
+                        } else if !isClosing && tagName == "br" {
+                            emitNewline()
+                        } else if !isClosing && tagName == "li" {
+                            emitNewline()
+                            if hasEmittedNonWhitespace {
+                                pendingSpace = false
+                                emitLiteralASCII("- ")
+                                consecutiveNewlines = 0
+                            } else {
+                                emitLiteralASCII("- ")
+                                hasEmittedNonWhitespace = true
+                                consecutiveNewlines = 0
+                            }
+                        } else if isClosing && htmlBlockEndTags.contains(tagName) {
+                            emitNewline()
+                        }
+                    }
+                    i = tagEnd + 1
+                    continue
+                }
+            }
+
+            if b == 0x26 { // '&'
+                if let (decodedBytes, nextIndex) = decodeSingleHTMLEntity(in: bytes, startingAt: i) {
+                    emitTextBytes(decodedBytes)
+                    i = nextIndex
+                    continue
+                }
+            }
+
+            // Copy fast contiguous non-tag, non-entity, non-whitespace run
+            if b == 0x0D {
+                i += 1
+            } else if b == 0x0A {
+                emitNewline()
+                i += 1
+            } else if b == 0x20 || b == 0x09 {
+                if hasEmittedNonWhitespace && consecutiveNewlines == 0 {
+                    pendingSpace = true
+                }
+                i += 1
+            } else {
+                if pendingSpace {
+                    outputBytes.append(0x20)
+                    pendingSpace = false
+                }
+                outputBytes.append(b)
+                hasEmittedNonWhitespace = true
+                consecutiveNewlines = 0
+                i += 1
             }
         }
-        for (entity, value) in named {
-            result = result.replacingOccurrences(of: entity, with: value)
+
+        // Trim any trailing newlines
+        while outputBytes.last == 0x0A {
+            outputBytes.removeLast()
         }
-        return result
+        return String(decoding: outputBytes, as: UTF8.self)
+    }
+
+    private static func decodeSingleHTMLEntity(
+        in bytes: [UInt8],
+        startingAt start: Int
+    ) -> (decoded: [UInt8], nextIndex: Int)? {
+        let count = bytes.count
+        let maxEnd = min(count, start + 12)
+        var semi = start + 1
+        while semi < maxEnd && bytes[semi] != 0x3B { // ';'
+            let ch = bytes[semi]
+            if ch == 0x26 || ch == 0x3C || ch == 0x20 || ch == 0x0A || ch == 0x0D {
+                return nil
+            }
+            semi += 1
+        }
+        guard semi < maxEnd, bytes[semi] == 0x3B, semi > start + 1 else {
+            return nil
+        }
+
+        let bodyStart = start + 1
+        let bodyLen = semi - bodyStart
+        if bytes[bodyStart] == 0x23 { // '#'
+            guard bodyLen >= 2 else { return nil }
+            let isHex = bytes[bodyStart + 1] == 0x78 || bytes[bodyStart + 1] == 0x58
+            let digitsStart = isHex ? bodyStart + 2 : bodyStart + 1
+            guard digitsStart < semi else { return nil }
+            let token = String(decoding: bytes[digitsStart..<semi], as: UTF8.self)
+            guard let scalarVal = UInt32(token, radix: isHex ? 16 : 10),
+                  let scalar = Unicode.Scalar(scalarVal),
+                  !CharacterSet.controlCharacters.contains(scalar) || scalar == "\n" || scalar == "\t" else {
+                return nil
+            }
+            return (Array(String(scalar).utf8), semi + 1)
+        }
+
+        let name = String(decoding: bytes[bodyStart..<semi], as: UTF8.self)
+        switch name {
+        case "nbsp": return ([0x20], semi + 1)
+        case "lt": return ([0x3C], semi + 1)
+        case "gt": return ([0x3E], semi + 1)
+        case "quot": return ([0x22], semi + 1)
+        case "apos": return ([0x27], semi + 1)
+        case "amp": return ([0x26], semi + 1)
+        default: return nil
+        }
     }
 
     // MARK: - Images Picked via Files

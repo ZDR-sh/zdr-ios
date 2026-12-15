@@ -265,18 +265,6 @@ struct AccountHubView: View {
                     usageRow("Spend today", value: spend.formatted(.currency(code: "EUR")))
                         .accessibilityIdentifier("account.spendTodayRow")
                 }
-                if let plan = usage.plan, plan.allowance.limit > 0 {
-                    usageRow(
-                        "Plan allowance",
-                        value: "\(plan.allowance.used.formatted(.number)) / \(plan.allowance.limit.formatted(.number))"
-                    )
-                    .accessibilityIdentifier("account.planAllowanceRow")
-                    if !plan.allowance.resetAt.isEmpty {
-                        Text(Self.formattedResetLabel(plan.allowance.resetAt))
-                            .font(.caption)
-                            .foregroundStyle(ZDRColor.inkTertiary)
-                    }
-                }
                 if usage.offlineFallback {
                     Label("Live usage is unavailable. Showing the last known values.", systemImage: "wifi.slash")
                         .font(.footnote)
@@ -410,7 +398,8 @@ struct AccountHubView: View {
                 HostedAgentView(
                     store: coordinator.hostedAgentStore(),
                     onRequestSignIn: { activeAuthModal = .deviceLogin },
-                    disableKeyboardLearning: coordinator.disableKeyboardLearning
+                    disableKeyboardLearning: coordinator.disableKeyboardLearning,
+                    isSignedInWithAccountKey: coordinator.isCloudSignedIn
                 )
                 .navigationTitle("Hosted agent")
                 .navigationBarTitleDisplayMode(.inline)
@@ -547,12 +536,5 @@ struct AccountHubView: View {
             guard !Task.isCancelled else { return }
             didCopyDeviceCode = false
         }
-    }
-
-    nonisolated static func formattedResetLabel(_ raw: String) -> String {
-        if let date = HostedAgentDateParsing.parse(raw) {
-            return "Resets \(date.formatted(date: .abbreviated, time: .omitted))"
-        }
-        return "Resets \(raw)"
     }
 }

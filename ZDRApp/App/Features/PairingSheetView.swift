@@ -1001,7 +1001,7 @@ private struct PairingCountdownLabelLeaf: View {
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0, paused: isExpired || scenePhase != .active)) { context in
+        TimelineView(.animation(minimumInterval: 1.0, paused: isExpired || scenePhase != .active || ZDRMotion.isAnimationsDisabledForTesting)) { context in
             let remaining = PairingSheetView.remainingSeconds(until: expiresAt, at: context.date)
             Text(PairingSheetView.formatRemaining(remaining))
                 .font(ZDRTypography.micro.monospacedDigit())

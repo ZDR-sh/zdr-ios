@@ -491,14 +491,24 @@ struct UITextComplianceTests {
         #expect(byType["NSPrivacyAccessedAPICategoryUserDefaults"]?.contains("CA92.1") == true)
         #expect(byType["NSPrivacyAccessedAPICategoryFileTimestamp"]?.contains("C617.1") == true)
 
-        // 3. Build 19 version verification in project.pbxproj, scheme test coverage, Required Reason API ban,
-        // lock-screen router guard & zero remote push registration without entitlement
+        // 3. Build 20 version verification in project.pbxproj, scheme test coverage, Required Reason API ban,
+        // lock-screen router guard, zero remote push registration without entitlement & zero token allowance references
         let pbxprojURL = repoRoot.appendingPathComponent("ZDRApp.xcodeproj/project.pbxproj")
         let pbxproj = try String(contentsOf: pbxprojURL, encoding: .utf8)
-        #expect(pbxproj.contains("CURRENT_PROJECT_VERSION = 19;"))
-        #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 18;"))
+        #expect(pbxproj.contains("CURRENT_PROJECT_VERSION = 20;"))
+        #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 19;"))
         #expect(pbxproj.contains("sh.zdr.ios.live-activity"))
         #expect(pbxproj.contains("ZDRLiveActivityExtension.appex"))
+
+        for root in scanRoots {
+            for file in collectFiles(under: root, pathExtension: "swift") {
+                let source = try String(contentsOf: file, encoding: .utf8)
+                #expect(!source.localizedCaseInsensitiveContains("token allowance"), "Retired token allowance copy found in \(file.lastPathComponent)")
+                #expect(!source.contains("\"Plan allowance\""), "Retired Plan allowance row found in \(file.lastPathComponent)")
+                #expect(!source.contains("allowanceTokens"), "Retired allowanceTokens property found in \(file.lastPathComponent)")
+                #expect(!source.contains("ZdrUsagePlanAllowance"), "Retired ZdrUsagePlanAllowance type found in \(file.lastPathComponent)")
+            }
+        }
 
         let schemeURL = repoRoot.appendingPathComponent(
             "ZDRApp.xcodeproj/xcshareddata/xcschemes/ZDRApp.xcscheme"

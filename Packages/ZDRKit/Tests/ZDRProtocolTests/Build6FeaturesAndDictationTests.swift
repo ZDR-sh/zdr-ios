@@ -622,7 +622,8 @@ struct Build6FeaturesAndDictationTests {
         let coord = HarnessCoordinator(
             keychain: InMemoryKeychainStorage(),
             userDefaults: defaults,
-            voiceDictationEngine: engine
+            voiceDictationEngine: engine,
+            voiceLanguageOptionsProvider: { [ZDRVoiceLanguageOption(locale: Locale(identifier: "en-US"))] }
         )
         coord.composerDraft = "Please"
         coord.toggleVoiceDictation()
@@ -643,7 +644,8 @@ struct Build6FeaturesAndDictationTests {
         let holdCoord = HarnessCoordinator(
             keychain: InMemoryKeychainStorage(),
             userDefaults: defaults,
-            voiceDictationEngine: holdEngine
+            voiceDictationEngine: holdEngine,
+            voiceLanguageOptionsProvider: { [ZDRVoiceLanguageOption(locale: Locale(identifier: "en-US"))] }
         )
         holdCoord.toggleVoiceDictation()
         let holdDeadline = Date().addingTimeInterval(3.0)
@@ -668,7 +670,8 @@ struct Build6FeaturesAndDictationTests {
         let errCoord = HarnessCoordinator(
             keychain: InMemoryKeychainStorage(),
             userDefaults: defaults,
-            voiceDictationEngine: unavailEngine
+            voiceDictationEngine: unavailEngine,
+            voiceLanguageOptionsProvider: { [ZDRVoiceLanguageOption(locale: Locale(identifier: "en-US"))] }
         )
         errCoord.toggleVoiceDictation()
         await errCoord.waitForDictationIdleForTesting()
@@ -681,7 +684,8 @@ struct Build6FeaturesAndDictationTests {
         let cancelErrCoord = HarnessCoordinator(
             keychain: InMemoryKeychainStorage(),
             userDefaults: defaults,
-            voiceDictationEngine: cancelErrEngine
+            voiceDictationEngine: cancelErrEngine,
+            voiceLanguageOptionsProvider: { [ZDRVoiceLanguageOption(locale: Locale(identifier: "en-US"))] }
         )
         cancelErrCoord.toggleVoiceDictation()
         await cancelErrCoord.waitForDictationIdleForTesting()

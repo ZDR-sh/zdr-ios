@@ -168,7 +168,6 @@ private actor B20AppHostedTransport: HostedAgentTransport {
     )
     private let sampleProduct = HostedAgentProduct(
         feeEUR: "0.00",
-        allowanceTokens: 1_000_000,
         period: "monthly",
         model: "deepseek-v4"
     )
@@ -1220,8 +1219,16 @@ struct Build21App99CoverageTests {
             }
             return (two, multi)
         }
-        _ = ZDRDeviceAttachmentExtractor.extractPDF(data: twoPageScanned, maxTextBytes: 40)
-        _ = ZDRDeviceAttachmentExtractor.extractPDF(data: multiPageScanned, maxTextBytes: 48_000)
+        _ = ZDRDeviceAttachmentExtractor.extractPDF(
+            data: twoPageScanned,
+            maxTextBytes: 40,
+            ocrRecognizer: { _ in "ZDR OCR page line one two three four five six seven eight nine ten" }
+        )
+        _ = ZDRDeviceAttachmentExtractor.extractPDF(
+            data: multiPageScanned,
+            maxTextBytes: 48_000,
+            ocrRecognizer: { _ in "ZDR OCR page content" }
+        )
         #endif
 
         // 8. DOCX XML parser: </w:tc> tab, non-namespaced <p><t>, <w:tab/>, <w:br/>, unclosed <w:p>, budget abort, corrupt ZIPs
@@ -1332,12 +1339,18 @@ struct Build21App99CoverageTests {
         let camCoord = camSheet.makeCoordinator()
         let picker = UIImagePickerController()
         camCoord.imagePickerController(picker, didFinishPickingMediaWithInfo: [.originalImage: UIImage()])
-        try? await Task.sleep(for: .milliseconds(50))
+        for _ in 0..<60 {
+            if didCancel { break }
+            try? await Task.sleep(for: .milliseconds(15))
+        }
         #expect(didCancel)
         if let validImg = UIImage(data: pngBytes) {
             let camCoord2 = camSheet.makeCoordinator()
             camCoord2.imagePickerController(picker, didFinishPickingMediaWithInfo: [.originalImage: validImg])
-            try? await Task.sleep(for: .milliseconds(80))
+            for _ in 0..<80 {
+                if didDeliver { break }
+                try? await Task.sleep(for: .milliseconds(15))
+            }
             #expect(didDeliver)
         }
         #endif

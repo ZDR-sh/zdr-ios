@@ -1,6 +1,7 @@
 import CoreGraphics
 import Foundation
 import ImageIO
+import os
 import UniformTypeIdentifiers
 #if canImport(UIKit)
 import UIKit
@@ -39,7 +40,16 @@ public struct GeneratedImageItem: Identifiable, Codable, Sendable, Equatable {
     public let id: String
     public var prompt: String
     public var style: ZDRImageStyle
-    public var pngData: Data?
+    public var pngData: Data? {
+        didSet {
+            if let data = pngData, !data.isEmpty {
+                mediaBlobID = Self.makeMediaBlobID()
+            } else {
+                mediaBlobID = nil
+            }
+        }
+    }
+    public var mediaBlobID: String?
     public var isGenerating: Bool
     public var errorMessage: String?
     public var createdAt: Date
@@ -50,10 +60,15 @@ public struct GeneratedImageItem: Identifiable, Codable, Sendable, Equatable {
         case prompt
         case style
         case pngData
+        case mediaBlobID
         case isGenerating
         case errorMessage
         case createdAt
         case generationDurationSeconds
+    }
+
+    public static func makeMediaBlobID() -> String {
+        "media-\(UUID().uuidString.lowercased())"
     }
 
     public init(
@@ -61,6 +76,7 @@ public struct GeneratedImageItem: Identifiable, Codable, Sendable, Equatable {
         prompt: String,
         style: ZDRImageStyle = .illustration,
         pngData: Data? = nil,
+        mediaBlobID: String? = nil,
         isGenerating: Bool = false,
         errorMessage: String? = nil,
         createdAt: Date = Date(),
@@ -70,6 +86,13 @@ public struct GeneratedImageItem: Identifiable, Codable, Sendable, Equatable {
         self.prompt = prompt
         self.style = style
         self.pngData = pngData
+        if let mediaBlobID, !mediaBlobID.isEmpty {
+            self.mediaBlobID = mediaBlobID
+        } else if let pngData, !pngData.isEmpty {
+            self.mediaBlobID = Self.makeMediaBlobID()
+        } else {
+            self.mediaBlobID = nil
+        }
         self.isGenerating = isGenerating
         self.errorMessage = errorMessage
         self.createdAt = createdAt
@@ -81,37 +104,140 @@ public struct GeneratedImageItem: Identifiable, Codable, Sendable, Equatable {
         self.id = try container.decode(String.self, forKey: .id)
         self.prompt = try container.decode(String.self, forKey: .prompt)
         self.style = try container.decodeIfPresent(ZDRImageStyle.self, forKey: .style) ?? .illustration
-        self.pngData = try container.decodeIfPresent(Data.self, forKey: .pngData)
+        let decodedPNG = try container.decodeIfPresent(Data.self, forKey: .pngData)
+        self.pngData = decodedPNG
+        let decodedBlobID = try container.decodeIfPresent(String.self, forKey: .mediaBlobID)
+        if let decodedBlobID, !decodedBlobID.isEmpty {
+            self.mediaBlobID = decodedBlobID
+        } else if let decodedPNG, !decodedPNG.isEmpty {
+            self.mediaBlobID = Self.makeMediaBlobID()
+        } else {
+            self.mediaBlobID = nil
+        }
         self.isGenerating = try container.decodeIfPresent(Bool.self, forKey: .isGenerating) ?? false
         self.errorMessage = try container.decodeIfPresent(String.self, forKey: .errorMessage)
         self.createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         self.generationDurationSeconds = try container.decodeIfPresent(Int.self, forKey: .generationDurationSeconds)
+    }
+
+    public static func == (lhs: GeneratedImageItem, rhs: GeneratedImageItem) -> Bool {
+        lhs.id == rhs.id
+            && lhs.prompt == rhs.prompt
+            && lhs.style == rhs.style
+            && lhs.pngData == rhs.pngData
+            && lhs.isGenerating == rhs.isGenerating
+            && lhs.errorMessage == rhs.errorMessage
+            && lhs.createdAt == rhs.createdAt
+            && lhs.generationDurationSeconds == rhs.generationDurationSeconds
+    }
+
+    internal mutating func hydrateMediaData(_ data: Data, blobID: String) {
+        self.pngData = data
+        self.mediaBlobID = blobID
+    }
+
+    internal mutating func stripInlineDataForExternalStorage(blobID: String) {
+        self.pngData = nil
+        self.mediaBlobID = blobID
     }
 }
 
 public struct AttachedPhotoItem: Identifiable, Codable, Sendable, Equatable {
     public static let maxJPEGBytes = 512 * 1024 // 512 KiB
 
+    private final class DataURLCacheBox: @unchecked Sendable {
+        private let lock = OSAllocatedUnfairLock<String?>(initialState: nil)
+
+        func getOrCompute(_ compute: () -> String) -> String {
+            if let cached = lock.withLock({ $0 }) {
+                return cached
+            }
+            let computed = compute()
+            lock.withLock { $0 = computed }
+            return computed
+        }
+    }
+
     public let id: String
     public var filename: String
-    public var jpegData: Data
+    public var jpegData: Data {
+        didSet {
+            dataURLCache = DataURLCacheBox()
+            mediaBlobID = jpegData.isEmpty ? nil : GeneratedImageItem.makeMediaBlobID()
+        }
+    }
+    public var mediaBlobID: String?
+    private var dataURLCache: DataURLCacheBox = DataURLCacheBox()
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case filename
+        case jpegData
+        case mediaBlobID
+    }
 
     public init(
         id: String = UUID().uuidString.lowercased(),
         filename: String,
-        jpegData: Data
+        jpegData: Data,
+        mediaBlobID: String? = nil
     ) {
         self.id = id
         self.filename = filename
         self.jpegData = jpegData
+        if let mediaBlobID, !mediaBlobID.isEmpty {
+            self.mediaBlobID = mediaBlobID
+        } else {
+            self.mediaBlobID = jpegData.isEmpty ? nil : GeneratedImageItem.makeMediaBlobID()
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(String.self, forKey: .id)
+        self.filename = try container.decode(String.self, forKey: .filename)
+        let decodedJPEG = try container.decodeIfPresent(Data.self, forKey: .jpegData) ?? Data()
+        self.jpegData = decodedJPEG
+        let decodedBlobID = try container.decodeIfPresent(String.self, forKey: .mediaBlobID)
+        if let decodedBlobID, !decodedBlobID.isEmpty {
+            self.mediaBlobID = decodedBlobID
+        } else {
+            self.mediaBlobID = decodedJPEG.isEmpty ? nil : GeneratedImageItem.makeMediaBlobID()
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(filename, forKey: .filename)
+        if !jpegData.isEmpty || mediaBlobID == nil {
+            try container.encode(jpegData, forKey: .jpegData)
+        }
+        try container.encodeIfPresent(mediaBlobID, forKey: .mediaBlobID)
+    }
+
+    public static func == (lhs: AttachedPhotoItem, rhs: AttachedPhotoItem) -> Bool {
+        lhs.id == rhs.id && lhs.filename == rhs.filename && lhs.jpegData == rhs.jpegData
+    }
+
+    internal mutating func hydrateMediaData(_ data: Data, blobID: String) {
+        self.jpegData = data
+        self.mediaBlobID = blobID
+    }
+
+    internal mutating func stripInlineDataForExternalStorage(blobID: String) {
+        self.jpegData = Data()
+        self.mediaBlobID = blobID
     }
 
     /// Data URL (`data:image/jpeg;base64,...`) formatted for OpenAI-compatible vision requests.
     public var dataURL: String {
-        "data:image/jpeg;base64,\(jpegData.base64EncodedString())"
+        dataURLCache.getOrCompute {
+            "data:image/jpeg;base64,\(jpegData.base64EncodedString())"
+        }
     }
 
-    /// Ensures image bytes fit within `maxBytes` (default 512 KiB), re-encoding and scaling via CoreGraphics if needed.
+    /// Ensures image bytes fit within `maxBytes` (default 512 KiB), subsampling directly via ImageIO thumbnails.
     public static func boundedJPEGData(
         from rawData: Data,
         maxBytes: Int = AttachedPhotoItem.maxJPEGBytes
@@ -120,51 +246,30 @@ public struct AttachedPhotoItem: Identifiable, Codable, Sendable, Equatable {
         if rawData.count <= maxBytes {
             return rawData
         }
-        guard let source = CGImageSourceCreateWithData(rawData as CFData, nil),
-              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+        guard let source = CGImageSourceCreateWithData(rawData as CFData, nil) else {
             return nil
         }
 
-        let maxDimensions: [CGFloat] = [1600, 1280, 960, 720, 512]
-        let qualities: [CGFloat] = [0.80, 0.65, 0.50, 0.38]
-
+        let maxDimensions: [Int] = [1600, 1280, 960, 720, 512]
         for maxDim in maxDimensions {
-            let candidateImage = scaledImage(cgImage, maxDimension: maxDim)
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxDim
+            ]
+            guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+                return nil
+            }
+            let qualities: [CGFloat] = (maxDim == 512) ? [0.78, 0.55, 0.35] : [0.78, 0.55]
             for quality in qualities {
-                if let encoded = encodeJPEG(candidateImage, quality: quality),
+                if let encoded = encodeJPEG(thumbnail, quality: quality),
                    encoded.count <= maxBytes {
                     return encoded
                 }
             }
         }
         return nil
-    }
-
-    private static func scaledImage(_ image: CGImage, maxDimension: CGFloat) -> CGImage {
-        let width = CGFloat(image.width)
-        let height = CGFloat(image.height)
-        let longest = max(width, height)
-        guard longest > maxDimension, longest > 0 else { return image }
-
-        let scale = maxDimension / longest
-        let targetW = max(1, Int((width * scale).rounded()))
-        let targetH = max(1, Int((height * scale).rounded()))
-
-        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
-              let ctx = CGContext(
-                  data: nil,
-                  width: targetW,
-                  height: targetH,
-                  bitsPerComponent: 8,
-                  bytesPerRow: 0,
-                  space: colorSpace,
-                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
-              ) else {
-            return image
-        }
-        ctx.interpolationQuality = .high
-        ctx.draw(image, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
-        return ctx.makeImage() ?? image
     }
 
     private static func encodeJPEG(_ image: CGImage, quality: CGFloat) -> Data? {
@@ -858,7 +963,7 @@ public enum ZDRSVGRasterizer: Sendable {
 
         let startedAt = ContinuousClock.now
         let html = buildHTMLDocument(for: sanitizedSVG)
-        try await withWebViewCancellation(webView: webView, cancelBridge: { bridge.cancel() }) {
+        try await withWebViewCancellation(webView: webView, bridge: bridge) {
             try await bridge.load(html: html, in: webView, timeoutSeconds: totalBudget)
         }
 
@@ -877,7 +982,7 @@ public enum ZDRSVGRasterizer: Sendable {
         snapshotConfig.snapshotWidth = NSNumber(value: targetSize)
 
         let snapshotBridge = SnapshotBridge()
-        let image = try await withWebViewCancellation(webView: webView, cancelBridge: { snapshotBridge.cancel() }) {
+        let image = try await withWebViewCancellation(webView: webView, bridge: snapshotBridge) {
             try await snapshotBridge.takeSnapshot(
                 in: webView,
                 configuration: snapshotConfig,
@@ -894,16 +999,21 @@ public enum ZDRSVGRasterizer: Sendable {
     }
 
     @MainActor
-    private static func withWebViewCancellation<T>(
+    internal protocol WebViewCancellableBridge: AnyObject, Sendable {
+        func cancel()
+    }
+
+    @MainActor
+    internal static func withWebViewCancellation<T>(
         webView: WKWebView,
-        cancelBridge: @escaping @MainActor @Sendable () -> Void,
+        bridge: any WebViewCancellableBridge,
         operation: () async throws -> T
     ) async throws -> T {
         try await withTaskCancellationHandler {
             try await operation()
         } onCancel: {
             Task { @MainActor in
-                cancelBridge()
+                bridge.cancel()
                 webView.stopLoading()
             }
         }
@@ -933,7 +1043,7 @@ public enum ZDRSVGRasterizer: Sendable {
 
     #if canImport(WebKit) && canImport(UIKit)
     @MainActor
-    internal final class NavigationBridge: NSObject, WKNavigationDelegate {
+    internal final class NavigationBridge: NSObject, WKNavigationDelegate, WebViewCancellableBridge {
         private var continuation: CheckedContinuation<Void, Error>?
         private var timeoutTask: Task<Void, Never>?
         private var terminalResult: Result<Void, Error>?
@@ -1012,7 +1122,7 @@ public enum ZDRSVGRasterizer: Sendable {
     }
 
     @MainActor
-    internal final class SnapshotBridge {
+    internal final class SnapshotBridge: WebViewCancellableBridge {
         private var continuation: CheckedContinuation<UIImage, Error>?
         private var timeoutTask: Task<Void, Never>?
         private var terminalResult: Result<UIImage, Error>?

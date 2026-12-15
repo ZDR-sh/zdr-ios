@@ -82,6 +82,7 @@ public final class HostedAgentStore {
         var turnStream: HostedAgentTurnStream?
         var notificationActionTask: Task<Void, Never>?
         var lifecycleTask: Task<Void, Never>?
+        var streamFlushTask: Task<Void, Never>?
 
         mutating func cancelAll() {
             turnStream?.cancel()
@@ -92,10 +93,16 @@ public final class HostedAgentStore {
             notificationActionTask = nil
             lifecycleTask?.cancel()
             lifecycleTask = nil
+            streamFlushTask?.cancel()
+            streamFlushTask = nil
         }
     }
 
     @ObservationIgnored private let activeTasks = OSAllocatedUnfairLock(initialState: ActiveTasks())
+    @ObservationIgnored private let streamCoalesceNanoseconds: UInt64
+    @ObservationIgnored private var pendingLiveDraftBuffer = ""
+    @ObservationIgnored private var pendingLiveReasoningBuffer = ""
+    @ObservationIgnored private var streamFlushTaskID: UInt64 = 0
     @ObservationIgnored private var burnGeneration: UInt64 = 0
     @ObservationIgnored private var isStarted = false
     @ObservationIgnored private var lastMessageSequence: Int?
@@ -112,12 +119,14 @@ public final class HostedAgentStore {
         approvalAuthorizer: (@MainActor @Sendable (HostedAgentApproval) async -> Bool)? = nil,
         sleep: @escaping @Sendable (TimeInterval) async throws -> Void = { seconds in
             try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-        }
+        },
+        streamCoalesceNanoseconds: UInt64 = 16_000_000
     ) {
         self.transport = transport
         self.notifier = notifier
         self.approvalAuthorizer = approvalAuthorizer
         self.sleep = sleep
+        self.streamCoalesceNanoseconds = max(1_000_000, streamCoalesceNanoseconds)
     }
 
     deinit {
@@ -210,6 +219,7 @@ public final class HostedAgentStore {
     public func resetForBurn() {
         burnGeneration &+= 1
         activeTasks.withLock { $0.cancelAll() }
+        resetPendingStreamBuffers()
         isStarted = false
         agent = nil
         product = nil
@@ -219,6 +229,7 @@ public final class HostedAgentStore {
         runs = []
         approvals = []
         transitions = []
+        resetPendingStreamBuffers()
         liveDraft = ""
         liveReasoning = ""
         draft = ""
@@ -272,6 +283,7 @@ public final class HostedAgentStore {
         self.isStreaming = false
         self.isStopping = false
         self.isWorkingOnAgent = false
+        resetPendingStreamBuffers()
         self.liveDraft = ""
         self.liveReasoning = ""
     }
@@ -488,6 +500,7 @@ public final class HostedAgentStore {
                 state: .completed
             )
         )
+        resetPendingStreamBuffers()
         liveDraft = ""
         liveReasoning = ""
         lastToolEvent = nil
@@ -605,6 +618,7 @@ public final class HostedAgentStore {
     }
 
     private func finishAssistantTurn(id: String, turnID: String, state: HostedAgentMessageState) {
+        flushPendingStreamDeltas()
         let settledText = liveDraft
         if !settledText.isEmpty || state == .failed || state == .stopped {
             messages.append(
@@ -617,6 +631,7 @@ public final class HostedAgentStore {
                 )
             )
         }
+        resetPendingStreamBuffers()
         liveDraft = ""
         liveReasoning = ""
         if state == .completed && !settledText.isEmpty {
@@ -889,23 +904,32 @@ public final class HostedAgentStore {
     }
 
     private func merge(messages page: [HostedAgentMessage]) {
-        var known = Set(messages.map(\.id))
+        var known = Set<String>(minimumCapacity: messages.count + page.count)
+        var localRowByKey: [String: Int] = [:]
+        for (idx, existing) in messages.enumerated() {
+            known.insert(existing.id)
+            if let turnID = existing.turnID, !turnID.isEmpty,
+               existing.id.hasPrefix("local-user-") || existing.id.hasPrefix("local-assistant-") {
+                let key = "\(existing.role.rawValue)|\(turnID)"
+                if localRowByKey[key] == nil {
+                    localRowByKey[key] = idx
+                }
+            }
+        }
         for message in page {
             guard message.state != .superseded else { continue }
             if message.sequence > 0 {
                 lastMessageSequence = max(lastMessageSequence ?? 0, message.sequence)
             }
             guard !known.contains(message.id) else { continue }
-            if let turnID = message.turnID, !turnID.isEmpty,
-               let localIndex = messages.firstIndex(where: { existing in
-                   existing.role == message.role
-                       && existing.turnID == turnID
-                       && (existing.id.hasPrefix("local-user-") || existing.id.hasPrefix("local-assistant-"))
-               }) {
-                known.remove(messages[localIndex].id)
-                messages[localIndex] = message
-                known.insert(message.id)
-                continue
+            if let turnID = message.turnID, !turnID.isEmpty {
+                let key = "\(message.role.rawValue)|\(turnID)"
+                if let localIndex = localRowByKey.removeValue(forKey: key) {
+                    known.remove(messages[localIndex].id)
+                    messages[localIndex] = message
+                    known.insert(message.id)
+                    continue
+                }
             }
             known.insert(message.id)
             messages.append(message)
@@ -925,34 +949,86 @@ public final class HostedAgentStore {
         }
     }
 
-    // MARK: Event handling
+    // MARK: Event handling (60 Hz coalesced stream deltas)
+
+    private func scheduleStreamFlush() {
+        let alreadyScheduled = activeTasks.withLock { $0.streamFlushTask != nil }
+        guard !alreadyScheduled else { return }
+        streamFlushTaskID &+= 1
+        let taskID = streamFlushTaskID
+        let generation = burnGeneration
+        let delayNs = streamCoalesceNanoseconds
+        let task = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: delayNs)
+            guard let self else { return }
+            if self.streamFlushTaskID == taskID {
+                self.activeTasks.withLock { $0.streamFlushTask = nil }
+            }
+            guard !Task.isCancelled, self.burnGeneration == generation else { return }
+            self.flushPendingStreamDeltas()
+        }
+        activeTasks.withLock { $0.streamFlushTask = task }
+    }
+
+    private func flushPendingStreamDeltas() {
+        streamFlushTaskID &+= 1
+        activeTasks.withLock {
+            $0.streamFlushTask?.cancel()
+            $0.streamFlushTask = nil
+        }
+        if !pendingLiveDraftBuffer.isEmpty {
+            liveDraft.append(pendingLiveDraftBuffer)
+            pendingLiveDraftBuffer.removeAll(keepingCapacity: true)
+        }
+        if !pendingLiveReasoningBuffer.isEmpty {
+            liveReasoning.append(pendingLiveReasoningBuffer)
+            pendingLiveReasoningBuffer.removeAll(keepingCapacity: true)
+        }
+    }
+
+    private func resetPendingStreamBuffers() {
+        streamFlushTaskID &+= 1
+        activeTasks.withLock {
+            $0.streamFlushTask?.cancel()
+            $0.streamFlushTask = nil
+        }
+        pendingLiveDraftBuffer.removeAll(keepingCapacity: false)
+        pendingLiveReasoningBuffer.removeAll(keepingCapacity: false)
+    }
 
     private func apply(_ event: HostedAgentTurnEvent, agentID: String) async {
         switch event {
         case .text(let text):
-            liveDraft.append(text)
+            pendingLiveDraftBuffer.append(text)
             if connection != .streaming { connection = .streaming }
+            scheduleStreamFlush()
 
         case .reasoning(let text):
-            liveReasoning.append(text)
+            pendingLiveReasoningBuffer.append(text)
+            scheduleStreamFlush()
 
         case .tool(let toolEvent):
+            flushPendingStreamDeltas()
             lastToolEvent = toolEvent
 
         case .approval(let approval):
+            flushPendingStreamDeltas()
             applyApproval(approval)
             onApprovalRequested?(agent?.name ?? "Hosted agent", approval)
             await postApprovalNotificationIfNeeded(approval)
 
         case .approvalResolved(let approval):
+            flushPendingStreamDeltas()
             applyApproval(approval)
 
         case .usage, .settlement, .finished, .done:
+            flushPendingStreamDeltas()
             if case .settlement(let settled) = event {
                 lastSettlement = settled
             }
 
         case .notice(_, let message):
+            flushPendingStreamDeltas()
             await notify(
                 kind: .needsAttention,
                 title: "Your agent needs attention",
@@ -960,6 +1036,7 @@ public final class HostedAgentStore {
             )
 
         case .failure(let code, let message):
+            flushPendingStreamDeltas()
             // The platform's own error frame ends the turn: the row fails with
             // the sentence it sent, and the surface is not told the network
             // dropped when the platform answered.

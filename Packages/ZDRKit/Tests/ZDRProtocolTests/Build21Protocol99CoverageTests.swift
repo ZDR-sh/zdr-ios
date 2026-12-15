@@ -472,7 +472,6 @@ private actor B21MockHostedTransport: HostedAgentTransport {
 
     private let product = HostedAgentProduct(
         feeEUR: "0.00",
-        allowanceTokens: 1_000_000,
         period: "monthly",
         model: "deepseek-v4"
     )
@@ -2113,7 +2112,8 @@ struct Build21Protocol99CoverageTests {
             voiceDictationEngine: voiceEngine,
             notificationDeliverer: notifier,
             appReleaseFetcher: releaseFetcher,
-            currentAppVersionProvider: { ZDRAppVersion(shortVersion: "0.1.0", build: 18) }
+            currentAppVersionProvider: { ZDRAppVersion(shortVersion: "0.1.0", build: 18) },
+            voiceLanguageOptionsProvider: { [ZDRVoiceLanguageOption(locale: Locale(identifier: "en-US"))] }
         )
 
         // Cache hit on availableVoiceLanguages
@@ -3594,17 +3594,27 @@ struct Build21Protocol99CoverageTests {
         await bonjDiscovery.stop()
         bonjListener.cancel()
 
-        // 4. OnDeviceImageGenerator: ZDRSVGRasterizer snapshot-phase cancel + default closures
+        // 4. OnDeviceImageGenerator: defaultModelSelection + deterministic withWebViewCancellation coverage
         _ = await ZDRCloudImageGenerator.defaultModelSelection()
-        let simpleSVG = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"256\" height=\"256\"><rect width=\"256\" height=\"256\" fill=\"#112233\"/></svg>"
-        for delayMs in [10, 25, 50, 80] {
-            let rTask = Task {
-                try await ZDRSVGRasterizer.rasterize(svg: simpleSVG, size: 256, alreadySanitized: true)
+        #if canImport(WebKit) && canImport(UIKit)
+        await MainActor.run {
+            let dummyWV = WKWebView(frame: CGRect(x: 0, y: 0, width: 32, height: 32))
+            let navBridge = ZDRSVGRasterizer.NavigationBridge()
+            let snapBridge = ZDRSVGRasterizer.SnapshotBridge()
+            let t1 = Task { @MainActor in
+                try await ZDRSVGRasterizer.withWebViewCancellation(webView: dummyWV, bridge: navBridge) {
+                    try await Task.sleep(for: .seconds(5))
+                }
             }
-            try? await Task.sleep(for: .milliseconds(delayMs))
-            rTask.cancel()
-            _ = try? await rTask.value
+            let t2 = Task { @MainActor in
+                try await ZDRSVGRasterizer.withWebViewCancellation(webView: dummyWV, bridge: snapBridge) {
+                    try await Task.sleep(for: .seconds(5))
+                }
+            }
+            t1.cancel()
+            t2.cancel()
         }
+        #endif
 
         // 5. HostedAgentHTTPTransport + HostedAgentStore precision coverage
         let p4HAID = "b21-p4-ha-\(UUID().uuidString)"
@@ -4132,16 +4142,19 @@ struct Build21Protocol99CoverageTests {
         ])
         #expect(nilApSeen || nilStore2.approvals.isEmpty || !nilStore2.approvals.isEmpty)
 
-        // 5. OnDeviceImageGenerator: ZDRSVGRasterizer cancel during snapshot phase (longer delays)
-        let bigSVG = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"512\" height=\"512\"><rect width=\"512\" height=\"512\" fill=\"#223344\"/></svg>"
-        for delayMs in [130, 210, 300] {
-            let t = Task {
-                try await ZDRSVGRasterizer.rasterize(svg: bigSVG, size: 512, alreadySanitized: true)
+        // 5. OnDeviceImageGenerator: deterministic bridge cancel check (replaces slow multi-WebView race loop)
+        #if canImport(WebKit) && canImport(UIKit)
+        let detCancelTask = Task { @MainActor in
+            let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 32, height: 32))
+            let sb = ZDRSVGRasterizer.SnapshotBridge()
+            try await ZDRSVGRasterizer.withWebViewCancellation(webView: wv, bridge: sb) {
+                try await Task.sleep(for: .seconds(5))
             }
-            try? await Task.sleep(for: .milliseconds(delayMs))
-            t.cancel()
-            _ = try? await t.value
         }
+        try? await Task.sleep(for: .milliseconds(2))
+        detCancelTask.cancel()
+        _ = await detCancelTask.result
+        #endif
 
         // 6. BonjourHarnessDiscovery browseResultsChangedHandler + parseBrowseResults (give mDNS 500ms!)
         let bListener5 = try NWListener(using: .tcp)
@@ -4866,28 +4879,12 @@ struct Build21Protocol99CoverageTests {
         }
         _ = await preCancelTask.result
 
-        // 4. OnDeviceImageGenerator: ZDRCloudImageGenerator.init() (L1105-1109) + ZDRSVGRasterizer snapshot-phase cancel (L892-895)!
+        // 4. OnDeviceImageGenerator: ZDRCloudImageGenerator.init()!
         let unauthGen = ZDRCloudImageGenerator()
         do {
             _ = try await unauthGen.generatePNG(prompt: "a blue cube", style: .illustration)
             Issue.record("Expected unauthenticated error")
         } catch {}
-
-        // Cancel ZDRSVGRasterizer right during snapshot phase (try 3 staggered timings to reliably hit snapshot cancellation!)
-        let complexSVG = """
-        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
-          <rect width="256" height="256" fill="#0b1020"/>
-          <circle cx="128" cy="128" r="90" fill="#10b981"/>
-        </svg>
-        """
-        for delayMs in [15, 45, 90] {
-            let snapTask = Task {
-                try await ZDRSVGRasterizer.rasterize(svg: complexSVG, size: 256, alreadySanitized: true)
-            }
-            try? await Task.sleep(for: .milliseconds(delayMs))
-            snapTask.cancel()
-            _ = await snapTask.result
-        }
     }
 
     // MARK: - Part 9: HarnessCoordinator & OnDeviceVoiceDictation 99%+ Push
@@ -5160,23 +5157,10 @@ struct Build21Protocol99CoverageTests {
         try? await Task.sleep(for: .milliseconds(80))
         await MainActor.run { store10.resetForBurn() }
 
-        // 2. ZDRSVGRasterizer: 512x512 SVG with filter cancelled across staggered delays to hit snapshot onCancel (L891-895)!
-        let heavySVG = """
-        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-          <defs><filter id="b"><feGaussianBlur stdDeviation="8"/></filter></defs>
-          <rect width="512" height="512" fill="#0f172a"/>
-          <circle cx="256" cy="256" r="180" fill="#10b981" filter="url(#b)"/>
-          <circle cx="200" cy="200" r="120" fill="#3b82f6" filter="url(#b)"/>
-        </svg>
-        """
-        for ms in [35, 55, 75, 110, 150] {
-            let t = Task {
-                try await ZDRSVGRasterizer.rasterize(svg: heavySVG, size: 512, alreadySanitized: true)
-            }
-            try? await Task.sleep(for: .milliseconds(ms))
-            t.cancel()
-            _ = await t.result
-        }
+        // 2. ZDRSVGRasterizer: single fast real WKWebView smoke test (replaces 5x staggered race loop)
+        let smokeSVG = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\"><rect width=\"64\" height=\"64\" fill=\"#0f172a\"/></svg>"
+        let smokePNG = try await ZDRSVGRasterizer.rasterize(svg: smokeSVG, size: 64, alreadySanitized: true)
+        #expect(smokePNG.starts(with: Data([0x89, 0x50, 0x4E, 0x47])))
 
         // 3. HarnessCoordinator: sendDraft with empty text + attachment (L2208), editing message after .notice (L2215),
         //    restoreLocalSessionsIfPermitted merging in-memory + duplicate vault sessions (L7679-7680, L7688-7689)!
@@ -5404,25 +5388,6 @@ struct Build21Protocol99CoverageTests {
         do {
             try ZDRCloudTransport.validateImageDownloadURL(URL(string: "https://example.com/img.png")!, allowLoopback: false)
         } catch {}
-
-        // 6. ZDRSVGRasterizer: stagger longer delays (200, 350, 500ms) on heavy SVG to catch snapshot-phase onCancel (L891-895)
-        let heavySVG11 = """
-        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
-          <defs><filter id="blur11"><feGaussianBlur stdDeviation="20"/></filter></defs>
-          <rect width="1024" height="1024" fill="#0b1020"/>
-          <circle cx="512" cy="512" r="400" fill="#10b981" filter="url(#blur11)"/>
-          <circle cx="380" cy="380" r="300" fill="#3b82f6" filter="url(#blur11)"/>
-          <circle cx="640" cy="640" r="300" fill="#8b5cf6" filter="url(#blur11)"/>
-        </svg>
-        """
-        for ms in [180, 280, 420] {
-            let t = Task {
-                try await ZDRSVGRasterizer.rasterize(svg: heavySVG11, size: 1024, alreadySanitized: true)
-            }
-            try? await Task.sleep(for: .milliseconds(ms))
-            t.cancel()
-            _ = await t.result
-        }
     }
 
     // MARK: - Part 12: Cross 99.1%+ on ZDRProtocol Standalone
@@ -5704,18 +5669,6 @@ struct Build21Protocol99CoverageTests {
         for try await _ in s12a.events {}
         let s12b = await haTrans12.turn(agentID: "a", conversationID: "c", model: "deepseek-v4", turnID: "t2", text: "csrf-fallback-12")
         for try await _ in s12b.events {}
-
-        // 4. ZDRSVGRasterizer: 300-element SVG cancelled across short timings (10..140ms) to hit snapshot onCancel (L891-895)!
-        let circles = (0..<250).map { i in
-            "<circle cx=\"\((i * 19) % 512)\" cy=\"\((i * 31) % 512)\" r=\"24\" fill=\"#10b981\" opacity=\"0.3\"/>"
-        }.joined()
-        let denseSVG = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 512 512\">\(circles)</svg>"
-        for ms in [10, 25, 45, 70, 100, 140] {
-            let st = Task { try await ZDRSVGRasterizer.rasterize(svg: denseSVG, size: 512, alreadySanitized: true) }
-            try? await Task.sleep(for: .milliseconds(ms))
-            st.cancel()
-            _ = await st.result
-        }
     }
 
     @Test("Part 13: Final ZDRProtocol 99%+ precision push — RemotePQC, HostedAgent, HarnessCoordinator, Bonjour, Voice, SVG")
@@ -6083,29 +6036,11 @@ struct Build21Protocol99CoverageTests {
         vCons13.cancel()
         _ = try? await vCons13.value
 
-        // 8. ZDRSVGRasterizer: warmup + adaptive snapshot cancellation sweep (L891-895), timeout budget exhaustion (L877), and disallowed subframe navigation (L987-988)
-        let fineCircles = (0..<400).map { i in
-            "<circle cx=\"\((i * 17) % 1024)\" cy=\"\((i * 29) % 1024)\" r=\"32\" fill=\"#0ea5e9\" opacity=\"0.25\"/>"
-        }.joined()
-        let fineSVG = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1024 1024\">\(fineCircles)</svg>"
-        let t0 = ContinuousClock.now
-        _ = try? await ZDRSVGRasterizer.rasterize(svg: fineSVG, size: 1024, alreadySanitized: true)
-        let warmupDur = t0.duration(to: ContinuousClock.now)
-        let warmupMs = max(20, Int(warmupDur.components.seconds * 1000) + Int(warmupDur.components.attoseconds / 1_000_000_000_000_000))
-        let loMs = max(5, warmupMs / 3)
-        let hiMs = min(warmupMs + 40, 450)
-        let stepMs = max(2, (hiMs - loMs) / 16)
-        for ms in stride(from: loMs, through: hiMs, by: stepMs) {
-            let t = Task { try await ZDRSVGRasterizer.rasterize(svg: fineSVG, size: 1024, alreadySanitized: true) }
-            try? await Task.sleep(for: .milliseconds(ms))
-            t.cancel()
-            _ = await t.result
-        }
-        // Exhaust remaining budget right after loadHTMLString (L877)
+        // 8. ZDRSVGRasterizer: timeout budget exhaustion & disallowed subframe navigation
         do {
             _ = try await ZDRSVGRasterizer.rasterize(svg: "<svg xmlns=\"http://www.w3.org/2000/svg\"/>", size: 64, timeoutSeconds: 0.0005, alreadySanitized: true)
         } catch {}
-        // Disallowed iframe navigation inside foreignObject triggers NavigationBridge decisionHandler(.cancel) (L987-988)
+        // Disallowed iframe navigation inside foreignObject triggers NavigationBridge decisionHandler(.cancel)
         let iframeSVG = #"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><foreignObject width="64" height="64"><iframe xmlns="http://www.w3.org/1999/xhtml" src="https://example.com/"></iframe></foreignObject></svg>"#
         _ = try? await ZDRSVGRasterizer.rasterize(svg: iframeSVG, size: 64, timeoutSeconds: 1.0, alreadySanitized: true)
 

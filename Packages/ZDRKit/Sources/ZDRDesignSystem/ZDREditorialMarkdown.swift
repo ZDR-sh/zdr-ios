@@ -521,19 +521,21 @@ public final class ZDRMarkdownCache: @unchecked Sendable {
     }
 
     private struct VolatileStreamingState {
-        var settledPrefix: String = ""
-        var settledBlocks: [MarkdownBlock] = []
-        var lastFullMarkdown: String = ""
-        var lastFullBlocks: [MarkdownBlock] = []
-        var lastHasOpenCodeFence: Bool = false
-        var lastAccessSequence: UInt64 = 0
+        var settledPrefix: String
+        var settledUTF8Count: Int
+        var settledBlocks: [MarkdownBlock]
+        var lastFullMarkdown: String
+        var lastFullUTF8Count: Int
+        var lastFullBlocks: [MarkdownBlock]
+        var lastHasOpenCodeFence: Bool
+        var lastAccessSequence: UInt64
     }
 
     private struct VolatileInlineSlot {
-        var raw: String = ""
-        var baseFontKey: String = ""
-        var attributed: AttributedString = AttributedString()
-        var lastAccessSequence: UInt64 = 0
+        var raw: String
+        var baseFontKey: String
+        var attributed: AttributedString
+        var lastAccessSequence: UInt64
     }
 
     private let blockCache = NSCache<ZDRTextCacheKey, Box<[MarkdownBlock]>>()
@@ -546,6 +548,9 @@ public final class ZDRMarkdownCache: @unchecked Sendable {
     private var streamingStates: [String: VolatileStreamingState] = [:]
     private var volatileInlineSlots: [String: VolatileInlineSlot] = [:]
     private var streamingAccessClock: UInt64 = 0
+    private var streamingIncrementalReuseCount: Int = 0
+    private var streamingDeltaSettleCount: Int = 0
+    private var streamingFullPrefixParseCount: Int = 0
 
     public init(countLimit: Int = 256, totalCostLimit: Int = 8 * 1024 * 1024) {
         blockCache.countLimit = countLimit
@@ -609,8 +614,10 @@ public final class ZDRMarkdownCache: @unchecked Sendable {
         return blockCache.object(forKey: blockCacheKey(for: markdown))?.value
     }
 
-    /// Incrementally parses live streaming markdown without inserting transient prefixes
-    /// into the shared `blockCache`, keeping settled historical messages resident in RAM.
+    /// Incrementally parses live streaming markdown in O(1) amortized time per token without
+    /// inserting transient prefixes into the shared `blockCache`, keeping settled historical
+    /// messages resident in RAM. Only the unscanned suffix after the last settled block boundary
+    /// is scanned, and newly settled blocks are parsed incrementally and appended to cached blocks.
     /// Keyed per `streamID` (bounded LRU of 4 slots) so concurrent streams never evict each other.
     public func streamingBlocks(
         for markdown: String,
@@ -621,9 +628,13 @@ public final class ZDRMarkdownCache: @unchecked Sendable {
         }
 
         let resolvedStreamID = Self.normalizedStreamID(streamID)
+        let markdownUTF8Count = markdown.utf8.count
 
         volatileLock.lock()
-        if var existing = streamingStates[resolvedStreamID], existing.lastFullMarkdown == markdown {
+        if var existing = streamingStates[resolvedStreamID],
+           existing.lastFullUTF8Count == markdownUTF8Count,
+           existing.lastFullMarkdown == markdown
+        {
             streamingAccessClock &+= 1
             existing.lastAccessSequence = streamingAccessClock
             streamingStates[resolvedStreamID] = existing
@@ -633,17 +644,20 @@ public final class ZDRMarkdownCache: @unchecked Sendable {
         }
         let existingState = streamingStates[resolvedStreamID]
         let cachedPrefix = existingState?.settledPrefix ?? ""
+        let cachedSettledUTF8Count = existingState?.settledUTF8Count ?? 0
         let cachedPrefixBlocks = existingState?.settledBlocks ?? []
         volatileLock.unlock()
 
-        if markdown.utf8.count > EditorialMarkdownParser.maxParsedBytes {
+        if markdownUTF8Count > EditorialMarkdownParser.maxParsedBytes {
             let fallback = EditorialMarkdownParser.parse(markdown)
             volatileLock.lock()
             streamingAccessClock &+= 1
             streamingStates[resolvedStreamID] = VolatileStreamingState(
                 settledPrefix: "",
+                settledUTF8Count: 0,
                 settledBlocks: [],
                 lastFullMarkdown: markdown,
+                lastFullUTF8Count: markdownUTF8Count,
                 lastFullBlocks: fallback,
                 lastHasOpenCodeFence: false,
                 lastAccessSequence: streamingAccessClock
@@ -653,21 +667,71 @@ public final class ZDRMarkdownCache: @unchecked Sendable {
             return (fallback, false)
         }
 
-        let split = EditorialMarkdownParser.splitForStreaming(markdown)
+        let canReusePrefix = cachedSettledUTF8Count > 0
+            && Self.hasExactUTF8Prefix(
+                markdown,
+                prefix: cachedPrefix,
+                prefixUTF8Count: cachedSettledUTF8Count
+            )
+
+        let newSettledPrefix: String
+        let newSettledUTF8Count: Int
         let prefixBlocks: [MarkdownBlock]
-        if split.settledPrefix.isEmpty {
-            prefixBlocks = []
-        } else if split.settledPrefix == cachedPrefix {
-            prefixBlocks = cachedPrefixBlocks
+        let activeTail: String
+        let hasOpenCodeFence: Bool
+        let didReusePrefix: Bool
+        let didDeltaSettle: Bool
+        let didFullPrefixParse: Bool
+
+        if canReusePrefix {
+            let settledEnd = markdown.utf8.index(markdown.utf8.startIndex, offsetBy: cachedSettledUTF8Count)
+            let deltaSplit = EditorialMarkdownParser.splitForStreaming(markdown[settledEnd...])
+            didReusePrefix = true
+            didFullPrefixParse = false
+
+            if deltaSplit.settledPrefix.isEmpty {
+                newSettledPrefix = cachedPrefix
+                newSettledUTF8Count = cachedSettledUTF8Count
+                prefixBlocks = cachedPrefixBlocks
+                didDeltaSettle = false
+            } else {
+                let deltaBlocks = EditorialMarkdownParser.parse(deltaSplit.settledPrefix)
+                var updated = cachedPrefixBlocks
+                updated.reserveCapacity(cachedPrefixBlocks.count + deltaBlocks.count)
+                let baseID = cachedPrefixBlocks.count
+                for (offset, block) in deltaBlocks.enumerated() {
+                    updated.append(MarkdownBlock(id: baseID + offset, kind: block.kind))
+                }
+                prefixBlocks = updated
+                newSettledUTF8Count = cachedSettledUTF8Count + deltaSplit.settledPrefix.utf8.count
+                let newSettledEnd = markdown.utf8.index(markdown.utf8.startIndex, offsetBy: newSettledUTF8Count)
+                newSettledPrefix = String(markdown[markdown.startIndex..<newSettledEnd])
+                didDeltaSettle = true
+            }
+            activeTail = deltaSplit.activeTail
+            hasOpenCodeFence = deltaSplit.hasOpenCodeFence
         } else {
-            prefixBlocks = EditorialMarkdownParser.parse(split.settledPrefix)
+            let split = EditorialMarkdownParser.splitForStreaming(markdown)
+            newSettledPrefix = split.settledPrefix
+            newSettledUTF8Count = split.settledPrefix.utf8.count
+            didReusePrefix = false
+            didDeltaSettle = false
+            if split.settledPrefix.isEmpty {
+                prefixBlocks = []
+                didFullPrefixParse = false
+            } else {
+                prefixBlocks = EditorialMarkdownParser.parse(split.settledPrefix)
+                didFullPrefixParse = true
+            }
+            activeTail = split.activeTail
+            hasOpenCodeFence = split.hasOpenCodeFence
         }
 
         let tailBlocks: [MarkdownBlock]
-        if split.activeTail.isEmpty {
+        if activeTail.isEmpty {
             tailBlocks = []
         } else {
-            let parsedTail = EditorialMarkdownParser.parse(split.activeTail)
+            let parsedTail = EditorialMarkdownParser.parse(activeTail)
             let baseID = prefixBlocks.count
             tailBlocks = parsedTail.enumerated().map { offset, block in
                 MarkdownBlock(id: baseID + offset, kind: block.kind)
@@ -681,18 +745,41 @@ public final class ZDRMarkdownCache: @unchecked Sendable {
 
         volatileLock.lock()
         streamingAccessClock &+= 1
+        if didReusePrefix { streamingIncrementalReuseCount += 1 }
+        if didDeltaSettle { streamingDeltaSettleCount += 1 }
+        if didFullPrefixParse { streamingFullPrefixParseCount += 1 }
         streamingStates[resolvedStreamID] = VolatileStreamingState(
-            settledPrefix: split.settledPrefix,
+            settledPrefix: newSettledPrefix,
+            settledUTF8Count: newSettledUTF8Count,
             settledBlocks: prefixBlocks,
             lastFullMarkdown: markdown,
+            lastFullUTF8Count: markdownUTF8Count,
             lastFullBlocks: combined,
-            lastHasOpenCodeFence: split.hasOpenCodeFence,
+            lastHasOpenCodeFence: hasOpenCodeFence,
             lastAccessSequence: streamingAccessClock
         )
         evictStreamingLRUIfNeeded(keeping: resolvedStreamID)
         volatileLock.unlock()
 
-        return (combined, split.hasOpenCodeFence)
+        return (combined, hasOpenCodeFence)
+    }
+
+    internal static func hasExactUTF8Prefix(
+        _ source: String,
+        prefix: String,
+        prefixUTF8Count: Int
+    ) -> Bool {
+        guard prefixUTF8Count > 0 else { return true }
+        guard source.utf8.count >= prefixUTF8Count else { return false }
+        var srcCopy = source
+        var pfxCopy = prefix
+        return srcCopy.withUTF8 { srcBuf in
+            pfxCopy.withUTF8 { pfxBuf in
+                srcBuf.count >= prefixUTF8Count
+                    && pfxBuf.count == prefixUTF8Count
+                    && memcmp(srcBuf.baseAddress!, pfxBuf.baseAddress!, prefixUTF8Count) == 0
+            }
+        }
     }
 
     public func inlineAttributed(
@@ -840,7 +927,28 @@ public final class ZDRMarkdownCache: @unchecked Sendable {
         streamingStates.removeAll()
         volatileInlineSlots.removeAll()
         streamingAccessClock = 0
+        streamingIncrementalReuseCount = 0
+        streamingDeltaSettleCount = 0
+        streamingFullPrefixParseCount = 0
         volatileLock.unlock()
+    }
+
+    internal var incrementalPrefixReuseCount: Int {
+        volatileLock.lock()
+        defer { volatileLock.unlock() }
+        return streamingIncrementalReuseCount
+    }
+
+    internal var incrementalDeltaSettleCount: Int {
+        volatileLock.lock()
+        defer { volatileLock.unlock() }
+        return streamingDeltaSettleCount
+    }
+
+    internal var fullPrefixParseCount: Int {
+        volatileLock.lock()
+        defer { volatileLock.unlock() }
+        return streamingFullPrefixParseCount
     }
 
     internal var hasVolatileStreamingState: Bool {
@@ -1640,22 +1748,6 @@ public struct CodeBlockWell: View {
         CodeLanguageMetadata.resolve(language)
     }
 
-    private var resolvedLines: [AttributedString] {
-        if deferSyntaxHighlighting {
-            return CodeSyntaxHighlighter.plainLines(code: code)
-        }
-        return ZDRMarkdownCache.shared.highlightedLines(code, language: language)
-    }
-
-    private var resolvedFullCode: AttributedString {
-        if deferSyntaxHighlighting {
-            var plain = AttributedString(code)
-            plain.foregroundColor = ZDRColor.inkPrimary
-            return plain
-        }
-        return ZDRMarkdownCache.shared.highlightedCode(code, language: language)
-    }
-
     public var body: some View {
         let lineCount = Self.countLines(in: code)
         let showGutter = lineCount >= 4
@@ -1772,19 +1864,37 @@ public struct CodeBlockWell: View {
         let digitCount = max(2, String(lineCount).count)
         let gutterWidth = CGFloat(digitCount) * gutterDigitWidth + 8
 
-        if effectiveIsWrapped {
-            codeLinesStack(lines: resolvedLines, showGutter: showGutter, gutterWidth: gutterWidth, wrap: true)
+        if deferSyntaxHighlighting {
+            streamingPlainCodeBody
+        } else if effectiveIsWrapped {
+            let lines = ZDRMarkdownCache.shared.highlightedLines(code, language: language)
+            codeLinesStack(lines: lines, showGutter: showGutter, gutterWidth: gutterWidth)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(ZDRSpacing.sm)
         } else if showGutter {
-            ScrollView(.horizontal, showsIndicators: true) {
-                codeLinesStack(lines: resolvedLines, showGutter: true, gutterWidth: gutterWidth, wrap: false)
+            let lines = ZDRMarkdownCache.shared.highlightedLines(code, language: language)
+            if lines.count > Self.eagerStackLineLimit {
+                ScrollView([.horizontal, .vertical], showsIndicators: true) {
+                    LazyVStack(alignment: .leading, spacing: 3) {
+                        codeLineRows(lines: lines, showGutter: true, gutterWidth: gutterWidth, wrap: false)
+                    }
                     .padding(.vertical, ZDRSpacing.sm)
                     .padding(.horizontal, ZDRSpacing.sm)
+                }
+                .scrollEdgeEffectStyle(.soft, for: .horizontal)
+                .frame(maxHeight: isFullScreen ? nil : Self.largeUnwrappedViewportHeight)
+            } else {
+                ScrollView(.horizontal, showsIndicators: true) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        codeLineRows(lines: lines, showGutter: true, gutterWidth: gutterWidth, wrap: false)
+                    }
+                    .padding(.vertical, ZDRSpacing.sm)
+                    .padding(.horizontal, ZDRSpacing.sm)
+                }
+                .scrollEdgeEffectStyle(.soft, for: .horizontal)
             }
-            .scrollEdgeEffectStyle(.soft, for: .horizontal)
         } else {
-            let highlighted = resolvedFullCode
+            let highlighted = ZDRMarkdownCache.shared.highlightedCode(code, language: language)
             ScrollView(.horizontal, showsIndicators: true) {
                 Text(highlighted)
                     .font(ZDRTypography.codeBlock)
@@ -1798,24 +1908,62 @@ public struct CodeBlockWell: View {
         }
     }
 
+    /// Lightweight single-`Text` streaming code body rendered while an open code fence
+    /// is actively receiving tokens, avoiding O(L) per-token line splitting and row diffing.
+    @ViewBuilder
+    private var streamingPlainCodeBody: some View {
+        let displayCode = code.isEmpty ? " " : code
+        if effectiveIsWrapped {
+            Text(displayCode)
+                .font(ZDRTypography.codeBlock)
+                .lineSpacing(3)
+                .foregroundStyle(ZDRColor.inkPrimary)
+                .allowsTightening(false)
+                .typesettingLanguage(.explicit(Locale.Language(identifier: "zxx")))
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.disabled)
+                .padding(ZDRSpacing.sm)
+        } else {
+            ScrollView(.horizontal, showsIndicators: true) {
+                Text(displayCode)
+                    .font(ZDRTypography.codeBlock)
+                    .lineSpacing(3)
+                    .foregroundStyle(ZDRColor.inkPrimary)
+                    .allowsTightening(false)
+                    .fixedSize(horizontal: true, vertical: true)
+                    .textSelection(.disabled)
+                    .padding(.vertical, ZDRSpacing.sm)
+                    .padding(.horizontal, ZDRSpacing.sm)
+            }
+            .scrollEdgeEffectStyle(.soft, for: .horizontal)
+        }
+    }
+
     /// Maximum line count rendered eagerly in a regular `VStack` before deferring to
-    /// `LazyVStack` (wrapped mode only; never nested inside horizontal `ScrollView`).
+    /// virtualized `LazyVStack` (wrapped mode or 2D `ScrollView([.horizontal, .vertical])`
+    /// in unwrapped mode).
     public nonisolated static let eagerStackLineLimit: Int = 80
+
+    /// Maximum inline viewport height for large settled unwrapped code blocks
+    /// (`lines.count > eagerStackLineLimit`) so 2D `ScrollView([.horizontal, .vertical])`
+    /// proposes a finite height and truly virtualizes `LazyVStack` rows.
+    public nonisolated static let largeUnwrappedViewportHeight: CGFloat = 460
 
     @ViewBuilder
     private func codeLinesStack(
         lines: [AttributedString],
         showGutter: Bool,
-        gutterWidth: CGFloat,
-        wrap: Bool
+        gutterWidth: CGFloat
     ) -> some View {
-        if wrap && lines.count > Self.eagerStackLineLimit {
+        if lines.count > Self.eagerStackLineLimit {
             LazyVStack(alignment: .leading, spacing: 3) {
-                codeLineRows(lines: lines, showGutter: showGutter, gutterWidth: gutterWidth, wrap: wrap)
+                codeLineRows(lines: lines, showGutter: showGutter, gutterWidth: gutterWidth, wrap: true)
             }
         } else {
             VStack(alignment: .leading, spacing: 3) {
-                codeLineRows(lines: lines, showGutter: showGutter, gutterWidth: gutterWidth, wrap: wrap)
+                codeLineRows(lines: lines, showGutter: showGutter, gutterWidth: gutterWidth, wrap: true)
             }
         }
     }
@@ -1999,19 +2147,19 @@ public struct FullScreenCodeViewerSheet: View {
         let gutterWidth = CGFloat(digitCount) * gutterDigitWidth + 10
 
         NavigationStack {
-            ScrollView(.vertical, showsIndicators: true) {
-                Group {
-                    if isWrapped {
+            Group {
+                if isWrapped {
+                    ScrollView(.vertical, showsIndicators: true) {
                         linesView(lines: lines, gutterWidth: gutterWidth, wrap: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(ZDRSpacing.md)
-                    } else {
-                        ScrollView(.horizontal, showsIndicators: true) {
-                            linesView(lines: lines, gutterWidth: gutterWidth, wrap: false)
-                                .padding(ZDRSpacing.md)
-                        }
-                        .scrollEdgeEffectStyle(.soft, for: .horizontal)
                     }
+                } else {
+                    ScrollView([.horizontal, .vertical], showsIndicators: true) {
+                        linesView(lines: lines, gutterWidth: gutterWidth, wrap: false)
+                            .padding(ZDRSpacing.md)
+                    }
+                    .scrollEdgeEffectStyle(.soft, for: .horizontal)
                 }
             }
             .background(ZDRColor.codeWell)
@@ -2878,6 +3026,13 @@ public enum EditorialMarkdownParser: Sendable {
     /// Also reports whether the trailing block currently has an unclosed code fence so
     /// the renderer can defer expensive syntax highlighting until the fence closes.
     public static func splitForStreaming(_ source: String) -> StreamingMarkdownSplit {
+        splitForStreaming(source[...])
+    }
+
+    /// Zero-copy `Substring` overload scanning only the unscanned active suffix during
+    /// incremental streaming. Only settles blank-line boundaries terminated by a complete
+    /// line break so trailing whitespace or split CRLF chunks never settle prematurely.
+    public static func splitForStreaming(_ source: Substring) -> StreamingMarkdownSplit {
         guard !source.isEmpty else {
             return StreamingMarkdownSplit(settledPrefix: "", activeTail: "", hasOpenCodeFence: false)
         }
@@ -2896,11 +3051,15 @@ public enum EditorialMarkdownParser: Sendable {
             }
             let lineEnd = cursor
             var nextLineStart = cursor
+            var hasCompleteLineBreak = false
             if nextLineStart < end {
                 let firstBreak = utf8[nextLineStart]
                 nextLineStart = utf8.index(after: nextLineStart)
                 if firstBreak == 0x0D, nextLineStart < end, utf8[nextLineStart] == 0x0A {
                     nextLineStart = utf8.index(after: nextLineStart)
+                    hasCompleteLineBreak = true
+                } else {
+                    hasCompleteLineBreak = !(firstBreak == 0x0D && nextLineStart == end)
                 }
             }
             cursor = nextLineStart
@@ -2922,7 +3081,9 @@ public enum EditorialMarkdownParser: Sendable {
             }
 
             if trimmed.isEmpty {
-                lastSettledEnd = nextLineStart
+                if hasCompleteLineBreak {
+                    lastSettledEnd = nextLineStart
+                }
                 continue
             }
 

@@ -1006,7 +1006,7 @@ struct OnboardingSetupView: View {
     ) -> some View {
         let cardShape = RoundedRectangle(cornerRadius: ZDRRadius.sheetCard, style: .continuous)
 
-        return TimelineView(.animation(minimumInterval: 1.0, paused: scenePhase != .active)) { context in
+        return TimelineView(.animation(minimumInterval: 1.0, paused: scenePhase != .active || ZDRMotion.isAnimationsDisabledForTesting)) { context in
             let remaining = DeviceLoginSheetView.remainingSeconds(until: expiresAt, at: context.date)
 
             VStack(spacing: ZDRSpacing.md) {
