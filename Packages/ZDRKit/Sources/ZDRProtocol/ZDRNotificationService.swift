@@ -13,6 +13,7 @@ public struct ZDRNotificationPreferences: Codable, Sendable, Equatable {
     public var notifyOnReplyCompletion: Bool
     public var notifyOnApprovals: Bool
     public var notifyOnAppUpdates: Bool
+    public var notifyOnAdminEvents: Bool
     public var showBriefPreviews: Bool
 
     public init(
@@ -20,12 +21,14 @@ public struct ZDRNotificationPreferences: Codable, Sendable, Equatable {
         notifyOnReplyCompletion: Bool = true,
         notifyOnApprovals: Bool = true,
         notifyOnAppUpdates: Bool = true,
+        notifyOnAdminEvents: Bool = true,
         showBriefPreviews: Bool = false
     ) {
         self.isEnabled = isEnabled
         self.notifyOnReplyCompletion = notifyOnReplyCompletion
         self.notifyOnApprovals = notifyOnApprovals
         self.notifyOnAppUpdates = notifyOnAppUpdates
+        self.notifyOnAdminEvents = notifyOnAdminEvents
         self.showBriefPreviews = showBriefPreviews
     }
 
@@ -34,6 +37,7 @@ public struct ZDRNotificationPreferences: Codable, Sendable, Equatable {
         case notifyOnReplyCompletion
         case notifyOnApprovals
         case notifyOnAppUpdates
+        case notifyOnAdminEvents
         case showBriefPreviews
     }
 
@@ -43,6 +47,7 @@ public struct ZDRNotificationPreferences: Codable, Sendable, Equatable {
         self.notifyOnReplyCompletion = try container.decodeIfPresent(Bool.self, forKey: .notifyOnReplyCompletion) ?? true
         self.notifyOnApprovals = try container.decodeIfPresent(Bool.self, forKey: .notifyOnApprovals) ?? true
         self.notifyOnAppUpdates = try container.decodeIfPresent(Bool.self, forKey: .notifyOnAppUpdates) ?? true
+        self.notifyOnAdminEvents = try container.decodeIfPresent(Bool.self, forKey: .notifyOnAdminEvents) ?? true
         self.showBriefPreviews = try container.decodeIfPresent(Bool.self, forKey: .showBriefPreviews) ?? false
     }
 }
@@ -80,19 +85,22 @@ public enum ZDRNotificationCategory: Sendable {
     public static let image = "sh.zdr.notify.image"
     public static let approval = "sh.zdr.notify.approval"
     public static let update = "sh.zdr.notify.update"
+    public static let admin = "sh.zdr.notify.admin"
 
     public static let routeKey = "route"
     public static let sessionIDKey = "session_id"
     public static let versionKey = "version"
     public static let approvalIDKey = "approval_id"
+    public static let eventIDKey = "event_id"
 
     internal static let routeSession = "session"
     internal static let routeHostedAgent = "hosted_agent"
     internal static let routeApproval = "approval"
     internal static let routeAppUpdate = "app_update"
+    internal static let routeAdmin = "admin"
 }
 
-/// Single canonical registry of all 6 local notification categories used by ZDR.sh so
+/// Single canonical registry of all 7 local notification categories used by ZDR.sh so
 /// `SystemZDRNotificationDeliverer` and `LocalHostedAgentNotifier` never overwrite each other.
 public enum ZDRNotificationCategoryRegistry: Sendable {
     public static func allCategories() -> Set<UNNotificationCategory> {
@@ -145,7 +153,13 @@ public enum ZDRNotificationCategoryRegistry: Sendable {
             intentIdentifiers: [],
             options: []
         )
-        return [hostedApproval, hostedRun, reply, image, approval, update]
+        let admin = UNNotificationCategory(
+            identifier: ZDRNotificationCategory.admin,
+            actions: [],
+            intentIdentifiers: [],
+            options: []
+        )
+        return [hostedApproval, hostedRun, reply, image, approval, update, admin]
     }
 }
 
@@ -154,6 +168,7 @@ public enum ZDRNotificationRoute: Sendable, Equatable {
     case hostedAgent
     case approval
     case appUpdate
+    case admin
 
     public static func from(userInfo: [AnyHashable: Any]) -> ZDRNotificationRoute? {
         guard let rawRoute = userInfo[ZDRNotificationCategory.routeKey] as? String else {
@@ -172,6 +187,8 @@ public enum ZDRNotificationRoute: Sendable, Equatable {
             return .approval
         case ZDRNotificationCategory.routeAppUpdate:
             return .appUpdate
+        case ZDRNotificationCategory.routeAdmin:
+            return .admin
         default:
             return nil
         }
@@ -186,6 +203,7 @@ public enum ZDRAppNotificationEvent: Sendable, Equatable {
     case approvalRequired(targetName: String, summary: String, approvalID: String, isHostedAgent: Bool)
     case hostedAgentCompleted(agentName: String, dedupKey: String)
     case appUpdateAvailable(version: String, isUrgent: Bool, graceHoursRemaining: Int?)
+    case adminEvent(id: Int64, kind: String, severity: String, title: String, detail: String, amountEur: Double?, rail: String?)
 
     public struct RenderedPayload: Sendable, Equatable {
         public let identifier: String
@@ -209,6 +227,8 @@ public enum ZDRAppNotificationEvent: Sendable, Equatable {
             return "sh.zdr.hosted.\(dedupKey)"
         case .appUpdateAvailable(let version, let isUrgent, _):
             return isUrgent ? "sh.zdr.update.urgent.\(version)" : "sh.zdr.update.\(version)"
+        case .adminEvent(let id, _, _, _, _, _, _):
+            return "sh.zdr.admin.event.\(id)"
         }
     }
 
@@ -222,6 +242,8 @@ public enum ZDRAppNotificationEvent: Sendable, Equatable {
             return ZDRNotificationCategory.approval
         case .appUpdateAvailable:
             return ZDRNotificationCategory.update
+        case .adminEvent:
+            return ZDRNotificationCategory.admin
         }
     }
 
@@ -237,6 +259,8 @@ public enum ZDRAppNotificationEvent: Sendable, Equatable {
             return .hostedAgent
         case .appUpdateAvailable:
             return .appUpdate
+        case .adminEvent:
+            return .admin
         }
     }
 
@@ -249,6 +273,8 @@ public enum ZDRAppNotificationEvent: Sendable, Equatable {
             return preferences.notifyOnApprovals
         case .appUpdateAvailable:
             return preferences.notifyOnAppUpdates
+        case .adminEvent:
+            return preferences.notifyOnAdminEvents
         }
     }
 
@@ -366,6 +392,44 @@ public enum ZDRAppNotificationEvent: Sendable, Equatable {
                 userInfo: [
                     ZDRNotificationCategory.routeKey: ZDRNotificationCategory.routeAppUpdate,
                     ZDRNotificationCategory.versionKey: safeVersion
+                ],
+                isTimeSensitive: isUrgent
+            )
+
+        case .adminEvent(let id, let kind, let severity, let title, let detail, let amountEur, let rail):
+            let kindLabel = AdminEventKind(rawValue: kind).displayTitle
+            let safeTitle = Self.sanitizedLabel(title, fallback: kindLabel)
+            let fallbackBody = "\(kindLabel). Open ZDR.sh to review."
+            let body: String
+            if preferences.showBriefPreviews {
+                var parts: [String] = []
+                if let amountEur {
+                    parts.append(String(format: "EUR %.2f", amountEur))
+                }
+                if let rail = rail?.trimmingCharacters(in: .whitespacesAndNewlines), !rail.isEmpty {
+                    parts.append(rail)
+                }
+                if let snippet = Self.sanitizedPreview(detail, maxLength: 96) {
+                    parts.append(snippet)
+                }
+                body = parts.isEmpty ? fallbackBody : Self.sanitizedPreview(parts.joined(separator: " · "), maxLength: 120) ?? fallbackBody
+            } else {
+                body = fallbackBody
+            }
+            let normalizedSeverity = severity.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let isUrgent = normalizedSeverity == "critical"
+                || normalizedSeverity == "error"
+                || kind == AdminEventKind.paymentDisputed.rawValue
+                || kind == AdminEventKind.providerWarning.rawValue
+            return RenderedPayload(
+                identifier: dedupIdentifier,
+                title: safeTitle,
+                body: body,
+                categoryIdentifier: ZDRNotificationCategory.admin,
+                threadIdentifier: "sh.zdr.thread.admin",
+                userInfo: [
+                    ZDRNotificationCategory.routeKey: ZDRNotificationCategory.routeAdmin,
+                    ZDRNotificationCategory.eventIDKey: String(id)
                 ],
                 isTimeSensitive: isUrgent
             )

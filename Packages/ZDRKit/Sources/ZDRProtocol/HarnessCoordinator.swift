@@ -41,6 +41,7 @@ public enum ActiveCoordinatorSheet: Identifiable, Sendable, Equatable, Hashable 
     case createCloudSandbox
     case hostedAgent
     case accountHub
+    case admin
 
     public var id: String {
         switch self {
@@ -53,6 +54,7 @@ public enum ActiveCoordinatorSheet: Identifiable, Sendable, Equatable, Hashable 
         case .createCloudSandbox: "createCloudSandbox"
         case .hostedAgent: "hostedAgent"
         case .accountHub: "accountHub"
+        case .admin: "admin"
         }
     }
 }
@@ -657,6 +659,7 @@ public enum ZDRQAScene: String, Sendable, CaseIterable {
     case hostedAgent = "hosted-agent"
     case accountHub = "account-hub"
     case appUpdateRequired = "app-update-required"
+    case admin = "admin"
 
     public static func fromArguments(_ arguments: [String] = ProcessInfo.processInfo.arguments) -> ZDRQAScene? {
         #if DEBUG
@@ -1340,6 +1343,18 @@ public final class HarnessCoordinator {
     /// such as `ZDRMarkdownCache.shared.clearAll()` with zero RAM residue.
     @ObservationIgnored
     public var onVaultBurned: (@MainActor () -> Void)?
+    public var onAdminAuthorizationChanged: (@MainActor (Bool) -> Void)?
+    public private(set) var isAdminAuthorized: Bool = false
+
+    /// Hides even the operator sign-in entry when the signed-in account explicitly reports
+    /// a non-admin staff role (`user`, `support`, or `viewer`).
+    public var canShowOperatorSignIn: Bool {
+        guard let rawRole = accountProfile?.role?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawRole.isEmpty else {
+            return true
+        }
+        return AdminRole(rawRole: rawRole).isAdminCapable
+    }
 
     public var isCloudSignedIn: Bool {
         if case .signedIn = cloudAuthState { return true }
@@ -1748,6 +1763,7 @@ public final class HarnessCoordinator {
         }
     }
     @ObservationIgnored private var hostedAgentStoreKey: String?
+    @ObservationIgnored internal var adminStoreStorage: AdminStore?
     @ObservationIgnored private var cachedVoiceLanguages: [ZDRVoiceLanguageOption]?
     @ObservationIgnored private var deliveredNotificationDedupKeys: Set<String> = []
 
@@ -1916,7 +1932,8 @@ public final class HarnessCoordinator {
         async let localHarnesses: Void = reloadPairedHarnesses()
         async let localSessions: Void = restoreLocalSessionsIfPermitted()
         async let cloudRestore: Void = restoreCloudSessionFromKeychain()
-        _ = await (localHarnesses, localSessions, cloudRestore)
+        async let adminRestore: Void = restoreAdminSessionIfStored()
+        _ = await (localHarnesses, localSessions, cloudRestore, adminRestore)
 
         migrateExistingUserOnboardingIfNeeded(includeAsyncRestoredState: true)
         updateBonjourDiscoveryState()
@@ -1951,6 +1968,7 @@ public final class HarnessCoordinator {
             }
         }
         updateBonjourDiscoveryState()
+        adminStoreStorage?.setSceneActive(isActive)
     }
 
     /// Flushes any debounced off-MainActor encrypted vault writes immediately (e.g. on `.background`).
@@ -6804,7 +6822,7 @@ public final class HarnessCoordinator {
         }
         if case .cloudSandboxDetail = activeSheet {
             activeSheet = nil
-        } else if activeSheet == .createCloudSandbox {
+        } else if activeSheet == .createCloudSandbox || activeSheet == .admin {
             activeSheet = nil
         }
     }
@@ -6837,6 +6855,67 @@ public final class HarnessCoordinator {
         hostedAgentStoreStorage = store
         hostedAgentStoreKey = key
         return store
+    }
+
+    /// Isolated interactive admin console store backed by `ZDRKeychainService.adminSession`.
+    /// Never shares cookies, bearer tokens, or sessions with `HostedAgentHTTPTransport`.
+    public func adminStore() -> AdminStore {
+        if let adminStoreStorage {
+            return adminStoreStorage
+        }
+        let sessionStore = AdminSessionStore(keychain: keychain, userDefaults: userDefaults)
+        let transport = try! AdminHTTPTransport(
+            appOrigin: cloudTransport.accountOrigin,
+            sessionStore: sessionStore,
+            allowLoopbackForTesting: cloudTransport.allowsLoopbackForTesting
+        )
+        let store = AdminStore(transport: transport, sessionStore: sessionStore)
+        store.setSceneActive(isSceneActive)
+        store.onAuthorizationChanged = { [weak self] authorized in
+            guard let self else { return }
+            self.isAdminAuthorized = authorized
+            if !authorized && self.activeSheet == .admin {
+                self.activeSheet = nil
+            }
+            self.onAdminAuthorizationChanged?(authorized)
+        }
+        store.onEventNotification = { [weak self] event in
+            guard let self, self.isAdminAuthorized else { return }
+            self.notifyIfEligible(
+                .adminEvent(
+                    id: event.id,
+                    kind: event.kind.rawValue,
+                    severity: event.severity,
+                    title: event.title,
+                    detail: event.detail,
+                    amountEur: event.amountEur,
+                    rail: event.rail
+                ),
+                requireBackground: false
+            )
+        }
+        adminStoreStorage = store
+        return store
+    }
+
+    /// Restores a previously stored interactive admin session only if cookies are present
+    /// in the dedicated admin Keychain service, performing zero network calls for regular users.
+    public func restoreAdminSessionIfStored() async {
+        guard !isRunningQAScene else { return }
+        let sessionStore = AdminSessionStore(keychain: keychain, userDefaults: userDefaults)
+        guard sessionStore.loadCredentials() != nil else { return }
+        await adminStore().restoreSessionIfAvailable()
+    }
+
+    /// Executes one `BGAppRefreshTask` event poll strictly when an interactive admin session exists.
+    @discardableResult
+    public func pollAdminEventsInBackground() async -> Bool {
+        let sessionStore = AdminSessionStore(keychain: keychain, userDefaults: userDefaults)
+        guard sessionStore.loadCredentials() != nil else { return false }
+        return await adminStore().pollEventsInBackground(
+            deliverer: notificationDeliverer,
+            preferences: notificationPreferences
+        )
     }
 
     private func wireHostedAgentNotifications(on store: HostedAgentStore) {
@@ -7077,6 +7156,14 @@ public final class HarnessCoordinator {
         hostedAgentStoreStorage?.resetForBurn()
         hostedAgentStoreStorage = nil
         hostedAgentStoreKey = nil
+        let wasAdmin = isAdminAuthorized
+        adminStoreStorage?.resetForBurn()
+        adminStoreStorage = nil
+        AdminSessionStore(keychain: keychain, userDefaults: userDefaults).clearAll()
+        isAdminAuthorized = false
+        if wasAdmin {
+            onAdminAuthorizationChanged?(false)
+        }
         accountProfile = nil
         usageSummary = nil
         Self.purgeZDRCookies(in: .shared)
@@ -8300,7 +8387,7 @@ public final class HarnessCoordinator {
         suppressPreferencePersistence = true
         defer { suppressPreferencePersistence = false }
         if let model = userDefaults.string(forKey: PrefKey.selectedModelID), !model.isEmpty {
-            selectedModelID = model
+            selectedModelID = ZDRModelCatalog.normalizedModelID(model)
         }
         if let effortRaw = userDefaults.string(forKey: PrefKey.reasoningEffort),
            let effort = ReasoningEffort(rawValue: effortRaw) {
@@ -8578,6 +8665,9 @@ public final class HarnessCoordinator {
         hostedAgentStoreStorage?.resetForBurn()
         hostedAgentStoreStorage = nil
         hostedAgentStoreKey = nil
+        adminStoreStorage?.resetForBurn()
+        adminStoreStorage = nil
+        isAdminAuthorized = false
         accountProfile = nil
         usageSummary = nil
         cloudAuthState = .signedIn(email: "alessandro@zdr.sh", accountName: "alessandro", balanceEur: 24.50)
@@ -9125,7 +9215,7 @@ public final class HarnessCoordinator {
             activeGitBranch = nil
             activeGitDirty = false
             cloudBetaEnabled = true
-            cloudBetaStatus = CloudBetaStatus(enabled: true, member: true, product: true, tier: "payg", betaOnly: true)
+            cloudBetaStatus = CloudBetaStatus(enabled: true, member: true, product: true, tier: "payg", betaOnly: false, microvm: true, boxes: true)
             cloudSandboxes = qaCloudSandboxes
             cloudSandboxImages = qaCloudSandboxImages
             cloudSandboxSnapshots = qaCloudSandboxSnapshots
@@ -9188,7 +9278,7 @@ public final class HarnessCoordinator {
             activeTransportMode = nil
             activeWorkspaceCwd = "/workspace"
             cloudBetaEnabled = true
-            cloudBetaStatus = CloudBetaStatus(enabled: true, member: true, product: true, tier: "payg", betaOnly: true)
+            cloudBetaStatus = CloudBetaStatus(enabled: true, member: true, product: true, tier: "payg", betaOnly: false, microvm: true, boxes: true)
             cloudSandboxes = qaCloudSandboxes
             cloudSandboxImages = qaCloudSandboxImages
             cloudSandboxSnapshots = qaCloudSandboxSnapshots
@@ -9200,7 +9290,7 @@ public final class HarnessCoordinator {
             connectionState = .disconnected
             activeTransportMode = nil
             cloudBetaEnabled = true
-            cloudBetaStatus = CloudBetaStatus(enabled: true, member: true, product: true, tier: "payg", betaOnly: true)
+            cloudBetaStatus = CloudBetaStatus(enabled: true, member: true, product: true, tier: "payg", betaOnly: false, microvm: true, boxes: true)
             cloudSandboxes = qaCloudSandboxes
             cloudSandboxImages = qaCloudSandboxImages
             cloudSandboxSnapshots = qaCloudSandboxSnapshots
@@ -9213,7 +9303,7 @@ public final class HarnessCoordinator {
             activeWorkspaceCwd = "~/dev/zdr-ios"
             activeGitBranch = "main"
             cloudBetaEnabled = true
-            cloudBetaStatus = CloudBetaStatus(enabled: true, member: true, product: true, tier: "payg", betaOnly: true)
+            cloudBetaStatus = CloudBetaStatus(enabled: true, member: true, product: true, tier: "payg", betaOnly: false, microvm: true, boxes: true)
             cloudSandboxes = qaCloudSandboxes
             cloudSandboxImages = qaCloudSandboxImages
             cloudSandboxSnapshots = qaCloudSandboxSnapshots
@@ -9559,9 +9649,10 @@ public final class HarnessCoordinator {
                 enabled: true,
                 member: true,
                 product: true,
-                tier: "payg",
-                betaOnly: true,
+                tier: "pro",
+                betaOnly: false,
                 microvm: true,
+                boxes: true,
                 features: ["sandboxes", "hosted-agent"]
             )
             cloudSandboxes = Array(qaCloudSandboxes.prefix(2))
@@ -9590,6 +9681,88 @@ public final class HarnessCoordinator {
             )
             isUpdateBannerDismissed = false
             activeSheet = nil
+
+        case .admin:
+            activeTarget = .zdrCloud
+            connectionState = .disconnected
+            messages = []
+            let samplePulse = AdminPulseResponse(
+                generatedAt: "2026-12-16T20:00:00Z",
+                window: "24h",
+                rails: AdminRailsStatus(
+                    depositsOpen: true,
+                    moneroOpen: true,
+                    trocadorOpen: true,
+                    anyOpen: true,
+                    moneroHeight: 3_350_000,
+                    moneroDaemon: "node-eu-1",
+                    moneroRateEur: 185.50,
+                    moneroPendingCount: 1
+                ),
+                totals: AdminPulseTotals(
+                    revenue24hEur: 420.00,
+                    cost24hEur: 226.80,
+                    margin24hPct: 46.0,
+                    revenue30dEur: 11_400.00,
+                    cost30dEur: 6_156.00,
+                    margin30dPct: 46.0,
+                    requests24h: 48_200,
+                    errorRate24hPct: 0.2,
+                    activeAccounts: 312,
+                    activeUsers24h: 128,
+                    newAccounts7d: 29,
+                    activeSubscriptions: 94,
+                    runningSandboxes: 14,
+                    prepaidLiabilityEur: 3_820.00
+                ),
+                topUsers: [
+                    AdminTopUser(accountID: "acc-1", accountName: "Acme Lab", ownerEmail: "ops@example.com", planCode: "max", balanceEur: 120.00, spendEur: 84.50, requests: 9_120, tokens: 4_200_000)
+                ],
+                recentSales: [
+                    AdminRecentSale(id: "sale-1", kind: "subscription", rail: "card", status: "settled", amountEur: 50.00, planCode: "pro", accountName: "Acme Lab", ownerEmail: "ops@example.com", createdAt: "2026-12-16T19:45:00Z")
+                ],
+                providerBalances: [
+                    AdminProviderBalance(providerID: "prov-1", name: "Primary", kind: "inference", enabled: true, balanceUSD: 1_250.00, currency: "USD", status: "ok"),
+                    AdminProviderBalance(providerID: "lutheos", name: "Lutheos", kind: "inference", enabled: true, balanceUSD: nil, currency: "USD", status: "unsupported")
+                ],
+                moneroTreasury: AdminMoneroTreasury(balanceXMR: 12.5, unlockedXMR: 11.2, balanceEur: 2_318.75, status: "ok"),
+                warnings: [
+                    AdminWarning(id: "warn-1", severity: "warning", code: "provider_latency", title: "Elevated latency", detail: "One upstream route is slower than baseline.")
+                ],
+                degraded: []
+            )
+            let sampleOverview = AdminOverview(
+                activeAccounts: 312,
+                newAccounts7d: 29,
+                moneroOpen: true,
+                trocadorOpen: true,
+                anyDepositsOpen: true,
+                moneroOpenDeposits: 1,
+                premiumPct: 16.0,
+                targetMarginPct: 46.0,
+                floorMarginPct: 30.0,
+                belowFloorModels: 0,
+                pricingMode: "auto"
+            )
+            let sampleEconomics = AdminEconomics(
+                live: AdminEconomicsLive(usageRevenue30dEur: 11_400.00, upstreamCost30dEur: 6_156.00, contributionMargin30dPct: 46.0, activeSandboxes: 14, fixedOpexExcluded: true),
+                constants: AdminEconomicsConstants(floorPct: 30.0, premiumPct: 16.0, targetMarginPct: 46.0, fixedOpexExcluded: true)
+            )
+            let sampleEvents = [
+                AdminEvent(id: 101, kind: .depositCredited, severity: "info", title: "Deposit credited", detail: "Monero deposit confirmed.", amountEur: 50.00, rail: "monero", accountName: "Acme Lab", createdAt: "2026-12-16T19:50:00Z")
+            ]
+            let sampleCustomers = [
+                AdminCustomerSummary(userID: "usr-1", email: "ops@example.com", name: "Acme Lab", planCode: "max", balanceEur: 120.00, spend30dEur: 410.00, requests30d: 42_000, createdAt: "2026-11-01T10:00:00Z")
+            ]
+            adminStoreStorage = AdminStore.preview(
+                pulse: samplePulse,
+                overview: sampleOverview,
+                economics: sampleEconomics,
+                events: sampleEvents,
+                customers: sampleCustomers
+            )
+            isAdminAuthorized = true
+            activeSheet = .admin
         }
     }
     #endif

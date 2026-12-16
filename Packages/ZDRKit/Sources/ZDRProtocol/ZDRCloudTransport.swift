@@ -1363,6 +1363,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
                 )
             )
         }
+        merged.removeAll { ZDRModelCatalog.retiredModelIDs.contains($0.id) }
         guard !merged.isEmpty else {
             return ZDRModelCatalog.builtinModels
         }

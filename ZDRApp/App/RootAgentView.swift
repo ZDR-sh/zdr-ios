@@ -488,6 +488,8 @@ struct RootAgentView: View {
                     canvasState.queueActiveSheetTransition(to: .harnessSwitcher, on: coordinator)
                 }
             )
+        case .admin:
+            AdminConsoleSheetView(store: coordinator.adminStore())
         }
     }
 
@@ -5153,7 +5155,8 @@ final class RootCanvasUIState {
              .cloudSandboxDetail,
              .createCloudSandbox,
              .hostedAgent,
-             .accountHub:
+             .accountHub,
+             .admin:
             return sheet
         }
     }

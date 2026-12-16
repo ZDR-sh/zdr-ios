@@ -233,7 +233,7 @@ public actor HostedAgentHTTPTransport: HostedAgentTransport {
         }
     }
 
-    private nonisolated static func extractSetCookieValue(named name: String, from http: HTTPURLResponse) -> String? {
+    internal nonisolated static func extractSetCookieValue(named name: String, from http: HTTPURLResponse) -> String? {
         let prefix = "\(name)="
         for (key, value) in http.allHeaderFields {
             guard (key as? String)?.caseInsensitiveCompare("Set-Cookie") == .orderedSame,

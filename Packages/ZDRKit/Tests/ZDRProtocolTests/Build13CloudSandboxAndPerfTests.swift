@@ -394,11 +394,12 @@ struct Build13CloudSandboxAndPerfTests {
         let roundTrippedBeta = try decoder.decode(CloudBetaStatus.self, from: reencodedBeta)
         #expect(roundTrippedBeta == fullMember)
 
+        // Wave 124: Cloud sandboxes are GA (`product && enabled`), so beta-membership gating no longer blocks access.
         let nonMemberBetaOnly = try decoder.decode(
             CloudBetaStatus.self,
             from: Data(#"{"member":false,"product":true,"enabled":true,"beta_only":true}"#.utf8)
         )
-        #expect(nonMemberBetaOnly.isSandboxesAvailable == false)
+        #expect(nonMemberBetaOnly.isSandboxesAvailable == true)
 
         let publicGA = try decoder.decode(
             CloudBetaStatus.self,

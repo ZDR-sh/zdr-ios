@@ -1,3 +1,4 @@
+import BackgroundTasks
 import LocalAuthentication
 import Observation
 import SwiftUI
@@ -7,6 +8,31 @@ import UIKit
 import ZDRCrypto
 import ZDRDesignSystem
 import ZDRProtocol
+
+@MainActor
+protocol AdminBackgroundRefreshScheduling: AnyObject {
+    func scheduleNextRefresh()
+    func cancelRefresh()
+}
+
+@MainActor
+final class SystemAdminBackgroundRefreshScheduler: AdminBackgroundRefreshScheduling {
+    static let shared = SystemAdminBackgroundRefreshScheduler()
+
+    func scheduleNextRefresh() {
+        guard Bundle.main.bundleURL.pathExtension == "app",
+              !ZDRAppSessionController.isUnitTestingHost() else { return }
+        let request = BGAppRefreshTaskRequest(identifier: AdminSessionStore.backgroundRefreshTaskIdentifier)
+        request.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
+        try? BGTaskScheduler.shared.submit(request)
+    }
+
+    func cancelRefresh() {
+        guard Bundle.main.bundleURL.pathExtension == "app",
+              !ZDRAppSessionController.isUnitTestingHost() else { return }
+        BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: AdminSessionStore.backgroundRefreshTaskIdentifier)
+    }
+}
 
 /// Encapsulates top-level app lock, scene phase, incoming URL, and AppIntents routing
 /// so both `ZDRApp` and `ZDRAppTests` share identical, deterministic lifecycle behavior.
@@ -22,6 +48,7 @@ final class ZDRAppSessionController {
     private let appLockGate: any BiometricAuthenticating
     private let overlayPresenter: @MainActor (PrivacyOverlayMode, @escaping @MainActor () -> Void) -> Void
     private let processArgumentsProvider: () -> [String]
+    private let adminRefreshScheduler: any AdminBackgroundRefreshScheduling
 
     var isAppLocked: Bool
     var lockErrorMessage: String?
@@ -60,7 +87,8 @@ final class ZDRAppSessionController {
         metricKitBridge: ZDRMetricKitCrashBridge? = nil,
         backgroundMonitorInterval: Duration = .milliseconds(500),
         beginBackgroundTaskHandler: ((String, @escaping @MainActor @Sendable () -> Void) -> UIBackgroundTaskIdentifier)? = nil,
-        endBackgroundTaskHandler: ((UIBackgroundTaskIdentifier) -> Void)? = nil
+        endBackgroundTaskHandler: ((UIBackgroundTaskIdentifier) -> Void)? = nil,
+        adminRefreshScheduler: any AdminBackgroundRefreshScheduling = SystemAdminBackgroundRefreshScheduler.shared
     ) {
         self.coordinator = coordinator
         self.intentRouter = intentRouter
@@ -75,6 +103,7 @@ final class ZDRAppSessionController {
         self.overlayPresenter = overlayPresenter
         self.processArgumentsProvider = processArgumentsProvider
         self.backgroundMonitorInterval = backgroundMonitorInterval
+        self.adminRefreshScheduler = adminRefreshScheduler
         #if canImport(UIKit)
         self.beginBackgroundTaskHandler = beginBackgroundTaskHandler ?? { name, handler in
             UIApplication.shared.beginBackgroundTask(withName: name, expirationHandler: handler)
@@ -96,9 +125,17 @@ final class ZDRAppSessionController {
             }
         }
         intentRouter.attachedCoordinator = coordinator
+        coordinator.onAdminAuthorizationChanged = { [weak self] authorized in
+            if authorized {
+                self?.adminRefreshScheduler.scheduleNextRefresh()
+            } else {
+                self?.adminRefreshScheduler.cancelRefresh()
+            }
+        }
         coordinator.onVaultBurned = { [weak self] in
             ZDRIntentRouter.wipeVolatileCaches()
             self?.crashSentinel.wipeForBurn()
+            self?.adminRefreshScheduler.cancelRefresh()
             self?.endActiveTurnCompletionBackgroundTask()
             self?.enqueueLiveActivityTransition { controller in
                 await controller.endAllImmediatelyForBurn()
@@ -255,6 +292,8 @@ final class ZDRAppSessionController {
             }
         case .appUpdate:
             coordinator.activeSheet = .settings
+        case .admin:
+            coordinator.activeSheet = coordinator.isAdminAuthorized ? .admin : nil
         }
     }
 
@@ -322,6 +361,11 @@ final class ZDRAppSessionController {
             }
             flushPendingVaultWritesWithBackgroundTask()
             beginActiveTurnCompletionBackgroundTaskIfNeeded()
+            if coordinator.isAdminAuthorized {
+                adminRefreshScheduler.scheduleNextRefresh()
+            } else {
+                adminRefreshScheduler.cancelRefresh()
+            }
             requiresManualUnlockRetry = false
             let isQAScene = Self.isQASceneActive(arguments: processArgumentsProvider())
             if coordinator.lockWithFaceID && !isQAScene {
@@ -675,6 +719,16 @@ struct ZDRApp: App {
         let controller = ZDRAppSessionController(coordinator: coord)
         HostedAgentNotificationRouter.shared.isAppLockedProvider = { [weak controller] in
             controller?.isAppLocked ?? true
+        }
+        ZDRAppNotificationDelegate.adminBackgroundRefreshHandler = { [weak controller] in
+            guard let controller else { return false }
+            let success = await controller.coordinator.pollAdminEventsInBackground()
+            if controller.coordinator.isAdminAuthorized {
+                SystemAdminBackgroundRefreshScheduler.shared.scheduleNextRefresh()
+            } else {
+                SystemAdminBackgroundRefreshScheduler.shared.cancelRefresh()
+            }
+            return success
         }
         _sessionController = State(initialValue: controller)
     }

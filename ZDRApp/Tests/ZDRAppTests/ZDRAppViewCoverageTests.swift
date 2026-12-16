@@ -4767,7 +4767,8 @@ struct ZDRAppViewCoverageTests {
         #expect(ids.contains(ZDRNotificationCategory.image))
         #expect(ids.contains(ZDRNotificationCategory.approval))
         #expect(ids.contains(ZDRNotificationCategory.update))
-        #expect(categories.count == 6)
+        #expect(ids.contains(ZDRNotificationCategory.admin))
+        #expect(categories.count == 7)
 
         let approvalCat = categories.first { $0.identifier == LocalHostedAgentNotifier.approvalCategory }
         #expect(approvalCat?.actions.map(\.identifier) == [

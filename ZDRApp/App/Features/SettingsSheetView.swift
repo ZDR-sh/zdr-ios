@@ -25,6 +25,7 @@ struct SettingsSheetView: View {
     enum SettingsAuthModal: String, Identifiable {
         case deviceLogin
         case apiKey
+        case adminSignIn
 
         var id: String { rawValue }
     }
@@ -199,7 +200,7 @@ struct SettingsSheetView: View {
         }
     }
 
-    // MARK: - Section 0: Product Navigation (Account, Usage, Beta, Agent)
+    // MARK: - Section 0: Product Navigation (Account, Usage, Agent)
 
     private var productNavigationSection: some View {
         Section {
@@ -238,6 +239,21 @@ struct SettingsSheetView: View {
             }
             .settingsIconSeparatorInset(iconSeparatorInset)
             .accessibilityIdentifier("settings.hostedAgentRow")
+
+            if coordinator.isAdminAuthorized {
+                NavigationLink {
+                    AdminConsoleView(store: coordinator.adminStore())
+                } label: {
+                    HStack(spacing: ZDRSpacing.sm) {
+                        rowIcon("shield.lefthalf.filled")
+                        Text("Admin console")
+                            .font(.body)
+                            .foregroundStyle(ZDRColor.inkPrimary)
+                    }
+                }
+                .settingsIconSeparatorInset(iconSeparatorInset)
+                .accessibilityIdentifier("settings.adminConsoleRow")
+            }
         } header: {
             sectionHeader("ZDR")
         }
@@ -445,6 +461,8 @@ struct SettingsSheetView: View {
             DeviceLoginSheetView(coordinator: coordinator)
         case .apiKey:
             ManualAPIKeySheetView(coordinator: coordinator)
+        case .adminSignIn:
+            AdminConsoleSheetView(store: coordinator.adminStore())
         }
     }
 
@@ -965,6 +983,20 @@ struct SettingsSheetView: View {
                 .settingsIconSeparatorInset(iconSeparatorInset)
                 .accessibilityIdentifier("settings.notifyUpdatesToggle")
 
+                if coordinator.isAdminAuthorized {
+                    Toggle(isOn: $coordinator.notificationPreferences.notifyOnAdminEvents) {
+                        HStack(spacing: ZDRSpacing.sm) {
+                            rowIcon("shield")
+                            Text("Admin alerts")
+                                .font(.body)
+                                .foregroundStyle(ZDRColor.inkPrimary)
+                        }
+                    }
+                    .tint(ZDRColor.positive)
+                    .settingsIconSeparatorInset(iconSeparatorInset)
+                    .accessibilityIdentifier("settings.notifyAdminToggle")
+                }
+
                 Toggle(isOn: $coordinator.notificationPreferences.showBriefPreviews) {
                     HStack(spacing: ZDRSpacing.sm) {
                         rowIcon("eye")
@@ -1138,6 +1170,27 @@ struct SettingsSheetView: View {
             }
             .settingsIconSeparatorInset(iconSeparatorInset)
             .accessibilityIdentifier("settings.setupGuideButton")
+
+            if !coordinator.isAdminAuthorized && coordinator.canShowOperatorSignIn {
+                Button {
+                    selectionHapticTick += 1
+                    activeAuthModal = .adminSignIn
+                } label: {
+                    HStack(spacing: ZDRSpacing.sm) {
+                        rowIcon("lock.shield")
+                        Text("Operator sign-in")
+                            .font(.body)
+                            .foregroundStyle(ZDRColor.inkPrimary)
+                        Spacer(minLength: ZDRSpacing.xs)
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(ZDRColor.inkTertiary)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .settingsIconSeparatorInset(iconSeparatorInset)
+                .accessibilityIdentifier("settings.operatorSignInButton")
+            }
 
             if coordinator.isCloudSignedIn {
                 externalLinkRow(

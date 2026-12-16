@@ -8,6 +8,7 @@ public enum ZDRKeychainService: Sendable {
     public static let cloudCredentials = "sh.zdr.ios.cloud-credentials"
     public static let localVault = "sh.zdr.ios.local-vault"
     public static let loopbackCredentials = "sh.zdr.ios.loopback"
+    public static let adminSession = "sh.zdr.ios.admin-session"
 }
 
 /// Canonical Keychain account names inside `ZDRKeychainService.localVault`.

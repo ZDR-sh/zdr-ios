@@ -1860,7 +1860,8 @@ struct HostedAgentNotifierTests {
         #expect(HostedAgentNotificationAction.approvalID(from: [:]) == nil)
 
         let categories = LocalHostedAgentNotifier.makeCategories()
-        #expect(categories.count == 6)
+        #expect(categories.count == 7)
+        #expect(categories.contains(where: { $0.identifier == ZDRNotificationCategory.admin }))
         #expect(categories.contains(where: { $0.identifier == LocalHostedAgentNotifier.approvalCategory && $0.actions.count == 3 }))
         #expect(categories.contains(where: { $0.identifier == LocalHostedAgentNotifier.runCategory && $0.actions.count == 1 }))
         #expect(categories.contains(where: { $0.identifier == ZDRNotificationCategory.reply }))

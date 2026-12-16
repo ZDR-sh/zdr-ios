@@ -691,6 +691,7 @@ public actor VaultBurnService {
         try keychain.deleteAll(service: ZDRKeychainService.pairedHarnesses)
         try keychain.deleteAll(service: ZDRKeychainService.cloudCredentials)
         try keychain.deleteAll(service: ZDRKeychainService.loopbackCredentials)
+        try keychain.deleteAll(service: ZDRKeychainService.adminSession)
         if resetDeviceIdentity {
             try keychain.deleteAll(service: ZDRKeychainService.identity)
         }

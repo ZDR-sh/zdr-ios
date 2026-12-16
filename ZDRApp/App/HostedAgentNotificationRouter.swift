@@ -1,3 +1,4 @@
+import BackgroundTasks
 import Foundation
 import UIKit
 import UserNotifications
@@ -127,14 +128,35 @@ final class HostedAgentNotificationRouter: NSObject, UNUserNotificationCenterDel
     }
 }
 
-/// The app's local notification entry point.
+/// The app's local notification and background refresh entry point.
 @MainActor
 final class ZDRAppNotificationDelegate: NSObject, UIApplicationDelegate {
+    static var adminBackgroundRefreshHandler: (@MainActor () async -> Bool)?
+    private static var didRegisterAdminRefreshTask = false
+
     func application(
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         HostedAgentNotificationRouter.shared.install()
+        Self.registerAdminBackgroundRefreshIfNeeded()
         return true
+    }
+
+    static func registerAdminBackgroundRefreshIfNeeded() {
+        guard !didRegisterAdminRefreshTask,
+              Bundle.main.bundleURL.pathExtension == "app",
+              !ZDRAppSessionController.isUnitTestingHost() else {
+            return
+        }
+        didRegisterAdminRefreshTask = true
+        BGTaskScheduler.shared.register(forTaskWithIdentifier: AdminSessionStore.backgroundRefreshTaskIdentifier, using: nil) { task in
+            let work = Task { @MainActor in task.setTaskCompleted(success: await Self.runAdminBackgroundRefresh()) }
+            task.expirationHandler = { work.cancel() }
+        }
+    }
+
+    static func runAdminBackgroundRefresh() async -> Bool {
+        await adminBackgroundRefreshHandler?() ?? false
     }
 }

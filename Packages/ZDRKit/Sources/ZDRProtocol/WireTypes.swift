@@ -3203,6 +3203,20 @@ public struct ZdrModelInfo: Codable, Sendable, Equatable, Hashable, Identifiable
 public enum ZDRModelCatalog: Sendable {
     public static let defaultModelID = "deepseek-v4.1-flash"
 
+    /// Model identifiers permanently removed from ZDR.sh that must never remain selected or exposed.
+    public static let retiredModelIDs: Set<String> = [
+        "deepseek-v4-flash"
+    ]
+
+    /// Returns `modelID` when active, or `defaultModelID` when blank or permanently retired.
+    public static func normalizedModelID(_ modelID: String) -> String {
+        let trimmed = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !retiredModelIDs.contains(trimmed) else {
+            return defaultModelID
+        }
+        return trimmed
+    }
+
     /// Canonical ZDR.sh chat model catalog (live `/v1/models` overrides these defaults on sign-in).
     public static let builtinModels: [ZdrModelInfo] = [
         ZdrModelInfo(
@@ -3302,6 +3316,34 @@ public enum ZDRModelCatalog: Sendable {
             inputModalities: ["text"],
             supportsTools: true,
             reasoning: false
+        ),
+        ZdrModelInfo(
+            id: "kimi-k3.1-pro-abliterated",
+            displayName: "Kimi K3.1 Pro Abliterated",
+            seriesColorHex: "#a855f7",
+            contextWindow: 1_000_000,
+            maxOutputTokens: 128_000,
+            inputEurPer1m: 3.10,
+            outputEurPer1m: 6.20,
+            routeDescription: "Kimi K3.1 Pro with refusals removed, reasoning, and tool use",
+            supportedReasoningEfforts: ["low", "high", "max"],
+            inputModalities: ["text"],
+            supportsTools: true,
+            reasoning: true
+        ),
+        ZdrModelInfo(
+            id: "qwen4-35b-abliterated",
+            displayName: "Qwen4 35B Abliterated",
+            seriesColorHex: "#4fc3b4",
+            contextWindow: 1_000_000,
+            maxOutputTokens: 128_000,
+            inputEurPer1m: 0.08,
+            outputEurPer1m: 0.27,
+            routeDescription: "Fast Qwen4 35B with refusals removed, reasoning, and tool use",
+            supportedReasoningEfforts: ["low", "high", "max"],
+            inputModalities: ["text"],
+            supportsTools: true,
+            reasoning: true
         )
     ]
 
@@ -3668,6 +3710,7 @@ public struct ZdrAccountProfile: Codable, Sendable, Equatable {
     public let offlineFallback: Bool
     public let isBeta: Bool
     public let telemetryRequired: Bool
+    public let role: String?
 
     private enum CodingKeys: String, CodingKey {
         case email
@@ -3678,6 +3721,7 @@ public struct ZdrAccountProfile: Codable, Sendable, Equatable {
         case offlineFallback = "offline_fallback"
         case isBeta = "beta"
         case telemetryRequired = "telemetry_required"
+        case role
     }
 
     public init(
@@ -3688,7 +3732,8 @@ public struct ZdrAccountProfile: Codable, Sendable, Equatable {
         spentMicros: Int64 = 0,
         offlineFallback: Bool = false,
         isBeta: Bool = false,
-        telemetryRequired: Bool = false
+        telemetryRequired: Bool = false,
+        role: String? = nil
     ) {
         self.email = email
         self.slug = slug
@@ -3698,6 +3743,7 @@ public struct ZdrAccountProfile: Codable, Sendable, Equatable {
         self.offlineFallback = offlineFallback
         self.isBeta = isBeta
         self.telemetryRequired = telemetryRequired
+        self.role = role
     }
 
     public init(from decoder: Decoder) throws {
@@ -3710,6 +3756,7 @@ public struct ZdrAccountProfile: Codable, Sendable, Equatable {
         offlineFallback = try c.decodeIfPresent(Bool.self, forKey: .offlineFallback) ?? false
         isBeta = try c.decodeIfPresent(Bool.self, forKey: .isBeta) ?? false
         telemetryRequired = try c.decodeIfPresent(Bool.self, forKey: .telemetryRequired) ?? false
+        role = try c.decodeIfPresent(String.self, forKey: .role)
     }
 
     public var balanceEur: Double {
@@ -3802,10 +3849,13 @@ public struct CloudBetaStatus: Codable, Sendable, Equatable {
     public let enabled: Bool
     public let betaOnly: Bool
     public let microvm: Bool
+    public let boxes: Bool
     public let features: [String]
 
+    /// Cloud sandboxes reached general availability in Wave 124 (`beta_only: false`).
+    /// Availability is governed strictly by `product && enabled` without beta-membership gating.
     public var isSandboxesAvailable: Bool {
-        product && enabled && (member || !betaOnly)
+        product && enabled
     }
 
     public var displayFeatures: [String] {
@@ -3846,6 +3896,7 @@ public struct CloudBetaStatus: Codable, Sendable, Equatable {
         tier: String? = nil,
         betaOnly: Bool = false,
         microvm: Bool = false,
+        boxes: Bool? = nil,
         features: [String] = []
     ) {
         self.enabled = enabled
@@ -3854,6 +3905,7 @@ public struct CloudBetaStatus: Codable, Sendable, Equatable {
         self.tier = tier
         self.betaOnly = betaOnly
         self.microvm = microvm
+        self.boxes = boxes ?? microvm
         self.features = features
     }
 
@@ -3874,8 +3926,10 @@ public struct CloudBetaStatus: Codable, Sendable, Equatable {
             return low.contains("microvm") || low.contains("box") || low.contains("sandbox")
         }
         self.features = rawFeatures
-        self.microvm = (rawMicrovm ?? false) || (rawBoxes ?? false) || featuresHasBox
-        let resolvedEnabled = rawEnabled ?? ((rawBeta ?? false) || self.microvm)
+        let resolvedBoxFlag = (rawMicrovm ?? false) || (rawBoxes ?? false) || featuresHasBox
+        self.microvm = resolvedBoxFlag
+        self.boxes = rawBoxes ?? resolvedBoxFlag
+        let resolvedEnabled = rawEnabled ?? ((rawBeta ?? false) || resolvedBoxFlag)
         self.enabled = resolvedEnabled
         self.member = rawMember ?? resolvedEnabled
         self.product = rawProduct ?? resolvedEnabled
@@ -3891,6 +3945,7 @@ public struct CloudBetaStatus: Codable, Sendable, Equatable {
         try c.encode(enabled, forKey: .enabled)
         try c.encode(betaOnly, forKey: .betaOnly)
         try c.encode(microvm, forKey: .microvm)
+        try c.encode(boxes, forKey: .boxes)
         try c.encode(features, forKey: .features)
     }
 }

@@ -27,7 +27,7 @@ struct AccountHubSheetView: View {
     }
 }
 
-/// Account, read-only usage, beta access, and hosted agent entry point in one calm
+/// Account, read-only usage, cloud sandboxes, and hosted agent entry point in one calm
 /// native iOS grouped list.
 struct AccountHubView: View {
     @Bindable var coordinator: HarnessCoordinator
@@ -79,7 +79,7 @@ struct AccountHubView: View {
             accountSection
             if coordinator.isCloudSignedIn {
                 usageSection
-                betaSection
+                cloudSandboxesSection
             }
             agentSection
         }
@@ -327,37 +327,33 @@ struct AccountHubView: View {
         .accessibilityElement(children: .combine)
     }
 
-    // MARK: Beta
+    // MARK: Cloud Sandboxes
 
     @ViewBuilder
-    private var betaSection: some View {
+    private var cloudSandboxesSection: some View {
         Section {
-            if let beta = coordinator.cloudBetaStatus {
+            if let status = coordinator.cloudBetaStatus {
                 labeledMetricRow(
-                    icon: "testtube.2",
-                    title: "Beta program",
-                    value: beta.member ? "Member" : "Not a member",
-                    valueColor: beta.member ? ZDRColor.positive : ZDRColor.inkSecondary
+                    icon: "checkmark.circle",
+                    title: "Status",
+                    value: status.isSandboxesAvailable ? "Available" : "Unavailable",
+                    valueColor: status.isSandboxesAvailable ? ZDRColor.positive : ZDRColor.inkSecondary
                 )
-                labeledMetricRow(
-                    icon: "switch.2",
-                    title: "Feature switch",
-                    value: beta.product && beta.enabled ? "On" : "Off",
-                    valueColor: beta.product && beta.enabled ? ZDRColor.positive : ZDRColor.inkSecondary
-                )
-                if !beta.features.isEmpty {
-                    let features = beta.displayFeatures.joined(separator: ", ")
-                    Text(features)
-                        .font(.caption)
-                        .foregroundStyle(ZDRColor.inkTertiary)
+                if let tier = status.tier?.trimmingCharacters(in: .whitespacesAndNewlines), !tier.isEmpty {
+                    labeledMetricRow(
+                        icon: "layers",
+                        title: "Plan tier",
+                        value: tier.capitalized,
+                        valueColor: ZDRColor.inkSecondary
+                    )
                 }
             } else {
-                Text("Beta state is not available yet.")
+                Text("Sandbox availability is not loaded yet.")
                     .font(.footnote)
                     .foregroundStyle(ZDRColor.inkSecondary)
             }
 
-            if coordinator.cloudBetaEnabled {
+            if coordinator.cloudBetaEnabled || !coordinator.cloudSandboxes.isEmpty {
                 Button {
                     if let onOpenTargets {
                         onOpenTargets()
@@ -382,9 +378,9 @@ struct AccountHubView: View {
                 .accessibilityIdentifier("account.cloudSandboxesRow")
             }
         } header: {
-            sectionHeader("Beta client")
+            sectionHeader("Cloud sandboxes")
         } footer: {
-            Text("Beta features are enabled per account. A switch that is off is not a bug.")
+            Text("Isolated cloud sandboxes are included based on your plan and account settings.")
         }
         .listRowBackground(groupedRowBackground)
         .listRowSeparatorTint(ZDRColor.hairline)

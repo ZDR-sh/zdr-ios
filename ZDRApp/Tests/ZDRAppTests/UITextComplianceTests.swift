@@ -228,6 +228,32 @@ struct UITextComplianceTests {
         #expect(!accountHubSrc.contains("https://zdr.sh/app"))
         #expect(!accountHubSrc.contains("This iPhone"))
         #expect(!accountHubSrc.contains("your iPhone"))
+        #expect(!accountHubSrc.contains("\"Beta program\""))
+        #expect(!accountHubSrc.contains("\"Beta client\""))
+
+        // Build 21 AdminConsoleView compliance & isolation guards
+        let adminViewURL = repoRoot.appendingPathComponent("ZDRApp/App/Features/AdminConsoleView.swift")
+        let adminViewSrc = try String(contentsOf: adminViewURL, encoding: .utf8)
+        #expect(adminViewSrc.contains(".listStyle(.insetGrouped)"))
+        #expect(!adminViewSrc.contains(".glassEffect"))
+        #expect(!adminViewSrc.contains(".zdrGlassChrome"))
+        #expect(!adminViewSrc.contains(".buttonStyle(.glass"))
+        #expect(!adminViewSrc.contains("ZDRSettingIcon("))
+        #expect(!adminViewSrc.lowercased().contains("microvm"))
+        #expect(!adminViewSrc.lowercased().contains("hermes"))
+        #expect(!adminViewSrc.contains("\"Top up\""))
+        #expect(!adminViewSrc.contains("app/billing"))
+        #expect(!adminViewSrc.contains("iPhone"))
+        #expect(!adminViewSrc.contains("ISO8601DateFormatter()"))
+        #expect(adminViewSrc.contains("password = \"\""))
+        #expect(adminViewSrc.contains("scenePhase"))
+        #expect(adminViewSrc.contains("HostedAgentDateParsing.parse"))
+
+        let adminTransportURL = repoRoot.appendingPathComponent("Packages/ZDRKit/Sources/ZDRProtocol/AdminTransport.swift")
+        let adminTransportSrc = try String(contentsOf: adminTransportURL, encoding: .utf8)
+        #expect(!adminTransportSrc.contains("/api/auth/session"))
+        #expect(!adminTransportSrc.contains("HTTPCookieStorage.shared"))
+        #expect(!adminTransportSrc.contains("Authorization"))
 
         let hostedAgentURL = repoRoot.appendingPathComponent("ZDRApp/App/Features/HostedAgentSheetView.swift")
         let hostedAgentSrc = try String(contentsOf: hostedAgentURL, encoding: .utf8)
@@ -495,7 +521,8 @@ struct UITextComplianceTests {
         // lock-screen router guard, zero remote push registration without entitlement & zero token allowance references
         let pbxprojURL = repoRoot.appendingPathComponent("ZDRApp.xcodeproj/project.pbxproj")
         let pbxproj = try String(contentsOf: pbxprojURL, encoding: .utf8)
-        #expect(pbxproj.contains("CURRENT_PROJECT_VERSION = 20;"))
+        #expect(pbxproj.contains("CURRENT_PROJECT_VERSION = 21;"))
+        #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 20;"))
         #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 19;"))
         #expect(pbxproj.contains("sh.zdr.ios.live-activity"))
         #expect(pbxproj.contains("ZDRLiveActivityExtension.appex"))
@@ -590,6 +617,10 @@ struct UITextComplianceTests {
         #expect(infoDict["ITSAppUsesNonExemptEncryption"] as? Bool == false)
         #expect(infoDict["CADisableMinimumFrameDurationOnPhone"] as? Bool == true)
         #expect(infoDict["NSSupportsLiveActivities"] as? Bool == true)
+        let bgModes = try #require(infoDict["UIBackgroundModes"] as? [String])
+        #expect(bgModes.contains("fetch"))
+        let bgIDs = try #require(infoDict["BGTaskSchedulerPermittedIdentifiers"] as? [String])
+        #expect(bgIDs.contains(AdminSessionStore.backgroundRefreshTaskIdentifier))
 
         let requiredUsageKeys = [
             "NSCameraUsageDescription",
@@ -751,6 +782,16 @@ struct UITextComplianceTests {
                 #expect(issues.isEmpty, "Live Activity copy violations:\n\(issues.joined(separator: "\n"))")
             }
         }
+
+        // 12. Wave 124 catalog & Trocador KYC rating guards
+        let builtinIDs = Set(ZDRModelCatalog.builtinModels.map(\.id))
+        #expect(!builtinIDs.contains("deepseek-v4-flash"))
+        #expect(builtinIDs.contains("kimi-k3.1-pro-abliterated"))
+        #expect(builtinIDs.contains("qwen4-35b-abliterated"))
+        #expect(TrocadorKYCRating.validated("A") == .a)
+        #expect(TrocadorKYCRating.validated("B") == .b)
+        #expect(TrocadorKYCRating.validated("C") == nil)
+        #expect(TrocadorKYCRating.validated("D") == nil)
     }
 
     // MARK: - Helpers

@@ -1200,9 +1200,10 @@ struct Build17AuditFixesTests {
         )
         #expect(options.count == 2)
 
-        // 5. ZDRNotificationCategoryRegistry registers all 6 canonical categories
+        // 5. ZDRNotificationCategoryRegistry registers all 7 canonical categories
         let allCategories = ZDRNotificationCategoryRegistry.allCategories()
-        #expect(allCategories.count == 6)
+        #expect(allCategories.count == 7)
+        #expect(allCategories.contains(where: { $0.identifier == ZDRNotificationCategory.admin }))
         #expect(allCategories.contains(where: { $0.identifier == LocalHostedAgentNotifier.approvalCategory && $0.actions.count == 3 }))
         #expect(allCategories.contains(where: { $0.identifier == LocalHostedAgentNotifier.runCategory && $0.actions.count == 1 }))
         #expect(allCategories.contains(where: { $0.identifier == ZDRNotificationCategory.reply }))
