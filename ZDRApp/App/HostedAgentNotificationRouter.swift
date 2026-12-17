@@ -194,9 +194,17 @@ final class ZDRAppNotificationDelegate: NSObject, UIApplicationDelegate {
             return
         }
         didRegisterAdminRefreshTask = true
-        BGTaskScheduler.shared.register(forTaskWithIdentifier: AdminSessionStore.backgroundRefreshTaskIdentifier, using: nil) { task in
-            let work = Task { @MainActor in task.setTaskCompleted(success: await Self.runAdminBackgroundRefresh()) }
-            task.expirationHandler = { work.cancel() }
+        // The scheduler invokes this launch handler on a background queue. A
+        // plain closure formed inside this @MainActor class inherits MainActor
+        // isolation, so Swift 6's runtime isolation check traps in
+        // dispatch_assert_queue before the Task below can hop to the main actor
+        // (TestFlight crashes AD2F91BA / 67695F77, signal 5). Marking the
+        // launch handler @Sendable keeps it nonisolated; only the Task hops to
+        // @MainActor to read the handler and complete the BGTask.
+        BGTaskScheduler.shared.register(forTaskWithIdentifier: AdminSessionStore.backgroundRefreshTaskIdentifier, using: nil) { @Sendable task in
+            nonisolated(unsafe) let bgTask = task
+            let work = Task { @MainActor in bgTask.setTaskCompleted(success: await Self.runAdminBackgroundRefresh()) }
+            bgTask.expirationHandler = { work.cancel() }
         }
     }
 

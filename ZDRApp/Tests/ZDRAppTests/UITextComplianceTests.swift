@@ -274,6 +274,8 @@ struct UITextComplianceTests {
         let notifRouterURL = repoRoot.appendingPathComponent("ZDRApp/App/HostedAgentNotificationRouter.swift")
         let notifRouterSrc = try String(contentsOf: notifRouterURL, encoding: .utf8)
         #expect(notifRouterSrc.contains("didRegisterForRemoteNotifications"))
+        #expect(notifRouterSrc.contains("{ @Sendable task in"))
+        #expect(notifRouterSrc.contains("nonisolated(unsafe) let bgTask = task"))
         #expect(!notifRouterSrc.contains("zdr.agent.pushToken"))
         #expect(!notifRouterSrc.contains("UserDefaults.standard.set("))
         #expect(notifRouterSrc.contains("isAppLockedProvider"))
@@ -532,7 +534,7 @@ struct UITextComplianceTests {
         // lock-screen router guard, admin push entitlement/registration & zero token allowance references
         let pbxprojURL = repoRoot.appendingPathComponent("ZDRApp.xcodeproj/project.pbxproj")
         let pbxproj = try String(contentsOf: pbxprojURL, encoding: .utf8)
-        #expect(pbxproj.contains("CURRENT_PROJECT_VERSION = 24;"))
+        #expect(pbxproj.contains("CURRENT_PROJECT_VERSION = 25;"))
         #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 20;"))
         #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 19;"))
         #expect(pbxproj.contains("sh.zdr.ios.live-activity"))

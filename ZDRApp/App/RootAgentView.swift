@@ -1637,6 +1637,49 @@ struct IsolatedTopBarView: View {
 
     @ViewBuilder
     internal var targetSelectorContextMenuContent: some View {
+        if coordinator.activeTarget == .zdrCloud {
+            Menu {
+                ForEach(CloudModelCatalogPresentation.groups(coordinator.models.filter { !$0.isEmbedding })) { group in
+                    Section(group.title) {
+                        ForEach(group.models) { model in
+                            Button {
+                                selectionHapticTick += 1
+                                Task { await coordinator.selectModelForActiveTarget(model.id) }
+                            } label: {
+                                if model.id == coordinator.selectedModelID {
+                                    Label(model.displayName, systemImage: "checkmark")
+                                } else {
+                                    Text(model.displayName)
+                                }
+                            }
+                        }
+                    }
+                }
+            } label: {
+                Label("Switch model", systemImage: "cpu")
+            }
+
+            let supportedEfforts = coordinator.activeModelSupportedReasoningEfforts
+            if !supportedEfforts.isEmpty {
+                let currentEffort = coordinator.effectiveCloudReasoningEffort(for: coordinator.selectedModelID)
+                Menu {
+                    ForEach(supportedEfforts, id: \.self) { effort in
+                        Button {
+                            selectionHapticTick += 1
+                            Task { await coordinator.setReasoningEffort(effort) }
+                        } label: {
+                            if effort == currentEffort {
+                                Label(effort.displayName, systemImage: "checkmark")
+                            } else {
+                                Text(effort.displayName)
+                            }
+                        }
+                    }
+                } label: {
+                    Label("Reasoning effort", systemImage: "lightbulb")
+                }
+            }
+        }
         if case .cloudSandbox(let boxID, _) = coordinator.activeTarget {
             Button { handleOpenSandboxDetail(boxID) } label: {
                 Label("Manage sandbox", systemImage: "slider.horizontal.3")

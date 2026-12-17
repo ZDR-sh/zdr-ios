@@ -322,30 +322,25 @@ final class ZDRAppUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Cloud sandboxes"].existsOrWait(timeout: 5))
         XCTAssertTrue(app.buttons["targets.sandbox.dev-sandbox-eu"].existsOrWait(timeout: 5))
 
-        // Scroll to Model and reasoning section, expand models, and switch model on paired computer without disconnecting
+        // Scroll to Model and reasoning, open the grouped model browser, and
+        // switch model without disconnecting the paired computer.
         let listView = app.collectionViews.firstMatch
-        for _ in 0..<3 where !app.buttons["targets.toggleAllModelsButton"].isHittable {
+        let modelPickerRow = app.buttons["targets.modelPickerRow"]
+        for _ in 0..<4 where !modelPickerRow.isHittable {
             if listView.exists {
                 listView.swipeUp()
             } else {
                 app.swipeUp()
             }
         }
-        let toggleAll = app.buttons["targets.toggleAllModelsButton"]
-        if toggleAll.existsOrWait(timeout: 5) {
-            toggleAll.tap()
-            for _ in 0..<3 where !app.staticTexts["Show fewer models"].exists {
-                if listView.exists {
-                    listView.swipeUp()
-                } else {
-                    app.swipeUp()
-                }
-            }
-            XCTAssertTrue(app.staticTexts["Show fewer models"].existsOrWait(timeout: 5))
-            if toggleAll.exists && toggleAll.isHittable {
-                toggleAll.tap()
-            }
-        }
+        XCTAssertTrue(modelPickerRow.existsOrWait(timeout: 5))
+        modelPickerRow.tap()
+        XCTAssertTrue(app.navigationBars["Models"].existsOrWait(timeout: 5))
+        XCTAssertTrue(app.staticTexts["ZDR Cloud models"].existsOrWait(timeout: 5))
+        let secondModel = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'settings.model.'")).element(boundBy: 1)
+        XCTAssertTrue(secondModel.existsOrWait(timeout: 5))
+        secondModel.tap()
+        XCTAssertTrue(app.navigationBars["Targets"].existsOrWait(timeout: 5))
 
         // Scroll back up to Where it runs and switch cleanly to ZDR Cloud
         for _ in 0..<3 where !app.buttons["targets.zdrCloudRow"].isHittable {
@@ -1240,11 +1235,11 @@ final class ZDRAppUITests: XCTestCase {
             }
         }
 
-        let modelButton = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'targets.model.'")).element(boundBy: 1)
+        let modelPickerRow = app.buttons["targets.modelPickerRow"]
         for _ in 0..<4 {
             let clearOfBottomBar = !pairNewButton.exists
-                || (modelButton.exists && modelButton.frame.maxY < pairNewButton.frame.minY - 12)
-            if modelButton.isHittable && clearOfBottomBar {
+                || (modelPickerRow.exists && modelPickerRow.frame.maxY < pairNewButton.frame.minY - 12)
+            if modelPickerRow.isHittable && clearOfBottomBar {
                 break
             }
             if listView.exists {
@@ -1253,10 +1248,16 @@ final class ZDRAppUITests: XCTestCase {
                 app.swipeUp()
             }
         }
-        XCTAssertTrue(modelButton.existsOrWait(timeout: 5))
-        modelButton.tap()
-        XCTAssertTrue(app.navigationBars["Targets"].waitForNonExistence(timeout: 5))
+        XCTAssertTrue(modelPickerRow.existsOrWait(timeout: 5))
+        modelPickerRow.tap()
+        XCTAssertTrue(app.navigationBars["Models"].existsOrWait(timeout: 5))
+        let secondModel = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'settings.model.'")).element(boundBy: 1)
+        XCTAssertTrue(secondModel.existsOrWait(timeout: 5))
+        secondModel.tap()
+        XCTAssertTrue(app.navigationBars["Targets"].existsOrWait(timeout: 5))
         // Still on dev-sandbox-eu after changing model!
+        app.navigationBars["Targets"].buttons["Close"].tap()
+        XCTAssertTrue(app.navigationBars["Targets"].waitForNonExistence(timeout: 5))
         XCTAssertTrue(targetPill.existsOrWait(timeout: 5))
         XCTAssertTrue(targetPill.label.contains("dev-sandbox-eu"))
     }

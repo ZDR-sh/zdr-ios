@@ -636,38 +636,10 @@ struct TargetsSheetView: View {
         let supportedEfforts = coordinator.activeModelSupportedReasoningEfforts
 
         return Section {
+            currentModelNavigationRow
             if !supportedEfforts.isEmpty {
                 reasoningPickerRow(supportedEfforts: supportedEfforts)
                     .targetsIconSeparatorInset(iconSeparatorInset)
-            }
-
-            ForEach(displayedModels) { model in
-                activeTargetModelRow(model)
-                    .targetsIconSeparatorInset(iconSeparatorInset)
-            }
-
-            if chatModels.count > 4 {
-                Button {
-                    selectionTick += 1
-                    withAnimation(ZDRMotion.snappy(reduceMotion: reduceMotion)) {
-                        showAllModels.toggle()
-                    }
-                } label: {
-                    HStack(spacing: ZDRSpacing.sm) {
-                        rowIcon(showAllModels ? "chevron.up" : "chevron.down")
-                        Text(showAllModels ? "Show fewer models" : "Show all models")
-                            .font(.body)
-                            .foregroundStyle(ZDRColor.inkSecondary)
-                        Spacer(minLength: ZDRSpacing.xs)
-                        if !showAllModels {
-                            Text("+\(chatModels.count - displayedModels.count)")
-                                .font(.footnote.monospacedDigit())
-                                .foregroundStyle(ZDRColor.inkTertiary)
-                        }
-                    }
-                }
-                .targetsIconSeparatorInset(iconSeparatorInset)
-                .accessibilityIdentifier("targets.toggleAllModelsButton")
             }
         } header: {
             sectionHeader("Model and reasoning")
@@ -676,6 +648,43 @@ struct TargetsSheetView: View {
         }
         .listRowBackground(groupedRowBackground)
         .listRowSeparatorTint(ZDRColor.hairline)
+    }
+
+    /// One calm summary row into the grouped, searchable model browser. This
+    /// replaces the old inline four-row list and keeps the Targets sheet about
+    /// destinations, not a second copy of the model catalog.
+    private var currentModelNavigationRow: some View {
+        NavigationLink {
+            CloudModelPickerView(coordinator: coordinator)
+        } label: {
+            HStack(alignment: .top, spacing: ZDRSpacing.sm) {
+                rowIcon("cpu", color: ZDRColor.inkSecondary)
+                    .padding(.top, 2)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Model")
+                        .font(.body)
+                        .foregroundStyle(ZDRColor.inkPrimary)
+                    Text(coordinator.activeModelDisplayName)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(ZDRColor.inkPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let model = chatModels.first(where: { $0.id == coordinator.selectedModelID }) {
+                        Text(model.routeDescription)
+                            .font(.footnote)
+                            .foregroundStyle(ZDRColor.inkSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(CloudModelCatalogPresentation.capabilityLine(for: model))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(ZDRColor.inkTertiary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .contentShape(Rectangle())
+        }
+        .targetsIconSeparatorInset(iconSeparatorInset)
+        .accessibilityIdentifier("targets.modelPickerRow")
     }
 
     func selectActiveTargetModelRow(_ model: ZdrModelInfo) {

@@ -25,7 +25,8 @@ Each run:
    second release and never commits APNs/App Store Connect secrets.
 4. Updates the watermark file and reports only new facts.
 
-The baseline when the loop was created: backend `v7.123.2`, iOS `0.1.0 (24)`.
+The baseline when the loop was created: backend `v7.123.2` (later `v7.123.3`
+deployed by the parallel release), iOS `0.1.0 (25)`.
 The watcher is an agent loop, not a daemon: it runs while this harness/session
 schedule is alive. The production health checks and telemetry tables themselves
 are always live.

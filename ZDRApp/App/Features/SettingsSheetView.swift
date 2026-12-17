@@ -1687,9 +1687,23 @@ struct CloudModelPickerView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.zdrHapticsEnabled) private var hapticsEnabled
     @State private var selectionHapticTick = 0
+    @State private var searchText = ""
+    @State private var filter: CloudModelFilter = .all
 
     private var chatModels: [ZdrModelInfo] {
         coordinator.models.filter { !$0.isEmbedding }
+    }
+
+    private var selectedModel: ZdrModelInfo? {
+        chatModels.first(where: { $0.id == coordinator.selectedModelID })
+    }
+
+    private var filteredModels: [ZdrModelInfo] {
+        chatModels.filter { filter.matches($0) && CloudModelCatalogPresentation.matches($0, query: searchText) }
+    }
+
+    private var modelGroups: [CloudModelFamilyGroup] {
+        CloudModelCatalogPresentation.groups(filteredModels)
     }
 
     private var groupedListBackground: Color {
@@ -1719,32 +1733,18 @@ struct CloudModelPickerView: View {
     var body: some View {
         List {
             let supportedEfforts = coordinator.activeModelSupportedReasoningEfforts
-            if !supportedEfforts.isEmpty {
-                let currentEffort = coordinator.effectiveCloudReasoningEffort(for: coordinator.selectedModelID)
-                Section {
+            Section {
+                if let selectedModel {
+                    selectedModelSummary(selectedModel)
+                }
+                if !supportedEfforts.isEmpty {
+                    let currentEffort = coordinator.effectiveCloudReasoningEffort(for: coordinator.selectedModelID)
                     Menu {
                         reasoningEffortMenuContent(supportedEfforts: supportedEfforts, currentEffort: currentEffort)
                     } label: {
                         reasoningMenuRowLabel(value: currentEffort.displayName)
                     }
                     .accessibilityIdentifier("modelPicker.reasoningMenu")
-                } header: {
-                    Text("Reasoning effort")
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(ZDRColor.inkSecondary)
-                        .textCase(nil)
-                } footer: {
-                    Text("Controls how long the model thinks before answering.")
-                        .font(.footnote)
-                        .foregroundStyle(ZDRColor.inkTertiary)
-                }
-                .listRowBackground(groupedRowBackground)
-                .listRowSeparatorTint(ZDRColor.hairline)
-            }
-
-            Section {
-                ForEach(chatModels) { model in
-                    modelRow(model)
                 }
             } header: {
                 Text("ZDR Cloud models")
@@ -1752,21 +1752,122 @@ struct CloudModelPickerView: View {
                     .foregroundStyle(ZDRColor.inkSecondary)
                     .textCase(nil)
             } footer: {
-                Text("Zero data retention is enforced on every route.")
+                Text("Zero data retention is enforced on every route. Prices are EUR per 1M tokens, input / output.")
                     .font(.footnote)
                     .foregroundStyle(ZDRColor.inkTertiary)
             }
             .listRowBackground(groupedRowBackground)
             .listRowSeparatorTint(ZDRColor.hairline)
+
+            if filteredModels.isEmpty {
+                Section {
+                    VStack(spacing: ZDRSpacing.xs) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.title3.weight(.medium))
+                            .foregroundStyle(ZDRColor.inkTertiary)
+                            .accessibilityHidden(true)
+                        Text("No matching models")
+                            .font(.headline)
+                            .foregroundStyle(ZDRColor.inkPrimary)
+                        Text("Try a different name or clear the capability filter.")
+                            .font(.subheadline)
+                            .foregroundStyle(ZDRColor.inkSecondary)
+                            .multilineTextAlignment(.center)
+                        Button("Show all models") {
+                            searchText = ""
+                            filter = .all
+                        }
+                        .font(.subheadline.weight(.medium))
+                        .padding(.top, ZDRSpacing.xxs)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, ZDRSpacing.lg)
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                }
+            } else {
+                ForEach(modelGroups) { group in
+                    Section {
+                        ForEach(group.models) { model in
+                            modelRow(model)
+                        }
+                    } header: {
+                        Text(group.title)
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(ZDRColor.inkSecondary)
+                            .textCase(nil)
+                    }
+                    .listRowBackground(groupedRowBackground)
+                    .listRowSeparatorTint(ZDRColor.hairline)
+                }
+            }
         }
         .listStyle(.insetGrouped)
         .listSectionSpacing(ZDRSpacing.lg)
         .scrollContentBackground(.hidden)
         .background(groupedListBackground)
         .zdrSoftScrollEdge()
+        .searchable(
+            text: $searchText,
+            placement: .navigationBarDrawer(displayMode: .always),
+            prompt: "Search models"
+        )
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                filterMenu
+            }
+        }
         .navigationTitle("Models")
         .navigationBarTitleDisplayMode(.inline)
         .zdrSensoryFeedback(.selection, trigger: selectionHapticTick, enabled: hapticsEnabled)
+    }
+
+    private var filterMenu: some View {
+        Menu {
+            ForEach(CloudModelFilter.allCases) { option in
+                Button {
+                    filter = option
+                } label: {
+                    if filter == option {
+                        Label(option.title, systemImage: "checkmark")
+                    } else {
+                        Label(option.title, systemImage: option.systemImage)
+                    }
+                }
+            }
+        } label: {
+            Image(systemName: filter == .all ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
+        }
+        .accessibilityLabel(Text("Filter models"))
+        .accessibilityHint(Text("Filter by reasoning, vision or tool support."))
+        .accessibilityIdentifier("modelPicker.filterMenu")
+    }
+
+    private func selectedModelSummary(_ model: ZdrModelInfo) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: ZDRSpacing.xs) {
+                Text(model.displayName)
+                    .font(.headline)
+                    .foregroundStyle(ZDRColor.inkPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: ZDRSpacing.xs)
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(ZDRColor.positive)
+                    .accessibilityLabel(Text("Selected"))
+            }
+            Text(model.routeDescription)
+                .font(.subheadline)
+                .foregroundStyle(ZDRColor.inkSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(CloudModelCatalogPresentation.metadataLine(for: model))
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(ZDRColor.inkTertiary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.vertical, 2)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("modelPicker.currentModel")
     }
 
     @ViewBuilder
@@ -1811,70 +1912,39 @@ struct CloudModelPickerView: View {
 
     private func modelRow(_ model: ZdrModelInfo) -> some View {
         let isSelected = model.id == coordinator.selectedModelID
-        let contextLabel = Self.compactContextLabel(model.contextWindow)
-        let supportsReasoning = !model.supportedReasoningEfforts.isEmpty
 
         return Button {
             selectionHapticTick += 1
             Task { await coordinator.selectModelForActiveTarget(model.id) }
             dismiss()
         } label: {
-            HStack(alignment: .center, spacing: ZDRSpacing.sm) {
-                VStack(alignment: .leading, spacing: 4) {
-                    if dynamicTypeSize.isAccessibilitySize {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(model.displayName)
-                                .font(.body.weight(isSelected ? .medium : .regular))
-                                .foregroundStyle(ZDRColor.inkPrimary)
-                                .fixedSize(horizontal: false, vertical: true)
-                            modelMetadataLine(contextLabel: contextLabel, supportsReasoning: supportsReasoning)
-                        }
-                    } else {
-                        HStack(alignment: .firstTextBaseline, spacing: ZDRSpacing.xs) {
-                            Text(model.displayName)
-                                .font(.body.weight(isSelected ? .medium : .regular))
-                                .foregroundStyle(ZDRColor.inkPrimary)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.88)
-                            modelMetadataLine(contextLabel: contextLabel, supportsReasoning: supportsReasoning)
-                        }
-                    }
-
-                    Text(model.routeDescription)
-                        .font(.footnote)
-                        .foregroundStyle(ZDRColor.inkSecondary)
-                        .lineLimit(2)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .firstTextBaseline, spacing: ZDRSpacing.xs) {
+                    Text(model.displayName)
+                        .font(.body.weight(isSelected ? .medium : .regular))
+                        .foregroundStyle(ZDRColor.inkPrimary)
                         .fixedSize(horizontal: false, vertical: true)
+                    if isSelected {
+                        Image(systemName: "checkmark")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(ZDRColor.positive)
+                            .accessibilityLabel(Text("Selected"))
+                    }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                if isSelected {
-                    Image(systemName: "checkmark")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(ZDRColor.positive)
-                        .accessibilityLabel(Text("Selected"))
-                }
+                Text(model.routeDescription)
+                    .font(.footnote)
+                    .foregroundStyle(ZDRColor.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(CloudModelCatalogPresentation.metadataLine(for: model))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(ZDRColor.inkTertiary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.vertical, 2)
             .contentShape(Rectangle())
         }
         .accessibilityIdentifier("settings.model.\(model.id)")
-    }
-
-    private func modelMetadataLine(contextLabel: String, supportsReasoning: Bool) -> some View {
-        HStack(spacing: 5) {
-            Text(contextLabel)
-                .foregroundStyle(ZDRColor.inkTertiary)
-            if supportsReasoning {
-                Text("·")
-                    .foregroundStyle(ZDRColor.inkTertiary)
-                    .accessibilityHidden(true)
-                Text("Reasoning")
-                    .foregroundStyle(ZDRColor.inkSecondary)
-            }
-        }
-        .font(.caption.monospacedDigit())
-        .fixedSize(horizontal: true, vertical: false)
     }
 
     nonisolated static func compactContextLabel(_ tokens: UInt64) -> String {

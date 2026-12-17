@@ -1,4 +1,4 @@
-# App Review Notes — 0.1.0 (24)
+# App Review Notes — 0.1.0 (25)
 
 Prepared for the App Store version submission. The current submission is still
 `PREPARE_FOR_SUBMISSION`; these notes and the demo credentials belong in App

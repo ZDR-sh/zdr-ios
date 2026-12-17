@@ -905,14 +905,16 @@ struct OnboardingSetupView: View {
 
     @ViewBuilder
     internal var readyModelMenuContent: some View {
-        ForEach(chatModels) { model in
-            Button { handleSelectReadyModel(model.id) } label: {
-                let contextLabel = CloudModelPickerView.compactContextLabel(model.contextWindow)
-                let title = "\(model.displayName) (\(contextLabel))"
-                if model.id == coordinator.selectedModelID {
-                    Label(title, systemImage: "checkmark")
-                } else {
-                    Text(title)
+        ForEach(CloudModelCatalogPresentation.groups(chatModels)) { group in
+            Section(group.title) {
+                ForEach(group.models) { model in
+                    Button { handleSelectReadyModel(model.id) } label: {
+                        if model.id == coordinator.selectedModelID {
+                            Label(model.displayName, systemImage: "checkmark")
+                        } else {
+                            Text(model.displayName)
+                        }
+                    }
                 }
             }
         }
