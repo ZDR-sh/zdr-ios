@@ -263,6 +263,12 @@ final class ZDRAppSessionController {
             pendingNotificationRoute = route
             return
         }
+        if case .admin = route, !coordinator.isAdminAuthorized, !hasBootstrapped {
+            // Admin authorization is restored asynchronously during bootstrap. Hold a
+            // cold-launch tap until that verification finishes instead of dropping it.
+            pendingNotificationRoute = route
+            return
+        }
         applyNotificationRoute(route)
     }
 
@@ -720,10 +726,15 @@ struct ZDRApp: App {
         HostedAgentNotificationRouter.shared.isAppLockedProvider = { [weak controller] in
             controller?.isAppLocked ?? true
         }
+        HostedAgentNotificationRouter.shared.routeHandler = { [weak controller] route in
+            controller?.handleNotificationRoute(route)
+        }
         ZDRAppNotificationDelegate.adminBackgroundRefreshHandler = { [weak controller] in
             guard let controller else { return false }
             let success = await controller.coordinator.pollAdminEventsInBackground()
-            if controller.coordinator.isAdminAuthorized {
+            // A BGTask launch can poll a valid stored admin session before foreground
+            // bootstrap sets `isAdminAuthorized`; reschedule on that verified success too.
+            if success || controller.coordinator.isAdminAuthorized {
                 SystemAdminBackgroundRefreshScheduler.shared.scheduleNextRefresh()
             } else {
                 SystemAdminBackgroundRefreshScheduler.shared.cancelRefresh()

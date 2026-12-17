@@ -56,8 +56,8 @@ public enum PairingQRParser: Sendable {
         }
 
         guard let components = URLComponents(string: uriString),
-              components.scheme == "zdr",
-              components.host == "pair",
+              components.scheme?.lowercased() == "zdr",
+              components.host?.lowercased() == "pair",
               components.path == "/v1",
               components.user == nil,
               components.password == nil,

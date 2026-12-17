@@ -234,12 +234,16 @@ public enum ZDRAppNotificationEvent: Sendable, Equatable {
 
     public var categoryIdentifier: String {
         switch self {
-        case .replyCompleted, .hostedAgentCompleted:
+        case .replyCompleted:
             return ZDRNotificationCategory.reply
+        case .hostedAgentCompleted:
+            return LocalHostedAgentNotifier.runCategory
         case .imageCompleted:
             return ZDRNotificationCategory.image
-        case .approvalRequired:
-            return ZDRNotificationCategory.approval
+        case .approvalRequired(_, _, _, let isHostedAgent):
+            return isHostedAgent
+                ? LocalHostedAgentNotifier.approvalCategory
+                : ZDRNotificationCategory.approval
         case .appUpdateAvailable:
             return ZDRNotificationCategory.update
         case .adminEvent:
@@ -345,7 +349,9 @@ public enum ZDRAppNotificationEvent: Sendable, Equatable {
                 identifier: dedupIdentifier,
                 title: "Approval needed",
                 body: body,
-                categoryIdentifier: ZDRNotificationCategory.approval,
+                categoryIdentifier: isHostedAgent
+                    ? LocalHostedAgentNotifier.approvalCategory
+                    : ZDRNotificationCategory.approval,
                 threadIdentifier: isHostedAgent ? "sh.zdr.thread.hosted-agent" : "sh.zdr.thread.approval",
                 userInfo: [
                     ZDRNotificationCategory.routeKey: isHostedAgent
@@ -362,7 +368,7 @@ public enum ZDRAppNotificationEvent: Sendable, Equatable {
                 identifier: dedupIdentifier,
                 title: "Agent finished",
                 body: "\(safeAgent) finished its task. Open ZDR.sh to review.",
-                categoryIdentifier: ZDRNotificationCategory.reply,
+                categoryIdentifier: LocalHostedAgentNotifier.runCategory,
                 threadIdentifier: "sh.zdr.thread.hosted-agent",
                 userInfo: [
                     ZDRNotificationCategory.routeKey: ZDRNotificationCategory.routeHostedAgent
@@ -559,7 +565,7 @@ public final class SystemZDRNotificationDeliverer: ZDRNotificationDelivering, @u
         content.categoryIdentifier = payload.categoryIdentifier
         content.threadIdentifier = payload.threadIdentifier
         content.userInfo = payload.userInfo
-        content.interruptionLevel = .active
+        content.interruptionLevel = payload.isTimeSensitive ? .timeSensitive : .active
 
         let request = UNNotificationRequest(
             identifier: payload.identifier,

@@ -20,6 +20,11 @@ final class HostedAgentNotificationRouter: NSObject, UNUserNotificationCenterDel
     /// Supplies the current Face ID app-lock state. Wired by `ZDRApp` at launch.
     @MainActor
     var isAppLockedProvider: (@MainActor () -> Bool)?
+    /// Direct route sink installed at launch. NotificationCenter broadcasts are lost
+    /// when a notification launches the app before SwiftUI has subscribed, so the
+    /// router delivers to the session controller synchronously when available.
+    @MainActor
+    var routeHandler: (@MainActor (ZDRNotificationRoute) -> Void)?
 
     static func allNotificationCategories() -> Set<UNNotificationCategory> {
         ZDRNotificationCategoryRegistry.allCategories()
@@ -87,17 +92,7 @@ final class HostedAgentNotificationRouter: NSObject, UNUserNotificationCenterDel
         if isLocked {
             // Never post approval decisions while the app is Face ID locked.
             // Always post the route so `ZDRAppSessionController` can defer it until unlock.
-            notificationCenter.post(
-                name: Self.routeNotification,
-                object: nil,
-                userInfo: [Self.routeKey: route]
-            )
-            if route == .hostedAgent {
-                notificationCenter.post(
-                    name: HostedAgentNotificationAction.openAgentNotification,
-                    object: nil
-                )
-            }
+            deliverRoute(route, notificationCenter: notificationCenter)
             return
         }
 
@@ -114,6 +109,18 @@ final class HostedAgentNotificationRouter: NSObject, UNUserNotificationCenterDel
             return
         }
 
+        deliverRoute(route, notificationCenter: notificationCenter)
+    }
+
+    @MainActor
+    private func deliverRoute(
+        _ route: ZDRNotificationRoute,
+        notificationCenter: NotificationCenter
+    ) {
+        if let routeHandler {
+            routeHandler(route)
+            return
+        }
         notificationCenter.post(
             name: Self.routeNotification,
             object: nil,

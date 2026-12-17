@@ -276,6 +276,7 @@ final class ZDRAppUITests: XCTestCase {
 
         XCTAssertTrue(app.navigationBars["Pair device"].existsOrWait(timeout: 8))
         XCTAssertTrue(app.buttons["pairing.confirmButton"].existsOrWait(timeout: 5))
+        XCTAssertTrue(app.staticTexts["pairing.countdownLabel"].existsOrWait(timeout: 5))
         XCTAssertTrue(app.buttons["pairing.mismatchButton"].exists)
     }
 
@@ -1182,7 +1183,7 @@ final class ZDRAppUITests: XCTestCase {
     }
 
     @MainActor
-    func testBuild12CloudSandboxActiveTargetModelSwitchAndPairingCountdown() throws {
+    func testBuild12CloudSandboxActiveTargetModelSwitch() throws {
         let app = XCUIApplication()
         app.launchArguments = ["--qa-scene", "cloud-sandbox"]
         app.launch()
@@ -1258,14 +1259,6 @@ final class ZDRAppUITests: XCTestCase {
         // Still on dev-sandbox-eu after changing model!
         XCTAssertTrue(targetPill.existsOrWait(timeout: 5))
         XCTAssertTrue(targetPill.label.contains("dev-sandbox-eu"))
-
-        // 3. Verify Pairing verification countdown and guidance
-        app.terminate()
-        app.launchArguments = ["--qa-scene", "pairing-verify"]
-        app.launch()
-        XCTAssertTrue(app.navigationBars["Pair device"].existsOrWait(timeout: 8))
-        XCTAssertTrue(app.staticTexts["pairing.countdownLabel"].existsOrWait(timeout: 5))
-        XCTAssertTrue(app.buttons["pairing.confirmButton"].exists)
     }
 
     @MainActor

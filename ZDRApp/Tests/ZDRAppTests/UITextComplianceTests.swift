@@ -481,6 +481,16 @@ struct UITextComplianceTests {
         }
         #expect(ZDRTransportError.insufficientBalance.errorDescription == "No usage credit remaining on this account.")
 
+        // ATS must stay strict: no arbitrary cleartext loads; local networking only.
+        let atsInfoURL = repoRoot.appendingPathComponent("ZDRApp/Resources/Info.plist")
+        let atsInfoData = try Data(contentsOf: atsInfoURL)
+        let atsInfo = try #require(
+            try PropertyListSerialization.propertyList(from: atsInfoData, format: nil) as? [String: Any]
+        )
+        let ats = try #require(atsInfo["NSAppTransportSecurity"] as? [String: Any])
+        #expect(ats["NSAllowsArbitraryLoads"] as? Bool == false)
+        #expect(ats["NSAllowsLocalNetworking"] as? Bool == true)
+
         // 2. Mandatory Apple Privacy Manifest validation.
         let manifestURL = repoRoot.appendingPathComponent("ZDRApp/Resources/PrivacyInfo.xcprivacy")
         let manifestData = try Data(contentsOf: manifestURL)
@@ -498,7 +508,9 @@ struct UITextComplianceTests {
         )
         for expectedType in ["NSPrivacyCollectedDataTypeCrashData", "NSPrivacyCollectedDataTypeOtherDiagnosticData"] {
             let entry = try #require(collectedByType[expectedType], "Missing \(expectedType) in PrivacyInfo.xcprivacy")
-            #expect(entry["NSPrivacyCollectedDataTypeLinked"] as? Bool == false)
+            // Diagnostics are sent with the signed-in account bearer token, so
+            // they are linked to the person's account (privacy manifest must be honest).
+            #expect(entry["NSPrivacyCollectedDataTypeLinked"] as? Bool == true)
             #expect(entry["NSPrivacyCollectedDataTypeTracking"] as? Bool == false)
             let purposes = try #require(entry["NSPrivacyCollectedDataTypePurposes"] as? [String])
             #expect(purposes == ["NSPrivacyCollectedDataTypePurposeAppFunctionality"])

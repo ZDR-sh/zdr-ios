@@ -542,19 +542,35 @@ struct ZDRCryptoVaultAndSecurityTests {
         #expect(confirmed)
     }
 
-    @Test("PQCComplianceTests: Zero banned classical ECC, Ed25519, or insecure primitives in ZDRCrypto sources")
+    @Test("PQC compliance: zero banned classical ECC, Ed25519, or insecure primitives across shipping sources")
     func pqcStaticSourceCompliance() throws {
         let testFileURL = URL(fileURLWithPath: #filePath)
-        let sourcesDir = testFileURL
+        let repoRoot = testFileURL
             .deletingLastPathComponent() // ZDRCryptoTests
             .deletingLastPathComponent() // Tests
             .deletingLastPathComponent() // ZDRKit
-            .appendingPathComponent("Sources/ZDRCrypto", isDirectory: true)
-
-        let files = try FileManager.default.contentsOfDirectory(
-            at: sourcesDir,
-            includingPropertiesForKeys: nil
-        ).filter { $0.pathExtension == "swift" }
+            .deletingLastPathComponent() // Packages
+            .deletingLastPathComponent() // zdr-ios
+        let roots = [
+            repoRoot.appendingPathComponent("Packages/ZDRKit/Sources/ZDRCrypto", isDirectory: true),
+            repoRoot.appendingPathComponent("Packages/ZDRKit/Sources/ZDRProtocol", isDirectory: true),
+            repoRoot.appendingPathComponent("Packages/ZDRKit/Sources/ZDRDesignSystem", isDirectory: true),
+            repoRoot.appendingPathComponent("ZDRApp/App", isDirectory: true),
+            repoRoot.appendingPathComponent("ZDRLiveActivityExtension", isDirectory: true)
+        ]
+        var files: [URL] = []
+        for root in roots {
+            let enumerator = FileManager.default.enumerator(
+                at: root,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            )
+            while let next = enumerator?.nextObject() as? URL {
+                if next.pathExtension == "swift" {
+                    files.append(next)
+                }
+            }
+        }
         #expect(!files.isEmpty)
 
         // Build banned patterns programmatically so this test file itself stays self-consistent.

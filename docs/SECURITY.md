@@ -501,7 +501,7 @@ When connecting to a paired harness, `RemotePQCHarnessTransport` races/prefers:
 
 ---
 
-### 2.4 Mode C: `ZDRCloudAgentTransport` (Direct Stateless ZDR.sh Cloud Inference)
+### 2.4 Mode C: `ZDRCloudTransport` (Direct Stateless ZDR.sh Cloud Inference)
 
 Connects directly to `https://api.zdr.sh` and `https://zdr.sh` with **unconditional Zero-Data-Retention enforcement**.
 
@@ -559,26 +559,25 @@ Before yielding a **single** SSE byte to any ViewModel or UI:
 | **Untrusted LLM Output** | Prompt injection in repo/web/MCP causing hidden shell command (`rm -rf /`), Unicode Bidi Trojan Source reversing `command_preview`, oversized stream DoS, markdown `zdr://` or `javascript:` link triggering pairing/XSS | Full untruncated scrollable `command_preview` + `cwd`, Bidi/Tag/ANSI sanitizer with visual warning badge, strict 512 KiB frame & 256 KiB prompt caps, markdown link allowlist (`https://` only with host preview), server-side `ApprovalBroker` MAC + `args_blake3` binding |
 | **Untrusted QR Codes & Deep Links** | Malicious QR pointing to attacker's public server, expired/replayed pairing token, oversized payload crash, spoofed `verification_uri_complete` | Strict `PairingQRParser` allowlist (`zdr://pair/v1`), 512 B cap, 120s `exp` window, public IP rejection for `lan`, hardcoded relay host (`wss://api.zdr.sh/v1/remote/relay`), 6-digit SAS human check, hardcoded `https://zdr.sh/app/device` check for Device Login |
 | **Accidental / Coerced High-Risk Approval** | Pocket tap or rushed tap approving `rm -rf`, `git push -f`, or `curl \| sh`; replay of old approval | Never auto-approve; never expose `danger-full-access`; mandatory server-clock `min_hold_ms` (`900ms` High / `1400ms` Critical) physical Hold-to-Confirm + fresh `LAContext` Face ID/Passcode gate (`reuseDuration = 0`); server consumes MAC atomically |
-| **Physical / Local OS Forensics & Leakage** | App Switcher snapshot PNG on disk leaking prompts/diffs; iCloud backup exfiltrating local chat or keys; keyboard predictive text learning API keys; Universal Clipboard leaking copied secrets to nearby Mac; `OSLog` / crash logs leaking tokens | Opaque `#08080B` privacy veil on `scenePhase != .active`; Ephemeral in-memory default; optional encrypted vault excluded from iCloud (`isExcludedFromBackup = true`) + `NSFileProtectionComplete`; `URLCache(0,0)` + `.ephemeral` sessions; keyboard autocapitalization/autocorrection off on secrets; `UIPasteboard` `.localOnly` + 60s expiry; `SecretScanner` + `OSLog` `.private` redaction; one-tap cryptographic Burn |
+| **Physical / Local OS Forensics & Leakage** | App Switcher snapshot PNG on disk leaking prompts/diffs; iCloud backup exfiltrating local chat or keys; keyboard predictive text learning API keys; Universal Clipboard leaking copied secrets to nearby Mac; `OSLog` / crash logs leaking tokens | Opaque `#08080B` privacy veil on `scenePhase != .active`; encrypted on-device vault by default (RAM-only ephemeral is an option) excluded from iCloud (`isExcludedFromBackup = true`) + `NSFileProtectionComplete`; `URLCache(0,0)` + `.ephemeral` sessions; keyboard autocapitalization/autocorrection off on secrets; `UIPasteboard` `.localOnly` + 60s expiry; `SecretScanner` + `OSLog` `.private` redaction; one-tap cryptographic Burn |
 | **Privilege Escalation via Rules** | Forging `AllowWithRule` on `bash` `tool-only` or High/Critical challenges or shell-chained prefixes | Client hides "Allow with rule" completely for `risk_tier >= .high` and `microvm_exec`; validates `command-prefix` (`4..=80` chars, no `; & \| \` $ > < \n \r`); harness `ApprovalBroker` independently enforces the exact same rule server-side |
 
 ---
 
 ### 3.2 Zero-Data-Retention (ZDR) On-Device Storage Model
 
-1. **Default Mode — Strict In-Memory Ephemeral:**
-   - All Cloud Agent chat histories and cached Remote Harness transcripts reside **strictly in volatile RAM** (`actor ConversationMemoryStore`).
-   - Zero SQLite, CoreData, SwiftData, or UserDefaults persistence of prompt/response/diff content by default.
-   - `UserDefaults` stores ONLY non-sensitive UI preferences (appearance, chosen model ID, default effort level, ephemeral vs local-encrypted toggle — NEVER tokens, prompts, hosts, or keys).
-2. **Optional Opt-In Mode — Encrypted On-Device Local Vault:**
-   - Disabled by default; user may opt in to keep Cloud Agent threads across app launches locally on this device only.
+1. **Default Mode — Encrypted On-Device Local Vault (Build 21):**
+   - `HarnessCoordinator.historyPolicy` defaults to `.encryptedOnDevice` (and is reset to it by QA scenes). Cloud Agent threads and cached Remote Harness transcripts survive relaunches only as on-device ciphertext.
    - Stored in `FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)` → `ZDRLocalVault/`.
-   - **Encryption:** Each record encrypted with `ChaChaPoly.seal(plaintext, using: vaultKey, authenticating: recordHeaderAAD)` using a random 256-bit `vaultKey` stored in Keychain (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, `kSecAttrSynchronizable = false`).
+   - **Encryption (Vault Format v2, `"ZDV2"`):** Every record gets a fresh ML-KEM-768 encapsulation; a per-record AEAD key is derived from the shared secret with HKDF-SHA3-256 and bound to the record ID. The private key is Secure Enclave-backed on hardware, with a Keychain-sealed software fallback. Each ciphertext is sealed with `ChaChaPoly` and AAD binding the record header.
    - **OS File Hardening (Applied at Directory & Every File Creation):**
      - `var values = URLResourceValues(); values.isExcludedFromBackup = true; try url.setResourceValues(values)` (`NSURLIsExcludedFromBackupKey`) — **NEVER backed up to iCloud or iTunes/Finder backups!**
      - `FileAttributeKey.protectionKey: FileProtectionType.complete` (`NSFileProtectionComplete`) — encrypted by iOS Data Protection whenever the device is locked.
-   - **Zero Indexing & Zero Telemetry:**
-     - Zero iCloud Drive, zero CloudKit, zero `CoreSpotlight` (`CSSearchableIndex`), zero `NSUserActivity` / Handoff, zero Siri/AppIntents prompt indexing, zero third-party analytics/crash/telemetry SDKs.
+   - **No Content Indexing; First-Party Diagnostics:**
+     - Zero iCloud Drive, zero CloudKit, zero `CoreSpotlight` (`CSSearchableIndex`), zero `NSUserActivity` / Handoff, zero Siri/AppIntents prompt indexing. No third-party analytics/crash SDKs.
+     - First-party diagnostics (crash and error telemetry) are **on by default** (`telemetryEnabled = true`, unless account policy says otherwise), user-toggleable in Settings, and sent to ZDR.sh with the account bearer token. Because the bearer token identifies the account, `PrivacyInfo.xcprivacy` declares both Crash Data and Other Diagnostic Data as **linked** to the user (not tracking). The app privacy answers in App Store Connect must match.
+2. **Optional RAM-Only Mode — Ephemeral In-Memory:**
+   - Select `.ephemeralRAMOnly` in Settings to retain prompts/responses in volatile RAM only; no transcript content is written to the vault. `.autoBurn24Hours` is a third policy that removes encrypted transcripts after 24 hours. `UserDefaults` stores only non-sensitive UI preferences, never tokens, prompts, hosts, or keys.
 3. **Global Network Cache Prohibition:**
    - At app startup (`ZDRApp.init()`): `URLCache.shared = URLCache(memoryCapacity: 0, diskCapacity: 0)`.
    - Every `URLSession` uses `URLSessionConfiguration.ephemeral` with `urlCache = URLCache(memoryCapacity: 0, diskCapacity: 0)` and `requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData`.
@@ -674,27 +673,31 @@ Every `ApprovalChallenge` arriving from `zdr-harness` is treated as a high-assur
   - `NSAllowsArbitraryLoads`: **`false`** (MUST NEVER be enabled!)
   - `NSAllowsLocalNetworking`: **`true`** (allows Simulator loopback `127.0.0.1` and paired LAN/Tailscale private subnets while enforcing full HTTPS + TLS 1.3 for all public domains including `zdr.sh` and `api.zdr.sh`).
 - **Permissions (Least Privilege, Requested Just-In-Time):**
-  - `NSCameraUsageDescription`: `"Scan the pairing code shown on your computer."` (only requested when user opens QR scanner).
-  - `NSFaceIDUsageDescription`: `"Confirm sensitive actions on your paired computer."`
-  - `NSLocalNetworkUsageDescription`: `"Find and connect to your paired ZDR computer on the local network."`
-  - `NSBonjourServices`: `["_zdr-harness._tcp"]`
+  - `NSCameraUsageDescription`: `"Scan the pairing code shown on your computer."` (QR scanner only).
+  - `NSFaceIDUsageDescription`: `"Unlock ZDR.sh and confirm sensitive actions on your paired computer."`
+  - `NSLocalNetworkUsageDescription`: `"Find and connect to your paired ZDR.sh computer on the local network."`
+  - `NSMicrophoneUsageDescription` / `NSSpeechRecognitionUsageDescription`: on-device voice dictation; transcription is forced on-device (`requiresOnDeviceRecognition`).
+  - `NSPhotoLibraryAddUsageDescription`: save generated pictures; add-only access.
+  - `NSRemindersFullAccessUsageDescription`: add confirmed reminders.
+  - `NSCalendarsWriteOnlyAccessUsageDescription`: add confirmed calendar events.
+  - `NSBonjourServices`: `["_zdr-harness._tcp"]`; local networking enabled, arbitrary loads disabled.
 - **Custom URL Scheme:** `zdr` (for `zdr://pair/v1?...` deep links scanned via system Camera app — strictly routed through `PairingQRParser` with confirmation sheet, NEVER auto-pairing without explicit user SAS verification!).
 
 ---
 
 ### 3.6 Hard UI Non-Disclosure & PQC Compliance Gates (Automated Unit Tests)
 
-Both compliance invariants MUST be enforced as failing unit tests in `ZDRCoreTests` / `ZDRAppTests`:
+Both compliance invariants are enforced as failing unit tests:
 
-1. **`PQCComplianceTests` (Static Source Scanner):**
-   - Walks all `.swift` files under `Sources/` and asserts **zero matches** for:
+1. **`pqcStaticSourceCompliance` in `ZDRCryptoTests/ZDRCryptoVaultAndSecurityTests.swift` (Static Source Scanner):**
+   - Walks all shipping `.swift` files under `Packages/ZDRKit/Sources/{ZDRCrypto,ZDRProtocol,ZDRDesignSystem}`, `ZDRApp/App`, and `ZDRLiveActivityExtension`, and asserts **zero matches** for:
      - `Curve25519.Signing`
      - `SecureEnclave.P256`
      - `\bP256\b`, `\bP384\b`, `\bP521\b`
      - `Insecure.SHA1`, `Insecure.MD5`
      - `TLSv10`, `TLSv11`, `TLSv12`
-     - `NSAllowsArbitraryLoads` set to `true`
      - `dangerFullAccess` / `"danger-full-access"`
+   - `UITextComplianceTests` separately checks `Info.plist` requires ATS and keeps `NSAllowsArbitraryLoads` off.
 2. **`UITextComplianceTests` (Hard Non-Disclosure & Anti-Slop Scanner):**
    - Walks all SwiftUI Views, `Localizable.xcstrings`, accessibility labels, error descriptions (`LocalizedError.errorDescription`), and `Info.plist` user strings and asserts **zero occurrences** of:
      - **Banned crypto/internal identifiers (case-insensitive):** `X25519MLKEM768`, `XWingMLKEM768X25519`, `X-Wing`, `XWing`, `ML-DSA-65`, `ML-DSA`, `MLDSA`, `ML-KEM-768`, `ML-KEM`, `MLKEM`, `ChaCha20`, `ChaChaPoly`, `Poly1305`, `HKDF`, `SHA3`, `BLAKE3`, `PQC`, `post-quantum`, `FIPS 203`, `FIPS 204`, `CNSA`, `Shirudo`, `DSH v4`, `\bDSH\b`, `DGX Spark`, `Pico v2`, raw HTTP paths (`/v1/daemon/`, `/v1/chat/completions`, `/api/cli/device`).

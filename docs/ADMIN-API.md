@@ -1,0 +1,177 @@
+# Admin Console, Notifications & Operator Management
+
+This document is the iOS-facing contract for the zdr.sh admin backend.
+Source of truth for the server: `ZDR-sh/zdr-ios` sibling repository
+`rackduckai` (the zdr.sh site/gateway), `gateway/internal/admin`,
+`gateway/internal/realtime`, and `gateway/internal/identity`. The contract was
+last reconciled on 2026-12-17 against backend `v7.123.0` (`248bfc731`); the iOS
+implementation began against the verified `v7.122.0` Wave 124 handoff.
+
+## 1. Interactive admin session
+
+API-key sessions are deliberately **not** used for admin access. The app opens
+an isolated admin session:
+
+1. `POST /api/auth/login` with `{email, password}` on the app origin
+   (`https://zdr.sh`), receiving `{user, mfa_required}` and the
+   `__Host-rd_session` cookie.
+2. When MFA is required, `POST /api/auth/login/mfa` with exactly one of
+   `{code}` or `{recovery_code}`. (Passkey-only staff also have
+   `/api/auth/passkeys/login/{begin,finish}` on the server; iOS currently
+   presents authenticator/recovery login only. See Gaps.)
+3. `GET /api/auth/me` verifies `user.role` is `owner` or `admin` and that MFA
+   is enrolled/passed. `support`, `viewer`, `user`, and `member` are rejected
+   for the admin console.
+4. Every mutation sends `X-CSRF-Token` equal to the `__Host-rd_csrf` cookie.
+   On a CSRF 403 without a token, the transport retries once after capturing
+   the server-issued cookie.
+5. The admin session and event cursor live in a dedicated Keychain service
+   (`ZDRKeychainService.adminSession`, account `session-cookies`) and dedicated
+   `UserDefaults` keys, isolated from hosted-agent/API-key credentials. Sign-out
+   and Burn clear both.
+6. Step-up (`POST /api/auth/stepup`) accepts one of `{code}`, `{recovery_code}`,
+   or `{password}`. For MFA-enrolled admins, a password alone is rejected with
+   `400 second_factor_required`; the console therefore offers authenticator and
+   recovery modes. Passkey step-up is a remaining gap.
+7. Some routes require recent authentication or step-up. Both
+   `stepup_required` and `reauth_required` surface the same step-up sheet today;
+   `/stepup` also refreshes recent auth, which is sufficient for the two
+   pricing mutations. A general `POST /api/auth/reauth` flow is a future gap.
+
+Primary code: `Packages/ZDRKit/Sources/ZDRProtocol/AdminTransport.swift`,
+`AdminStore.swift`, `AdminModels.swift`, and
+`ZDRApp/App/Features/AdminConsoleView.swift`.
+
+## 2. Implemented operator console
+
+`AdminConsoleView` is opened from Settings/Account and has four tabs:
+
+| Tab | Backend routes | Notes |
+|---|---|---|
+| Pulse | `GET /api/admin/pulse?window=24h\|7d\|30d` | Operator totals, rails, top users, recent sales, provider balances, Monero treasury, warnings, degraded subsystems. |
+| Events | `GET /api/admin/events?since_id=&limit=` | Newest-first live feed with severity colouring, including `warn`. |
+| Customers | `GET /api/admin/customers?sort=&cursor=&q=` and `GET /api/admin/customers/{id}` | Searchable directory, cursor pagination for `sort=created`, detail sheet and operator actions. |
+| Pricing | `GET /api/admin/overview`, `GET /api/admin/economics`, `PUT /api/admin/pricing/policy`, `POST /api/admin/pricing/apply` | Dynamic economics and owner-only policy controls with step-up sheet. |
+
+### Owner-only pricing
+
+`PUT /api/admin/pricing/policy` and `POST /api/admin/pricing/apply` are owner
+only on the server. The app hides the policy controls for a non-owner admin and
+`AdminStore` also refuses to send them, showing "Owner access is required to
+change pricing policy."
+
+### Customer management (v7.123)
+
+`AdminCustomerDetailView` reads the live detail response
+`{person, account, accounts, mfa, keys, payments, usage_30d, usage_30d_days,
+agent}` and tolerates additive fields. It displays identity, account wallet and
+subscription state, limits, MFA enrolment, API-key counts, and 30-day usage.
+Supported actions via `AdminCustomerAction`:
+
+| Action | Request |
+|---|---|
+| Suspend | `POST /api/admin/customers/{id}/suspend {reason}` |
+| Reactivate | `POST /api/admin/customers/{id}/unsuspend` |
+| Sign out everywhere | `POST /api/admin/customers/{id}/logout-all` |
+| Resend verification | `POST /api/admin/customers/{id}/resend-verification` |
+| Mark email verified | `POST /api/admin/customers/{id}/verify {reason}` |
+| Reset second factors | `POST /api/admin/customers/{id}/reset-factors {reason, acknowledge_no_notice}` |
+| Change staff role (owner only) | `PATCH /api/admin/customers/{id}/role {role}` |
+| Replace account limits | `PUT /api/admin/customers/{id}/limits {concurrency?, rpm?, daily_cap_nano?, monthly_cap_nano?}` |
+
+The action request builder for limits is implemented and tested at the transport
+level; a dedicated limits editor is not yet surfaced. Backend mutations are
+audited server-side. On success the store reloads the detail and the current
+page so stale rows are replaced.
+
+## 3. Realtime admin WebSocket
+
+- URL: `wss://zdr.sh/api/ws` (derived from the validated app origin).
+- Handshake: session cookie only, plus `Origin: https://zdr.sh`,
+  `X-ZDR-Client: ios`. The gateway rejects missing/foreign origins. The iOS
+  connector explicitly sets `Origin` because native URLSession does not
+  consistently synthesize it.
+- Client sends `{"op":"sub","ch":"admin"}`. Server acknowledges
+  `{"type":"subscribed","ch":"admin","ts":…}`.
+- Frames on the admin channel: `admin_event` (persisted event feed entry),
+  `metrics` (per-usage-batch metrics), and `payment` (top-up paid). iOS decodes
+  `admin_event`; `metrics` and `payment` are ignored safely because every
+  relevant transition also emits an independent `admin_event`.
+- `{"type":"lag"}` triggers a feed + pulse catch-up.
+- `{"type":"error","code":…}` fails the subscription; iOS leaves the receive
+  loop, backs off, catches up, and resubscribes. A `forbidden` error signs out
+  and wipes the admin session. Session revocation/demotion closes the socket
+  with `1008`; repeated store failures close with `1013`.
+- On every successful `subscribed`, the store pulls missed events and pulse.
+  Subscriptions are fire-and-forget with no replay.
+
+The server allows only owner/admin, MFA-passed, non-key-exchanged sessions on
+the admin channel. The app only opens it after local `/api/auth/me`
+verification and closes it on backgrounding.
+
+## 4. Admin notifications
+
+- **Foreground:** WS `admin_event` frames are merged and deduplicated, then
+  local notifications are posted for owner/admin sessions.
+- **Background:** `BGAppRefreshTask` identifier
+  `sh.zdr.ios.admin.events-refresh` (registered by
+  `ZDRAppNotificationDelegate`, permitted identifier and `fetch` mode present in
+  `Info.plist`) polls `/api/admin/events?since_id=<maxSeenId>&limit=100`,
+  re-verifies owner/admin+MFA, and posts local notifications. The app schedules
+  the next refresh after a successfully verified poll, including a cold BGTask
+  launch where foreground bootstrap has not set `isAdminAuthorized` yet.
+- **Cursor and overflow:** events are newest first with IDs from a monotonic
+  server counter, capped at the last 200 entries / 7 days. The app seeds
+  `maxSeenId` on first sign-in without notifying, deduplicates WS-delivered IDs,
+  and processes misses in ascending ID order. A background wake posts at most
+  `maxNotificationsPerBackgroundWake` (10) notifications and advances the cursor
+  only through events it actually delivered; the rest are delivered on later
+  wakes. This fixed a prior loss of events beyond the 10th.
+- **Foreground gap:** on background→active the store pulls events since the
+  cursor and refreshes pulse before resuming the socket; a reconnect/subscribed
+  event also performs catch-up. `lag` does the same.
+- **No APNs:** notifications are local (`UNUserNotificationCenter`). There is no
+  `aps-environment` entitlement and `ITSAppUsesNonExemptEncryption=false`. A
+  `BGAppRefresh` wake is opportunistic by iOS design.
+
+### Known delivery limits
+
+The HTTP feed has no pagination metadata beyond `since_id` and `limit ≤ 100`.
+If more than 100 events accumulate between polls, the server returns only the
+newest 100, so the oldest unseen IDs cannot be retrieved; a lossless guarantee
+requires a server ascending/next-cursor mode (coordination item below).
+Outbound admin webhooks (`/api/admin/webhook*`, v7.123) and alert push from the
+server are not configured in the iOS console yet.
+
+## 5. Backend coordination requests (zdr.sh / rackduckai)
+
+The iOS app is aligned with `v7.123.0` as of this build. Open requests for the
+zdr.sh codebase owner:
+
+1. **Event feed continuation for lossless catch-up:** return `has_more` +
+   `next_before_id` support, an ascending order option, or a next-cursor so
+   clients more than 100 events behind can retrieve every unseen ID. Today only
+   `since_id`+newest-first+limit is available.
+2. **Preserve additive contract:** keep `AdminEvent` wire fields
+   (`id, kind, severity, title, detail, amount_eur?, rail?, plan_code?,
+   account_name?, created_at`) and the admin auth/WS/step-up routes stable.
+   `amount_eur` is now a decimal string; iOS decodes both strings and numbers.
+3. **Admin notifications:** if new notification kinds/routes are added, add them
+   to the eight-kind set and emit a persisted `admin_event` alongside any
+   channel-only frame so reconnect catch-up remains possible (the iOS app already
+   decodes any event kind string and renders unknown kinds as its fallback).
+4. **WebSocket Origin:** native clients send `Origin`; server origin policy is
+   fine, keep the app-origin match documented. Replay remains client-driven.
+5. **Passkeys and reauth:** passkey-only admin accounts cannot yet sign in from
+   iOS. Existing passkey begin/finish and `/api/auth/reauth` contracts should be
+   kept stable for the follow-up implementation.
+
+## 6. Verification
+
+- `scripts/asc.py` and `docs/RELEASE.md` cover signing and TestFlight delivery.
+- `ZDRKit-Package` tests include Wave 124 transport/store/WS/background
+  notification/customer management coverage.
+- `ZDRAppTests` include admin console UI/state, privacy-manifest and
+  source-compliance checks.
+- Live App Store Connect verification for Build 21 is recorded in
+  `docs/AUDIT-2026-12-17.md`.

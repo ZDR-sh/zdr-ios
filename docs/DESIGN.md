@@ -4,7 +4,7 @@
 > **Platform Target:** Native SwiftUI · **iOS 26.0+** (built with local **Xcode 27.2 / Swift 6.4.2 / iOS 27.2 SDK**), native Apple Liquid Glass with Accessibility (`Reduce Transparency`, `Increase Contrast`, `Reduce Motion`) & clean availability wrappers  
 > **Product Family Alignment:** `zdr.sh` (`visual-system.md` DASH edition), `zdr-desktop/DESIGN.md`, `zdr-cli/DESIGN.md`  
 > **Surface Mode:** Hybrid **Operate** (remote harness control, high-trust approvals, device pairing) + **Read** (editorial agent prose, code diffs, collapsible tool traces)  
-> **Scope Doctrine:** *Agent Chat + Secure Remote Control of paired ZDR.sh CLI and Desktop harnesses. Nothing else. Zero Vault, Cloud Board, MicroVM Boxes, or billing dashboard bloat.*
+> **Scope Doctrine (Build 21):** *Agent Chat, secure remote control, hosted agent, encrypted local history, Cloud Sandboxes, Account Hub, operator console, Live Activities and notifications, all in a calm single-canvas shell with focused sheets.* The original Build 1 scope was narrower; the current surface inventory is in Section 4 and evaluated by the same craft rules.
 
 ---
 
@@ -31,7 +31,7 @@ Any screen or string violating any rule below fails QA immediately as a **P0 def
 3. **NO Nested Cards:** Never place a bordered/filled card inside another card. Use spacing, alignment, and 1px hairline dividers (`zdrHairline`) first.
 4. **NO Eyebrows / Kickers or ALL-CAPS Labels:** Delete small uppercase kickers above headings. Use **sentence case only** everywhere; zero `text-transform: uppercase` or `.textCase(.uppercase)` headers.
 5. **NO Left-Side Accent Bars on Rounded Boxes:** Never draw a 3-4 pt vertical colored bar down one edge of a rounded container. Use a full 1px hairline border, a subtle semantic tint, or a leading SF Symbol.
-6. **NO Gratuitous Metrics, Dashboards, or Badge Soup:** Zero spend breakdowns, zero latency sparklines, zero CPU/RAM gauges, zero model capability tag walls, zero Vault/Board/Boxes management panels, zero prototype demo buttons.
+6. **NO Gratuitous Metrics, Dashboards, or Badge Soup:** Zero decorative spend breakdowns, latency sparklines, CPU/RAM gauges, model capability tag walls, or prototype demo buttons. Operational figures live only in the dedicated account/admin sheets, never bolted onto the reading canvas.
 7. **NO Crypto or Internal Codename Disclosure in UI:** Keep all cryptography strictly under the hood. NEVER print `X25519MLKEM768`, `ML-DSA-65`, `ML-DSA-87`, `ML-KEM`, `ML-KEM-768`, `X25519`, `Ed25519`, `P-256`, `PQC`, `post-quantum`, `FIPS 204`, `CNSA`, `BLAKE3`, `ChaCha20`, `RFC 8628`, `SAS`, `Shirudo`, `DSH`, `DSH v4`, `DGX Spark`, or `Pico v2` anywhere in user-facing UI text, accessibility labels, VoiceOver hints, alerts, or help copy. Use calm human language instead: `"End-to-end encrypted"`, `"Private session"`, `"Verified device"`, `"Zero retention"`, `"Verification code"`, `"Direct on Wi-Fi"`, `"Private relay"`.
 8. **Strict Editorial Copy Hygiene:** **ZERO em dashes (`—`)**, **ZERO decorative emojis**, and **ZERO trailing arrows (`→`)** in user-facing UI copy, button titles, empty states, subtitles, or error messages. Use periods, middle dots (`·`), colons, or plain concise sentences in sentence case.
 9. **100% SF Symbols, Zero Mixed Icons:** Every UI icon is a native **SF Symbol** matching surrounding font weight and Dynamic Type scale. Never use Unicode emojis or web SVG icon packs.
@@ -242,9 +242,9 @@ extension View {
 
 ---
 
-## 4. Screen & Component Inventory (Radically Simple: 6 Surfaces Total)
+## 4. Screen & Component Inventory (Single Canvas + Focused Sheets; Build 21)
 
-ZDR.sh iOS has **no tab bar**. It is a single-focus Agent Canvas supported by five focused native sheets. Every screen follows a formal Design Contract and strictly obeys our Copy & Non-Disclosure Bans (zero crypto jargon, zero em dashes, zero emojis, zero trailing arrows, sentence case).
+ZDR.sh iOS has **no tab bar**. It is a single-focus Agent Canvas supported by focused native sheets. Build 21's `ActiveCoordinatorSheet` routes are `harnessSwitcher`, `pairing`, `sessionDrawer`, `settings`, `approval`, `cloudSandboxDetail`, `createCloudSandbox`, `hostedAgent`, `accountHub`, and `admin`. Every screen follows a formal Design Contract and strictly obeys our Copy & Non-Disclosure Bans (zero crypto jargon, zero em dashes, zero emojis, zero trailing arrows, sentence case).
 
 ### 4.1 Screen 1: Main Agent Canvas
 
@@ -438,7 +438,7 @@ ZDR.sh iOS has **no tab bar**. It is a single-focus Agent Canvas supported by fi
 - **Primary Job:** Manage paired devices, ZDR retention posture, ZDR Cloud account sign-in, and appearance inside a clean native `.insetGrouped` `List` with zero bloat.
 - **Presentation:** Native `.sheet` (`NavigationStack` + `List` `.listStyle(.insetGrouped)`).
 
-**Exactly 4 Sections (No More):**
+**Current Settings groups:** Account & model, Product navigation (Account Hub, Cloud Sandboxes, Hosted Agent), Paired devices, Privacy & security, Voice & dictation, Notifications, Appearance, and About. The initial Build 1 group sketches below remain the design lineage; the shipped list is the source of truth.
 1. **Paired devices**
    - Each paired harness row (shows device alias + `"Connected"` / `"Offline"`). Tapping opens minimal detail view (Device name, Connection preference `Automatic` / `Private relay only`, Last seen, and full-width destructive **`Revoke device`** button; swipe-to-revoke also works directly on the list).
    - `"Pair new device"` button row.
@@ -453,7 +453,7 @@ ZDR.sh iOS has **no tab bar**. It is a single-focus Agent Canvas supported by fi
 4. **App**
    - `Appearance` Picker (`System` / `Light` / `Dark`).
    - `Haptic feedback` Toggle (default ON).
-   - Quiet footer: `"zdr.sh · Version 1.0 · Private by default"`.
+   - Quiet footer: `"ZDR.sh · Version <CFBundleShortVersionString>"` (currently `0.1.0`), read from the bundle rather than hard-coded.
 
 ---
 
@@ -550,4 +550,4 @@ Score each dimension `0-5`:
 - [ ] Any text failing 4.5:1 contrast (3:1 large) in Light Mode, Dark Mode, or Reduce Transparency mode.
 - [ ] Any clipping or overlap under Dynamic Island, home indicator, keyboard, compact `iPhone 17e` width, or `AX2` Dynamic Type.
 - [ ] Any pending Approval Sheet dismissible via accidental background swipe/tap, or High/Critical approval missing server-aligned Hold-to-Confirm (`900 ms` / `1400 ms`).
-- [ ] Any bloated management UI (Vault, Cloud Board, MicroVM Boxes, spend/usage charts) present in the app.
+- [ ] Management chrome or operational metrics on the reading canvas that duplicate or crowd a dedicated sheet (operator console, Account Hub, Cloud Sandboxes, Hosted Agent).

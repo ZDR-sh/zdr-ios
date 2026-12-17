@@ -52,13 +52,19 @@ public final class AdminStore {
     public private(set) var events: [AdminEvent] = []
     public private(set) var customers: [AdminCustomerSummary] = []
     public private(set) var customersNextCursor: String?
+    public var customerSearchQuery: String = ""
+    public private(set) var selectedCustomerDetail: AdminCustomerDetail?
+    public private(set) var selectedCustomerID: String?
 
     public private(set) var isLoading = false
     public private(set) var isSubmittingAuth = false
     public private(set) var isUpdatingPricing = false
     public private(set) var isLoadingCustomers = false
+    public private(set) var isLoadingCustomerDetail = false
+    public private(set) var isPerformingCustomerAction = false
     public var errorMessage: String?
     public var pricingStatusMessage: String?
+    public var customerActionMessage: String?
     public var pendingStepUpAction: AdminPendingStepUpAction?
     public private(set) var lastUpdatedAt: Date?
 
@@ -73,6 +79,9 @@ public final class AdminStore {
     @ObservationIgnored private var socketTask: Task<Void, Never>?
     @ObservationIgnored private var activeSocketLink: (any AdminWebSocketLink)?
     @ObservationIgnored private var socketGeneration: UInt64 = 0
+    @ObservationIgnored private var refreshAllGeneration: UInt64 = 0
+    @ObservationIgnored private var pulseGeneration: UInt64 = 0
+    @ObservationIgnored private var customerGeneration: UInt64 = 0
     @ObservationIgnored private var pendingLoginEmail = ""
     @ObservationIgnored private var pendingPremiumPct: Double?
 
@@ -138,10 +147,21 @@ public final class AdminStore {
     // MARK: - Scene Lifecycle
 
     public func setSceneActive(_ active: Bool) {
+        let wasActive = isSceneActive
         isSceneActive = active
         if active {
             if isAuthorizedAdmin {
-                startRealtimeIfEligible()
+                if wasActive {
+                    startRealtimeIfEligible()
+                } else {
+                    // The socket is stopped while backgrounded. Pull events and totals that
+                    // arrived in the gap before resuming the live stream.
+                    Task { @MainActor [weak self] in
+                        guard let self, self.isSceneActive, self.isAuthorizedAdmin else { return }
+                        await self.catchUpAfterGap(notifyNew: true)
+                        self.startRealtimeIfEligible()
+                    }
+                }
             }
         } else {
             stopRealtime()
@@ -292,6 +312,10 @@ public final class AdminStore {
         events = []
         customers = []
         customersNextCursor = nil
+        customerSearchQuery = ""
+        selectedCustomerDetail = nil
+        selectedCustomerID = nil
+        customerActionMessage = nil
         pendingStepUpAction = nil
         pendingPremiumPct = nil
         pricingStatusMessage = nil
@@ -310,6 +334,12 @@ public final class AdminStore {
         errorMessage = nil
         defer { isLoading = false }
 
+        refreshAllGeneration &+= 1
+        let allGeneration = refreshAllGeneration
+        pulseGeneration &+= 1
+        let currentPulseGeneration = pulseGeneration
+        customerGeneration &+= 1
+        let currentCustomerGeneration = customerGeneration
         let window = selectedWindow
         let sort = customerSort
         let transportRef = transport
@@ -339,45 +369,71 @@ public final class AdminStore {
         guard isAuthorizedAdmin else { return }
 
         var firstError: Error?
-        switch p {
-        case .success(let val): pulse = val
-        case .failure(let err): firstError = firstError ?? err
+        var appliedCurrentData = false
+        if pulseGeneration == currentPulseGeneration {
+            switch p {
+            case .success(let val):
+                pulse = val
+                appliedCurrentData = true
+            case .failure(let err):
+                firstError = firstError ?? err
+            }
         }
-        switch o {
-        case .success(let val): overview = val
-        case .failure(let err): firstError = firstError ?? err
-        }
-        switch e {
-        case .success(let val): economics = val
-        case .failure(let err): firstError = firstError ?? err
+        if refreshAllGeneration == allGeneration {
+            switch o {
+            case .success(let val):
+                overview = val
+                appliedCurrentData = true
+            case .failure(let err):
+                firstError = firstError ?? err
+            }
+            switch e {
+            case .success(let val):
+                economics = val
+                appliedCurrentData = true
+            case .failure(let err):
+                firstError = firstError ?? err
+            }
         }
         switch ev {
         case .success(let val):
             mergeEvents(val, notifyNew: false)
+            appliedCurrentData = true
         case .failure(let err): firstError = firstError ?? err
         }
-        switch cu {
-        case .success(let page):
-            customers = page.customers
-            customersNextCursor = sort.supportsCursorPagination ? page.nextCursor : nil
-        case .failure(let err): firstError = firstError ?? err
+        if customerGeneration == currentCustomerGeneration {
+            switch cu {
+            case .success(let page):
+                customers = page.customers
+                customersNextCursor = sort.supportsCursorPagination ? page.nextCursor : nil
+                appliedCurrentData = true
+            case .failure(let err):
+                firstError = firstError ?? err
+            }
         }
 
         if let firstError {
             handleDataError(firstError)
-        } else {
+        } else if appliedCurrentData {
             lastUpdatedAt = Date()
         }
     }
 
     public func selectWindow(_ window: AdminPulseWindow) async {
+        let previousWindow = selectedWindow
         selectedWindow = window
         guard isAuthorizedAdmin, !isPreview else { return }
+        pulseGeneration &+= 1
+        let generation = pulseGeneration
         do {
-            pulse = try await transport.fetchPulse(window: window)
+            let nextPulse = try await transport.fetchPulse(window: window)
+            guard isAuthorizedAdmin, pulseGeneration == generation, selectedWindow == window else { return }
+            pulse = nextPulse
             lastUpdatedAt = Date()
             errorMessage = nil
         } catch {
+            guard pulseGeneration == generation, selectedWindow == window else { return }
+            selectedWindow = previousWindow
             handleDataError(error)
         }
     }
@@ -387,17 +443,29 @@ public final class AdminStore {
         await refreshCustomers(reset: true)
     }
 
+    public func searchCustomers(_ query: String) async {
+        customerSearchQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        await refreshCustomers(reset: true)
+    }
+
     public func refreshCustomers(reset: Bool = true) async {
         guard isAuthorizedAdmin, !isPreview else { return }
         let sort = customerSort
         let cursor = (reset || !sort.supportsCursorPagination) ? nil : customersNextCursor
         if !reset && cursor == nil { return }
+        customerGeneration &+= 1
+        let generation = customerGeneration
+        let query = customerSearchQuery
         isLoadingCustomers = true
         defer { isLoadingCustomers = false }
         do {
-            let page = try await transport.fetchCustomers(sort: sort, cursor: cursor)
-            guard isAuthorizedAdmin else { return }
-            if reset {
+            let page = try await transport.searchCustomers(
+                sort: sort,
+                cursor: cursor,
+                query: query.isEmpty ? nil : query
+            )
+            guard isAuthorizedAdmin, customerGeneration == generation else { return }
+            if reset || !sort.supportsCursorPagination {
                 customers = page.customers
             } else {
                 var existing = Set(customers.map(\.userID))
@@ -408,14 +476,74 @@ public final class AdminStore {
             customersNextCursor = sort.supportsCursorPagination ? page.nextCursor : nil
             errorMessage = nil
         } catch {
+            guard customerGeneration == generation else { return }
             handleDataError(error)
+        }
+    }
+
+    // MARK: - Customer management
+
+    public func loadCustomerDetail(userID: String) async {
+        guard isAuthorizedAdmin, !isPreview else { return }
+        if selectedCustomerID != userID {
+            selectedCustomerDetail = nil
+        }
+        selectedCustomerID = userID
+        customerActionMessage = nil
+        isLoadingCustomerDetail = true
+        defer { isLoadingCustomerDetail = false }
+        do {
+            let detail = try await transport.fetchCustomerDetail(userID: userID)
+            guard isAuthorizedAdmin, selectedCustomerID == userID else { return }
+            selectedCustomerDetail = detail
+            errorMessage = nil
+        } catch {
+            guard selectedCustomerID == userID else { return }
+            handleDataError(error)
+        }
+    }
+
+    public func clearCustomerDetail() {
+        selectedCustomerID = nil
+        selectedCustomerDetail = nil
+        customerActionMessage = nil
+    }
+
+    @discardableResult
+    public func performCustomerAction(
+        userID: String,
+        action: AdminCustomerAction
+    ) async -> Bool {
+        guard isAuthorizedAdmin, !isPreview, !isPerformingCustomerAction else { return false }
+        isPerformingCustomerAction = true
+        customerActionMessage = nil
+        errorMessage = nil
+        defer { isPerformingCustomerAction = false }
+        do {
+            let result = try await transport.performCustomerAction(userID: userID, action: action)
+            guard isAuthorizedAdmin else { return false }
+            let message = result.message?.isEmpty == false ? result.message! : action.successMessage
+            customerActionMessage = result.notice == "not_configured"
+                ? "\(message) Mail is not configured, so hand over the reset link out of band."
+                : message
+            if selectedCustomerID == userID {
+                if let detail = try? await transport.fetchCustomerDetail(userID: userID) {
+                    selectedCustomerDetail = detail
+                }
+            }
+            await refreshCustomers(reset: true)
+            return true
+        } catch {
+            handleDataError(error)
+            return false
         }
     }
 
     // MARK: - Pricing Policy & Step-Up Auth
 
     public func updatePricingPolicy(premiumPct: Double) async {
-        guard isAuthorizedAdmin, !isPreview else { return }
+        // The backend restricts both pricing mutations to the owner role.
+        guard isAuthorizedAdmin, isOwner, !isPreview else { return }
         isUpdatingPricing = true
         pricingStatusMessage = nil
         errorMessage = nil
@@ -439,7 +567,7 @@ public final class AdminStore {
     }
 
     public func applyPricing() async {
-        guard isAuthorizedAdmin, !isPreview else { return }
+        guard isAuthorizedAdmin, isOwner, !isPreview else { return }
         isUpdatingPricing = true
         pricingStatusMessage = nil
         errorMessage = nil
@@ -571,14 +699,21 @@ public final class AdminStore {
                 while !Task.isCancelled && socketGeneration == generation && isAuthorizedAdmin {
                     let text = try await link.receiveText()
                     let frame = AdminWebSocketFrame.decode(from: text)
-                    await handleWebSocketFrame(frame)
+                    try await handleWebSocketFrame(frame)
                 }
                 await link.close()
-                activeSocketLink = nil
+                if socketGeneration == generation {
+                    activeSocketLink = nil
+                }
             } catch is CancellationError {
+                if socketGeneration == generation {
+                    activeSocketLink = nil
+                }
                 return
             } catch let error as AdminError {
-                activeSocketLink = nil
+                if socketGeneration == generation {
+                    activeSocketLink = nil
+                }
                 if error.isSessionInvalidated {
                     await transport.resetLocalCookies()
                     transitionToSignedOut(clearPersisted: true, message: error.errorDescription, revoked: true)
@@ -593,7 +728,9 @@ public final class AdminStore {
                     await catchUpAfterGap(notifyNew: true)
                 }
             } catch {
-                activeSocketLink = nil
+                if socketGeneration == generation {
+                    activeSocketLink = nil
+                }
                 let delay = reconnectDelays[min(attempt, reconnectDelays.count - 1)]
                 attempt += 1
                 socketState = .reconnecting
@@ -602,11 +739,15 @@ public final class AdminStore {
         }
     }
 
-    private func handleWebSocketFrame(_ frame: AdminWebSocketFrame) async {
+    private func handleWebSocketFrame(_ frame: AdminWebSocketFrame) async throws {
         switch frame {
         case .subscribed(let channel):
             if channel == "admin" {
                 socketState = .connected
+                // Subscriptions have no replay. Pull the gap after every
+                // successful (re)subscribe; mergeEvents deduplicates against
+                // events already delivered over HTTP or the socket.
+                await catchUpAfterGap(notifyNew: true)
             }
         case .adminEvent(let event):
             mergeEvents([event], notifyNew: true)
@@ -620,6 +761,9 @@ public final class AdminStore {
             } else {
                 errorMessage = message
             }
+            // Leaving the receive loop triggers the normal backoff + catch-up
+            // path instead of waiting forever on a rejected subscription.
+            throw mapped
         case .ignored:
             break
         }
@@ -628,9 +772,12 @@ public final class AdminStore {
     private func catchUpAfterGap(notifyNew: Bool) async {
         let sinceID = sessionStore.maxSeenEventID()
         if let missed = try? await transport.fetchEvents(sinceID: sinceID, limit: 100) {
+            guard isAuthorizedAdmin else { return }
             mergeEvents(missed, notifyNew: notifyNew)
         }
+        guard isAuthorizedAdmin else { return }
         if let refreshedPulse = try? await transport.fetchPulse(window: selectedWindow) {
+            guard isAuthorizedAdmin else { return }
             pulse = refreshedPulse
             lastUpdatedAt = Date()
         }
@@ -672,8 +819,9 @@ public final class AdminStore {
             let unseen = fetched
                 .filter { $0.id > sinceID && !sessionStore.hasSeenEventID($0.id) }
                 .sorted { $0.id < $1.id }
+            let batch = Array(unseen.prefix(Self.maxNotificationsPerBackgroundWake))
 
-            for event in unseen.prefix(Self.maxNotificationsPerBackgroundWake) {
+            for event in batch {
                 let notification = ZDRAppNotificationEvent.adminEvent(
                     id: event.id,
                     kind: event.kind.rawValue,
@@ -684,13 +832,16 @@ public final class AdminStore {
                     rail: event.rail
                 )
                 await deliverer.deliver(notification, preferences: preferences)
-            }
-            for event in fetched {
+                // Acknowledge only events actually delivered this wake. A backlog beyond
+                // the per-wake cap stays unseen and is delivered on subsequent wakes.
                 sessionStore.recordSeenEventID(event.id)
             }
-            sessionStore.advanceMaxSeenEventID(maxID)
+            if unseen.count <= batch.count {
+                // Everything in the response was delivered or was already seen by WS.
+                sessionStore.advanceMaxSeenEventID(maxID)
+            }
             if isAuthorizedAdmin {
-                mergeEvents(fetched, notifyNew: false)
+                mergeEvents(batch, notifyNew: false)
             }
             return true
         } catch let error as AdminError {

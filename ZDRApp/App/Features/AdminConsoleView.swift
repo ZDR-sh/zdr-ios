@@ -60,17 +60,17 @@ struct AdminConsoleView: View {
     @State private var showApplyPricingConfirm = false
     @State private var stepUpSecret: String = ""
     @State private var stepUpMode: StepUpMode = .code
+    @State private var customerSearchText: String = ""
+    @State private var selectedCustomer: AdminCustomerSummary?
 
     enum StepUpMode: String, CaseIterable, Identifiable {
         case code
-        case password
         case recovery
 
         var id: String { rawValue }
         var label: String {
             switch self {
             case .code: return "Code"
-            case .password: return "Password"
             case .recovery: return "Recovery"
             }
         }
@@ -120,6 +120,19 @@ struct AdminConsoleView: View {
         .background(groupedListBackground)
         .navigationTitle(store.isAuthorizedAdmin ? "Admin" : "Operator sign-in")
         .navigationBarTitleDisplayMode(.inline)
+        .searchable(
+            text: $customerSearchText,
+            placement: .navigationBarDrawer(displayMode: .always),
+            prompt: Text("Search name or email")
+        )
+        .onSubmit(of: .search) {
+            Task { await store.searchCustomers(customerSearchText) }
+        }
+        .onChange(of: customerSearchText) { _, next in
+            if next.isEmpty {
+                Task { await store.searchCustomers("") }
+            }
+        }
         .toolbar {
             if store.isAuthorizedAdmin {
                 ToolbarItemGroup(placement: .topBarTrailing) {
@@ -185,6 +198,13 @@ struct AdminConsoleView: View {
         .sheet(item: $store.pendingStepUpAction) { _ in
             stepUpSheet
         }
+        .sheet(item: $selectedCustomer, onDismiss: { store.clearCustomerDetail() }) { customer in
+            NavigationStack {
+                AdminCustomerDetailView(store: store, summary: customer)
+            }
+            .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
+        }
     }
 
     internal func performRefresh() {
@@ -242,7 +262,7 @@ struct AdminConsoleView: View {
         stepUpSecret = ""
         Task {
             await store.completeStepUp(
-                password: mode == .password ? secret : nil,
+                password: nil,
                 code: mode == .code ? secret : nil,
                 recoveryCode: mode == .recovery ? secret : nil
             )
@@ -676,27 +696,44 @@ struct AdminConsoleView: View {
 
         Section("Customers") {
             if store.customers.isEmpty {
-                Text(store.isLoadingCustomers ? "Loading customers" : "No customers found.")
+                Text(
+                    store.isLoadingCustomers
+                        ? "Loading customers"
+                        : (store.customerSearchQuery.isEmpty ? "No customers found." : "No customers match this search.")
+                )
                     .font(.footnote)
                     .foregroundStyle(ZDRColor.inkSecondary)
             } else {
                 ForEach(store.customers) { customer in
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack {
-                            Text(customer.name.isEmpty ? customer.email : customer.name)
-                                .font(.subheadline.weight(.medium))
-                            Spacer()
-                            Text(formatEUR(customer.spend30dEur))
-                                .font(.subheadline.monospacedDigit())
+                    Button {
+                        store.clearCustomerDetail()
+                        selectedCustomer = customer
+                    } label: {
+                        HStack(spacing: ZDRSpacing.sm) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack {
+                                    Text(customer.name.isEmpty ? customer.email : customer.name)
+                                        .font(.subheadline.weight(.medium))
+                                    Spacer()
+                                    Text(formatEUR(customer.spend30dEur))
+                                        .font(.subheadline.monospacedDigit())
+                                }
+                                Text("\(customer.email) · \(customer.planCode ?? "payg")")
+                                    .font(.caption)
+                                    .foregroundStyle(ZDRColor.inkSecondary)
+                                    .lineLimit(1)
+                                Text("Bal \(formatEUR(customer.balanceEur)) · \(customer.requests30d.formatted(.number)) req 30d")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(ZDRColor.inkTertiary)
+                            }
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(ZDRColor.inkTertiary)
                         }
-                        Text("\(customer.email) · \(customer.planCode ?? "payg")")
-                            .font(.caption)
-                            .foregroundStyle(ZDRColor.inkSecondary)
-                            .lineLimit(1)
-                        Text("Bal \(formatEUR(customer.balanceEur)) · \(customer.requests30d.formatted(.number)) req 30d")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(ZDRColor.inkTertiary)
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("admin.customer.\(customer.userID)")
                 }
                 if store.customerSort.supportsCursorPagination, store.customersNextCursor != nil {
                     Button(action: performLoadMoreCustomers) {
@@ -750,30 +787,37 @@ struct AdminConsoleView: View {
         .listRowBackground(groupedRowBackground)
 
         Section("Policy controls") {
-            HStack {
-                Text("Premium (pt)")
-                Spacer()
-                TextField("16.0", text: $premiumInput)
-                    .keyboardType(.decimalPad)
-                    .multilineTextAlignment(.trailing)
-                    .font(.body.monospacedDigit())
-                    .frame(maxWidth: 100)
-                    .accessibilityIdentifier("admin.premiumInput")
-            }
+            if store.isOwner {
+                HStack {
+                    Text("Premium (pt)")
+                    Spacer()
+                    TextField("16.0", text: $premiumInput)
+                        .keyboardType(.decimalPad)
+                        .multilineTextAlignment(.trailing)
+                        .font(.body.monospacedDigit())
+                        .frame(maxWidth: 100)
+                        .accessibilityIdentifier("admin.premiumInput")
+                }
 
-            Button(action: performSavePolicy) {
-                Text(store.isUpdatingPricing ? "Saving" : "Save policy")
-            }
-            .disabled(store.isUpdatingPricing)
-            .accessibilityIdentifier("admin.savePolicyButton")
+                Button(action: performSavePolicy) {
+                    Text(store.isUpdatingPricing ? "Saving" : "Save policy")
+                }
+                .disabled(store.isUpdatingPricing)
+                .accessibilityIdentifier("admin.savePolicyButton")
 
-            Button(role: .destructive) {
-                showApplyPricingConfirm = true
-            } label: {
-                Text("Apply pricing")
+                Button(role: .destructive) {
+                    showApplyPricingConfirm = true
+                } label: {
+                    Text("Apply pricing")
+                }
+                .disabled(store.isUpdatingPricing)
+                .accessibilityIdentifier("admin.applyPricingButton")
+            } else {
+                Text("Owner access is required to change pricing policy.")
+                    .font(.footnote)
+                    .foregroundStyle(ZDRColor.inkSecondary)
+                    .accessibilityIdentifier("admin.ownerOnlyPricingNote")
             }
-            .disabled(store.isUpdatingPricing)
-            .accessibilityIdentifier("admin.applyPricingButton")
 
             if let status = store.pricingStatusMessage, !status.isEmpty {
                 Text(status)
@@ -797,10 +841,7 @@ struct AdminConsoleView: View {
                     }
                     .pickerStyle(.segmented)
 
-                    if stepUpMode == .password {
-                        SecureField("Password", text: $stepUpSecret)
-                            .textContentType(.password)
-                    } else if stepUpMode == .recovery {
+                    if stepUpMode == .recovery {
                         TextField("Recovery code", text: $stepUpSecret)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
@@ -815,7 +856,7 @@ struct AdminConsoleView: View {
                     Button("Confirm", action: performStepUpConfirm)
                         .disabled(store.isUpdatingPricing || stepUpSecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 } footer: {
-                    Text("Pricing changes require step-up verification on the active admin session.")
+                    Text("Enter your authenticator or recovery code to confirm pricing changes. The owner role is required.")
                 }
             }
             .listStyle(.insetGrouped)
@@ -880,7 +921,7 @@ struct AdminConsoleView: View {
     private func severityColor(_ severity: String) -> Color {
         switch severity.lowercased() {
         case "critical", "error": return ZDRColor.dangerText
-        case "warning": return ZDRColor.warning
+        case "warning", "warn": return ZDRColor.warning
         default: return ZDRColor.inkPrimary
         }
     }

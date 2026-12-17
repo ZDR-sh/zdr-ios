@@ -48,12 +48,17 @@ private final class MockVoiceDictationBackend: VoiceDictationBackend, @unchecked
         let err = lock.withLock { () -> Error? in
             startCaptureCalls += 1
             self.callbacks = callbacks
+            // Emit .started before the call count becomes observable to the
+            // test, so events emitted immediately after startCaptureCalls > 0
+            // can never race ahead of the lifecycle's first event.
+            if startError == nil {
+                callbacks.onStarted()
+            }
             return startError
         }
         if let err {
             throw err
         }
-        callbacks.onStarted()
     }
 
     func finishAudioInput() async {

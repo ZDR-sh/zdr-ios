@@ -142,7 +142,14 @@ private actor FakeAdminTransport: AdminTransport {
     var eventsError: Error?
     var customerPages: [AdminCustomerPage] = [AdminCustomerPage(customers: [], nextCursor: nil)]
     var customerRequests: [(AdminCustomerSort, String?)] = []
+    var customerSearchRequests: [(AdminCustomerSort, String?, String?)] = []
     var customerError: Error?
+    var customerDetailResponse = AdminCustomerDetail(
+        person: AdminCustomerPerson(id: "u1", email: "alice@example.com", name: "Alice", staffRole: "user", status: "active", emailVerified: true)
+    )
+    var customerDetailError: Error?
+    var customerActionRequests: [(String, AdminCustomerAction)] = []
+    var customerActionError: Error?
     var policyError: Error?
     var policyResponse = AdminPricingPolicyResponse(premiumPct: 18, targetMarginPct: 48, floorMarginPct: 30)
     var applyError: Error?
@@ -161,6 +168,11 @@ private actor FakeAdminTransport: AdminTransport {
     }
     func setEventsQueue(_ q: [[AdminEvent]]) { eventsResponses = q }
     func setCustomerPages(_ p: [AdminCustomerPage]) { customerPages = p }
+    func setCustomerDetail(_ detail: AdminCustomerDetail, error: Error? = nil) {
+        customerDetailResponse = detail
+        customerDetailError = error
+    }
+    func setCustomerAction(error: Error? = nil) { customerActionError = error }
     func setPolicy(error: Error? = nil, response: AdminPricingPolicyResponse? = nil) {
         policyError = error
         if let response { policyResponse = response }
@@ -210,6 +222,21 @@ private actor FakeAdminTransport: AdminTransport {
         if let customerError { throw customerError }
         if customerPages.count > 1 { return customerPages.removeFirst() }
         return customerPages.first ?? AdminCustomerPage(customers: [])
+    }
+    func searchCustomers(sort: AdminCustomerSort, cursor: String?, query: String?) async throws -> AdminCustomerPage {
+        customerSearchRequests.append((sort, cursor, query))
+        if let customerError { throw customerError }
+        if customerPages.count > 1 { return customerPages.removeFirst() }
+        return customerPages.first ?? AdminCustomerPage(customers: [])
+    }
+    func fetchCustomerDetail(userID: String) async throws -> AdminCustomerDetail {
+        if let customerDetailError { throw customerDetailError }
+        return customerDetailResponse
+    }
+    func performCustomerAction(userID: String, action: AdminCustomerAction) async throws -> AdminCustomerActionResult {
+        customerActionRequests.append((userID, action))
+        if let customerActionError { throw customerActionError }
+        return AdminCustomerActionResult(notice: "queued")
     }
     func updatePricingPolicy(premiumPct: Double) async throws -> AdminPricingPolicyResponse {
         if let policyError { throw policyError }
@@ -734,7 +761,10 @@ struct Wave124AdminAndGATests {
         }
         #expect(!store.isAuthorizedAdmin)
         #expect(store.socketState == .revoked)
-        #expect(notified == [20, 21]) // Historical 10 NOT notified; duplicate 20 deduped!
+        // Historical 10 was not notified and duplicate 20 was deduped. Catch-up
+        // can surface the newer 21 before the live duplicate 20, so order is
+        // not significant for this cross-path delivery assertion.
+        #expect(notified.sorted() == [20, 21])
         #expect(authChanges == [true, false])
         #expect(sessionStore.loadCredentials() == nil && sessionStore.maxSeenEventID() == 0)
 
@@ -946,5 +976,149 @@ struct Wave124AdminAndGATests {
         #expect(!coord.isAdminAuthorized)
         await coord.restoreAdminSessionIfStored()
         #expect(await coord.pollAdminEventsInBackground() == false)
+    }
+
+    @Test("Background poll drains more than ten pending admin events across wakes without skipping")
+    @MainActor
+    func backgroundPollDrainsBacklogAcrossWakes() async {
+        let kc = InMemoryKeychainStorage()
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let transport = FakeAdminTransport()
+        let events = (101...112).reversed().map {
+            AdminEvent(id: Int64($0), kind: .depositCredited, title: "Event \($0)")
+        }
+        await transport.setEventsQueue([events])
+        let sessionStore = AdminSessionStore(keychain: kc, userDefaults: defaults)
+        sessionStore.saveCredentials(AdminSessionCredentials(sessionCookie: "s", csrfCookie: "c"))
+        sessionStore.seedCursor(maxID: 100, knownIDs: [100])
+        let store = AdminStore(transport: transport, sessionStore: sessionStore, reconnectDelays: [.seconds(60)])
+        let deliverer = RecordingZDRNotificationDeliverer(initialStatus: .authorized)
+        let prefs = ZDRNotificationPreferences(isEnabled: true, notifyOnAdminEvents: true)
+
+        #expect(await store.pollEventsInBackground(deliverer: deliverer, preferences: prefs))
+        #expect(await deliverer.deliveredEvents.count == 10)
+        #expect(sessionStore.maxSeenEventID() == 110)
+        #expect(!sessionStore.hasSeenEventID(111))
+        #expect(!sessionStore.hasSeenEventID(112))
+
+        #expect(await store.pollEventsInBackground(deliverer: deliverer, preferences: prefs))
+        #expect(await deliverer.deliveredEvents.count == 12)
+        #expect(sessionStore.maxSeenEventID() == 112)
+        let requests = await transport.eventsRequests
+        #expect(requests.count == 2)
+        #expect(requests[0].0 == 100)
+        #expect(requests[1].0 == 110)
+        store.resetForBurn()
+    }
+
+    @Test("Foreground resume catches up missed admin events and refreshes pulse")
+    @MainActor
+    func foregroundResumeCatchesUpMissedEventsAndPulse() async {
+        let kc = InMemoryKeychainStorage()
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let transport = FakeAdminTransport()
+        await transport.setEventsQueue([[AdminEvent(id: 10, kind: .depositCredited, title: "Seed")]])
+        let sessionStore = AdminSessionStore(keychain: kc, userDefaults: defaults)
+        let store = AdminStore(transport: transport, sessionStore: sessionStore, reconnectDelays: [.seconds(60)])
+        await store.signIn(email: "o@zdr.sh", password: "pw")
+        #expect(store.isAuthorizedAdmin)
+        #expect(store.events.map(\.id) == [10])
+
+        await transport.setEventsQueue([[
+            AdminEvent(id: 12, kind: .paymentDisputed, title: "Newest"),
+            AdminEvent(id: 11, kind: .depositCredited, title: "Missed"),
+            AdminEvent(id: 10, kind: .depositCredited, title: "Seed")
+        ]])
+        await transport.setPulse(AdminPulseResponse(window: "7d-refreshed"))
+
+        store.setSceneActive(false)
+        store.setSceneActive(true)
+        for _ in 0..<300 where !(store.events.contains(where: { $0.id == 12 })
+            && store.pulse?.window == "7d-refreshed") {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(Array(store.events.map(\.id).prefix(3)) == [12, 11, 10])
+        #expect(store.pulse?.window == "7d-refreshed")
+        let requests = await transport.eventsRequests
+        #expect(requests.contains(where: { $0.0 == 10 && $0.1 == 100 }))
+        store.resetForBurn()
+    }
+
+    @Test("Customer directory search, detail loading, and operator management actions")
+    @MainActor
+    func customerDirectorySearchDetailAndActions() async {
+        let kc = InMemoryKeychainStorage()
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let transport = FakeAdminTransport()
+        let summary = AdminCustomerSummary(
+            userID: "usr-1",
+            email: "alice@example.com",
+            name: "Alice",
+            planCode: "pro",
+            balanceEur: 42,
+            spend30dEur: 17.5,
+            requests30d: 120
+        )
+        await transport.setCustomerPages([AdminCustomerPage(customers: [summary], nextCursor: "next")])
+        await transport.setCustomerDetail(AdminCustomerDetail(
+            person: AdminCustomerPerson(
+                id: "usr-1",
+                email: "alice@example.com",
+                name: "Alice",
+                staffRole: "user",
+                status: "active",
+                emailVerified: true
+            ),
+            account: AdminCustomerAccountDetail(
+                name: "Alice",
+                kind: "personal",
+                accountStatus: "active",
+                wallet: AdminCustomerWallet(balanceEur: 42, holdsEur: 1),
+                limits: AdminCustomerLimits(concurrency: 4, rpm: 60, dailyCapNano: nil, monthlyCapNano: nil)
+            ),
+            mfa: AdminCustomerMFA(totp: true, passkeys: 1),
+            keys: AdminCustomerKeysSummary(total: 3, active: 2, revoked: 1),
+            usage30d: AdminCustomerUsage(requests: 120, spendEur: 17.5, inTokens: 1000, outTokens: 500)
+        ))
+        let store = AdminStore(transport: transport, sessionStore: AdminSessionStore(keychain: kc, userDefaults: defaults), reconnectDelays: [.seconds(60)])
+        await store.signIn(email: "o@zdr.sh", password: "pw")
+
+        await store.searchCustomers("  alice  ")
+        #expect(store.customerSearchQuery == "alice")
+        #expect(store.customers.map(\.userID) == ["usr-1"])
+        #expect(await transport.customerSearchRequests.last?.2 == "alice")
+
+        await store.loadCustomerDetail(userID: "usr-1")
+        #expect(store.selectedCustomerDetail?.person.email == "alice@example.com")
+        #expect(store.selectedCustomerDetail?.account?.wallet.balanceEur == 42)
+        #expect(store.selectedCustomerDetail?.keys.active == 2)
+        #expect(store.selectedCustomerDetail?.usage30d.requests == 120)
+
+        #expect(await store.performCustomerAction(userID: "usr-1", action: .suspend(reason: "abuse")))
+        #expect(store.customerActionMessage == "Customer suspended.")
+        #expect(await store.performCustomerAction(userID: "usr-1", action: .unsuspend))
+        #expect(await store.performCustomerAction(userID: "usr-1", action: .logoutAll))
+        #expect(await store.performCustomerAction(userID: "usr-1", action: .resendVerification))
+        #expect(await store.performCustomerAction(userID: "usr-1", action: .verify(reason: "checked")))
+        #expect(await store.performCustomerAction(userID: "usr-1", action: .resetFactors(reason: "lost", acknowledgeNoNotice: true)))
+        #expect(await store.performCustomerAction(userID: "usr-1", action: .setRole(role: "support")))
+        #expect(await store.performCustomerAction(
+            userID: "usr-1",
+            action: .setLimits(concurrency: 4, rpm: 60, dailyCapNano: nil, monthlyCapNano: nil)
+        ))
+        let recorded = await transport.customerActionRequests
+        #expect(recorded.count == 8)
+        #expect(recorded[0].0 == "usr-1")
+        #expect(recorded[0].1 == .suspend(reason: "abuse"))
+        #expect(recorded[7].1.method == "PUT")
+        #expect(recorded[7].1.path(userID: "usr-1") == "/api/admin/customers/usr-1/limits")
+
+        await transport.setCustomerAction(error: AdminError.forbidden(code: "stepup_required", message: "Confirm your identity."))
+        #expect(await store.performCustomerAction(userID: "usr-1", action: .unsuspend) == false)
+        #expect(store.errorMessage == "Confirm your identity.")
+        store.resetForBurn()
     }
 }

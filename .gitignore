@@ -23,6 +23,7 @@ build/
 *.dSYM
 *.xcresult
 *.log
+__pycache__/
 
 # Local secrets & signing overrides
 *.p12

@@ -1104,7 +1104,8 @@ struct Build16VoiceNotificationsReleaseAndFixesTests {
         #expect(updateNormal.route == .appUpdate)
         #expect(imageEvent.categoryIdentifier == ZDRNotificationCategory.image)
         #expect(approvalEvent.categoryIdentifier == ZDRNotificationCategory.approval)
-        #expect(hostedDoneEvent.categoryIdentifier == ZDRNotificationCategory.reply)
+        #expect(hostedApprovalEvent.categoryIdentifier == LocalHostedAgentNotifier.approvalCategory)
+        #expect(hostedDoneEvent.categoryIdentifier == LocalHostedAgentNotifier.runCategory)
         #expect(updateNormal.categoryIdentifier == ZDRNotificationCategory.update)
 
         let allPayloads = [
@@ -1145,7 +1146,7 @@ struct Build16VoiceNotificationsReleaseAndFixesTests {
         #expect(snap.categories.contains(LocalHostedAgentNotifier.approvalCategory))
         #expect(snap.categories.contains(LocalHostedAgentNotifier.runCategory))
         #expect(snap.requests[0].content.interruptionLevel == .active)
-        #expect(snap.requests[1].content.interruptionLevel == .active)
+        #expect(snap.requests[1].content.interruptionLevel == .timeSensitive)
 
         // Burn wipe removes pending & delivered
         await deliverer.removeAllDeliveredAndPending()

@@ -163,10 +163,27 @@ public protocol AdminTransport: Sendable {
     func fetchOverview() async throws -> AdminOverview
     func fetchEconomics() async throws -> AdminEconomics
     func fetchCustomers(sort: AdminCustomerSort, cursor: String?) async throws -> AdminCustomerPage
+    func searchCustomers(sort: AdminCustomerSort, cursor: String?, query: String?) async throws -> AdminCustomerPage
+    func fetchCustomerDetail(userID: String) async throws -> AdminCustomerDetail
+    func performCustomerAction(userID: String, action: AdminCustomerAction) async throws -> AdminCustomerActionResult
     func updatePricingPolicy(premiumPct: Double) async throws -> AdminPricingPolicyResponse
     func applyPricing() async throws -> AdminPricingApplyResponse
     func openEventStream() async throws -> any AdminWebSocketLink
     func resetLocalCookies() async
+}
+
+public extension AdminTransport {
+    func searchCustomers(sort: AdminCustomerSort, cursor: String?, query: String?) async throws -> AdminCustomerPage {
+        try await fetchCustomers(sort: sort, cursor: cursor)
+    }
+
+    func fetchCustomerDetail(userID: String) async throws -> AdminCustomerDetail {
+        throw AdminError.offline("Customer details are unavailable.")
+    }
+
+    func performCustomerAction(userID: String, action: AdminCustomerAction) async throws -> AdminCustomerActionResult {
+        throw AdminError.offline("Customer actions are unavailable.")
+    }
 }
 
 // MARK: - HTTP + WebSocket Implementation
@@ -236,7 +253,10 @@ public actor AdminHTTPTransport: AdminTransport {
         let body = try encoder.encode(Body(email: email.trimmingCharacters(in: .whitespacesAndNewlines), password: password))
         let data = try await perform(path: "/api/auth/login", method: "POST", body: body)
         if data.isEmpty { return AdminAuthLoginResponse() }
-        return (try? decoder.decode(AdminAuthLoginResponse.self, from: data)) ?? AdminAuthLoginResponse()
+        guard let decoded = try? decoder.decode(AdminAuthLoginResponse.self, from: data) else {
+            throw AdminError.invalidResponse
+        }
+        return decoded
     }
 
     public func submitMFA(code: String?, recoveryCode: String?) async throws -> AdminAuthLoginResponse {
@@ -250,7 +270,10 @@ public actor AdminHTTPTransport: AdminTransport {
         // Live zdr.sh v7.122.0 serves MFA verification at POST /api/auth/login/mfa.
         let data = try await perform(path: "/api/auth/login/mfa", method: "POST", body: body)
         if data.isEmpty { return AdminAuthLoginResponse() }
-        return (try? decoder.decode(AdminAuthLoginResponse.self, from: data)) ?? AdminAuthLoginResponse()
+        guard let decoded = try? decoder.decode(AdminAuthLoginResponse.self, from: data) else {
+            throw AdminError.invalidResponse
+        }
+        return decoded
     }
 
     public func stepUp(password: String?, code: String?, recoveryCode: String?) async throws {
@@ -341,6 +364,52 @@ public actor AdminHTTPTransport: AdminTransport {
         return decoded
     }
 
+    public func searchCustomers(
+        sort: AdminCustomerSort,
+        cursor: String?,
+        query: String?
+    ) async throws -> AdminCustomerPage {
+        var items = [URLQueryItem(name: "sort", value: sort.rawValue)]
+        if sort.supportsCursorPagination,
+           let trimmed = cursor?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmed.isEmpty {
+            items.append(URLQueryItem(name: "cursor", value: trimmed))
+        }
+        if let text = query?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+            items.append(URLQueryItem(name: "q", value: text))
+        }
+        let data = try await perform(path: "/api/admin/customers", method: "GET", query: items)
+        guard let decoded = try? decoder.decode(AdminCustomerPage.self, from: data) else {
+            throw AdminError.invalidResponse
+        }
+        return decoded
+    }
+
+    public func fetchCustomerDetail(userID: String) async throws -> AdminCustomerDetail {
+        let encoded = userID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? userID
+        let data = try await perform(path: "/api/admin/customers/\(encoded)", method: "GET")
+        guard let decoded = try? decoder.decode(AdminCustomerDetail.self, from: data) else {
+            throw AdminError.invalidResponse
+        }
+        return decoded
+    }
+
+    public func performCustomerAction(
+        userID: String,
+        action: AdminCustomerAction
+    ) async throws -> AdminCustomerActionResult {
+        let data = try await perform(
+            path: action.path(userID: userID),
+            method: action.method,
+            body: try action.body()
+        )
+        if data.isEmpty { return AdminCustomerActionResult() }
+        // Some customer actions answer a person record rather than the action
+        // envelope. Only optional notice/reset fields are read here; a missing
+        // shape is not an error once the server has returned 2xx.
+        return (try? decoder.decode(AdminCustomerActionResult.self, from: data)) ?? AdminCustomerActionResult()
+    }
+
     public func updatePricingPolicy(premiumPct: Double) async throws -> AdminPricingPolicyResponse {
         struct Body: Encodable {
             let premiumPct: Double
@@ -351,15 +420,19 @@ public actor AdminHTTPTransport: AdminTransport {
         let body = try encoder.encode(Body(premiumPct: premiumPct))
         let data = try await perform(path: "/api/admin/pricing/policy", method: "PUT", body: body)
         if data.isEmpty { return AdminPricingPolicyResponse(premiumPct: premiumPct) }
-        return (try? decoder.decode(AdminPricingPolicyResponse.self, from: data))
-            ?? AdminPricingPolicyResponse(premiumPct: premiumPct)
+        guard let decoded = try? decoder.decode(AdminPricingPolicyResponse.self, from: data) else {
+            throw AdminError.invalidResponse
+        }
+        return decoded
     }
 
     public func applyPricing() async throws -> AdminPricingApplyResponse {
         let data = try await perform(path: "/api/admin/pricing/apply", method: "POST", body: nil)
         if data.isEmpty { return AdminPricingApplyResponse(status: "ok") }
-        return (try? decoder.decode(AdminPricingApplyResponse.self, from: data))
-            ?? AdminPricingApplyResponse(status: "ok")
+        guard let decoded = try? decoder.decode(AdminPricingApplyResponse.self, from: data) else {
+            throw AdminError.invalidResponse
+        }
+        return decoded
     }
 
     // MARK: WebSocket
@@ -690,6 +763,16 @@ public struct URLSessionAdminWebSocketConnector: AdminWebSocketConnector, Sendab
         request.timeoutInterval = 30
         request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
         request.setValue("ios", forHTTPHeaderField: "X-ZDR-Client")
+        // The gateway requires a same-origin Origin header on the WebSocket
+        // handshake; native URLSession does not consistently synthesize it.
+        if let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+           let scheme = components.scheme?.lowercased(),
+           let host = components.host {
+            let originScheme = scheme == "wss" ? "https" : "http"
+            let hostPart = host.contains(":") ? "[\(host)]" : host
+            let portPart = components.port.map { ":\($0)" } ?? ""
+            request.setValue("\(originScheme)://\(hostPart)\(portPart)", forHTTPHeaderField: "Origin")
+        }
         let task = session.webSocketTask(with: request)
         task.resume()
         return URLSessionAdminWebSocketLink(session: session, task: task, delegate: delegate)

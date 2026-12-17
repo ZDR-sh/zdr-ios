@@ -1,0 +1,193 @@
+#!/usr/bin/env bash
+# Archive, sign, export, upload and publish ZDR.sh iOS to TestFlight.
+#
+# Defaults to a local archive + signed IPA export (no network upload).
+# Use --upload to submit the IPA to App Store Connect, --publish to set the
+# TestFlight "What to Test" notes, attach the external group and submit Beta
+# App Review, and --wait to block until both internal and external TestFlight
+# states report IN_BETA_TESTING.
+#
+# Usage: scripts/release.sh [--skip-tests] [--no-ui-tests] [--notes-file PATH]
+#        scripts/release.sh [--upload | --publish | --wait]
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+TEAM_ID="${TEAM_ID:-NRS42SY5W7}"
+SIGNING_IDENTITY="${SIGNING_IDENTITY:-Apple Distribution: Alessandro Viti (NRS42SY5W7)}"
+RUN_TESTS=1
+RUN_UI_TESTS=1
+UPLOAD=0
+PUBLISH=0
+WAIT_READY=0
+NOTES_FILE=""
+PROCESSING_TIMEOUT="${PROCESSING_TIMEOUT:-900}"
+REVIEW_TIMEOUT="${REVIEW_TIMEOUT:-2400}"
+POLL_INTERVAL="${POLL_INTERVAL:-15}"
+
+usage() {
+  sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --upload) UPLOAD=1 ;;
+    --publish) PUBLISH=1; UPLOAD=1 ;;
+    --wait) WAIT_READY=1; PUBLISH=1; UPLOAD=1 ;;
+    --skip-tests) RUN_TESTS=0 ;;
+    --no-ui-tests) RUN_UI_TESTS=0 ;;
+    --notes-file) NOTES_FILE="${2:?--notes-file requires a path}"; shift ;;
+    --help|-h) usage; exit 0 ;;
+    *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
+  esac
+  shift
+done
+MARKETING_VERSION="$(xcodebuild -project ZDRApp.xcodeproj -scheme ZDRApp -showBuildSettings -configuration Release 2>/dev/null | awk '/^ +MARKETING_VERSION = / { print $3; exit }')"
+BUILD_NUMBER="$(xcodebuild -project ZDRApp.xcodeproj -scheme ZDRApp -showBuildSettings -configuration Release 2>/dev/null | awk '/^ +CURRENT_PROJECT_VERSION = / { print $3; exit }')"
+if [[ -z "$MARKETING_VERSION" || -z "$BUILD_NUMBER" ]]; then
+  echo "Could not read MARKETING_VERSION / CURRENT_PROJECT_VERSION from ZDRApp.xcodeproj." >&2
+  exit 1
+fi
+NOTES_FILE="${NOTES_FILE:-$ROOT/docs/release-notes/$MARKETING_VERSION-$BUILD_NUMBER.md}"
+WORK="${WORK:-$ROOT/build/release/$MARKETING_VERSION-$BUILD_NUMBER}"
+
+echo "==> Release ZDR.sh iOS $MARKETING_VERSION ($BUILD_NUMBER)"
+echo "==> Artifacts: $WORK"
+
+preflight() {
+  echo "==> Preflight"
+  xcodebuild -version
+  security find-identity -v -p codesigning | grep -F "$SIGNING_IDENTITY" >/dev/null || {
+    echo "Missing signing identity: $SIGNING_IDENTITY" >&2
+    exit 1
+  }
+  if [[ ! -f "$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID:-2RZTU626SV}.p8" && -z "${ASC_PRIVATE_KEY:-}" ]]; then
+    echo "warning: App Store Connect API key not found in default location; upload may require ASC_PRIVATE_KEY." >&2
+  fi
+  local profiles="${ZDR_PROVISIONING_PROFILES:-$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles}"
+  for profile in "ZDR iOS App Store" "ZDR Live Activity App Store"; do
+    local found=0
+    for file in "$profiles"/*.mobileprovision; do
+      if security cms -D -i "$file" 2>/dev/null | plutil -extract Name raw - 2>/dev/null | grep -qxF "$profile"; then
+        found=1
+        break
+      fi
+    done
+    if [[ "$found" != "1" ]]; then
+      echo "warning: provisioning profile '$profile' not found in $profiles" >&2
+    fi
+  done
+}
+
+run_tests() {
+  echo "==> Running pre-release tests (logs in $WORK/tests)"
+  mkdir -p "$WORK/tests"
+  local sim_id="${ZDR_SIMULATOR_ID:-}"
+  if [[ -z "$sim_id" ]]; then
+    sim_id="$(xcrun simctl list devices available -json | python3 -c 'import json,sys
+d = json.load(sys.stdin)
+rows = [(runtime, dev) for runtime, devs in d["devices"].items() if "iOS" in runtime for dev in devs if dev.get("isAvailable") and "iPhone 18 Pro" in dev.get("name", "")]
+print(rows[0][1]["udid"] if rows else "")')"
+  fi
+  if [[ -z "$sim_id" ]]; then
+    echo "No available iPhone 18 Pro simulator; set ZDR_SIMULATOR_ID." >&2
+    exit 1
+  fi
+  (cd Packages/ZDRKit && xcodebuild -scheme ZDRKit-Package -destination "platform=iOS Simulator,id=$sim_id" CODE_SIGNING_ALLOWED=NO test) | tee "$WORK/tests/ZDRKit-Package.log"
+  local flags=( -project ZDRApp.xcodeproj -scheme ZDRApp -destination "platform=iOS Simulator,id=$sim_id" CODE_SIGNING_ALLOWED=NO )
+  if [[ "$RUN_UI_TESTS" == "1" ]]; then
+    xcodebuild "${flags[@]}" -parallel-testing-enabled YES -maximum-concurrent-test-simulator-destinations 2 \
+      -only-testing:ZDRAppTests -only-testing:ZDRAppUITests test | tee "$WORK/tests/ZDRApp.log"
+  else
+    xcodebuild "${flags[@]}" -only-testing:ZDRAppTests test | tee "$WORK/tests/ZDRAppTests.log"
+  fi
+}
+
+preflight
+if [[ "$RUN_TESTS" == "1" ]]; then run_tests; fi
+
+rm -rf "$WORK/ZDRApp.xcarchive" "$WORK/export" "$WORK/dd" "$WORK/archive.log" "$WORK/export.log" "$WORK/upload.log" "$WORK/validate.log"
+mkdir -p "$WORK"
+
+echo "==> Archiving (Release, generic iOS)"
+xcodebuild archive \
+  -project ZDRApp.xcodeproj \
+  -scheme ZDRApp \
+  -configuration Release \
+  -destination 'generic/platform=iOS' \
+  -archivePath "$WORK/ZDRApp.xcarchive" \
+  -derivedDataPath "$WORK/dd" \
+  CODE_SIGN_STYLE=Manual \
+  DEVELOPMENT_TEAM="$TEAM_ID" \
+  CODE_SIGN_IDENTITY="$SIGNING_IDENTITY" \
+  VALIDATE_PRODUCT=YES > "$WORK/archive.log" 2>&1
+
+echo "==> Checking archive for Swift warnings"
+grep -E '\.swift:[0-9]+:[0-9]+: (warning|error):' "$WORK/archive.log" | sort -u > "$WORK/swift-diagnostics.txt" || true
+if [[ -s "$WORK/swift-diagnostics.txt" ]]; then
+  echo "warning: Swift diagnostics found; review $WORK/swift-diagnostics.txt" >&2
+  cat "$WORK/swift-diagnostics.txt"
+else
+  echo "No Swift warnings/errors."
+fi
+
+APP="$WORK/ZDRApp.xcarchive/Products/Applications/ZDRApp.app"
+EXT="$APP/PlugIns/ZDRLiveActivityExtension.appex"
+echo "==> Verifying signed archive"
+/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' -c 'Print :CFBundleShortVersionString' -c 'Print :CFBundleVersion' -c 'Print :ITSAppUsesNonExemptEncryption' "$APP/Info.plist" | tee "$WORK/info-check.txt"
+codesign --verify --deep --strict --verbose=2 "$APP" 2>&1 | tee "$WORK/codesign-verify.log"
+test -f "$APP/embedded.mobileprovision"
+test -f "$EXT/embedded.mobileprovision"
+echo "App profile: $(security cms -D -i "$APP/embedded.mobileprovision" 2>/dev/null | plutil -extract Name raw - 2>/dev/null || true)"
+echo "Extension profile: $(security cms -D -i "$EXT/embedded.mobileprovision" 2>/dev/null | plutil -extract Name raw - 2>/dev/null || true)"
+
+echo "==> Exporting signed IPA"
+rm -rf "$WORK/export"
+mkdir -p "$WORK/export"
+xcodebuild -exportArchive \
+  -archivePath "$WORK/ZDRApp.xcarchive" \
+  -exportOptionsPlist "$ROOT/scripts/ExportOptions.plist" \
+  -exportPath "$WORK/export" > "$WORK/export.log" 2>&1
+IPA="$WORK/export/ZDRApp.ipa"
+test -s "$IPA"
+ls -lh "$IPA"
+
+if [[ "$UPLOAD" != "1" ]]; then
+  echo "==> Local release artifacts ready: $WORK"
+  echo "==> Re-run with --upload --publish --wait to ship to TestFlight."
+  exit 0
+fi
+
+export ASC_KEY_ID="${ASC_KEY_ID:-2RZTU626SV}"
+export ASC_ISSUER_ID="${ASC_ISSUER_ID:-9ff5e1ba-95c4-4b9b-9efb-96ead98d43b9}"
+export ASC_PRIVATE_KEY="${ASC_PRIVATE_KEY:-$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8}"
+
+echo "==> Validating IPA with App Store Connect"
+xcrun altool --validate-app --type ios --file "$IPA" \
+  --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID" 2>&1 | tee "$WORK/validate.log"
+
+echo "==> Uploading IPA to App Store Connect"
+xcrun altool --upload-app --type ios --file "$IPA" \
+  --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID" 2>&1 | tee "$WORK/upload.log"
+
+echo "==> Waiting for App Store Connect processing"
+python3 "$ROOT/scripts/asc.py" wait --version "$BUILD_NUMBER" --mode processing --timeout "$PROCESSING_TIMEOUT" --interval "$POLL_INTERVAL" | tee "$WORK/processing.log"
+
+if [[ "$PUBLISH" == "1" ]]; then
+  PUBLISH_ARGS=(--version "$BUILD_NUMBER")
+  if [[ -f "$NOTES_FILE" ]]; then
+    PUBLISH_ARGS+=(--whats-new-file "$NOTES_FILE")
+  else
+    echo "warning: notes file $NOTES_FILE not found; publishing without What to Test notes." >&2
+  fi
+  echo "==> Publishing TestFlight metadata, external group and Beta App Review"
+  python3 "$ROOT/scripts/asc.py" publish "${PUBLISH_ARGS[@]}" | tee "$WORK/publish.log"
+fi
+
+if [[ "$WAIT_READY" == "1" ]]; then
+  echo "==> Waiting for TestFlight beta review and external distribution"
+  python3 "$ROOT/scripts/asc.py" wait --version "$BUILD_NUMBER" --mode testflight --timeout "$REVIEW_TIMEOUT" --interval "$POLL_INTERVAL" | tee "$WORK/testflight-ready.log"
+fi
+
+echo "==> Done. Verify independently with: scripts/asc.py status --version $BUILD_NUMBER"
