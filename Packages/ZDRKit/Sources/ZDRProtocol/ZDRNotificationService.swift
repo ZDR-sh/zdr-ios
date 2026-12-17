@@ -423,10 +423,18 @@ public enum ZDRAppNotificationEvent: Sendable, Equatable {
                 body = fallbackBody
             }
             let normalizedSeverity = severity.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            // Every sale and deposit is money arriving: alert even under Focus,
+            // not only disputes and provider warnings. The app also carries the
+            // Time Sensitive Notifications entitlement since Build 22.
+            let isMoneyMovement = kind == AdminEventKind.depositDetected.rawValue
+                || kind == AdminEventKind.depositCredited.rawValue
+                || kind == AdminEventKind.planActivated.rawValue
+                || kind == AdminEventKind.planRenewed.rawValue
             let isUrgent = normalizedSeverity == "critical"
                 || normalizedSeverity == "error"
                 || kind == AdminEventKind.paymentDisputed.rawValue
                 || kind == AdminEventKind.providerWarning.rawValue
+                || isMoneyMovement
             return RenderedPayload(
                 identifier: dedupIdentifier,
                 title: safeTitle,

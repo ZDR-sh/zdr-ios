@@ -987,7 +987,7 @@ struct SettingsSheetView: View {
                     Toggle(isOn: $coordinator.notificationPreferences.notifyOnAdminEvents) {
                         HStack(spacing: ZDRSpacing.sm) {
                             rowIcon("shield")
-                            Text("Admin alerts")
+                            Text("Sales, deposits & admin alerts")
                                 .font(.body)
                                 .foregroundStyle(ZDRColor.inkPrimary)
                         }

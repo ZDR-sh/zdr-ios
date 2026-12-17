@@ -128,6 +128,12 @@ final class ZDRAppSessionController {
         coordinator.onAdminAuthorizationChanged = { [weak self] authorized in
             if authorized {
                 self?.adminRefreshScheduler.scheduleNextRefresh()
+                if !Self.isUnitTestingHost() {
+                    Task { @MainActor [weak self] in
+                        await self?.coordinator.enableAdminAlertsOnFirstAuthorization()
+                        self?.registerForAdminPushIfAuthorized()
+                    }
+                }
             } else {
                 self?.adminRefreshScheduler.cancelRefresh()
             }
@@ -256,8 +262,40 @@ final class ZDRAppSessionController {
         hasBootstrapped = true
         Task {
             await coordinator.refreshNotificationAuthorizationStatus()
+            registerForAdminPushIfAuthorized()
             await coordinator.checkForAppUpdates()
         }
+    }
+
+    /// Registers with APNs only once an admin session and notification
+    /// permission both exist. The delegate uploads the token to the gateway.
+    func registerForAdminPushIfAuthorized() {
+        #if canImport(UIKit)
+        guard !Self.isUnitTestingHost(),
+              !Self.isQASceneActive(arguments: processArgumentsProvider()),
+              coordinator.isAdminAuthorized,
+              coordinator.notificationAuthorizationState.canDeliverLocally else { return }
+        UIApplication.shared.registerForRemoteNotifications()
+        #endif
+    }
+
+    func registerAdminPushDevice(token: String) async {
+        guard coordinator.isAdminAuthorized else { return }
+        #if DEBUG
+        let environment = "sandbox"
+        #else
+        let environment = "production"
+        #endif
+        #if canImport(UIKit)
+        let deviceName = UIDevice.current.name
+        #else
+        let deviceName: String? = nil
+        #endif
+        _ = await coordinator.registerAdminPushDevice(
+            token: token,
+            environment: environment,
+            deviceName: deviceName
+        )
     }
 
     func handleNotificationRoute(_ route: ZDRNotificationRoute) {
@@ -421,6 +459,7 @@ final class ZDRAppSessionController {
                 }
                 Task {
                     await coordinator.refreshNotificationAuthorizationStatus()
+                    self.registerForAdminPushIfAuthorized()
                     await coordinator.checkForAppUpdates()
                 }
             }
@@ -646,6 +685,7 @@ final class ZDRAppSessionController {
                 await coordinator.pollDeviceLoginNow()
                 Task {
                     await coordinator.refreshNotificationAuthorizationStatus()
+                    self.registerForAdminPushIfAuthorized()
                     await coordinator.checkForAppUpdates()
                 }
                 if let deferredURL = pendingIncomingURL {
@@ -750,13 +790,21 @@ struct ZDRApp: App {
             guard let controller else { return false }
             let success = await controller.coordinator.pollAdminEventsInBackground()
             // A BGTask launch can poll a valid stored admin session before foreground
-            // bootstrap sets `isAdminAuthorized`; reschedule on that verified success too.
-            if success || controller.coordinator.isAdminAuthorized {
+            // bootstrap sets `isAdminAuthorized`; reschedule on that verified success
+            // too. A transient network failure leaves the stored session intact, so
+            // keep the BG refresh chain alive; only a missing/invalidated session
+            // cancels it.
+            if success
+                || controller.coordinator.isAdminAuthorized
+                || controller.coordinator.hasStoredAdminSession() {
                 SystemAdminBackgroundRefreshScheduler.shared.scheduleNextRefresh()
             } else {
                 SystemAdminBackgroundRefreshScheduler.shared.cancelRefresh()
             }
             return success
+        }
+        ZDRAppNotificationDelegate.adminPushTokenHandler = { [weak controller] token in
+            await controller?.registerAdminPushDevice(token: token)
         }
         _sessionController = State(initialValue: controller)
     }

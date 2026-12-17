@@ -83,8 +83,8 @@ preflight() {
   done
   if ! security cms -D -i "$app_profile" 2>/dev/null \
       | plutil -extract Entitlements json -o - - 2>/dev/null \
-      | python3 -c 'import json,sys; raise SystemExit(0 if json.load(sys.stdin).get("com.apple.developer.usernotifications.time-sensitive") is True else 1)'; then
-    echo "The installed 'ZDR iOS App Store' profile lacks the Time Sensitive Notifications entitlement. Regenerate the profile for App ID sh.zdr.ios with USERNOTIFICATIONS_TIMESENSITIVE enabled and reinstall it." >&2
+      | python3 -c 'import json,sys; d=json.load(sys.stdin); raise SystemExit(0 if d.get("com.apple.developer.usernotifications.time-sensitive") is True and d.get("aps-environment") == "production" else 1)'; then
+    echo "The installed 'ZDR iOS App Store' profile lacks the Time Sensitive Notifications or Push Notifications (production) entitlement. Regenerate the profile for App ID sh.zdr.ios with USERNOTIFICATIONS_TIMESENSITIVE and PUSH_NOTIFICATIONS enabled and reinstall it." >&2
     exit 1
   fi
 }
@@ -156,6 +156,12 @@ if [[ "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.developer.usernotification
   exit 1
 fi
 echo "Time Sensitive Notifications entitlement: present"
+push_environment="$(/usr/libexec/PlistBuddy -c 'Print :aps-environment' "$WORK/entitlements.plist" 2>/dev/null || true)"
+if [[ "$push_environment" != "production" ]]; then
+  echo "Signed app has aps-environment='$push_environment' (expected production)" >&2
+  exit 1
+fi
+echo "Push Notifications entitlement: production"
 
 echo "==> Exporting signed IPA"
 rm -rf "$WORK/export"

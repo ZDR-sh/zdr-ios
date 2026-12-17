@@ -9,7 +9,7 @@ Native SwiftUI iOS 26+ agent chat, remote harness companion, hosted agent client
 - **Hosted agent:** First-class streaming conversation, connection state, turn cancellation, privacy-redacted local notifications, and host/Approve/Deny approvals with Face ID hold-to-confirm for high-risk actions. Notification actions tapped while locked or launching cold are retained and replayed once after unlock. The "Alerts on this device" toggle uses the app notification preference, and Time Sensitive Notifications can break through Focus for urgent approvals.
 - **Cloud Sandboxes:** Create and inspect Cloud Sandboxes and active running sessions; MicroVM features are generally available.
 - **Account Hub, Live Activities, Voice & Attachments:** Account usage and balances, Live Activities / Dynamic Island progress for active work, on-device multilingual dictation, markdown/code/diff rendering, generated images, and device actions.
-- **Operator console (admin):** Interactive owner/admin sign-in with password, authenticator, recovery code or passkey plus step-up verification; live pulse and rails, provider balances, Monero treasury, recent sales, event feed, customer directory with the full operator lifecycle (limits, entitlements, subscription, close/erase, invitations, create), outbound event-webhook management, and owner-only pricing controls. Real-time WebSocket plus `BGAppRefreshTask` local notifications cover admin events. See [`docs/ADMIN-API.md`](docs/ADMIN-API.md).
+- **Operator console (admin):** Interactive owner/admin sign-in with password, authenticator, recovery code or passkey plus step-up verification; live pulse and rails, provider balances, Monero treasury, recent sales, event feed, customer directory with the full operator lifecycle (limits, entitlements, subscription, close/erase, invitations, create), outbound event-webhook management, and owner-only pricing controls. Real-time WebSocket plus `BGAppRefreshTask` local notifications cover admin events; sale and deposit events (`deposit_detected`, `deposit_credited`, `plan_activated`, `plan_renewed`) are also delivered by APNs as Time Sensitive pushes when the app is suspended or closed. See [`docs/ADMIN-API.md`](docs/ADMIN-API.md).
 
 ## Requirements & Xcode Setup
 
@@ -22,10 +22,12 @@ Native SwiftUI iOS 26+ agent chat, remote harness companion, hosted agent client
 Debug configurations use automatic signing. **Release configurations use manual
 App Store distribution signing** with the per-target profiles `ZDR iOS App Store`
 (app) and `ZDR Live Activity App Store` (extension). This distinction matters
-when archiving: see [`docs/RELEASE.md`](docs/RELEASE.md). The app target also
-carries `com.apple.developer.usernotifications.time-sensitive` and the installed
-App Store profile was regenerated with that capability for Build 22; the release
-script fails fast if the profile or signed entitlement is missing.
+when archiving: see [`docs/RELEASE.md`](docs/RELEASE.md). The Release app target
+carries `com.apple.developer.usernotifications.time-sensitive` and
+`aps-environment=production` (Debug uses the development entitlements file).
+The installed App Store profile was regenerated with Time Sensitive and Push
+Notifications capabilities for Build 23; the release script fails fast if the
+profile or signed entitlements are missing.
 
 Open `ZDRApp.xcodeproj` in Xcode, select the `ZDRApp` scheme and an `iPhone 18 Pro`
 simulator or a provisioned iPhone, then Run. For signing, archive, export and
@@ -58,6 +60,7 @@ zdr-ios/
     ├── ADMIN-API.md                   # Backend admin/notification contract + coordination gaps
     ├── AUDIT-2026-12-17.md             # Build 21 audit and release record
     ├── AUDIT-2026-12-17-build22.md     # Build 22 follow-up audit, fixes and verification
+    ├── AUDIT-2026-12-17-build23.md     # Build 23 real-time sale/deposit alerts & fixes
     ├── APP-REVIEW-NOTES.md             # App Review walkthrough, demo access and privacy summary
     ├── DESIGN.md, SECURITY.md, AGENT-API.md, RFC-zdr-remote-v1.md
 ```
@@ -132,6 +135,8 @@ identity, profiles, and App Store Connect key are local.
 - [Admin console, notifications & backend coordination](docs/ADMIN-API.md)
 - [Release audit and verification record](docs/AUDIT-2026-12-17.md)
 - [Build 22 follow-up audit and verification](docs/AUDIT-2026-12-17-build22.md)
+- [Build 23 real-time admin alerts and fixes](docs/AUDIT-2026-12-17-build23.md)
+- [Production telemetry watch and proactive fix loop](docs/MONITORING.md)
 - [App Review notes and demo access](docs/APP-REVIEW-NOTES.md)
 - [Design specification](docs/DESIGN.md)
 - [Security & zero-retention architecture](docs/SECURITY.md)

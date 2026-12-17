@@ -275,17 +275,32 @@ public final class AdminStore {
         do {
             let response = try await transport.login(email: trimmedEmail, password: password)
             if response.mfaRequired {
+                // The first-factor login answer only says MFA is required; the
+                // passkey/TOTP capabilities are served by GET /me. Without this
+                // follow-up the MFA screen never offers "Use a passkey instead"
+                // for a passkey-only staff account.
+                var totpAvailable = response.mfa?.totp ?? true
+                var passkeyCount = response.mfa?.passkeys ?? 0
+                if response.mfa == nil, let me = try? await transport.fetchMe() {
+                    totpAvailable = me.mfa?.totp ?? totpAvailable
+                    passkeyCount = me.mfa?.passkeys ?? passkeyCount
+                }
                 authState = .mfaRequired(
                     email: trimmedEmail,
-                    totpAvailable: response.mfa?.totp ?? true,
-                    passkeyCount: response.mfa?.passkeys ?? 0
+                    totpAvailable: totpAvailable,
+                    passkeyCount: passkeyCount
                 )
                 return
             }
             await verifySessionAndActivate(isRestore: false)
         } catch let error as AdminError {
             if case .mfaRequired = error {
-                authState = .mfaRequired(email: trimmedEmail, totpAvailable: true, passkeyCount: 0)
+                let me = try? await transport.fetchMe()
+                authState = .mfaRequired(
+                    email: trimmedEmail,
+                    totpAvailable: me?.mfa?.totp ?? true,
+                    passkeyCount: me?.mfa?.passkeys ?? 0
+                )
             } else {
                 errorMessage = error.errorDescription
             }
@@ -1381,6 +1396,26 @@ public final class AdminStore {
             guard isAuthorizedAdmin else { return }
             pulse = refreshedPulse
             lastUpdatedAt = Date()
+        }
+    }
+
+    /// Registers this iPhone's APNs token against the current admin session so
+    /// the server can push every sale/deposit while the app is suspended.
+    /// Failures stay quiet: a later foreground or admin sign-in retries.
+    @discardableResult
+    public func registerPushDevice(token: String, environment: String, deviceName: String?) async -> Bool {
+        guard isAuthorizedAdmin, sessionStore.loadCredentials() != nil else { return false }
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        do {
+            try await transport.registerPushDevice(
+                token: trimmed,
+                environment: environment,
+                deviceName: deviceName
+            )
+            return true
+        } catch {
+            return false
         }
     }
 

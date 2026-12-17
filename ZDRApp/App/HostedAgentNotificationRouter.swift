@@ -157,6 +157,7 @@ final class HostedAgentNotificationRouter: NSObject, UNUserNotificationCenterDel
 @MainActor
 final class ZDRAppNotificationDelegate: NSObject, UIApplicationDelegate {
     static var adminBackgroundRefreshHandler: (@MainActor () async -> Bool)?
+    static var adminPushTokenHandler: (@MainActor (String) async -> Void)?
     private static var didRegisterAdminRefreshTask = false
 
     func application(
@@ -166,6 +167,24 @@ final class ZDRAppNotificationDelegate: NSObject, UIApplicationDelegate {
         HostedAgentNotificationRouter.shared.install()
         Self.registerAdminBackgroundRefreshIfNeeded()
         return true
+    }
+
+    func application(
+        _ application: UIApplication,
+        didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
+    ) {
+        let hex = deviceToken.map { String(format: "%02x", $0) }.joined()
+        Task { @MainActor in
+            await Self.adminPushTokenHandler?(hex)
+        }
+    }
+
+    func application(
+        _ application: UIApplication,
+        didFailToRegisterForRemoteNotificationsWithError error: Error
+    ) {
+        // A simulator without a push-capable profile, or an offline device,
+        // simply retries on the next foreground/admin authorization.
     }
 
     static func registerAdminBackgroundRefreshIfNeeded() {

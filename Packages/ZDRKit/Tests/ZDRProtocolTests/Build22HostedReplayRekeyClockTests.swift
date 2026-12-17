@@ -650,17 +650,32 @@ struct Build22HostedReplayRekeyClockTests {
         #expect(coord.notificationPreferences.isEnabled == false)
 
         store.notificationsEnabled = true
-        await b22WaitUntil { coord.notificationPreferences.isEnabled && store.notificationsEnabled }
+        await b22WaitUntil {
+            coord.notificationPreferences.isEnabled
+                && coord.notificationPreferences.notifyOnApprovals
+                && store.notificationsEnabled
+        }
         #expect(coord.notificationPreferences.isEnabled == true)
+        #expect(coord.notificationPreferences.notifyOnApprovals == true)
         #expect(store.notificationsEnabled == true)
         #expect(await deliverer.authorizationRequestCount == 1)
 
+        // The hosted toggle is not the global master: switching approvals off
+        // leaves replies, updates and admin sale/deposit alerts enabled.
         store.notificationsEnabled = false
-        await b22WaitUntil { !coord.notificationPreferences.isEnabled && !store.notificationsEnabled }
-        #expect(coord.notificationPreferences.isEnabled == false)
+        await b22WaitUntil { !coord.notificationPreferences.notifyOnApprovals && !store.notificationsEnabled }
+        #expect(coord.notificationPreferences.isEnabled == true)
+        #expect(coord.notificationPreferences.notifyOnApprovals == false)
         #expect(store.notificationsEnabled == false)
 
+        // Turning the global master on alone does not silently re-enable the
+        // approvals choice the operator switched off.
         await coord.setNotificationsEnabled(true)
+        #expect(coord.notificationPreferences.notifyOnApprovals == false)
+        #expect(store.notificationsEnabled == false)
+
+        await coord.setHostedAgentAlertsEnabled(true)
+        #expect(coord.notificationPreferences.notifyOnApprovals == true)
         #expect(store.notificationsEnabled == true)
     }
 

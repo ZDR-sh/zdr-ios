@@ -1,4 +1,5 @@
 import Foundation
+import ZDRCrypto
 #if canImport(MetricKit)
 import MetricKit
 #endif
@@ -19,6 +20,7 @@ struct ZDRMetricKitDiagnosticSnapshot: Equatable, Sendable {
     let signal: Int?
     let exceptionType: Int?
     let exceptionCode: Int?
+    let exceptionReason: String?
     let terminationReason: String?
     let hangDurationMS: Int64?
     let writesCausedMB: Double?
@@ -29,6 +31,7 @@ struct ZDRMetricKitDiagnosticSnapshot: Equatable, Sendable {
         signal: Int? = nil,
         exceptionType: Int? = nil,
         exceptionCode: Int? = nil,
+        exceptionReason: String? = nil,
         terminationReason: String? = nil,
         hangDurationMS: Int64? = nil,
         writesCausedMB: Double? = nil
@@ -38,6 +41,7 @@ struct ZDRMetricKitDiagnosticSnapshot: Equatable, Sendable {
         self.signal = signal
         self.exceptionType = exceptionType
         self.exceptionCode = exceptionCode
+        self.exceptionReason = exceptionReason
         self.terminationReason = terminationReason
         self.hangDurationMS = hangDurationMS
         self.writesCausedMB = writesCausedMB
@@ -163,8 +167,26 @@ final class ZDRMetricKitCrashBridge: NSObject, @unchecked Sendable {
                 if let exceptionCode = snapshot.exceptionCode {
                     context["exception_code"] = .int(Int64(exceptionCode))
                 }
+                // MetricKit's human-readable exceptionReason is the only way
+                // to attribute a Swift trap (signal 5) without a full stack.
+                // Scrub secrets/emails/paths and cap it before telemetry.
+                let rawExceptionReason = snapshot.exceptionReason?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let exceptionReason = rawExceptionReason.flatMap { raw -> String? in
+                    let cleaned = SecretScanner.redact(raw).redacted
+                        .components(separatedBy: .whitespacesAndNewlines)
+                        .filter { !$0.isEmpty }
+                        .joined(separator: " ")
+                    guard !cleaned.isEmpty else { return nil }
+                    return String(cleaned.prefix(240))
+                }
+                if let exceptionReason {
+                    context["exception_reason"] = .string(exceptionReason)
+                }
                 let reason = snapshot.terminationReason?.trimmingCharacters(in: .whitespacesAndNewlines)
-                let summary = (reason?.isEmpty == false) ? reason! : "MetricKit crash diagnostic"
+                let summary = (reason?.isEmpty == false)
+                    ? reason!
+                    : (exceptionReason ?? "MetricKit crash diagnostic")
                 reporter.record(
                     category: .crash,
                     errorCode: "crash.metrickit_crash",
@@ -207,6 +229,7 @@ final class ZDRMetricKitCrashBridge: NSObject, @unchecked Sendable {
                     signal: $0.signal?.intValue,
                     exceptionType: $0.exceptionType?.intValue,
                     exceptionCode: $0.exceptionCode?.intValue,
+                    exceptionReason: $0.exceptionReason?.composedMessage,
                     terminationReason: $0.terminationReason
                 )
             }

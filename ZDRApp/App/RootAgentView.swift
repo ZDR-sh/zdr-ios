@@ -1750,6 +1750,22 @@ struct IsolatedComposerBarView: View {
         }
     }
 
+    /// "Enable Dictation" lives under Settings → General → Keyboard, not in
+    /// this app's own Settings page. Permission errors still use the app pane.
+    internal var dictationNeedsKeyboardSettings: Bool {
+        (coordinator.dictationError ?? "").localizedCaseInsensitiveContains("Enable Dictation")
+    }
+
+    internal func handleOpenDictationSettings() { handleOpenDictationSettings(urlOpener: nil) }
+    internal func handleOpenDictationSettings(urlOpener: ((URL) -> Void)?) {
+        let destination = dictationNeedsKeyboardSettings
+            ? "App-Prefs:root=General&path=Keyboard"
+            : UIApplication.openSettingsURLString
+        if let settingsURL = URL(string: destination) {
+            ZDRURLOpening.open(settingsURL, using: openURL, override: urlOpener)
+        }
+    }
+
     internal func handleDismissDictationError() {
         coordinator.dictationError = nil
         coordinator.dictationErrorRequiresSettings = false
@@ -2133,8 +2149,8 @@ struct IsolatedComposerBarView: View {
                         systemImage: "mic.slash",
                         message: dictationError,
                         tone: .warning,
-                        actionTitle: "Open Settings",
-                        onAction: handleOpenAppSettings,
+                        actionTitle: dictationNeedsKeyboardSettings ? "Open Keyboard Settings" : "Open Settings",
+                        onAction: handleOpenDictationSettings,
                         secondaryActionTitle: "Dismiss",
                         onSecondaryAction: handleDismissDictationError
                     )

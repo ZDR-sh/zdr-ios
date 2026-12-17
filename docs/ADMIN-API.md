@@ -145,11 +145,22 @@ verification and closes it on backgrounding.
 - **Foreground gap:** on background→active the store pulls events since the
   cursor and refreshes pulse before resuming the socket; a reconnect/subscribed
   event also performs catch-up. `lag` does the same.
-- **No APNs:** notifications are local (`UNUserNotificationCenter`). There is no
-  `aps-environment` entitlement and `ITSAppUsesNonExemptEncryption=false`. Build
-  22 adds the Time Sensitive Notifications capability and entitlement so
-  urgent admin/hosted alerts can break through Focus. A `BGAppRefresh` wake is
-  opportunistic by iOS design.
+- **APNs sale/deposit push (Build 23):** the app registers its APNs device token
+  with `POST /api/admin/push/devices` after an admin session is verified and
+  notification permission is granted. The gateway pushes every
+  `deposit_detected`, `deposit_credited`, `plan_activated` and `plan_renewed`
+  event over APNs with `sound=default`, `interruption-level=time-sensitive`,
+  thread `sh.zdr.thread.admin`, and `route=admin` so a tap opens the operator
+  console. Production uses `api.push.apple.com`; Debug registers the sandbox
+  environment. A 410/BadDeviceToken response prunes the token. Other admin
+  events and hosted-agent alerts remain local from the WS/BG refresh path.
+- **First-admin opt-in:** the first verified admin sign-in on an install requests
+  notification permission and enables the "Sales, deposits & admin alerts"
+  preference once; a later explicit Settings choice is respected.
+- **No silent APNs claim for non-money events:** `ITSAppUsesNonExemptEncryption=false`.
+  Time Sensitive Notifications entitlement is present so urgent admin/hosted
+  local alerts and money pushes can break through Focus. A `BGAppRefresh` wake
+  is opportunistic by iOS design.
 
 ### Known delivery limits
 
@@ -157,8 +168,8 @@ The HTTP feed has no pagination metadata beyond `since_id` and `limit ≤ 100`.
 If more than 100 events accumulate between polls, the server returns only the
 newest 100, so the oldest unseen IDs cannot be retrieved; a lossless guarantee
 requires a server ascending/next-cursor mode (coordination item below).
-The webhook configuration UI is now present for outbound admin event
-deliveries; server-side APNs push is not used.
+The webhook configuration UI is present for outbound admin event deliveries and
+APNs pushes money events to registered staff devices.
 
 ## 5. Backend coordination requests (zdr.sh / rackduckai)
 

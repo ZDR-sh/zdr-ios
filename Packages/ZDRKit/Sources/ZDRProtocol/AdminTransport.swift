@@ -187,6 +187,9 @@ public protocol AdminTransport: Sendable {
     func passkeyLoginFinish(challengeID: String, credential: AdminPasskeyCredential) async throws -> AdminAuthLoginResponse
     func passkeyStepUpBegin() async throws -> AdminPasskeyBeginResponse
     func passkeyStepUpFinish(challengeID: String, credential: AdminPasskeyCredential) async throws
+    // APNs device registration for real-time admin sale/deposit alerts.
+    func registerPushDevice(token: String, environment: String, deviceName: String?) async throws
+    func unregisterPushDevice(token: String) async throws
 }
 
 public extension AdminTransport {
@@ -260,6 +263,9 @@ public extension AdminTransport {
     func passkeyStepUpFinish(challengeID: String, credential: AdminPasskeyCredential) async throws {
         throw AdminError.offline("Passkey verification is unavailable.")
     }
+
+    func registerPushDevice(token: String, environment: String, deviceName: String?) async throws {}
+    func unregisterPushDevice(token: String) async throws {}
 }
 
 // MARK: - HTTP + WebSocket Implementation
@@ -660,6 +666,25 @@ public actor AdminHTTPTransport: AdminTransport {
             query: [URLQueryItem(name: "challenge", value: challengeID)],
             body: body
         )
+    }
+
+    public func registerPushDevice(token: String, environment: String, deviceName: String?) async throws {
+        struct Body: Encodable {
+            let token: String
+            let environment: String
+            let deviceName: String?
+
+            private enum CodingKeys: String, CodingKey {
+                case token, environment
+                case deviceName = "device_name"
+            }
+        }
+        let body = try encoder.encode(Body(token: token, environment: environment, deviceName: deviceName))
+        _ = try await perform(path: "/api/admin/push/devices", method: "POST", body: body)
+    }
+
+    public func unregisterPushDevice(token: String) async throws {
+        _ = try await perform(path: "/api/admin/push/devices/\(token)", method: "DELETE")
     }
 
     // MARK: WebSocket

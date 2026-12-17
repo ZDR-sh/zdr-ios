@@ -606,6 +606,22 @@ struct HostedAgentView: View {
         #endif
     }
 
+    internal var dictationNeedsKeyboardSettings: Bool {
+        (dictation.errorMessage ?? "").localizedCaseInsensitiveContains("Enable Dictation")
+    }
+
+    internal func handleOpenDictationSettings() { handleOpenDictationSettings(urlOpener: nil) }
+    internal func handleOpenDictationSettings(urlOpener: ((URL) -> Void)?) {
+        #if canImport(UIKit)
+        let destination = dictationNeedsKeyboardSettings
+            ? "App-Prefs:root=General&path=Keyboard"
+            : UIApplication.openSettingsURLString
+        if let settingsURL = URL(string: destination) {
+            ZDRURLOpening.open(settingsURL, using: openURL, override: urlOpener)
+        }
+        #endif
+    }
+
     internal func handleDismissDictationError() {
         dictation.errorMessage = nil
         dictation.errorRequiresSettings = false
@@ -1208,8 +1224,8 @@ struct HostedAgentView: View {
                         systemImage: "mic.slash",
                         message: errorMessage,
                         tone: .warning,
-                        actionTitle: "Open Settings",
-                        onAction: handleOpenAppSettings,
+                        actionTitle: dictationNeedsKeyboardSettings ? "Open Keyboard Settings" : "Open Settings",
+                        onAction: handleOpenDictationSettings,
                         secondaryActionTitle: "Dismiss",
                         onSecondaryAction: handleDismissDictationError
                     )

@@ -2,7 +2,7 @@
 
 This is the reproducible release runbook for **ZDR.sh iOS** (`sh.zdr.ios`).
 Everything below was exercised against App Store Connect on 2026-12-17 for
-build `0.1.0 (22)`.
+build `0.1.0 (23)`.
 
 ## 1. Signing identity
 
@@ -12,7 +12,7 @@ build `0.1.0 (22)`.
 | Distribution identity | `Apple Distribution: Alessandro Viti (NRS42SY5W7)` |
 | App bundle ID | `sh.zdr.ios` |
 | App App Store profile | `ZDR iOS App Store` |
-| App profile resource / UUID | `35M45XH65Q` / `b289ca6d-feec-49a9-8b0d-582936c4fbb5` |
+| App profile resource / UUID | `57S23UJUDP` / `e4b9a962-14d0-4c41-8b3a-684906c2c11a` |
 | Live Activity extension bundle ID | `sh.zdr.ios.live-activity` |
 | Extension App Store profile | `ZDR Live Activity App Store` |
 | Extension profile UUID | `0f3e9df7-e53e-4d6a-9fd0-9753db0e1377` |
@@ -43,25 +43,57 @@ Check what this Mac can sign with:
 
 ```sh
 security find-identity -v -p codesigning | grep 'Apple Distribution: Alessandro Viti'
-security cms -D -i "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/b289ca6d-feec-49a9-8b0d-582936c4fbb5.mobileprovision" | plutil -extract Name raw -
+security cms -D -i "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/e4b9a962-14d0-4c41-8b3a-684906c2c11a.mobileprovision" | plutil -extract Name raw -
 security cms -D -i "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/0f3e9df7-e53e-4d6a-9fd0-9753db0e1377.mobileprovision" | plutil -extract Name raw -
 ```
 
-### Time Sensitive Notifications entitlement
+### Notification entitlements (Time Sensitive + Push)
 
-The app target's `ZDRApp/Resources/ZDRApp.entitlements` contains
-`com.apple.developer.usernotifications.time-sensitive = true`. The App ID
-`sh.zdr.ios` (resource ID `4YVLBULLC6`) has the matching
-`USERNOTIFICATIONS_TIMESENSITIVE` capability enabled, and the installed
-`ZDR iOS App Store` profile was regenerated on 2026-12-17 so its Entitlements
-include that key. The extension does not post notifications and remains on its
-own profile without the key.
+The Release app target's `ZDRApp/Resources/ZDRApp.entitlements` contains
+`com.apple.developer.usernotifications.time-sensitive = true` and
+`aps-environment = production`. Debug uses
+`ZDRApp/Resources/ZDRApp.Debug.entitlements` (same key, `development`).
+The App ID `sh.zdr.ios` (resource ID `4YVLBULLC6`) has both
+`USERNOTIFICATIONS_TIMESENSITIVE` and `PUSH_NOTIFICATIONS` enabled. The
+installed `ZDR iOS App Store` profile (`57S23UJUDP` /
+`e4b9a962-14d0-4c41-8b3a-684906c2c11a`) was regenerated on 2026-12-17 and
+includes `aps-environment=production` plus the Time Sensitive key. The
+extension does not post notifications and remains on its own profile without
+the keys.
 
 If the App Store profile is ever regenerated, verify the capability stays on the
 App ID and install the new `profileContent` into
 `~/Library/Developer/Xcode/UserData/Provisioning Profiles/`. The release script
-now fails preflight if the installed app profile lacks this entitlement and
-also verifies the signed app's entitlements after archive.
+now fails preflight if the installed app profile lacks either entitlement and
+also verifies both the signed app's Time Sensitive key and production
+`aps-environment` after archive.
+
+When regenerating the profile, delete the previous invalid `.mobileprovision`
+from `~/Library/Developer/Xcode/UserData/Provisioning Profiles/` as well as
+from App Store Connect: the preflight resolves profiles by display name and
+would otherwise pick a stale same-named file. The previous Build 22 profile is
+backed up at `/tmp/zdr-build22-profile.mobileprovision` on the release Mac.
+
+### APNs authentication (admin sale/deposit push)
+
+The APNs token key is a team-scoped Apple Push Notifications key with
+Sandbox & Production enabled: key ID `62D2YDP64F`, team `NRS42SY5W7`, topic
+`sh.zdr.ios`. The `.p8` is kept outside git at
+`~/.config/zdr-ios-signing/apns/AuthKey_62D2YDP64F.p8` (the one-time download is
+also in `~/Downloads`). The gateway reads:
+
+```
+RACKDUCK_APNS_KEY_ID=62D2YDP64F
+RACKDUCK_APNS_TEAM_ID=NRS42SY5W7
+RACKDUCK_APNS_TOPIC=sh.zdr.ios
+RACKDUCK_APNS_PRIVATE_KEY_BASE64=<base64 of the .p8>
+```
+
+These live only in `/etc/rackduck/gateway.env` on production. The gateway
+registers no device tokens until the app uploads one through
+`POST /api/admin/push/devices`; pushes go to production for TestFlight/App Store
+and sandbox for Debug. If the key is rotated, update the env, restart the API
+and worker, and reinstall the app only if its token registration fails.
 
 ## 2. Bump the build number before every upload
 
@@ -100,7 +132,7 @@ With no flags the script only archives, exports and verifies a signed IPA
 6. upload with `xcrun altool --upload-app`;
 7. wait for `processingState=VALID`;
 8. set the en-US TestFlight "What to Test" notes from
-   `docs/release-notes/0.1.0-22.md`, attach the external `ZDR Beta` group, and
+   `docs/release-notes/0.1.0-23.md`, attach the external `ZDR Beta` group, and
    submit Beta App Review;
 9. wait until `internalBuildState` and `externalBuildState` are both
    `IN_BETA_TESTING`.
@@ -114,7 +146,7 @@ below.
 Archive — note there is deliberately **no** global profile specifier:
 
 ```sh
-WORK="$PWD/build/release/0.1.0-22"
+WORK="$PWD/build/release/0.1.0-23"
 mkdir -p "$WORK/export"
 xcodebuild archive \
   -project ZDRApp.xcodeproj -scheme ZDRApp -configuration Release \
@@ -151,10 +183,10 @@ xcrun altool --upload-app --type ios --file "$WORK/export/ZDRApp.ipa" \
 
 ```sh
 scripts/asc.py builds --limit 10
-scripts/asc.py status --version 22                 # exits 0 only when VALID + external IN_BETA_TESTING
-scripts/asc.py wait --version 22 --mode processing --timeout 900
-scripts/asc.py publish --version 22 --whats-new-file docs/release-notes/0.1.0-22.md
-scripts/asc.py wait --version 22 --mode testflight --timeout 2400
+scripts/asc.py status --version 23                 # exits 0 only when VALID + external IN_BETA_TESTING
+scripts/asc.py wait --version 23 --mode processing --timeout 900
+scripts/asc.py publish --version 23 --whats-new-file docs/release-notes/0.1.0-23.md
+scripts/asc.py wait --version 23 --mode testflight --timeout 2400
 ```
 
 `publish` is idempotent: it PATCHes (or creates) the en-US
@@ -198,10 +230,10 @@ security cms -D -i "$EXT/embedded.mobileprovision" | plutil -extract Name raw -
 unzip -l "$WORK/export/ZDRApp.ipa" | grep -E 'PrivacyInfo.xcprivacy|embedded.mobileprovision|ZDRLiveActivityExtension.appex'
 ```
 
-Expected for `0.1.0 (22)`:
+Expected for `0.1.0 (23)`:
 
 - app `CFBundleIdentifier=sh.zdr.ios`, `CFBundleShortVersionString=0.1.0`,
-  `CFBundleVersion=22`, `ITSAppUsesNonExemptEncryption=false`;
+  `CFBundleVersion=23`, `ITSAppUsesNonExemptEncryption=false`;
 - extension `sh.zdr.ios.live-activity`, same version/build, embedded under
   `PlugIns/ZDRLiveActivityExtension.appex`;
 - app profile `ZDR iOS App Store`, extension profile
@@ -210,11 +242,13 @@ Expected for `0.1.0 (22)`:
   deep/strict verification;
 - `altool --validate-app` prints `VERIFY SUCCEEDED with no errors`.
 
-The app has no APNs entitlement. Notifications are local
-(`UNUserNotificationCenter`) from the admin WebSocket/background poll and hosted
-agent notifier; the signed app carries
-`com.apple.developer.usernotifications.time-sensitive` so urgent local alerts can
-break through Focus. App Store `ITSAppUsesNonExemptEncryption` is `false`.
+The app carries the Push Notifications entitlement in both configurations.
+Hosted-agent and non-money admin alerts remain local
+(`UNUserNotificationCenter`) from the live WebSocket/background poll; admin
+sale/deposit events (`deposit_detected`, `deposit_credited`, `plan_activated`,
+`plan_renewed`) are also sent by the gateway over APNs with sound and Time
+Sensitive interruption, so they arrive when the app is suspended or closed.
+App Store `ITSAppUsesNonExemptEncryption` is `false`.
 
 ## 6. GitHub and release record
 
@@ -224,20 +258,21 @@ no self-hosted runners in this repository). After verification:
 ```sh
 git status --short
 git add README.md docs scripts ZDRApp Packages/ZDRKit
-git commit -m "Build 0.1.0 (22): admin webhooks and customer operations, passkeys, notification reliability and Time Sensitive delivery"
+git commit -m "Build 0.1.0 (23): real-time admin sale and deposit push alerts, passkey and notification fixes"
 git push origin main
 git rev-parse HEAD origin/main
 ```
 
-Never commit the `.p8` key, distribution certificate `.p12`, or
+Never commit the `.p8` keys (App Store Connect or APNs), distribution certificate `.p12`, or
 `.mobileprovision` files. They are git-ignored and live in the login keychain,
-Xcode's UserData profiles directory, and `~/.appstoreconnect/private_keys/`.
+Xcode's UserData profiles directory, `~/.appstoreconnect/private_keys/`, and
+`~/.config/zdr-ios-signing/apns/`.
 
 ## 7. Rollback / recovery
 
-- If processing fails, read `asc.py builds --version 22 --json` and upload a new
+- If processing fails, read `asc.py builds --version 23 --json` and upload a new
   build number; never reuse a processed build number.
-- If testers need the previous release, Build `0.1.0 (20)` remains available in
+- If testers need the previous release, Build `0.1.0 (22)` remains available in
   both groups until it expires. New builds do not remove older approved builds.
 - If Beta App Review rejects the build, fix the item, bump the build number and
   repeat; TestFlight review rejections are metadata/build-review facts, not App

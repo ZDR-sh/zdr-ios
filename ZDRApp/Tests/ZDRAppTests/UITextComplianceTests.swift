@@ -273,8 +273,7 @@ struct UITextComplianceTests {
 
         let notifRouterURL = repoRoot.appendingPathComponent("ZDRApp/App/HostedAgentNotificationRouter.swift")
         let notifRouterSrc = try String(contentsOf: notifRouterURL, encoding: .utf8)
-        #expect(!notifRouterSrc.contains("registerForRemoteNotifications"))
-        #expect(!notifRouterSrc.contains("didRegisterForRemoteNotifications"))
+        #expect(notifRouterSrc.contains("didRegisterForRemoteNotifications"))
         #expect(!notifRouterSrc.contains("zdr.agent.pushToken"))
         #expect(!notifRouterSrc.contains("UserDefaults.standard.set("))
         #expect(notifRouterSrc.contains("isAppLockedProvider"))
@@ -530,10 +529,10 @@ struct UITextComplianceTests {
         #expect(byType["NSPrivacyAccessedAPICategoryFileTimestamp"]?.contains("C617.1") == true)
 
         // 3. Build 20 version verification in project.pbxproj, scheme test coverage, Required Reason API ban,
-        // lock-screen router guard, zero remote push registration without entitlement & zero token allowance references
+        // lock-screen router guard, admin push entitlement/registration & zero token allowance references
         let pbxprojURL = repoRoot.appendingPathComponent("ZDRApp.xcodeproj/project.pbxproj")
         let pbxproj = try String(contentsOf: pbxprojURL, encoding: .utf8)
-        #expect(pbxproj.contains("CURRENT_PROJECT_VERSION = 22;"))
+        #expect(pbxproj.contains("CURRENT_PROJECT_VERSION = 23;"))
         #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 20;"))
         #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 19;"))
         #expect(pbxproj.contains("sh.zdr.ios.live-activity"))
@@ -545,7 +544,14 @@ struct UITextComplianceTests {
             try PropertyListSerialization.propertyList(from: entitlementsData, format: nil) as? [String: Any]
         )
         #expect(entitlements["com.apple.developer.usernotifications.time-sensitive"] as? Bool == true)
-        #expect(entitlements["aps-environment"] == nil)
+        #expect(entitlements["aps-environment"] as? String == "production")
+        let debugEntitlementsURL = repoRoot.appendingPathComponent("ZDRApp/Resources/ZDRApp.Debug.entitlements")
+        let debugEntitlementsData = try Data(contentsOf: debugEntitlementsURL)
+        let debugEntitlements = try #require(
+            try PropertyListSerialization.propertyList(from: debugEntitlementsData, format: nil) as? [String: Any]
+        )
+        #expect(debugEntitlements["aps-environment"] as? String == "development")
+        #expect(pbxproj.contains("CODE_SIGN_ENTITLEMENTS = ZDRApp/Resources/ZDRApp.Debug.entitlements;"))
 
         for root in scanRoots {
             for file in collectFiles(under: root, pathExtension: "swift") {
@@ -588,13 +594,7 @@ struct UITextComplianceTests {
         let appEntrySrc = try String(contentsOf: repoRoot.appendingPathComponent("ZDRApp/App/ZDRApp.swift"), encoding: .utf8)
         #expect(appEntrySrc.contains("HostedAgentNotificationRouter.shared.isAppLockedProvider"))
 
-        for file in collectFiles(under: repoRoot.appendingPathComponent("ZDRApp/App"), pathExtension: "swift") {
-            let source = try String(contentsOf: file, encoding: .utf8)
-            #expect(
-                !source.contains("registerForRemoteNotifications"),
-                "Unexpected remote notification registration without push entitlement in \(file.lastPathComponent)"
-            )
-        }
+        #expect(appEntrySrc.contains("registerForRemoteNotifications"))
 
         // 4. AppIntents metadata copy hygiene + App Store ITMS-90626 Siri compliance
         let intentTexts: [String] = [

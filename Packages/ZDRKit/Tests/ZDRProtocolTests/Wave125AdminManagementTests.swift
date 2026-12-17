@@ -560,6 +560,10 @@ struct Wave125AdminManagementTests {
                 return (makeHTTP(url, 200), Data(#"{"challenge_id":"ch-stepup","publicKey":{"challenge":"c3RlcHVw","rpId":"zdr.sh","timeout":60000,"userVerification":"preferred"}}"#.utf8))
             case ("POST", "/api/auth/stepup/passkey/finish"):
                 return (makeHTTP(url, 204), Data())
+            case ("POST", "/api/admin/push/devices"):
+                return (makeHTTP(url, 201), Data())
+            case ("DELETE", "/api/admin/push/devices/abc123"):
+                return (makeHTTP(url, 204), Data())
             default:
                 return (makeHTTP(url, 404), Data())
             }
@@ -601,6 +605,14 @@ struct Wave125AdminManagementTests {
         let stepUpBegin = try await transport.passkeyStepUpBegin()
         #expect(stepUpBegin.challengeID == "ch-stepup")
         try await transport.passkeyStepUpFinish(challengeID: "ch-stepup", credential: samplePasskeyCredential)
+
+        // APNs device registration for admin sale/deposit push.
+        try await transport.registerPushDevice(
+            token: "abc123",
+            environment: "production",
+            deviceName: "Alessandro's iPhone"
+        )
+        try await transport.unregisterPushDevice(token: "abc123")
 
         let requests = captured.withLock { $0 }
         func request(_ method: String, _ path: String) -> CapturedRequest? {
@@ -657,6 +669,13 @@ struct Wave125AdminManagementTests {
         let stepFinishReq = try #require(request("POST", "/api/auth/stepup/passkey/finish"))
         #expect(stepFinishReq.url.query?.contains("challenge=ch-stepup") == true)
         #expect(stepFinishReq.json["id"] as? String == "cred-1")
+
+        let pushReq = try #require(request("POST", "/api/admin/push/devices"))
+        #expect(pushReq.csrf == "csrf-1")
+        #expect(pushReq.json["token"] as? String == "abc123")
+        #expect(pushReq.json["environment"] as? String == "production")
+        #expect(pushReq.json["device_name"] as? String == "Alessandro's iPhone")
+        #expect(try #require(request("DELETE", "/api/admin/push/devices/abc123")).csrf == "csrf-1")
 
         // Error mapping: a step-up refusal stays distinct from a reauth or a
         // plain forbidden, and the rate limit keeps its Retry-After.

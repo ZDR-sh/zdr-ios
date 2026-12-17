@@ -194,6 +194,7 @@ struct Build19TelemetryAppTests {
                 signal: 11,
                 exceptionType: 1,
                 exceptionCode: 1,
+                exceptionReason: "Fatal error: unexpected nil at /Users/alice/secret.swift user@example.com",
                 terminationReason: "EXC_BAD_ACCESS at /Users/alice/secret.txt user@example.com"
             ),
             ZDRMetricKitDiagnosticSnapshot(
@@ -238,6 +239,10 @@ struct Build19TelemetryAppTests {
         #expect((crashCtx["signal"] as? NSNumber)?.intValue == 11)
         #expect((crashCtx["exception_type"] as? NSNumber)?.intValue == 1)
         #expect((crashCtx["exception_code"] as? NSNumber)?.intValue == 1)
+        let exceptionReason = try #require(crashCtx["exception_reason"] as? String)
+        #expect(exceptionReason.contains("unexpected nil"))
+        #expect(!exceptionReason.contains("/Users/alice"))
+        #expect(!exceptionReason.contains("user@example.com"))
 
         #expect(payloads.contains { ($0["error_summary"] as? String) == "MetricKit crash diagnostic" })
         #expect(payloads.contains {

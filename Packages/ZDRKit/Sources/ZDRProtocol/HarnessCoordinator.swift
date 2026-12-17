@@ -6943,9 +6943,32 @@ public final class HarnessCoordinator {
         )
     }
 
+    /// True while an interactive admin session is still stored (including after
+    /// a transient background-poll failure). Used by the app to reschedule the
+    /// next BGAppRefresh instead of cancelling the chain on a cold launch.
+    public func hasStoredAdminSession() -> Bool {
+        AdminSessionStore(keychain: keychain, userDefaults: userDefaults).loadCredentials() != nil
+    }
+
+    /// Uploads the APNs device token after an admin session is verified so the
+    /// gateway can push sale/deposit alerts even while the app is suspended.
+    @discardableResult
+    public func registerAdminPushDevice(
+        token: String,
+        environment: String,
+        deviceName: String?
+    ) async -> Bool {
+        guard isAdminAuthorized else { return false }
+        return await adminStore().registerPushDevice(
+            token: token,
+            environment: environment,
+            deviceName: deviceName
+        )
+    }
+
     private func wireHostedAgentNotifications(on store: HostedAgentStore) {
         store.syncNotificationsEnabled(
-            notificationPreferences.isEnabled,
+            notificationPreferences.isEnabled && notificationPreferences.notifyOnApprovals,
             authorized: notificationAuthorizationState.canDeliverLocally
         )
         // The coordinator's notification preferences are the single source of
@@ -6954,7 +6977,7 @@ public final class HarnessCoordinator {
         // which previously flipped the switch straight back off in production.
         store.onNotificationsEnabledChanged = { [weak self] enabled in
             guard let self else { return }
-            await self.setNotificationsEnabled(enabled)
+            await self.setHostedAgentAlertsEnabled(enabled)
         }
         store.onTurnCompleted = { [weak self] agentName, turnID in
             self?.notifyIfEligible(
@@ -6988,7 +7011,7 @@ public final class HarnessCoordinator {
 
     private func syncHostedAgentNotificationPreference() {
         hostedAgentStoreStorage?.syncNotificationsEnabled(
-            notificationPreferences.isEnabled,
+            notificationPreferences.isEnabled && notificationPreferences.notifyOnApprovals,
             authorized: notificationAuthorizationState.canDeliverLocally
         )
     }
@@ -7017,6 +7040,45 @@ public final class HarnessCoordinator {
             notificationAuthorizationState = await notificationDeliverer.authorizationStatus()
         }
         syncHostedAgentNotificationPreference()
+    }
+
+    /// The hosted-agent "Alerts on this device" switch is the approval/reply
+    /// notification preference, not the global master. Turning it on enables
+    /// the master (and requests system permission if needed) plus approvals;
+    /// turning it off must not silence admin sale/deposit or update alerts.
+    public func setHostedAgentAlertsEnabled(_ enabled: Bool) async {
+        if enabled {
+            if !notificationPreferences.isEnabled {
+                await setNotificationsEnabled(true)
+            }
+            guard notificationAuthorizationState.canDeliverLocally else { return }
+            if !notificationPreferences.notifyOnApprovals {
+                notificationPreferences.notifyOnApprovals = true
+            }
+        } else if notificationPreferences.notifyOnApprovals {
+            notificationPreferences.notifyOnApprovals = false
+        }
+        syncHostedAgentNotificationPreference()
+    }
+
+    /// The first time an admin session is verified on this install, opt into
+    /// sale/deposit/admin alerts (requesting system notification permission if
+    /// it has not been asked yet). A later explicit choice in Settings is never
+    /// overwritten: the one-time marker is persisted before any prompt.
+    public func enableAdminAlertsOnFirstAuthorization() async {
+        guard !isRunningQAScene else { return }
+        guard !userDefaults.bool(forKey: PrefKey.adminAlertsAutoEnabled) else { return }
+        userDefaults.set(true, forKey: PrefKey.adminAlertsAutoEnabled)
+        if notificationAuthorizationState == .notDetermined {
+            await setNotificationsEnabled(true)
+        }
+        guard notificationAuthorizationState.canDeliverLocally else { return }
+        var updated = notificationPreferences
+        updated.isEnabled = true
+        updated.notifyOnAdminEvents = true
+        if updated != notificationPreferences {
+            notificationPreferences = updated
+        }
     }
 
     internal func notifyIfEligible(
@@ -8400,6 +8462,7 @@ public final class HarnessCoordinator {
         static let voiceLanguageSelection = "sh.zdr.voiceLanguageSelection"
         static let recentVoiceLocales = "sh.zdr.recentVoiceLocales"
         static let notificationPreferences = "sh.zdr.notificationPreferences"
+        static let adminAlertsAutoEnabled = "sh.zdr.adminAlertsAutoEnabled.v1"
         static let liveActivitiesEnabled = "sh.zdr.liveActivitiesEnabled"
         static let telemetryEnabled = "sh.zdr.telemetryEnabled"
         static let updateLastCheckedAt = "sh.zdr.appUpdate.lastCheckedAt"

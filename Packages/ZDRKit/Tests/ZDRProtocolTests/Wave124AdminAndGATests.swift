@@ -860,9 +860,13 @@ struct Wave124AdminAndGATests {
         ])
         await transport.setStreamLinks([wsLink1, wsLink2])
         await transport.setLogin(AdminAuthLoginResponse(mfaRequired: true))
+        // First-factor login only reports mfa_required. The passkey capability
+        // arrives from GET /me, which the store must fetch before showing the
+        // MFA screen.
         await transport.setMe(AdminAuthMeResponse(
             user: AdminAuthUser(id: "u1", email: "o@zdr.sh", role: "owner"),
-            mfa: AdminAuthMFAStatus(totp: true)
+            mfa: AdminAuthMFAStatus(totp: false, passkeys: 2),
+            mfaRequired: true
         ))
         await transport.setEventsQueue([
             [AdminEvent(id: 10, kind: .planActivated, title: "Historical")], // seed (no notify)
@@ -876,7 +880,16 @@ struct Wave124AdminAndGATests {
         ])
 
         await store.signIn(email: "o@zdr.sh", password: "pw")
-        if case .mfaRequired = store.authState {} else { Issue.record("Expected mfaRequired") }
+        if case .mfaRequired(_, let totpAvailable, let passkeyCount) = store.authState {
+            #expect(totpAvailable == false)
+            #expect(passkeyCount == 2)
+        } else {
+            Issue.record("Expected mfaRequired")
+        }
+        await transport.setMe(AdminAuthMeResponse(
+            user: AdminAuthUser(id: "u1", email: "o@zdr.sh", role: "owner"),
+            mfa: AdminAuthMFAStatus(totp: true)
+        ))
         sessionStore.saveCredentials(AdminSessionCredentials(sessionCookie: "s-ok", csrfCookie: "c-ok"))
         await store.submitMFA(code: "123456", recoveryCode: nil)
 
