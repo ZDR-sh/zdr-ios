@@ -195,7 +195,8 @@ struct Build19TelemetryAppTests {
                 exceptionType: 1,
                 exceptionCode: 1,
                 exceptionReason: "Fatal error: unexpected nil at /Users/alice/secret.swift user@example.com",
-                terminationReason: "EXC_BAD_ACCESS at /Users/alice/secret.txt user@example.com"
+                terminationReason: "EXC_BAD_ACCESS at /Users/alice/secret.txt user@example.com",
+                crashStack: "ZDRApp+0x1234 <- ZDRProtocol+0x5678"
             ),
             ZDRMetricKitDiagnosticSnapshot(
                 kind: .crash,
@@ -243,6 +244,8 @@ struct Build19TelemetryAppTests {
         #expect(exceptionReason.contains("unexpected nil"))
         #expect(!exceptionReason.contains("/Users/alice"))
         #expect(!exceptionReason.contains("user@example.com"))
+        let crashStack = try #require(crashCtx["crash_stack"] as? String)
+        #expect(crashStack == "ZDRApp+0x1234 <- ZDRProtocol+0x5678")
 
         #expect(payloads.contains { ($0["error_summary"] as? String) == "MetricKit crash diagnostic" })
         #expect(payloads.contains {
@@ -253,6 +256,47 @@ struct Build19TelemetryAppTests {
             ($0["error_code"] as? String) == "crash.metrickit_disk_write"
                 && (($0["context"] as? [String: Any])?["writes_mb"] as? NSNumber)?.doubleValue == 128.46
         })
+    }
+
+    @Test func metricKitCrashStackSummaryPrefersAttributedThreadAndBoundsFrames() throws {
+        let json = #"""
+        {
+          "callStackTreeVersion": 1,
+          "callStacks": [
+            {
+              "threadAttributed": false,
+              "callStackRootFrames": [
+                {"binaryName": "OtherThread", "offsetIntoBinaryTextSegment": 1}
+              ]
+            },
+            {
+              "threadAttributed": true,
+              "callStackRootFrames": [
+                {
+                  "binaryName": "ZDRApp",
+                  "offsetIntoBinaryTextSegment": 4096,
+                  "subFrames": [
+                    {
+                      "binaryName": "ZDRProtocol",
+                      "offsetIntoBinaryTextSegment": 16,
+                      "subFrames": [
+                        {"binaryName": "UIKitCore", "offsetIntoBinaryTextSegment": 255}
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+        """#
+        let summary = try #require(
+            ZDRMetricKitCrashBridge.crashStackSummary(from: Data(json.utf8), maxFrames: 2)
+        )
+        #expect(summary == "ZDRApp+0x1000 <- ZDRProtocol+0x10")
+        #expect(!summary.contains("OtherThread"))
+        #expect(!summary.contains("UIKitCore"))
+        #expect(ZDRMetricKitCrashBridge.crashStackSummary(from: Data("not json".utf8)) == nil)
     }
 
     @Test func sessionControllerCrashSentinelBiometricAndLiveActivityTelemetry() async throws {

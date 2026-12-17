@@ -262,9 +262,19 @@ final class ZDRAppSessionController {
         hasBootstrapped = true
         Task {
             await coordinator.refreshNotificationAuthorizationStatus()
+            await enableAdminAlertsIfAuthorizedAndNeeded()
             registerForAdminPushIfAuthorized()
             await coordinator.checkForAppUpdates()
         }
+    }
+
+    /// Reconciles the one-time admin alert opt-in after a foreground refresh.
+    /// If the system prompt was denied and the admin later enables notifications
+    /// in iOS Settings, this turns the in-app admin preference on without
+    /// overriding a choice made after the marker was consumed.
+    func enableAdminAlertsIfAuthorizedAndNeeded() async {
+        guard coordinator.isAdminAuthorized else { return }
+        await coordinator.enableAdminAlertsOnFirstAuthorization()
     }
 
     /// Registers with APNs only once an admin session and notification
@@ -459,6 +469,7 @@ final class ZDRAppSessionController {
                 }
                 Task {
                     await coordinator.refreshNotificationAuthorizationStatus()
+                    await self.enableAdminAlertsIfAuthorizedAndNeeded()
                     self.registerForAdminPushIfAuthorized()
                     await coordinator.checkForAppUpdates()
                 }
@@ -685,6 +696,7 @@ final class ZDRAppSessionController {
                 await coordinator.pollDeviceLoginNow()
                 Task {
                     await coordinator.refreshNotificationAuthorizationStatus()
+                    await self.enableAdminAlertsIfAuthorizedAndNeeded()
                     self.registerForAdminPushIfAuthorized()
                     await coordinator.checkForAppUpdates()
                 }

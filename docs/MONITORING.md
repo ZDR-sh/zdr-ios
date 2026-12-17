@@ -25,7 +25,7 @@ Each run:
    second release and never commits APNs/App Store Connect secrets.
 4. Updates the watermark file and reports only new facts.
 
-The baseline when the loop was created: backend `v7.123.2`, iOS `0.1.0 (23)`.
+The baseline when the loop was created: backend `v7.123.2`, iOS `0.1.0 (24)`.
 The watcher is an agent loop, not a daemon: it runs while this harness/session
 schedule is alive. The production health checks and telemetry tables themselves
 are always live.
@@ -52,7 +52,7 @@ ssh rackduck-prod 'cat /opt/rackduck/.release-version'
   `deposit_credited`, `plan_activated`, `plan_renewed` to every registered admin
   iPhone. The key is `62D2YDP64F`, team `NRS42SY5W7`, topic `sh.zdr.ios`; its
   `.p8` is outside git.
-- iOS Build 23 registers the APNs token after admin sign-in and notification
+- iOS Build 23+ registers the APNs token after admin sign-in and notification
   permission, opens the operator console on tap, and classifies the alerts as
   Time Sensitive.
 - Non-money admin alerts and hosted-agent notifications remain local WS/BG

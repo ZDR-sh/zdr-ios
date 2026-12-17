@@ -6,8 +6,9 @@ import MetricKit
 import ZDRProtocol
 
 /// Normalized, privacy-minimized snapshot of an iOS MetricKit diagnostic record.
-/// Contains only version, OS crash/hang/disk-write metadata, and numeric signals —
-/// never user prompts, filenames, stack payloads, or device identifiers.
+/// Contains only version, OS crash/hang/disk-write metadata, numeric signals and
+/// a minimal binary-name+offset crash stack summary — never user prompts,
+/// filenames, full stack payloads, or device identifiers.
 struct ZDRMetricKitDiagnosticSnapshot: Equatable, Sendable {
     enum Kind: String, Sendable {
         case crash
@@ -22,6 +23,7 @@ struct ZDRMetricKitDiagnosticSnapshot: Equatable, Sendable {
     let exceptionCode: Int?
     let exceptionReason: String?
     let terminationReason: String?
+    let crashStack: String?
     let hangDurationMS: Int64?
     let writesCausedMB: Double?
 
@@ -33,6 +35,7 @@ struct ZDRMetricKitDiagnosticSnapshot: Equatable, Sendable {
         exceptionCode: Int? = nil,
         exceptionReason: String? = nil,
         terminationReason: String? = nil,
+        crashStack: String? = nil,
         hangDurationMS: Int64? = nil,
         writesCausedMB: Double? = nil
     ) {
@@ -43,6 +46,7 @@ struct ZDRMetricKitDiagnosticSnapshot: Equatable, Sendable {
         self.exceptionCode = exceptionCode
         self.exceptionReason = exceptionReason
         self.terminationReason = terminationReason
+        self.crashStack = crashStack
         self.hangDurationMS = hangDurationMS
         self.writesCausedMB = writesCausedMB
     }
@@ -167,21 +171,16 @@ final class ZDRMetricKitCrashBridge: NSObject, @unchecked Sendable {
                 if let exceptionCode = snapshot.exceptionCode {
                     context["exception_code"] = .int(Int64(exceptionCode))
                 }
-                // MetricKit's human-readable exceptionReason is the only way
-                // to attribute a Swift trap (signal 5) without a full stack.
-                // Scrub secrets/emails/paths and cap it before telemetry.
-                let rawExceptionReason = snapshot.exceptionReason?
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                let exceptionReason = rawExceptionReason.flatMap { raw -> String? in
-                    let cleaned = SecretScanner.redact(raw).redacted
-                        .components(separatedBy: .whitespacesAndNewlines)
-                        .filter { !$0.isEmpty }
-                        .joined(separator: " ")
-                    guard !cleaned.isEmpty else { return nil }
-                    return String(cleaned.prefix(240))
-                }
+                // MetricKit's human-readable exceptionReason attributes an
+                // Objective-C exception; a Swift trap (signal 5) may have no
+                // reason, so also retain the top binary-name+offset frames for
+                // symbolication against the shipped dSYM. Scrub/cap both.
+                let exceptionReason = Self.sanitizedMetadata(snapshot.exceptionReason, maxLength: 240)
                 if let exceptionReason {
                     context["exception_reason"] = .string(exceptionReason)
+                }
+                if let crashStack = Self.sanitizedMetadata(snapshot.crashStack, maxLength: 480) {
+                    context["crash_stack"] = .string(crashStack)
                 }
                 let reason = snapshot.terminationReason?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let summary = (reason?.isEmpty == false)
@@ -230,7 +229,10 @@ final class ZDRMetricKitCrashBridge: NSObject, @unchecked Sendable {
                     exceptionType: $0.exceptionType?.intValue,
                     exceptionCode: $0.exceptionCode?.intValue,
                     exceptionReason: $0.exceptionReason?.composedMessage,
-                    terminationReason: $0.terminationReason
+                    terminationReason: $0.terminationReason,
+                    crashStack: ZDRMetricKitCrashBridge.crashStackSummary(
+                        from: $0.callStackTree.jsonRepresentation()
+                    )
                 )
             }
             let hangs = (payload.hangDiagnostics ?? []).map {
@@ -251,5 +253,45 @@ final class ZDRMetricKitCrashBridge: NSObject, @unchecked Sendable {
         }
         processSnapshots(snapshots)
     }
+
+    /// Extracts a bounded, path-free symbolication summary from MetricKit's
+    /// call-stack JSON: `BinaryName+0xoffset <- ...`. Prefers the attributed
+    /// thread and never emits binary UUIDs, addresses, filenames or payloads.
+    static func crashStackSummary(from data: Data, maxFrames: Int = 12) -> String? {
+        guard maxFrames > 0,
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let stacks = root["callStacks"] as? [[String: Any]],
+              let stack = stacks.first(where: { ($0["threadAttributed"] as? Bool) == true }) ?? stacks.first,
+              let roots = stack["callStackRootFrames"] as? [[String: Any]] else { return nil }
+        var frames: [String] = []
+        func append(_ frame: [String: Any], depth: Int) {
+            guard frames.count < maxFrames, depth < 64 else { return }
+            if let name = frame["binaryName"] as? String, !name.isEmpty {
+                let offset = (frame["offsetIntoBinaryTextSegment"] as? NSNumber)?.uint64Value ?? 0
+                frames.append("\(name)+0x\(String(offset, radix: 16))")
+            }
+            if let subFrames = frame["subFrames"] as? [[String: Any]] {
+                for subFrame in subFrames {
+                    append(subFrame, depth: depth + 1)
+                    if frames.count >= maxFrames { break }
+                }
+            }
+        }
+        for rootFrame in roots {
+            append(rootFrame, depth: 0)
+            if frames.count >= maxFrames { break }
+        }
+        return frames.isEmpty ? nil : frames.joined(separator: " <- ")
+    }
     #endif
+
+    private static func sanitizedMetadata(_ raw: String?, maxLength: Int) -> String? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+        let cleaned = SecretScanner.redact(raw).redacted
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard !cleaned.isEmpty else { return nil }
+        return String(cleaned.prefix(maxLength))
+    }
 }

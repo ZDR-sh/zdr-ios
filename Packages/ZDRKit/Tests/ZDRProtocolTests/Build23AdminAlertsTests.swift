@@ -120,4 +120,35 @@ struct Build23AdminAlertsTests {
         #expect(!coord.notificationPreferences.isEnabled)
         #expect(coord.notificationPreferences.notifyOnAdminEvents)
     }
+
+    @Test("Permission denied once, then granted in Settings, still enables admin alerts")
+    @MainActor
+    func deniedThenGrantedAdminAlertsEnable() async {
+        let suite = "zdr.test.b23.alerts.regrant.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let deliverer = RecordingZDRNotificationDeliverer(
+            initialStatus: .notDetermined,
+            grantOnRequest: false
+        )
+        let coord = HarnessCoordinator(
+            keychain: InMemoryKeychainStorage(),
+            userDefaults: defaults,
+            allowLoopbackForTesting: true,
+            notificationDeliverer: deliverer
+        )
+        await coord.refreshNotificationAuthorizationStatus()
+        await coord.enableAdminAlertsOnFirstAuthorization()
+        #expect(coord.notificationAuthorizationState == .denied)
+        #expect(!coord.notificationPreferences.isEnabled)
+
+        // The admin later enables notifications in iOS Settings. The next
+        // foreground refresh must consume the still-pending one-time opt-in.
+        await deliverer.setStatus(.authorized)
+        await coord.refreshNotificationAuthorizationStatus()
+        await coord.enableAdminAlertsOnFirstAuthorization()
+        #expect(await deliverer.authorizationRequestCount == 1)
+        #expect(coord.notificationPreferences.isEnabled)
+        #expect(coord.notificationPreferences.notifyOnAdminEvents)
+    }
 }

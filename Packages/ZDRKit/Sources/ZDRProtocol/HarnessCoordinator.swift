@@ -7068,7 +7068,6 @@ public final class HarnessCoordinator {
     public func enableAdminAlertsOnFirstAuthorization() async {
         guard !isRunningQAScene else { return }
         guard !userDefaults.bool(forKey: PrefKey.adminAlertsAutoEnabled) else { return }
-        userDefaults.set(true, forKey: PrefKey.adminAlertsAutoEnabled)
         if notificationAuthorizationState == .notDetermined {
             await setNotificationsEnabled(true)
         }
@@ -7079,6 +7078,11 @@ public final class HarnessCoordinator {
         if updated != notificationPreferences {
             notificationPreferences = updated
         }
+        // Only consume the one-time opt-in once permission actually allows
+        // delivery. If the prompt was denied, leave the marker unset so that
+        // granting permission later in iOS Settings still turns admin alerts on;
+        // after this marker is set, a later explicit in-app choice is respected.
+        userDefaults.set(true, forKey: PrefKey.adminAlertsAutoEnabled)
     }
 
     internal func notifyIfEligible(

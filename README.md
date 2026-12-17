@@ -61,6 +61,7 @@ zdr-ios/
     ├── AUDIT-2026-12-17.md             # Build 21 audit and release record
     ├── AUDIT-2026-12-17-build22.md     # Build 22 follow-up audit, fixes and verification
     ├── AUDIT-2026-12-17-build23.md     # Build 23 real-time sale/deposit alerts & fixes
+    ├── AUDIT-2026-12-17-build24.md     # Build 24 alert permission reconciliation & crash stacks
     ├── APP-REVIEW-NOTES.md             # App Review walkthrough, demo access and privacy summary
     ├── DESIGN.md, SECURITY.md, AGENT-API.md, RFC-zdr-remote-v1.md
 ```
@@ -136,6 +137,7 @@ identity, profiles, and App Store Connect key are local.
 - [Release audit and verification record](docs/AUDIT-2026-12-17.md)
 - [Build 22 follow-up audit and verification](docs/AUDIT-2026-12-17-build22.md)
 - [Build 23 real-time admin alerts and fixes](docs/AUDIT-2026-12-17-build23.md)
+- [Build 24 admin alert permission reconciliation and crash attribution](docs/AUDIT-2026-12-17-build24.md)
 - [Production telemetry watch and proactive fix loop](docs/MONITORING.md)
 - [App Review notes and demo access](docs/APP-REVIEW-NOTES.md)
 - [Design specification](docs/DESIGN.md)
