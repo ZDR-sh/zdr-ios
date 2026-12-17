@@ -1054,7 +1054,8 @@ struct Build19LiveActivityAndProtocolCoverageTests {
         let store = HostedAgentStore(
             transport: mockTransport,
             notifier: NoOpHostedAgentNotifier(),
-            sleep: { _ in }
+            sleep: { _ in },
+            approvalDecisionInbox: HostedAgentApprovalDecisionInbox(defaults: nil)
         )
 
         let provAgent = HostedAgent(id: "ag-1", name: "Builder", purpose: "code", state: .starting, kind: "dev")

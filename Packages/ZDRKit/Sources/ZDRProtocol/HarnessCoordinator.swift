@@ -1763,6 +1763,7 @@ public final class HarnessCoordinator {
         }
     }
     @ObservationIgnored private var hostedAgentStoreKey: String?
+    @ObservationIgnored private let hostedAgentApprovalDecisionInbox: HostedAgentApprovalDecisionInbox
     @ObservationIgnored internal var adminStoreStorage: AdminStore?
     @ObservationIgnored private var cachedVoiceLanguages: [ZDRVoiceLanguageOption]?
     @ObservationIgnored private var deliveredNotificationDedupKeys: Set<String> = []
@@ -1775,6 +1776,10 @@ public final class HarnessCoordinator {
     private var streamingTask: Task<Void, Never>?
     private var deviceLoginTask: Task<Void, Never>?
     private var thinkingTimerTask: Task<Void, Never>?
+    /// Wall-clock start of the current reasoning phase. The displayed and
+    /// persisted duration is derived from this instead of counting timer ticks,
+    /// so suspension while backgrounded cannot under-report elapsed thinking.
+    private var thinkingStartedAt: Date?
     private var dictationTask: Task<Void, Never>?
     private var dictationStopTask: Task<Void, Never>?
     private var dictationTimerTask: Task<Void, Never>?
@@ -1824,6 +1829,7 @@ public final class HarnessCoordinator {
         voiceDictationEngine: any ZDRVoiceDictationEngine = OnDeviceVoiceDictationEngine(),
         streamCoalesceNanoseconds: UInt64 = HarnessCoordinator.streamCoalesceIntervalNanoseconds,
         notificationDeliverer: any ZDRNotificationDelivering = SystemZDRNotificationDeliverer(),
+        hostedAgentApprovalDecisionInbox: HostedAgentApprovalDecisionInbox? = nil,
         appReleaseFetcher: any ZDRAppReleaseFetching = ZDRHTTPAppReleaseFetcher(),
         currentAppVersionProvider: @escaping @Sendable () -> ZDRAppVersion = { ZDRAppVersion.currentBundleVersion },
         nowProvider: @escaping @Sendable () -> Date = { Date() },
@@ -1845,6 +1851,7 @@ public final class HarnessCoordinator {
         }
         self.voiceDictationEngine = voiceDictationEngine
         self.notificationDeliverer = notificationDeliverer
+        self.hostedAgentApprovalDecisionInbox = hostedAgentApprovalDecisionInbox ?? .shared
         self.appReleaseFetcher = appReleaseFetcher
         self.currentAppVersionProvider = currentAppVersionProvider
         self.nowProvider = nowProvider
@@ -5668,6 +5675,7 @@ public final class HarnessCoordinator {
         if let msgID = streamingMessageID, messageIndexFastPath(id: msgID) != nil {
             if !pendingReasoningBuffer.isEmpty {
                 streamingDraft.appendReasoning(pendingReasoningBuffer)
+                refreshThinkingElapsed()
                 if thinkingElapsedSeconds > 0 {
                     streamingDraft.thinkingElapsedSeconds = thinkingElapsedSeconds
                 }
@@ -5691,6 +5699,7 @@ public final class HarnessCoordinator {
     /// cleanly at tool boundaries, `.finish`, turn completion, cancel, snapshot, or export.
     public func commitStreamingDraftToMessages() {
         flushStreamingBuffersNow()
+        refreshThinkingElapsed()
         guard let msgID = streamingDraft.messageID ?? streamingMessageID,
               let idx = messageIndexFastPath(id: msgID) else {
             return
@@ -5791,19 +5800,34 @@ public final class HarnessCoordinator {
         stopThinkingTimer()
         thinkingElapsedSeconds = 0
         streamingDraft.thinkingElapsedSeconds = 0
+        thinkingStartedAt = nowProvider()
         thinkingTimerTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 guard !Task.isCancelled, let self, self.isGenerating else { return }
-                self.thinkingElapsedSeconds += 1
-                self.streamingDraft.thinkingElapsedSeconds = self.thinkingElapsedSeconds
+                self.refreshThinkingElapsed()
             }
+        }
+    }
+
+    /// Derives the reasoning duration from the wall clock so time spent
+    /// suspended in the background is counted, and never moves backwards.
+    private func refreshThinkingElapsed(now: Date? = nil) {
+        guard let thinkingStartedAt else { return }
+        let elapsed = max(0, Int((now ?? nowProvider()).timeIntervalSince(thinkingStartedAt)))
+        if elapsed > thinkingElapsedSeconds {
+            thinkingElapsedSeconds = elapsed
+        }
+        if thinkingElapsedSeconds > 0 {
+            streamingDraft.thinkingElapsedSeconds = thinkingElapsedSeconds
         }
     }
 
     private func stopThinkingTimer() {
         thinkingTimerTask?.cancel()
         thinkingTimerTask = nil
+        refreshThinkingElapsed()
+        thinkingStartedAt = nil
     }
 
     // MARK: - ServerEvent Handling
@@ -6849,7 +6873,8 @@ public final class HarnessCoordinator {
         let store = HostedAgentStore(
             transport: transport,
             notifier: NoOpHostedAgentNotifier(),
-            approvalAuthorizer: makeHostedAgentApprovalAuthorizer()
+            approvalAuthorizer: makeHostedAgentApprovalAuthorizer(),
+            approvalDecisionInbox: hostedAgentApprovalDecisionInbox
         )
         wireHostedAgentNotifications(on: store)
         hostedAgentStoreStorage = store
@@ -6920,9 +6945,17 @@ public final class HarnessCoordinator {
 
     private func wireHostedAgentNotifications(on store: HostedAgentStore) {
         store.syncNotificationsEnabled(
-            notificationPreferences.isEnabled && notificationPreferences.notifyOnApprovals,
+            notificationPreferences.isEnabled,
             authorized: notificationAuthorizationState.canDeliverLocally
         )
+        // The coordinator's notification preferences are the single source of
+        // truth for hosted-agent alerts. The sheet's toggle writes through this
+        // hook instead of asking the store's (NoOp) notifier for authorization,
+        // which previously flipped the switch straight back off in production.
+        store.onNotificationsEnabledChanged = { [weak self] enabled in
+            guard let self else { return }
+            await self.setNotificationsEnabled(enabled)
+        }
         store.onTurnCompleted = { [weak self] agentName, turnID in
             self?.notifyIfEligible(
                 .hostedAgentCompleted(agentName: agentName, dedupKey: "hosted-\(turnID)"),
@@ -6955,9 +6988,16 @@ public final class HarnessCoordinator {
 
     private func syncHostedAgentNotificationPreference() {
         hostedAgentStoreStorage?.syncNotificationsEnabled(
-            notificationPreferences.isEnabled && notificationPreferences.notifyOnApprovals,
+            notificationPreferences.isEnabled,
             authorized: notificationAuthorizationState.canDeliverLocally
         )
+    }
+
+    /// Clears notification decisions retained for replay (Burn / sign-out) so a
+    /// previous account's Allow/Deny can never resolve an approval later.
+    public func clearHostedAgentPendingApprovalDecisions() {
+        hostedAgentStoreStorage?.clearPendingApprovalDecisions()
+        HostedAgentApprovalDecisionInbox.shared.removeAll()
     }
 
     // MARK: - Privacy-First Local Notifications

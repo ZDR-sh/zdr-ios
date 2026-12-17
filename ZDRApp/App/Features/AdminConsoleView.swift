@@ -33,6 +33,7 @@ struct AdminConsoleView: View {
         case events
         case customers
         case pricing
+        case webhook
 
         var id: String { rawValue }
 
@@ -42,6 +43,7 @@ struct AdminConsoleView: View {
             case .events: return "Events"
             case .customers: return "Customers"
             case .pricing: return "Pricing"
+            case .webhook: return "Webhook"
             }
         }
     }
@@ -62,6 +64,8 @@ struct AdminConsoleView: View {
     @State private var stepUpMode: StepUpMode = .code
     @State private var customerSearchText: String = ""
     @State private var selectedCustomer: AdminCustomerSummary?
+    @State private var showCreateCustomerForm = false
+    @State private var showInvitations = false
 
     enum StepUpMode: String, CaseIterable, Identifiable {
         case code
@@ -107,11 +111,24 @@ struct AdminConsoleView: View {
     }
 
     var body: some View {
-        List {
-            if let identity = store.verifiedIdentity {
-                consoleContent(identity: identity)
+        Group {
+            if showsCustomerSearch {
+                consoleList
+                    .searchable(
+                        text: $customerSearchText,
+                        placement: .navigationBarDrawer(displayMode: .always),
+                        prompt: Text("Search name or email")
+                    )
+                    .onSubmit(of: .search) {
+                        Task { await store.searchCustomers(customerSearchText) }
+                    }
+                    .onChange(of: customerSearchText) { _, next in
+                        if next.isEmpty {
+                            Task { await store.searchCustomers("") }
+                        }
+                    }
             } else {
-                signInContent
+                consoleList
             }
         }
         .listStyle(.insetGrouped)
@@ -120,19 +137,6 @@ struct AdminConsoleView: View {
         .background(groupedListBackground)
         .navigationTitle(store.isAuthorizedAdmin ? "Admin" : "Operator sign-in")
         .navigationBarTitleDisplayMode(.inline)
-        .searchable(
-            text: $customerSearchText,
-            placement: .navigationBarDrawer(displayMode: .always),
-            prompt: Text("Search name or email")
-        )
-        .onSubmit(of: .search) {
-            Task { await store.searchCustomers(customerSearchText) }
-        }
-        .onChange(of: customerSearchText) { _, next in
-            if next.isEmpty {
-                Task { await store.searchCustomers("") }
-            }
-        }
         .toolbar {
             if store.isAuthorizedAdmin {
                 ToolbarItemGroup(placement: .topBarTrailing) {
@@ -162,6 +166,9 @@ struct AdminConsoleView: View {
                 }
             }
         }
+        .task(id: selectedTab) {
+            await loadSelectedTab()
+        }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase != .active {
                 wipeTransientSecrets()
@@ -170,6 +177,11 @@ struct AdminConsoleView: View {
         .onChange(of: store.overview?.premiumPct) { _, _ in
             if premiumInput.isEmpty {
                 syncPremiumInputFromStore()
+            }
+        }
+        .onChange(of: store.isAuthorizedAdmin) { _, authorized in
+            if !authorized {
+                customerSearchText = ""
             }
         }
         .onDisappear {
@@ -207,6 +219,27 @@ struct AdminConsoleView: View {
         }
     }
 
+    /// The customer search field only belongs to the authorized console; the
+    /// sign-in screen must not show a dead search bar above the email form.
+    internal var showsCustomerSearch: Bool { store.isAuthorizedAdmin }
+
+    private var consoleList: some View {
+        List {
+            if let identity = store.verifiedIdentity {
+                consoleContent(identity: identity)
+            } else {
+                signInContent
+            }
+        }
+    }
+
+    private func loadSelectedTab() async {
+        guard store.isAuthorizedAdmin else { return }
+        if selectedTab == .webhook {
+            await store.loadWebhook()
+        }
+    }
+
     internal func performRefresh() {
         Task { await store.refreshAll() }
     }
@@ -241,6 +274,14 @@ struct AdminConsoleView: View {
             await store.signIn(email: submittedEmail, password: submittedPassword)
             syncPremiumInputFromStore()
         }
+    }
+
+    internal func performPasskeySignIn() {
+        Task { await store.signInWithPasskey() }
+    }
+
+    internal func performStepUpWithPasskey() {
+        Task { await store.completeStepUpWithPasskey() }
     }
 
     internal func performSavePolicy() {
@@ -300,7 +341,7 @@ struct AdminConsoleView: View {
         }
 
         switch store.authState {
-        case .mfaRequired(let pendingEmail, _, _):
+        case .mfaRequired(let pendingEmail, _, let passkeyCount):
             Section {
                 Text("Verification required for \(pendingEmail).")
                     .font(.footnote)
@@ -337,6 +378,14 @@ struct AdminConsoleView: View {
                 }
                 .disabled(store.isSubmittingAuth || mfaCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 .accessibilityIdentifier("admin.mfaSubmitButton")
+
+                if passkeyCount > 0 {
+                    Button(action: performPasskeySignIn) {
+                        Label("Use a passkey instead", systemImage: "key.horizontal")
+                    }
+                    .disabled(store.isSubmittingAuth)
+                    .accessibilityIdentifier("admin.mfaPasskeyButton")
+                }
             } header: {
                 Text("Multi-factor verification")
             }
@@ -366,10 +415,16 @@ struct AdminConsoleView: View {
                 }
                 .disabled(store.isSubmittingAuth || email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || password.isEmpty)
                 .accessibilityIdentifier("admin.signInButton")
+
+                Button(action: performPasskeySignIn) {
+                    Label("Sign in with a passkey", systemImage: "key.horizontal")
+                }
+                .disabled(store.isSubmittingAuth)
+                .accessibilityIdentifier("admin.passkeySignInButton")
             } header: {
                 Text("Interactive session")
             } footer: {
-                Text("Restricted to owner and admin accounts with multi-factor authentication enabled. Stored separately from API keys.")
+                Text("Restricted to owner and admin accounts with multi-factor authentication enabled. Passkey-only staff can sign in with a passkey. Stored separately from API keys.")
             }
             .listRowBackground(groupedRowBackground)
         }
@@ -423,6 +478,8 @@ struct AdminConsoleView: View {
             customersSection
         case .pricing:
             pricingSections
+        case .webhook:
+            AdminWebhookSections(store: store)
         }
     }
 
@@ -694,6 +751,32 @@ struct AdminConsoleView: View {
         }
         .listRowBackground(groupedRowBackground)
 
+        Section {
+            Button {
+                showCreateCustomerForm.toggle()
+            } label: {
+                Label(showCreateCustomerForm ? "Hide new customer form" : "New customer", systemImage: "person.badge.plus")
+            }
+            .accessibilityIdentifier("admin.customer.newButton")
+
+            Button {
+                showInvitations.toggle()
+            } label: {
+                Label(showInvitations ? "Hide invitations" : "Invitations", systemImage: "envelope.badge")
+            }
+            .accessibilityIdentifier("admin.customer.invitationsButton")
+        } footer: {
+            Text("Create a verified account or invite an address to register. Both actions are audited and ask for identity confirmation.")
+        }
+        .listRowBackground(groupedRowBackground)
+
+        if showCreateCustomerForm {
+            AdminCreateCustomerSection(store: store)
+        }
+        if showInvitations {
+            AdminInvitationsSection(store: store)
+        }
+
         Section("Customers") {
             if store.customers.isEmpty {
                 Text(
@@ -834,6 +917,13 @@ struct AdminConsoleView: View {
         NavigationStack {
             List {
                 Section {
+                    if store.pendingStepUpRequiresReauth {
+                        Text("Your recent sign-in expired. Verify again to continue.")
+                            .font(.footnote)
+                            .foregroundStyle(ZDRColor.warning)
+                            .accessibilityIdentifier("admin.stepUp.reauthNote")
+                    }
+
                     Picker("Method", selection: $stepUpMode) {
                         ForEach(StepUpMode.allCases) { mode in
                             Text(mode.label).tag(mode)
@@ -854,21 +944,54 @@ struct AdminConsoleView: View {
                     }
 
                     Button("Confirm", action: performStepUpConfirm)
-                        .disabled(store.isUpdatingPricing || stepUpSecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(stepUpBusy || stepUpSecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .accessibilityIdentifier("admin.stepUp.confirmButton")
+
+                    if store.enrolledPasskeyCount > 0 {
+                        Button(action: performStepUpWithPasskey) {
+                            Label("Use a passkey", systemImage: "key.horizontal")
+                        }
+                        .disabled(stepUpBusy)
+                        .accessibilityIdentifier("admin.stepUp.passkeyButton")
+                    }
+
+                    if let error = store.errorMessage, !error.isEmpty {
+                        Label(error, systemImage: "exclamationmark.triangle")
+                            .font(.footnote)
+                            .foregroundStyle(ZDRColor.dangerText)
+                    }
                 } footer: {
-                    Text("Enter your authenticator or recovery code to confirm pricing changes. The owner role is required.")
+                    Text(stepUpFooterText)
                 }
             }
             .listStyle(.insetGrouped)
-            .navigationTitle("Confirm identity")
+            .navigationTitle(store.pendingStepUpAction?.displayTitle ?? "Confirm identity")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("Cancel", action: performStepUpCancel)
+                        .accessibilityIdentifier("admin.stepUp.cancelButton")
                 }
             }
         }
-        .presentationDetents([.medium])
+        .presentationDetents([.medium, .large])
+    }
+
+    private var stepUpBusy: Bool {
+        store.isCompletingStepUp || store.isUpdatingPricing
+    }
+
+    private var stepUpFooterText: String {
+        let base: String
+        if store.pendingStepUpRequiresReauth {
+            base = "A fresh strong-factor proof refreshes your recent sign-in and confirms this change."
+        } else {
+            base = "Enter an authenticator or recovery code to confirm this change. Owner-only actions also require the owner role."
+        }
+        if store.enrolledPasskeyCount > 0 {
+            return base + " Passkey-only accounts can confirm with a passkey."
+        }
+        return base
     }
 
     // MARK: Formatting Helpers

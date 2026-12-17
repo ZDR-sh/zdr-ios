@@ -12,10 +12,26 @@ import ZDRProtocol
 /// or approval actions while strictly enforcing the Face ID lock boundary so
 /// approval decisions can never be resolved while the app is locked.
 final class HostedAgentNotificationRouter: NSObject, UNUserNotificationCenterDelegate, @unchecked Sendable {
-    static let shared = HostedAgentNotificationRouter()
+    @MainActor static let shared = HostedAgentNotificationRouter(decisionInbox: .shared)
     static let foregroundPresentationOptions: UNNotificationPresentationOptions = [.banner, .list, .sound]
     static let routeNotification = Notification.Name("sh.zdr.notification.route")
     static let routeKey = "zdr_route"
+
+    /// Retains Allow/Deny taps while Face ID is locked or the store has not
+    /// bootstrapped yet. Tests get an isolated in-memory inbox by default; the
+    /// app's `shared` router uses the persistent shared inbox.
+    private let decisionInbox: HostedAgentApprovalDecisionInbox
+
+    @MainActor
+    override convenience init() {
+        self.init(decisionInbox: HostedAgentApprovalDecisionInbox(defaults: nil))
+    }
+
+    @MainActor
+    init(decisionInbox: HostedAgentApprovalDecisionInbox) {
+        self.decisionInbox = decisionInbox
+        super.init()
+    }
 
     /// Supplies the current Face ID app-lock state. Wired by `ZDRApp` at launch.
     @MainActor
@@ -89,15 +105,17 @@ final class HostedAgentNotificationRouter: NSObject, UNUserNotificationCenterDel
         notificationCenter: NotificationCenter = .default
     ) {
         let isLocked = isAppLockedProvider?() ?? false
-        if isLocked {
-            // Never post approval decisions while the app is Face ID locked.
-            // Always post the route so `ZDRAppSessionController` can defer it until unlock.
-            deliverRoute(route, notificationCenter: notificationCenter)
-            return
-        }
-
         if let decision = HostedAgentNotificationAction.decision(for: actionIdentifier),
            let approvalID {
+            // Retain the decision before routing: a locked tap or a cold launch
+            // whose approval is not loaded yet must never lose the action. The
+            // store replays it after unlock/bootstrap and removes it only once
+            // the approval is resolved.
+            decisionInbox.enqueue(approvalID: approvalID, decision: decision)
+            // Always keep the route so the hosted agent surface is presented
+            // after unlock (and so the pending decision is visible inline).
+            deliverRoute(route, notificationCenter: notificationCenter)
+            guard !isLocked else { return }
             notificationCenter.post(
                 name: HostedAgentNotificationAction.decisionNotification,
                 object: nil,

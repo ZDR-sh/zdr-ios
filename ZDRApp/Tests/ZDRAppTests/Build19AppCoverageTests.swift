@@ -1468,6 +1468,7 @@ struct Build19AppCoverageTests {
             userInfo: [:],
             notificationCenter: nc
         )
-        #expect(receivedOpenAgent.withLock { $0 } == 2)
+        // Locked allow (1) + unlocked allow also routes to hosted agent (2) + default tap (3).
+        #expect(receivedOpenAgent.withLock { $0 } == 3)
     }
 }

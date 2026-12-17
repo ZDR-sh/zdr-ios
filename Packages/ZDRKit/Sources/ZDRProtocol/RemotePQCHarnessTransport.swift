@@ -1287,12 +1287,43 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
 
         case .rekeyRequest:
             guard var currentSession = session else { throw ZDRTransportError.notConnected }
+            if let requestedEpoch = Self.rekeyEpoch(in: plaintext) {
+                // Duplicate/stale request for an epoch we already promoted to:
+                // acknowledge by ignoring it so a crossed or retransmitted
+                // request can never tear the connection down.
+                if requestedEpoch <= currentSession.currentEpoch {
+                    return
+                }
+                // Crossing rekey tie-break: the client-initiated request wins.
+                // This transport is always the paired device (client), so while
+                // our own request for this epoch is in flight the harness's
+                // request is left to the harness to answer: it handles ours,
+                // promotes from our ephemeral X-Wing key and returns the
+                // response that completes both sides on the same epoch keys.
+                if rekeyInFlight, requestedEpoch == currentSession.currentEpoch + 1 {
+                    return
+                }
+            }
             let responseFrame = try currentSession.handleRekeyRequest(plaintext)
             session = currentSession
             try await link.send(.binary(responseFrame))
 
         case .rekeyResponse:
             guard var currentSession = session else { throw ZDRTransportError.notConnected }
+            if let responseEpoch = Self.rekeyEpoch(in: plaintext) {
+                // A late/duplicate response for an epoch already active (e.g.
+                // the losing half of a crossing rekey) is stale, not an
+                // invalid epoch: keep the connection and the keys promoted by
+                // the winning request, and only consume a response that
+                // acknowledges the epoch we are waiting for.
+                let expectedEpoch = currentSession.currentEpoch &+ 1
+                if responseEpoch <= currentSession.currentEpoch {
+                    return
+                }
+                guard responseEpoch == expectedEpoch else {
+                    throw ZDRCryptoError.invalidEpoch
+                }
+            }
             try currentSession.handleRekeyResponse(plaintext)
             session = currentSession
             rekeyInFlight = false
@@ -1647,6 +1678,9 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
         guard var currentSession = session else {
             throw ZDRTransportError.notConnected
         }
+        // A second trigger while the first request is in flight must not replace
+        // the pending ephemeral key: the peer's response is bound to it.
+        guard !rekeyInFlight else { return }
         rekeyInFlight = true
         do {
             let rekeyFrame = try currentSession.initiateRekey()
@@ -1656,6 +1690,13 @@ public actor RemotePQCHarnessTransport: HarnessTransport {
             rekeyInFlight = false
             throw error
         }
+    }
+
+    /// Reads the big-endian target epoch prefix both rekey payloads carry before
+    /// the X-Wing key material.
+    private static func rekeyEpoch(in payload: Data) -> UInt32? {
+        guard payload.count >= 4 else { return nil }
+        return payload.prefix(4).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
     }
 
     internal func shouldForwardEvent(_ event: ServerEvent) -> Bool {

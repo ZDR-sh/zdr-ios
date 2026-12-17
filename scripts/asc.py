@@ -122,15 +122,17 @@ def builds(version: int | None = None, limit: int = 15) -> list[dict]:
         attrs = build.get("attributes", {})
         if version is not None and str(attrs.get("version")) != str(version):
             continue
-        rels = build.get("relationships", {})
-        detail_id = (rels.get("buildBetaDetail") or {}).get("data", {}).get("id")
+        # A just-processed build can omit every relationship until beta detail
+        # is created; JSON:API may return an explicit null there.
+        rels = build.get("relationships") or {}
+        detail_id = ((rels.get("buildBetaDetail") or {}).get("data") or {}).get("id")
         beta = by_id.get(f"buildBetaDetails:{detail_id}", {}).get("attributes", {})
         localization = next(
             (
                 item.get("attributes", {})
                 for item in included
                 if item.get("type") == "betaBuildLocalizations"
-                and (item.get("relationships", {}).get("build", {}).get("data", {}).get("id")) == build["id"]
+                and ((item.get("relationships") or {}).get("build") or {}).get("data", {}).get("id") == build["id"]
             ),
             {},
         )
@@ -139,7 +141,7 @@ def builds(version: int | None = None, limit: int = 15) -> list[dict]:
                 item.get("attributes", {})
                 for item in included
                 if item.get("type") == "betaAppReviewSubmissions"
-                and (item.get("relationships", {}).get("build", {}).get("data", {}).get("id")) == build["id"]
+                and ((item.get("relationships") or {}).get("build") or {}).get("data", {}).get("id") == build["id"]
             ),
             {},
         )
@@ -276,10 +278,13 @@ def cmd_publish(args: argparse.Namespace) -> int:
             raise ASCError(f"Unable to update what's new notes: HTTP {status}: {body}", status, str(body))
         print(f"✓ What to Test (en-US) updated for Build {args.version}")
     if not args.skip_external:
+        # The group-side relationship is the one App Store Connect accepts for
+        # adding a build (the build-side POST returns a spurious 404 even when
+        # GET /builds/{id} and the new buildBetaDetail resolve).
         status, body = request(
             "POST",
-            f"/builds/{build_id}/relationships/betaGroups",
-            {"data": [{"type": "betaGroups", "id": EXTERNAL_GROUP_ID}]},
+            f"/betaGroups/{EXTERNAL_GROUP_ID}/relationships/builds",
+            {"data": [{"type": "builds", "id": build_id}]},
         )
         if status not in (200, 201, 204, 409):
             raise ASCError(f"Unable to attach external beta group: HTTP {status}: {body}", status, str(body))

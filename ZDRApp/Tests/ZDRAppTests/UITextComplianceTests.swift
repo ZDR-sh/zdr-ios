@@ -533,11 +533,19 @@ struct UITextComplianceTests {
         // lock-screen router guard, zero remote push registration without entitlement & zero token allowance references
         let pbxprojURL = repoRoot.appendingPathComponent("ZDRApp.xcodeproj/project.pbxproj")
         let pbxproj = try String(contentsOf: pbxprojURL, encoding: .utf8)
-        #expect(pbxproj.contains("CURRENT_PROJECT_VERSION = 21;"))
+        #expect(pbxproj.contains("CURRENT_PROJECT_VERSION = 22;"))
         #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 20;"))
         #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 19;"))
         #expect(pbxproj.contains("sh.zdr.ios.live-activity"))
         #expect(pbxproj.contains("ZDRLiveActivityExtension.appex"))
+        #expect(pbxproj.contains("CODE_SIGN_ENTITLEMENTS = ZDRApp/Resources/ZDRApp.entitlements;"))
+        let entitlementsURL = repoRoot.appendingPathComponent("ZDRApp/Resources/ZDRApp.entitlements")
+        let entitlementsData = try Data(contentsOf: entitlementsURL)
+        let entitlements = try #require(
+            try PropertyListSerialization.propertyList(from: entitlementsData, format: nil) as? [String: Any]
+        )
+        #expect(entitlements["com.apple.developer.usernotifications.time-sensitive"] as? Bool == true)
+        #expect(entitlements["aps-environment"] == nil)
 
         for root in scanRoots {
             for file in collectFiles(under: root, pathExtension: "swift") {
@@ -659,13 +667,13 @@ struct UITextComplianceTests {
         let settingsURL = repoRoot.appendingPathComponent("ZDRApp/App/Features/SettingsSheetView.swift")
         let settingsSrc = try String(contentsOf: settingsURL, encoding: .utf8)
         #expect(settingsSrc.contains("\"Privacy policy\""))
-        #expect(settingsSrc.contains("https://zdr.sh/privacy"))
+        #expect(settingsSrc.contains("https://zdr.sh/legal/privacy"))
         #expect(settingsSrc.contains("\"Terms of service\""))
-        #expect(settingsSrc.contains("https://zdr.sh/terms"))
+        #expect(settingsSrc.contains("https://zdr.sh/legal/terms"))
         #expect(settingsSrc.contains("\"Support\""))
-        #expect(settingsSrc.contains("\"https://zdr.sh\""))
+        #expect(settingsSrc.contains("\"https://zdr.sh/docs\""))
         #expect(settingsSrc.contains("\"Manage or delete account\""))
-        #expect(settingsSrc.contains("https://zdr.sh/app/settings"))
+        #expect(settingsSrc.contains("https://zdr.sh/app/settings?tab=privacy"))
 
         // 7. Zero Apple ImagePlayground imports anywhere in ZDRApp or ZDRKit (ZDR.sh Cloud API image generation only)
         let imageScanRoots = [

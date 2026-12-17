@@ -6,10 +6,10 @@ Native SwiftUI iOS 26+ agent chat, remote harness companion, hosted agent client
 
 - **Zero-data-retention cloud chat:** Streaming chat against ZDR Cloud (`https://api.zdr.sh`) with fail-closed retention headers, RFC 8628 device login, encrypted on-device history by default, and a one-tap cryptographic burn. RAM-only and 24-hour auto-burn policies are options.
 - **Secure remote harness control:** Discover and pair `zdr-cli` / `zdr-desktop` harnesses over Bonjour, LAN/Tailscale WebSocket, or blind relay, using the `zdr-remote/v1` post-quantum E2EE protocol (XWing ML-KEM-768 + ML-DSA-65, ChaCha20-Poly1305 framing, replay protection, rekey).
-- **Hosted agent:** First-class streaming conversation, connection state, turn cancellation, privacy-redacted local notifications, and host/Approve/Deny approvals with Face ID hold-to-confirm for high-risk actions.
+- **Hosted agent:** First-class streaming conversation, connection state, turn cancellation, privacy-redacted local notifications, and host/Approve/Deny approvals with Face ID hold-to-confirm for high-risk actions. Notification actions tapped while locked or launching cold are retained and replayed once after unlock. The "Alerts on this device" toggle uses the app notification preference, and Time Sensitive Notifications can break through Focus for urgent approvals.
 - **Cloud Sandboxes:** Create and inspect Cloud Sandboxes and active running sessions; MicroVM features are generally available.
 - **Account Hub, Live Activities, Voice & Attachments:** Account usage and balances, Live Activities / Dynamic Island progress for active work, on-device multilingual dictation, markdown/code/diff rendering, generated images, and device actions.
-- **Operator console (admin):** Interactive owner/admin sign-in with MFA and step-up verification; live pulse and rails, provider balances, Monero treasury, recent sales, event feed, customer directory and management actions, and owner-only pricing controls. Real-time WebSocket plus `BGAppRefreshTask` local notifications cover admin events. See [`docs/ADMIN-API.md`](docs/ADMIN-API.md).
+- **Operator console (admin):** Interactive owner/admin sign-in with password, authenticator, recovery code or passkey plus step-up verification; live pulse and rails, provider balances, Monero treasury, recent sales, event feed, customer directory with the full operator lifecycle (limits, entitlements, subscription, close/erase, invitations, create), outbound event-webhook management, and owner-only pricing controls. Real-time WebSocket plus `BGAppRefreshTask` local notifications cover admin events. See [`docs/ADMIN-API.md`](docs/ADMIN-API.md).
 
 ## Requirements & Xcode Setup
 
@@ -22,7 +22,10 @@ Native SwiftUI iOS 26+ agent chat, remote harness companion, hosted agent client
 Debug configurations use automatic signing. **Release configurations use manual
 App Store distribution signing** with the per-target profiles `ZDR iOS App Store`
 (app) and `ZDR Live Activity App Store` (extension). This distinction matters
-when archiving: see [`docs/RELEASE.md`](docs/RELEASE.md).
+when archiving: see [`docs/RELEASE.md`](docs/RELEASE.md). The app target also
+carries `com.apple.developer.usernotifications.time-sensitive` and the installed
+App Store profile was regenerated with that capability for Build 22; the release
+script fails fast if the profile or signed entitlement is missing.
 
 Open `ZDRApp.xcodeproj` in Xcode, select the `ZDRApp` scheme and an `iPhone 18 Pro`
 simulator or a provisioned iPhone, then Run. For signing, archive, export and
@@ -53,7 +56,9 @@ zdr-ios/
 └── docs/
     ├── RELEASE.md                     # Signing, archive/export/upload, TestFlight runbook
     ├── ADMIN-API.md                   # Backend admin/notification contract + coordination gaps
-    ├── AUDIT-2026-12-17.md             # Full audit findings, fixes and residual items
+    ├── AUDIT-2026-12-17.md             # Build 21 audit and release record
+    ├── AUDIT-2026-12-17-build22.md     # Build 22 follow-up audit, fixes and verification
+    ├── APP-REVIEW-NOTES.md             # App Review walkthrough, demo access and privacy summary
     ├── DESIGN.md, SECURITY.md, AGENT-API.md, RFC-zdr-remote-v1.md
 ```
 
@@ -100,6 +105,7 @@ xcodebuild -project ZDRApp.xcodeproj -scheme ZDRApp -configuration Release \
 `ZDR_TEST_API_KEY`; they skip when unconfigured. Default suite counts and
 coverage from the last release audit are recorded in
 [`docs/AUDIT-2026-12-17.md`](docs/AUDIT-2026-12-17.md).
+[`docs/AUDIT-2026-12-17-build22.md`](docs/AUDIT-2026-12-17-build22.md).
 
 ## Signing & TestFlight
 
@@ -125,6 +131,8 @@ identity, profiles, and App Store Connect key are local.
 - [Signing & TestFlight deployment](docs/RELEASE.md)
 - [Admin console, notifications & backend coordination](docs/ADMIN-API.md)
 - [Release audit and verification record](docs/AUDIT-2026-12-17.md)
+- [Build 22 follow-up audit and verification](docs/AUDIT-2026-12-17-build22.md)
+- [App Review notes and demo access](docs/APP-REVIEW-NOTES.md)
 - [Design specification](docs/DESIGN.md)
 - [Security & zero-retention architecture](docs/SECURITY.md)
 - [Hosted agent API contract](docs/AGENT-API.md)

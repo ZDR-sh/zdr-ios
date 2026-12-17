@@ -1458,8 +1458,10 @@ public enum AdminError: Error, LocalizedError, Sendable, Equatable {
             return message.isEmpty ? "You do not have permission for that admin action." : message
         case .mfaRequired:
             return "Enter your multi-factor verification code to continue."
-        case .stepUpRequired, .reauthRequired:
-            return "Confirm your identity to update pricing settings."
+        case .stepUpRequired:
+            return "Confirm your identity to continue."
+        case .reauthRequired:
+            return "Your recent sign-in expired. Confirm your identity to continue."
         case .rateLimited(let retry):
             if let retry, retry > 0 {
                 return "Too many requests. Try again in \(retry) seconds."

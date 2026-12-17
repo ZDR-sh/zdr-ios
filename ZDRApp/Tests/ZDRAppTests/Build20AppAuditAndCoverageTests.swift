@@ -426,7 +426,9 @@ struct Build20AppAuditAndCoverageTests {
             userInfo: [:],
             notificationCenter: nc
         )
-        #expect(routeCount.withLock { $0 } == 2)
+        // Locked allow holds the route (1); unlocked allow routes plus posts the
+        // decision (2); the default tap routes again (3).
+        #expect(routeCount.withLock { $0 } == 3)
     }
 
     @Test("ZDRDeviceAttachmentExtractor sparse size limits, locked/truncated/OCR PDFs, DOCX, RTF, HTML & images")

@@ -170,6 +170,23 @@ public protocol AdminTransport: Sendable {
     func applyPricing() async throws -> AdminPricingApplyResponse
     func openEventStream() async throws -> any AdminWebSocketLink
     func resetLocalCookies() async
+    // Outbound admin webhook (`/api/admin/webhook*`, v7.123)
+    func fetchWebhook() async throws -> AdminWebhookAnswer
+    func saveWebhook(_ draft: AdminWebhookDraft) async throws -> AdminWebhookAnswer
+    func rotateWebhook() async throws -> AdminWebhookAnswer
+    func testWebhook() async throws -> AdminWebhookTestAnswer
+    func deleteWebhook() async throws
+    func fetchWebhookDeliveries() async throws -> [AdminWebhookDelivery]
+    // Customer creation and staff invitations (v7.17, v7.27)
+    func createCustomer(email: String, name: String, password: String, locale: String?) async throws -> AdminCustomerCreated
+    func fetchInvitations() async throws -> AdminInvitationPage
+    func createInvitation(email: String, name: String?) async throws -> AdminInvitation
+    func revokeInvitation(id: String) async throws
+    // Passkey login and step-up (gateway/internal/identity passkeys routes)
+    func passkeyLoginBegin() async throws -> AdminPasskeyBeginResponse
+    func passkeyLoginFinish(challengeID: String, credential: AdminPasskeyCredential) async throws -> AdminAuthLoginResponse
+    func passkeyStepUpBegin() async throws -> AdminPasskeyBeginResponse
+    func passkeyStepUpFinish(challengeID: String, credential: AdminPasskeyCredential) async throws
 }
 
 public extension AdminTransport {
@@ -183,6 +200,65 @@ public extension AdminTransport {
 
     func performCustomerAction(userID: String, action: AdminCustomerAction) async throws -> AdminCustomerActionResult {
         throw AdminError.offline("Customer actions are unavailable.")
+    }
+
+    func fetchWebhook() async throws -> AdminWebhookAnswer {
+        throw AdminError.offline("Admin webhook settings are unavailable.")
+    }
+
+    func saveWebhook(_ draft: AdminWebhookDraft) async throws -> AdminWebhookAnswer {
+        throw AdminError.offline("Admin webhook settings are unavailable.")
+    }
+
+    func rotateWebhook() async throws -> AdminWebhookAnswer {
+        throw AdminError.offline("Admin webhook settings are unavailable.")
+    }
+
+    func testWebhook() async throws -> AdminWebhookTestAnswer {
+        throw AdminError.offline("Admin webhook settings are unavailable.")
+    }
+
+    func deleteWebhook() async throws {
+        throw AdminError.offline("Admin webhook settings are unavailable.")
+    }
+
+    func fetchWebhookDeliveries() async throws -> [AdminWebhookDelivery] {
+        throw AdminError.offline("Admin webhook deliveries are unavailable.")
+    }
+
+    func createCustomer(email: String, name: String, password: String, locale: String?) async throws -> AdminCustomerCreated {
+        throw AdminError.offline("Customer creation is unavailable.")
+    }
+
+    func fetchInvitations() async throws -> AdminInvitationPage {
+        throw AdminError.offline("Invitations are unavailable.")
+    }
+
+    func createInvitation(email: String, name: String?) async throws -> AdminInvitation {
+        throw AdminError.offline("Invitations are unavailable.")
+    }
+
+    func revokeInvitation(id: String) async throws {
+        throw AdminError.offline("Invitations are unavailable.")
+    }
+
+    func passkeyLoginBegin() async throws -> AdminPasskeyBeginResponse {
+        throw AdminError.offline("Passkey sign-in is unavailable.")
+    }
+
+    func passkeyLoginFinish(
+        challengeID: String,
+        credential: AdminPasskeyCredential
+    ) async throws -> AdminAuthLoginResponse {
+        throw AdminError.offline("Passkey sign-in is unavailable.")
+    }
+
+    func passkeyStepUpBegin() async throws -> AdminPasskeyBeginResponse {
+        throw AdminError.offline("Passkey verification is unavailable.")
+    }
+
+    func passkeyStepUpFinish(challengeID: String, credential: AdminPasskeyCredential) async throws {
+        throw AdminError.offline("Passkey verification is unavailable.")
     }
 }
 
@@ -435,6 +511,157 @@ public actor AdminHTTPTransport: AdminTransport {
         return decoded
     }
 
+    // MARK: Admin Webhook Routes
+
+    public func fetchWebhook() async throws -> AdminWebhookAnswer {
+        let data = try await perform(path: "/api/admin/webhook", method: "GET")
+        guard let decoded = try? decoder.decode(AdminWebhookAnswer.self, from: data) else {
+            throw AdminError.invalidResponse
+        }
+        return decoded
+    }
+
+    public func saveWebhook(_ draft: AdminWebhookDraft) async throws -> AdminWebhookAnswer {
+        let normalized = draft.normalized
+        // `enabled` is a pointer on the server: always send the switch the
+        // operator chose rather than letting an absent field keep the old one.
+        let body = try JSONSerialization.data(withJSONObject: [
+            "url": normalized.url,
+            "events": normalized.events,
+            "enabled": normalized.enabled
+        ], options: [.sortedKeys])
+        let data = try await perform(path: "/api/admin/webhook", method: "PUT", body: body)
+        guard let decoded = try? decoder.decode(AdminWebhookAnswer.self, from: data) else {
+            throw AdminError.invalidResponse
+        }
+        return decoded
+    }
+
+    public func rotateWebhook() async throws -> AdminWebhookAnswer {
+        let data = try await perform(path: "/api/admin/webhook/rotate", method: "POST", body: nil)
+        guard let decoded = try? decoder.decode(AdminWebhookAnswer.self, from: data) else {
+            throw AdminError.invalidResponse
+        }
+        return decoded
+    }
+
+    public func testWebhook() async throws -> AdminWebhookTestAnswer {
+        let data = try await perform(path: "/api/admin/webhook/test", method: "POST", body: nil)
+        if data.isEmpty { return AdminWebhookTestAnswer() }
+        guard let decoded = try? decoder.decode(AdminWebhookTestAnswer.self, from: data) else {
+            throw AdminError.invalidResponse
+        }
+        return decoded
+    }
+
+    public func deleteWebhook() async throws {
+        _ = try await perform(path: "/api/admin/webhook", method: "DELETE", body: nil)
+    }
+
+    public func fetchWebhookDeliveries() async throws -> [AdminWebhookDelivery] {
+        let data = try await perform(path: "/api/admin/webhook/deliveries", method: "GET")
+        guard let decoded = try? decoder.decode(AdminWebhookDeliveriesEnvelope.self, from: data) else {
+            throw AdminError.invalidResponse
+        }
+        return decoded.deliveries
+    }
+
+    // MARK: Customer Creation & Invitation Routes
+
+    public func createCustomer(
+        email: String,
+        name: String,
+        password: String,
+        locale: String?
+    ) async throws -> AdminCustomerCreated {
+        var object: [String: Any] = [
+            "email": email.trimmingCharacters(in: .whitespacesAndNewlines),
+            "name": name.trimmingCharacters(in: .whitespacesAndNewlines),
+            "password": password
+        ]
+        if let locale = locale?.trimmingCharacters(in: .whitespacesAndNewlines), !locale.isEmpty {
+            object["locale"] = locale
+        }
+        let body = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+        let data = try await perform(path: "/api/admin/customers", method: "POST", body: body)
+        guard let decoded = try? decoder.decode(AdminCustomerCreated.self, from: data) else {
+            throw AdminError.invalidResponse
+        }
+        return decoded
+    }
+
+    public func fetchInvitations() async throws -> AdminInvitationPage {
+        let data = try await perform(path: "/api/admin/invitations", method: "GET")
+        guard let decoded = try? decoder.decode(AdminInvitationPage.self, from: data) else {
+            throw AdminError.invalidResponse
+        }
+        return decoded
+    }
+
+    public func createInvitation(email: String, name: String?) async throws -> AdminInvitation {
+        var object: [String: Any] = ["email": email.trimmingCharacters(in: .whitespacesAndNewlines)]
+        if let name = name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            object["name"] = name
+        }
+        let body = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+        let data = try await perform(path: "/api/admin/invitations", method: "POST", body: body)
+        guard let decoded = try? decoder.decode(AdminInvitationEnvelope.self, from: data) else {
+            throw AdminError.invalidResponse
+        }
+        return decoded.invitation
+    }
+
+    public func revokeInvitation(id: String) async throws {
+        let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
+        _ = try await perform(path: "/api/admin/invitations/\(encoded)", method: "DELETE", body: nil)
+    }
+
+    // MARK: Passkey Auth Routes
+
+    public func passkeyLoginBegin() async throws -> AdminPasskeyBeginResponse {
+        let data = try await perform(path: "/api/auth/passkeys/login/begin", method: "POST", body: nil)
+        guard let decoded = try? decoder.decode(AdminPasskeyBeginResponse.self, from: data) else {
+            throw AdminError.invalidResponse
+        }
+        return decoded
+    }
+
+    public func passkeyLoginFinish(
+        challengeID: String,
+        credential: AdminPasskeyCredential
+    ) async throws -> AdminAuthLoginResponse {
+        let body = try encoder.encode(credential)
+        let data = try await perform(
+            path: "/api/auth/passkeys/login/finish",
+            method: "POST",
+            query: [URLQueryItem(name: "challenge", value: challengeID)],
+            body: body
+        )
+        if data.isEmpty { return AdminAuthLoginResponse() }
+        guard let decoded = try? decoder.decode(AdminAuthLoginResponse.self, from: data) else {
+            throw AdminError.invalidResponse
+        }
+        return decoded
+    }
+
+    public func passkeyStepUpBegin() async throws -> AdminPasskeyBeginResponse {
+        let data = try await perform(path: "/api/auth/stepup/passkey/begin", method: "POST", body: nil)
+        guard let decoded = try? decoder.decode(AdminPasskeyBeginResponse.self, from: data) else {
+            throw AdminError.invalidResponse
+        }
+        return decoded
+    }
+
+    public func passkeyStepUpFinish(challengeID: String, credential: AdminPasskeyCredential) async throws {
+        let body = try encoder.encode(credential)
+        _ = try await perform(
+            path: "/api/auth/stepup/passkey/finish",
+            method: "POST",
+            query: [URLQueryItem(name: "challenge", value: challengeID)],
+            body: body
+        )
+    }
+
     // MARK: WebSocket
 
     public func openEventStream() async throws -> any AdminWebSocketLink {
@@ -664,6 +891,34 @@ public actor AdminHTTPTransport: AdminTransport {
         private enum CodingKeys: String, CodingKey {
             case error, code, message
         }
+    }
+}
+
+// MARK: - Admin Envelopes
+
+private struct AdminWebhookDeliveriesEnvelope: Decodable {
+    let deliveries: [AdminWebhookDelivery]
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        deliveries = (try? c.decodeIfPresent([AdminWebhookDelivery].self, forKey: .deliveries)) ?? []
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case deliveries
+    }
+}
+
+private struct AdminInvitationEnvelope: Decodable {
+    let invitation: AdminInvitation
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        invitation = (try? c.decodeIfPresent(AdminInvitation.self, forKey: .invitation)) ?? AdminInvitation()
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case invitation
     }
 }
 

@@ -59,7 +59,7 @@ private func makeIsolatedDefaults() -> (UserDefaults, String) {
     return (defaults, suite)
 }
 
-private final class FakeAdminWSLink: AdminWebSocketLink, @unchecked Sendable {
+final class FakeAdminWSLink: AdminWebSocketLink, @unchecked Sendable {
     let state: OSAllocatedUnfairLock<(sent: [String], incoming: [Result<String, Error>], closed: Bool)>
     let onClose: (@Sendable () -> Void)?
 
@@ -115,7 +115,7 @@ private final class FakeAdminWSConnector: AdminWebSocketConnector, @unchecked Se
     }
 }
 
-private actor FakeAdminTransport: AdminTransport {
+actor FakeAdminTransport: AdminTransport {
     nonisolated let appOrigin = URL(string: "https://zdr.sh")!
     var loginResponse = AdminAuthLoginResponse()
     var loginError: Error?
@@ -150,6 +150,7 @@ private actor FakeAdminTransport: AdminTransport {
     var customerDetailError: Error?
     var customerActionRequests: [(String, AdminCustomerAction)] = []
     var customerActionError: Error?
+    var customerActionResult = AdminCustomerActionResult(notice: "queued")
     var policyError: Error?
     var policyResponse = AdminPricingPolicyResponse(premiumPct: 18, targetMarginPct: 48, floorMarginPct: 30)
     var applyError: Error?
@@ -157,6 +158,46 @@ private actor FakeAdminTransport: AdminTransport {
     var streamLinks: [FakeAdminWSLink] = []
     var streamOpenCount = 0
     var streamError: Error?
+
+    // Wave 125 admin management: webhook, customer creation, invitations, passkeys.
+    var webhookAnswer = AdminWebhookAnswer()
+    var webhookError: Error?
+    var webhookSaveCalls: [AdminWebhookDraft] = []
+    var webhookRotateCalls = 0
+    var webhookTestCalls = 0
+    var webhookDeleteCalls = 0
+    var webhookDeliveries: [AdminWebhookDelivery] = []
+    var webhookDeliveriesError: Error?
+    var webhookTestAnswer = AdminWebhookTestAnswer(status: "delivered", attempts: 1)
+    var webhookTestError: Error?
+    var createdCustomer = AdminCustomerCreated(
+        person: AdminCustomerPerson(id: "usr-new", email: "new@example.com", name: "New Customer"),
+        accountID: "acct-new"
+    )
+    var createCustomerError: Error?
+    var createCustomerCalls: [(String, String, String, String?)] = []
+    var invitationPage = AdminInvitationPage()
+    var invitationsError: Error?
+    var invitationCreateError: Error?
+    var invitationRevokeError: Error?
+    var invitationCreateCalls: [(String, String?)] = []
+    var invitationRevokeCalls: [String] = []
+    var invitationToCreate = AdminInvitation(id: "inv-2", email: "invitee@example.com", name: "Invitee")
+    var passkeyLoginBeginResponse = AdminPasskeyBeginResponse(
+        challengeID: "ch-login",
+        publicKey: AdminPasskeyRequestOptions(challenge: "Y2hhbGxlbmdl", rpID: "zdr.sh", timeout: 60000, userVerification: "required")
+    )
+    var passkeyLoginBeginError: Error?
+    var passkeyLoginFinishError: Error?
+    var passkeyLoginFinishCalls: [(String, AdminPasskeyCredential)] = []
+    var passkeyStepUpBeginResponse = AdminPasskeyBeginResponse(
+        challengeID: "ch-stepup",
+        publicKey: AdminPasskeyRequestOptions(challenge: "c3RlcHVw", rpID: "zdr.sh", timeout: 60000, userVerification: "preferred")
+    )
+    var passkeyStepUpBeginError: Error?
+    var passkeyStepUpFinishError: Error?
+    var passkeyStepUpBeginCalls = 0
+    var passkeyStepUpFinishCalls: [(String, AdminPasskeyCredential)] = []
 
     func setLogin(_ r: AdminAuthLoginResponse, error: Error? = nil) { loginResponse = r; loginError = error }
     func setMFAError(_ e: Error?) { mfaError = e }
@@ -236,7 +277,7 @@ private actor FakeAdminTransport: AdminTransport {
     func performCustomerAction(userID: String, action: AdminCustomerAction) async throws -> AdminCustomerActionResult {
         customerActionRequests.append((userID, action))
         if let customerActionError { throw customerActionError }
-        return AdminCustomerActionResult(notice: "queued")
+        return customerActionResult
     }
     func updatePricingPolicy(premiumPct: Double) async throws -> AdminPricingPolicyResponse {
         if let policyError { throw policyError }
@@ -253,6 +294,90 @@ private actor FakeAdminTransport: AdminTransport {
         return FakeAdminWSLink(incoming: [])
     }
     func resetLocalCookies() async { resetCookiesCount += 1 }
+
+    func setWebhook(_ answer: AdminWebhookAnswer, error: Error? = nil, deliveries: [AdminWebhookDelivery] = []) {
+        webhookAnswer = answer
+        webhookError = error
+        webhookDeliveries = deliveries
+    }
+    func fetchWebhook() async throws -> AdminWebhookAnswer {
+        if let webhookError { throw webhookError }
+        return webhookAnswer
+    }
+    func saveWebhook(_ draft: AdminWebhookDraft) async throws -> AdminWebhookAnswer {
+        webhookSaveCalls.append(draft)
+        if let webhookError { throw webhookError }
+        return webhookAnswer
+    }
+    func rotateWebhook() async throws -> AdminWebhookAnswer {
+        webhookRotateCalls += 1
+        if let webhookError { throw webhookError }
+        return webhookAnswer
+    }
+    func testWebhook() async throws -> AdminWebhookTestAnswer {
+        webhookTestCalls += 1
+        if let webhookTestError { throw webhookTestError }
+        if let webhookError { throw webhookError }
+        return webhookTestAnswer
+    }
+    func deleteWebhook() async throws {
+        webhookDeleteCalls += 1
+        if let webhookError { throw webhookError }
+    }
+    func fetchWebhookDeliveries() async throws -> [AdminWebhookDelivery] {
+        if let webhookDeliveriesError { throw webhookDeliveriesError }
+        return webhookDeliveries
+    }
+    func createCustomer(email: String, name: String, password: String, locale: String?) async throws -> AdminCustomerCreated {
+        createCustomerCalls.append((email, name, password, locale))
+        if let createCustomerError { throw createCustomerError }
+        return createdCustomer
+    }
+    func fetchInvitations() async throws -> AdminInvitationPage {
+        if let invitationsError { throw invitationsError }
+        return invitationPage
+    }
+    func createInvitation(email: String, name: String?) async throws -> AdminInvitation {
+        invitationCreateCalls.append((email, name))
+        if let invitationCreateError { throw invitationCreateError }
+        return AdminInvitation(id: invitationToCreate.id, email: email, name: name ?? "", createdAt: "2026-12-17T09:00:00Z", expiresAt: "2026-12-24T09:00:00Z")
+    }
+    func revokeInvitation(id: String) async throws {
+        invitationRevokeCalls.append(id)
+        if let invitationRevokeError { throw invitationRevokeError }
+    }
+    func passkeyLoginBegin() async throws -> AdminPasskeyBeginResponse {
+        if let passkeyLoginBeginError { throw passkeyLoginBeginError }
+        return passkeyLoginBeginResponse
+    }
+    func passkeyLoginFinish(challengeID: String, credential: AdminPasskeyCredential) async throws -> AdminAuthLoginResponse {
+        passkeyLoginFinishCalls.append((challengeID, credential))
+        if let passkeyLoginFinishError { throw passkeyLoginFinishError }
+        return AdminAuthLoginResponse(mfaRequired: false, user: AdminAuthUser(id: "u1", email: "o@zdr.sh", name: "Owner", role: "owner"))
+    }
+    func passkeyStepUpBegin() async throws -> AdminPasskeyBeginResponse {
+        passkeyStepUpBeginCalls += 1
+        if let passkeyStepUpBeginError { throw passkeyStepUpBeginError }
+        return passkeyStepUpBeginResponse
+    }
+    func passkeyStepUpFinish(challengeID: String, credential: AdminPasskeyCredential) async throws {
+        passkeyStepUpFinishCalls.append((challengeID, credential))
+        if let passkeyStepUpFinishError { throw passkeyStepUpFinishError }
+    }
+
+    func setCreateCustomerError(_ error: Error?) { createCustomerError = error }
+    func setInvitations(_ page: AdminInvitationPage, error: Error? = nil) {
+        invitationPage = page
+        invitationsError = error
+    }
+    func setInvitationCreateError(_ error: Error?) { invitationCreateError = error }
+    func setInvitationRevokeError(_ error: Error?) { invitationRevokeError = error }
+    func setPasskeyLoginBeginError(_ error: Error?) { passkeyLoginBeginError = error }
+    func setPasskeyLoginFinishError(_ error: Error?) { passkeyLoginFinishError = error }
+    func setStepUpBeginError(_ error: Error?) { passkeyStepUpBeginError = error }
+    func setPasskeyStepUpFinishError(_ error: Error?) { passkeyStepUpFinishError = error }
+    func setWebhookTestAnswer(_ answer: AdminWebhookTestAnswer) { webhookTestAnswer = answer }
+    func setCustomerActionResult(_ result: AdminCustomerActionResult) { customerActionResult = result }
 }
 
 // MARK: - Tests

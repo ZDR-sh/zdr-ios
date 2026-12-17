@@ -135,6 +135,8 @@ struct Wave124AdminAndGAAppTests {
             processArgumentsProvider: { ["app", "--qa-scene", "canvas-empty"] },
             adminRefreshScheduler: scheduler
         )
+        // Notification routes are held until cold-launch bootstrap completes.
+        await controller.bootstrapIfUnlocked()
 
         // Unauthorized: .admin route stays nil and background cancels refresh
         controller.handleNotificationRoute(.admin)

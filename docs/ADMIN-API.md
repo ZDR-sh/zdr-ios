@@ -16,9 +16,10 @@ an isolated admin session:
    (`https://zdr.sh`), receiving `{user, mfa_required}` and the
    `__Host-rd_session` cookie.
 2. When MFA is required, `POST /api/auth/login/mfa` with exactly one of
-   `{code}` or `{recovery_code}`. (Passkey-only staff also have
-   `/api/auth/passkeys/login/{begin,finish}` on the server; iOS currently
-   presents authenticator/recovery login only. See Gaps.)
+   `{code}` or `{recovery_code}`. A staff member with a passkey can instead use
+   `POST /api/auth/passkeys/login/begin` and `/finish` through Authentication
+   Services (`AdminPasskey.swift`), including a discoverable sign-in flow that
+   starts from the signed-out screen.
 3. `GET /api/auth/me` verifies `user.role` is `owner` or `admin` and that MFA
    is enrolled/passed. `support`, `viewer`, `user`, and `member` are rejected
    for the admin console.
@@ -29,14 +30,14 @@ an isolated admin session:
    (`ZDRKeychainService.adminSession`, account `session-cookies`) and dedicated
    `UserDefaults` keys, isolated from hosted-agent/API-key credentials. Sign-out
    and Burn clear both.
-6. Step-up (`POST /api/auth/stepup`) accepts one of `{code}`, `{recovery_code}`,
-   or `{password}`. For MFA-enrolled admins, a password alone is rejected with
-   `400 second_factor_required`; the console therefore offers authenticator and
-   recovery modes. Passkey step-up is a remaining gap.
-7. Some routes require recent authentication or step-up. Both
-   `stepup_required` and `reauth_required` surface the same step-up sheet today;
-   `/stepup` also refreshes recent auth, which is sufficient for the two
-   pricing mutations. A general `POST /api/auth/reauth` flow is a future gap.
+6. Step-up (`POST /api/auth/stepup`) accepts authenticator or recovery code;
+   passkey step-up uses `/api/auth/stepup/passkey/{begin,finish}`. The sheet
+   offers the method the account can satisfy. `reauth_required` is surfaced as
+   an expired-verification message and refreshed through the same step-up
+   flow; passkey-only accounts are told to use their passkey.
+7. `support`/`viewer` routes exist on the server but the iOS console stays
+   owner/admin because its Pulse, Events, Customers and Webhook data expects
+   the write-role guard.
 
 Primary code: `Packages/ZDRKit/Sources/ZDRProtocol/AdminTransport.swift`,
 `AdminStore.swift`, `AdminModels.swift`, and
@@ -44,13 +45,14 @@ Primary code: `Packages/ZDRKit/Sources/ZDRProtocol/AdminTransport.swift`,
 
 ## 2. Implemented operator console
 
-`AdminConsoleView` is opened from Settings/Account and has four tabs:
+`AdminConsoleView` is opened from Settings/Account and has five tabs:
 
 | Tab | Backend routes | Notes |
 |---|---|---|
 | Pulse | `GET /api/admin/pulse?window=24h\|7d\|30d` | Operator totals, rails, top users, recent sales, provider balances, Monero treasury, warnings, degraded subsystems. |
 | Events | `GET /api/admin/events?since_id=&limit=` | Newest-first live feed with severity colouring, including `warn`. |
-| Customers | `GET /api/admin/customers?sort=&cursor=&q=` and `GET /api/admin/customers/{id}` | Searchable directory, cursor pagination for `sort=created`, detail sheet and operator actions. |
+| Customers | `GET /api/admin/customers?sort=&cursor=&q=`, `GET /api/admin/customers/{id}`, customer mutations, `/api/admin/invitations` | Searchable directory, cursor pagination for `sort=created`, detail/editor sheets, full customer lifecycle and staff invitations. |
+| Webhook | `GET/PUT/DELETE /api/admin/webhook`, `/rotate`, `/test`, `/deliveries` | Outbound event-webhook configuration, one-time signing secret, test send, and delivery log. Owner-only mutations; owner/admin reads. |
 | Pricing | `GET /api/admin/overview`, `GET /api/admin/economics`, `PUT /api/admin/pricing/policy`, `POST /api/admin/pricing/apply` | Dynamic economics and owner-only policy controls with step-up sheet. |
 
 ### Owner-only pricing
@@ -79,10 +81,23 @@ Supported actions via `AdminCustomerAction`:
 | Change staff role (owner only) | `PATCH /api/admin/customers/{id}/role {role}` |
 | Replace account limits | `PUT /api/admin/customers/{id}/limits {concurrency?, rpm?, daily_cap_nano?, monthly_cap_nano?}` |
 
-The action request builder for limits is implemented and tested at the transport
-level; a dedicated limits editor is not yet surfaced. Backend mutations are
-audited server-side. On success the store reloads the detail and the current
-page so stale rows are replaced.
+The detail sheet now also offers the limits editor (concurrency, RPM, daily and
+monthly caps entered in EUR and converted exactly to whole nano-EUR), free-model
+entitlements, subscription grant/cancel/expire, account close/erase, creating a
+customer, and invitations. Owner-only actions are hidden from non-owners and
+the store guards them; self-target and staff-target restrictions are reflected
+in the action matrix. Backend mutations are audited server-side. On success the
+store reloads the detail and the current page so stale rows are replaced.
+
+### Passkey authorization
+
+`AdminPasskeyAuthorizing` is an injectable `@MainActor` boundary. The shipping
+`SystemAdminPasskeyAuthorizer` uses
+`ASAuthorizationPlatformPublicKeyCredentialProvider` to produce a WebAuthn
+assertion for the gateway challenge, and signs in or steps up through the
+admin transport. Simulator coverage uses an injected fake; no hardware
+authenticator was exercised in this pass. Registration UI is not exposed; the
+console signs in with passkeys already enrolled on the web account.
 
 ## 3. Realtime admin WebSocket
 
@@ -131,8 +146,10 @@ verification and closes it on backgrounding.
   cursor and refreshes pulse before resuming the socket; a reconnect/subscribed
   event also performs catch-up. `lag` does the same.
 - **No APNs:** notifications are local (`UNUserNotificationCenter`). There is no
-  `aps-environment` entitlement and `ITSAppUsesNonExemptEncryption=false`. A
-  `BGAppRefresh` wake is opportunistic by iOS design.
+  `aps-environment` entitlement and `ITSAppUsesNonExemptEncryption=false`. Build
+  22 adds the Time Sensitive Notifications capability and entitlement so
+  urgent admin/hosted alerts can break through Focus. A `BGAppRefresh` wake is
+  opportunistic by iOS design.
 
 ### Known delivery limits
 
@@ -140,8 +157,8 @@ The HTTP feed has no pagination metadata beyond `since_id` and `limit ≤ 100`.
 If more than 100 events accumulate between polls, the server returns only the
 newest 100, so the oldest unseen IDs cannot be retrieved; a lossless guarantee
 requires a server ascending/next-cursor mode (coordination item below).
-Outbound admin webhooks (`/api/admin/webhook*`, v7.123) and alert push from the
-server are not configured in the iOS console yet.
+The webhook configuration UI is now present for outbound admin event
+deliveries; server-side APNs push is not used.
 
 ## 5. Backend coordination requests (zdr.sh / rackduckai)
 
@@ -162,16 +179,17 @@ zdr.sh codebase owner:
    decodes any event kind string and renders unknown kinds as its fallback).
 4. **WebSocket Origin:** native clients send `Origin`; server origin policy is
    fine, keep the app-origin match documented. Replay remains client-driven.
-5. **Passkeys and reauth:** passkey-only admin accounts cannot yet sign in from
-   iOS. Existing passkey begin/finish and `/api/auth/reauth` contracts should be
-   kept stable for the follow-up implementation.
+5. **Passkeys and reauth:** passkey sign-in and step-up are implemented against
+   the current begin/finish and `/api/auth/stepup/passkey` contracts. Keep the
+   assertion challenge/query semantics stable. Passkey registration remains on
+   the web account; `reauth_required` is handled through fresh step-up.
 
 ## 6. Verification
 
 - `scripts/asc.py` and `docs/RELEASE.md` cover signing and TestFlight delivery.
-- `ZDRKit-Package` tests include Wave 124 transport/store/WS/background
-  notification/customer management coverage.
+- `ZDRKit-Package` tests include Wave 124/125 transport/store/WS/background
+  notification, webhook, customer management and passkey state-machine coverage.
 - `ZDRAppTests` include admin console UI/state, privacy-manifest and
   source-compliance checks.
-- Live App Store Connect verification for Build 21 is recorded in
-  `docs/AUDIT-2026-12-17.md`.
+- Live App Store Connect verification for Build 22 is recorded in
+  `docs/AUDIT-2026-12-17-build22.md`.

@@ -66,18 +66,27 @@ preflight() {
     echo "warning: App Store Connect API key not found in default location; upload may require ASC_PRIVATE_KEY." >&2
   fi
   local profiles="${ZDR_PROVISIONING_PROFILES:-$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles}"
+  local app_profile=""
   for profile in "ZDR iOS App Store" "ZDR Live Activity App Store"; do
     local found=0
     for file in "$profiles"/*.mobileprovision; do
       if security cms -D -i "$file" 2>/dev/null | plutil -extract Name raw - 2>/dev/null | grep -qxF "$profile"; then
         found=1
+        if [[ "$profile" == "ZDR iOS App Store" ]]; then app_profile="$file"; fi
         break
       fi
     done
     if [[ "$found" != "1" ]]; then
-      echo "warning: provisioning profile '$profile' not found in $profiles" >&2
+      echo "No provisioning profile named '$profile' in $profiles. Install the App Store profile and retry." >&2
+      exit 1
     fi
   done
+  if ! security cms -D -i "$app_profile" 2>/dev/null \
+      | plutil -extract Entitlements json -o - - 2>/dev/null \
+      | python3 -c 'import json,sys; raise SystemExit(0 if json.load(sys.stdin).get("com.apple.developer.usernotifications.time-sensitive") is True else 1)'; then
+    echo "The installed 'ZDR iOS App Store' profile lacks the Time Sensitive Notifications entitlement. Regenerate the profile for App ID sh.zdr.ios with USERNOTIFICATIONS_TIMESENSITIVE enabled and reinstall it." >&2
+    exit 1
+  fi
 }
 
 run_tests() {
@@ -141,6 +150,12 @@ test -f "$APP/embedded.mobileprovision"
 test -f "$EXT/embedded.mobileprovision"
 echo "App profile: $(security cms -D -i "$APP/embedded.mobileprovision" 2>/dev/null | plutil -extract Name raw - 2>/dev/null || true)"
 echo "Extension profile: $(security cms -D -i "$EXT/embedded.mobileprovision" 2>/dev/null | plutil -extract Name raw - 2>/dev/null || true)"
+codesign -d --entitlements :- "$APP" > "$WORK/entitlements.plist" 2> "$WORK/codesign-entitlements.log"
+if [[ "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.developer.usernotifications.time-sensitive' "$WORK/entitlements.plist" 2>/dev/null || true)" != "true" ]]; then
+  echo "Signed app is missing com.apple.developer.usernotifications.time-sensitive" >&2
+  exit 1
+fi
+echo "Time Sensitive Notifications entitlement: present"
 
 echo "==> Exporting signed IPA"
 rm -rf "$WORK/export"

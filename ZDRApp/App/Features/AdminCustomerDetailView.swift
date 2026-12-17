@@ -47,11 +47,36 @@ struct AdminCustomerDetailView: View {
             }
 
             if let detail = store.selectedCustomerDetail {
+                let permissions = permissions(for: detail)
                 personSection(detail)
                 accountSection(detail)
                 securitySection(detail)
                 usageSection(detail)
-                actionsSection(detail)
+                AdminCustomerLimitsSection(
+                    store: store,
+                    userID: summary.userID,
+                    detail: detail,
+                    canEdit: permissions.canEditLimits
+                )
+                AdminCustomerFreeModelsSection(
+                    store: store,
+                    userID: summary.userID,
+                    detail: detail,
+                    permissions: permissions
+                )
+                AdminCustomerSubscriptionSection(
+                    store: store,
+                    userID: summary.userID,
+                    detail: detail,
+                    permissions: permissions
+                )
+                AdminCustomerLifecycleSection(
+                    store: store,
+                    userID: summary.userID,
+                    detail: detail,
+                    permissions: permissions
+                )
+                actionsSection(detail, permissions: permissions)
             } else if store.isLoadingCustomerDetail {
                 Section {
                     HStack(spacing: ZDRSpacing.sm) {
@@ -219,41 +244,56 @@ struct AdminCustomerDetailView: View {
         .listRowBackground(rowBackground)
     }
 
+    private func permissions(for detail: AdminCustomerDetail) -> AdminCustomerActionPermissions {
+        AdminCustomerActionPermissions(
+            role: store.verifiedIdentity?.role ?? .unknown,
+            viewerUserID: store.verifiedIdentity?.userID ?? "",
+            detail: detail
+        )
+    }
+
     @ViewBuilder
-    private func actionsSection(_ detail: AdminCustomerDetail) -> some View {
+    private func actionsSection(_ detail: AdminCustomerDetail, permissions: AdminCustomerActionPermissions) -> some View {
         Section {
-            if detail.person.status == "suspended" {
+            if permissions.canUnsuspend {
                 Button("Reactivate customer") {
                     Task { await store.performCustomerAction(userID: summary.userID, action: .unsuspend) }
                 }
                 .accessibilityIdentifier("admin.customer.unsuspendButton")
-            } else if detail.person.status != "deleted" {
+            } else if permissions.canSuspend {
                 Button("Suspend customer", role: .destructive) {
                     reason = ""
                     showSuspendAlert = true
                 }
                 .accessibilityIdentifier("admin.customer.suspendButton")
             }
-            Button("Sign out everywhere", role: .destructive) {
-                showLogoutConfirm = true
+            if permissions.canSignOutEverywhere {
+                Button("Sign out everywhere", role: .destructive) {
+                    showLogoutConfirm = true
+                }
+                .accessibilityIdentifier("admin.customer.logoutAllButton")
             }
-            .accessibilityIdentifier("admin.customer.logoutAllButton")
-            if !detail.person.emailVerified {
+            if permissions.canResendVerification {
                 Button("Resend verification email") {
                     Task { await store.performCustomerAction(userID: summary.userID, action: .resendVerification) }
                 }
+                .accessibilityIdentifier("admin.customer.resendVerificationButton")
+            }
+            if permissions.canVerifyEmail {
                 Button("Mark email verified") {
                     reason = ""
                     showVerifyAlert = true
                 }
+                .accessibilityIdentifier("admin.customer.verifyEmailButton")
             }
-            if detail.mfa.totp || detail.mfa.passkeys > 0 {
+            if permissions.canResetSecondFactors {
                 Button("Reset second factors", role: .destructive) {
                     reason = ""
                     showResetFactorsAlert = true
                 }
+                .accessibilityIdentifier("admin.customer.resetFactorsButton")
             }
-            if store.isOwner, detail.person.staffRole.lowercased() != "owner" {
+            if permissions.canChangeStaffRole {
                 Menu("Change staff role") {
                     ForEach(roles, id: \.self) { role in
                         Button(role.capitalized) {
@@ -263,10 +303,18 @@ struct AdminCustomerDetailView: View {
                 }
                 .accessibilityIdentifier("admin.customer.roleMenu")
             }
+            if !store.isOwner {
+                Text("Owner access is required to change staff roles, free models, and subscriptions.")
+                    .font(.footnote)
+                    .foregroundStyle(ZDRColor.inkSecondary)
+                    .accessibilityIdentifier("admin.customer.ownerOnlyNote")
+            }
         } header: {
             Text("Operator actions")
         } footer: {
-            Text("Actions are audited server-side. Role changes require the owner role and step-up verification.")
+            Text(permissions.isOwner
+                ? "Actions are audited server-side. Sensitive actions ask for identity confirmation before they run."
+                : "Actions are audited server-side. Owner-only actions are hidden for your role.")
         }
         .listRowBackground(rowBackground)
         .disabled(store.isPerformingCustomerAction)

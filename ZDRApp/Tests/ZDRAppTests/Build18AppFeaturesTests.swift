@@ -509,6 +509,9 @@ struct Build18AppFeaturesTests {
             processArgumentsProvider: { ["ZDRApp"] },
             liveActivityController: ZDRLiveActivityController(driver: Build18MockLiveActivityDriver())
         )
+        // Cold-launch routes are held until bootstrap has restored sessions and
+        // admin authorization. This test exercises the subsequent route handling.
+        await sessionController.bootstrapIfUnlocked()
 
         // 1. Unlocked routing: hosted-agent
         sessionController.handleIncomingURL(try #require(URL(string: "zdr://activity/hosted-agent")))

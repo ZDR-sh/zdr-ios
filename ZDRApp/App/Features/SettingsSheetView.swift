@@ -1136,19 +1136,19 @@ struct SettingsSheetView: View {
             externalLinkRow(
                 icon: "hand.raised",
                 title: "Privacy policy",
-                urlString: "https://zdr.sh/privacy"
+                urlString: "https://zdr.sh/legal/privacy"
             )
 
             externalLinkRow(
                 icon: "doc.text",
                 title: "Terms of service",
-                urlString: "https://zdr.sh/terms"
+                urlString: "https://zdr.sh/legal/terms"
             )
 
             externalLinkRow(
                 icon: "questionmark.circle",
                 title: "Support",
-                urlString: "https://zdr.sh"
+                urlString: "https://zdr.sh/docs"
             )
 
             Button {
@@ -1196,7 +1196,7 @@ struct SettingsSheetView: View {
                 externalLinkRow(
                     icon: "slider.horizontal.3",
                     title: "Manage or delete account",
-                    urlString: "https://zdr.sh/app/settings"
+                    urlString: "https://zdr.sh/app/settings?tab=privacy"
                 )
 
                 Button(role: .destructive) {

@@ -36,10 +36,19 @@ public final class HostedAgentStore {
     public private(set) var notificationsAuthorized = false
     public private(set) var isAuthorizingApprovalIDs: Set<String> = []
     public private(set) var resolvingApprovalIDs: Set<String> = []
+    /// Approval identifiers carrying a notification Allow/Deny action that has
+    /// not reached the platform yet. Observable so the approval row can show
+    /// the pending decision instead of dropping it silently.
+    public private(set) var pendingApprovalDecisionIDs: Set<String> = []
 
     @ObservationIgnored public var onTurnCompleted: (@MainActor @Sendable (_ agentName: String, _ turnID: String) -> Void)?
     @ObservationIgnored public var onApprovalRequested: (@MainActor @Sendable (_ agentName: String, _ approval: HostedAgentApproval) -> Void)?
     @ObservationIgnored public var onTelemetryError: (@MainActor (_ category: ZDRTelemetryCategory, _ errorCode: String, _ summary: String, _ context: [String: ZDRTelemetryContextValue]) -> Void)?
+    /// Wired by the coordinator so the "Alerts on this device" toggle writes
+    /// the coordinator's notification preferences (the real delivery gate)
+    /// instead of asking this store's notifier for authorization. `nil` keeps
+    /// the store self-contained for package tests and previews.
+    @ObservationIgnored public var onNotificationsEnabledChanged: (@MainActor @Sendable (Bool) async -> Void)?
 
     /// Live assistant text for the active turn. Deltas land here, never in
     /// `messages`, so a 60 Hz stream does not invalidate settled rows.
@@ -56,8 +65,13 @@ public final class HostedAgentStore {
     public var notificationsEnabled = false {
         didSet {
             guard !suppressNotificationAuthorizationRequest else { return }
-            guard notificationsEnabled, !oldValue else { return }
-            Task { await requestNotificationAuthorization() }
+            guard notificationsEnabled != oldValue else { return }
+            if let onNotificationsEnabledChanged {
+                let enabled = notificationsEnabled
+                Task { await onNotificationsEnabledChanged(enabled) }
+            } else if notificationsEnabled {
+                Task { await requestNotificationAuthorization() }
+            }
         }
     }
 
@@ -74,6 +88,7 @@ public final class HostedAgentStore {
     private let notifier: any HostedAgentNotifying
     private let approvalAuthorizer: (@MainActor @Sendable (HostedAgentApproval) async -> Bool)?
     private let sleep: @Sendable (TimeInterval) async throws -> Void
+    private let approvalDecisionInbox: HostedAgentApprovalDecisionInbox
 
     // MARK: Private state
 
@@ -108,6 +123,8 @@ public final class HostedAgentStore {
     @ObservationIgnored private var lastMessageSequence: Int?
     @ObservationIgnored private var notifiedApprovalIDs: Set<String> = []
     @ObservationIgnored private var notifiedRunIDs: Set<String> = []
+    @ObservationIgnored private var pendingApprovalDecisions: [HostedAgentPendingApprovalDecision] = []
+    @ObservationIgnored private var isDrainingApprovalDecisions = false
     @ObservationIgnored private var suppressNotificationAuthorizationRequest = false
     /// Set when the turn ended on the platform's own error frame; the row is
     /// settled as failed and the surface says why.
@@ -120,13 +137,15 @@ public final class HostedAgentStore {
         sleep: @escaping @Sendable (TimeInterval) async throws -> Void = { seconds in
             try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
         },
-        streamCoalesceNanoseconds: UInt64 = 16_000_000
+        streamCoalesceNanoseconds: UInt64 = 16_000_000,
+        approvalDecisionInbox: HostedAgentApprovalDecisionInbox = .shared
     ) {
         self.transport = transport
         self.notifier = notifier
         self.approvalAuthorizer = approvalAuthorizer
         self.sleep = sleep
         self.streamCoalesceNanoseconds = max(1_000_000, streamCoalesceNanoseconds)
+        self.approvalDecisionInbox = approvalDecisionInbox
     }
 
     deinit {
@@ -195,11 +214,13 @@ public final class HostedAgentStore {
     public func start() async {
         guard !isStarted else { return }
         isStarted = true
-        if notificationsEnabled {
+        if notificationsEnabled, onNotificationsEnabledChanged == nil {
             await requestNotificationAuthorization()
         }
         observeNotificationActions()
+        claimPendingApprovalDecisionsFromInbox()
         await refreshAll()
+        await drainPendingApprovalDecisions(refreshUnknown: false)
     }
 
     /// Refreshes the hosted agent surface on reopen when idle so stale data and
@@ -242,6 +263,9 @@ public final class HostedAgentStore {
         notifiedRunIDs.removeAll()
         isAuthorizingApprovalIDs.removeAll()
         resolvingApprovalIDs.removeAll()
+        pendingApprovalDecisions.removeAll()
+        pendingApprovalDecisionIDs.removeAll()
+        approvalDecisionInbox.removeAll()
         isLoading = false
         isSending = false
         isStreaming = false
@@ -354,6 +378,7 @@ public final class HostedAgentStore {
                 conversationID = nil
                 lastMessageSequence = nil
                 connection = .idle
+                claimPendingApprovalDecisionsFromInbox()
                 return
             }
 
@@ -371,6 +396,8 @@ public final class HostedAgentStore {
             transitions = fetchedTransitions
             connection = .ready
             startLifecyclePollingIfNeeded()
+            claimPendingApprovalDecisionsFromInbox()
+            await drainPendingApprovalDecisions(refreshUnknown: false)
         } catch {
             guard burnGeneration == generation else { return }
             applyConnectionError(error)
@@ -754,24 +781,39 @@ public final class HostedAgentStore {
         }
     }
 
-    public func resolve(_ approval: HostedAgentApproval, decision: HostedAgentApprovalDecision) async {
-        guard let agent else { return }
+    private enum ApprovalResolutionOutcome: Sendable {
+        case resolved
+        case cancelled
+        case failed
+        case skipped
+    }
+
+    @discardableResult
+    public func resolve(_ approval: HostedAgentApproval, decision: HostedAgentApprovalDecision) async -> Bool {
+        await resolveApproval(approval, decision: decision) == .resolved
+    }
+
+    private func resolveApproval(
+        _ approval: HostedAgentApproval,
+        decision: HostedAgentApprovalDecision
+    ) async -> ApprovalResolutionOutcome {
+        guard let agent else { return .skipped }
         guard !resolvingApprovalIDs.contains(approval.id),
-              !isAuthorizingApprovalIDs.contains(approval.id) else { return }
+              !isAuthorizingApprovalIDs.contains(approval.id) else { return .skipped }
         let generation = burnGeneration
 
         if decision != .deny, let approvalAuthorizer {
             isAuthorizingApprovalIDs.insert(approval.id)
             let authorized = await approvalAuthorizer(approval)
-            guard burnGeneration == generation else { return }
+            guard burnGeneration == generation else { return .skipped }
             isAuthorizingApprovalIDs.remove(approval.id)
             guard authorized else {
                 lastError = "Confirmation was cancelled. The action was not approved."
-                return
+                return .cancelled
             }
         }
 
-        guard burnGeneration == generation, !resolvingApprovalIDs.contains(approval.id) else { return }
+        guard burnGeneration == generation, !resolvingApprovalIDs.contains(approval.id) else { return .skipped }
         resolvingApprovalIDs.insert(approval.id)
         defer {
             if burnGeneration == generation {
@@ -786,23 +828,131 @@ public final class HostedAgentStore {
                 approvalID: approval.id,
                 decision: decision
             )
-            guard burnGeneration == generation else { return }
+            guard burnGeneration == generation else { return .skipped }
             applyApproval(resolved)
             notifiedApprovalIDs.insert(resolved.id)
+            return .resolved
         } catch {
-            guard burnGeneration == generation else { return }
+            guard burnGeneration == generation else { return .skipped }
             lastError = (error as? HostedAgentError)?.errorDescription ?? error.localizedDescription
             emitTelemetryError(error, operation: "decide_approval")
+            return .failed
         }
     }
 
     public func requestNotificationAuthorization() async {
+        if let onNotificationsEnabledChanged {
+            await onNotificationsEnabledChanged(notificationsEnabled)
+            return
+        }
         let granted = await notifier.requestAuthorization()
         suppressNotificationAuthorizationRequest = true
         defer { suppressNotificationAuthorizationRequest = false }
         notificationsAuthorized = granted
         if notificationsEnabled != granted {
             notificationsEnabled = granted
+        }
+    }
+
+    // MARK: Pending approval decision replay
+
+    /// Replays Allow/Deny actions retained by the notification router. Called
+    /// after Face ID unlock/bootstrap and on foreground; a decision is only
+    /// delivered while the app is unlocked. When the approval is not loaded
+    /// yet, one approvals refresh is attempted and the decision stays retained
+    /// for the next refresh or approval event.
+    public func replayPendingApprovalDecisions() async {
+        claimPendingApprovalDecisionsFromInbox()
+        guard !pendingApprovalDecisions.isEmpty else { return }
+        guard approvalDecisionInbox.isDeliveryAllowed else { return }
+        if !isStarted {
+            await start()
+            return
+        }
+        await drainPendingApprovalDecisions(refreshUnknown: true)
+    }
+
+    /// Drops retained notification decisions without touching loaded state.
+    /// Used by Burn/sign-out in addition to `resetForBurn`.
+    public func clearPendingApprovalDecisions() {
+        pendingApprovalDecisions.removeAll()
+        pendingApprovalDecisionIDs.removeAll()
+        approvalDecisionInbox.removeAll()
+    }
+
+    private func claimPendingApprovalDecisionsFromInbox() {
+        for entry in approvalDecisionInbox.pendingDecisions {
+            if let index = pendingApprovalDecisions.firstIndex(where: { $0.approvalID == entry.approvalID }) {
+                // The inbox is authoritative: a newer enqueue (for example a
+                // second tap) wins over the decision this store last saw.
+                if entry.queuedAt >= pendingApprovalDecisions[index].queuedAt {
+                    pendingApprovalDecisions[index] = entry
+                }
+            } else {
+                pendingApprovalDecisions.append(entry)
+            }
+        }
+        pendingApprovalDecisionIDs = Set(pendingApprovalDecisions.map(\.approvalID))
+    }
+
+    /// Removes a settled decision from the durable inbox and the local mirror.
+    private func settlePendingApprovalDecision(approvalID: String) {
+        pendingApprovalDecisions.removeAll { $0.approvalID == approvalID }
+        pendingApprovalDecisionIDs = Set(pendingApprovalDecisions.map(\.approvalID))
+        approvalDecisionInbox.remove(approvalID: approvalID)
+    }
+
+    private func pruneSettledPendingApprovalDecisions() {
+        let settledIDs = pendingApprovalDecisions.compactMap { entry -> String? in
+            guard let approval = approvals.first(where: { $0.id == entry.approvalID }) else { return nil }
+            return approval.state != .pending ? entry.approvalID : nil
+        }
+        for approvalID in settledIDs {
+            settlePendingApprovalDecision(approvalID: approvalID)
+        }
+    }
+
+    private func drainPendingApprovalDecisions(refreshUnknown: Bool) async {
+        claimPendingApprovalDecisionsFromInbox()
+        guard !pendingApprovalDecisions.isEmpty else { return }
+        guard approvalDecisionInbox.isDeliveryAllowed else { return }
+        guard !isDrainingApprovalDecisions else { return }
+        isDrainingApprovalDecisions = true
+        defer { isDrainingApprovalDecisions = false }
+
+        var didRefreshUnknown = false
+        var index = 0
+        while index < pendingApprovalDecisions.count {
+            guard approvalDecisionInbox.isDeliveryAllowed else { return }
+            let generation = burnGeneration
+            let entry = pendingApprovalDecisions[index]
+            guard let approval = approvals.first(where: { $0.id == entry.approvalID }) else {
+                if refreshUnknown, !didRefreshUnknown, !isLoading {
+                    didRefreshUnknown = true
+                    await refreshAll()
+                    guard burnGeneration == generation else { return }
+                    continue
+                }
+                index += 1
+                continue
+            }
+            if approval.state != .pending {
+                settlePendingApprovalDecision(approvalID: entry.approvalID)
+                continue
+            }
+            let outcome = await resolveApproval(approval, decision: entry.decision)
+            guard burnGeneration == generation else { return }
+            switch outcome {
+            case .resolved, .cancelled:
+                settlePendingApprovalDecision(approvalID: entry.approvalID)
+            case .failed, .skipped:
+                if approvals.first(where: { $0.id == entry.approvalID })?.state != .pending {
+                    settlePendingApprovalDecision(approvalID: entry.approvalID)
+                }
+            }
+            if pendingApprovalDecisions.contains(where: { $0.approvalID == entry.approvalID }) {
+                index += 1
+            }
         }
     }
 
@@ -1016,10 +1166,12 @@ public final class HostedAgentStore {
             applyApproval(approval)
             onApprovalRequested?(agent?.name ?? "Hosted agent", approval)
             await postApprovalNotificationIfNeeded(approval)
+            await drainPendingApprovalDecisions(refreshUnknown: false)
 
         case .approvalResolved(let approval):
             flushPendingStreamDeltas()
             applyApproval(approval)
+            pruneSettledPendingApprovalDecisions()
 
         case .usage, .settlement, .finished, .done:
             flushPendingStreamDeltas()
@@ -1144,14 +1296,8 @@ public final class HostedAgentStore {
                       let decision = HostedAgentApprovalDecision(rawValue: raw) else {
                     continue
                 }
-                if let approval = approvals.first(where: { $0.id == approvalID }) {
-                    await resolve(approval, decision: decision)
-                } else {
-                    await refreshAll()
-                    if let approval = approvals.first(where: { $0.id == approvalID }) {
-                        await resolve(approval, decision: decision)
-                    }
-                }
+                approvalDecisionInbox.enqueue(approvalID: approvalID, decision: decision)
+                await drainPendingApprovalDecisions(refreshUnknown: true)
             }
         }
         activeTasks.withLock { $0.notificationActionTask = task }

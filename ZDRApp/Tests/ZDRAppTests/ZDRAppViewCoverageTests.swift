@@ -4519,7 +4519,9 @@ struct ZDRAppViewCoverageTests {
             notificationCenter: center
         )
         #expect(recorder.decisions.count == 2)
-        #expect(recorder.openCount == 4)
+        // Locked allow/deny (2) + unlocked allow/deny also route to the hosted
+        // agent (2) + allow without approval id (1) + open action (1).
+        #expect(recorder.openCount == 6)
 
         // 4. Nil provider defaults to unlocked
         router.isAppLockedProvider = nil

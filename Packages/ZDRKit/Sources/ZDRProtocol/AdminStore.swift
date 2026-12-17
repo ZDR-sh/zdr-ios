@@ -26,11 +26,34 @@ public enum AdminSocketState: Sendable, Equatable {
     }
 }
 
-public enum AdminPendingStepUpAction: String, Sendable, Equatable, Identifiable {
+public enum AdminPendingStepUpAction: String, Sendable, Equatable, Identifiable, CaseIterable {
     case updatePricingPolicy
     case applyPricing
+    case customerAction
+    case createCustomer
+    case webhookSave
+    case webhookRotate
+    case webhookTest
+    case webhookDelete
+    case invitationCreate
+    case invitationRevoke
 
     public var id: String { rawValue }
+
+    public var displayTitle: String {
+        switch self {
+        case .updatePricingPolicy: return "Confirm pricing policy change"
+        case .applyPricing: return "Confirm pricing repricing"
+        case .customerAction: return "Confirm customer action"
+        case .createCustomer: return "Confirm new customer"
+        case .webhookSave: return "Confirm webhook change"
+        case .webhookRotate: return "Confirm key rotation"
+        case .webhookTest: return "Confirm test delivery"
+        case .webhookDelete: return "Confirm webhook removal"
+        case .invitationCreate: return "Confirm invitation"
+        case .invitationRevoke: return "Confirm invitation revoke"
+        }
+    }
 }
 
 /// Admin-only console state, strict RBAC/MFA session lifecycle, real-time WebSocket stream,
@@ -62,6 +85,30 @@ public final class AdminStore {
     public private(set) var isLoadingCustomers = false
     public private(set) var isLoadingCustomerDetail = false
     public private(set) var isPerformingCustomerAction = false
+    public private(set) var isCreatingCustomer = false
+    public private(set) var createdCustomer: AdminCustomerCreated?
+    /// The password the operator just set, kept only until the next creation or
+    /// sign-out so the sheet can show it once for the hand-off.
+    public private(set) var createdCustomerPassword: String?
+    public var customerDirectoryMessage: String?
+    public private(set) var webhookEndpoint: AdminWebhookEndpoint?
+    public private(set) var webhookDeliveries: [AdminWebhookDelivery] = []
+    public private(set) var webhookHMACSecret: String?
+    public private(set) var webhookVerifyingKey: String?
+    public private(set) var webhookTestResult: AdminWebhookTestAnswer?
+    public private(set) var isLoadingWebhook = false
+    public private(set) var isLoadingWebhookDeliveries = false
+    public private(set) var isUpdatingWebhook = false
+    public private(set) var isTestingWebhook = false
+    public var webhookStatusMessage: String?
+    public private(set) var invitations: [AdminInvitation] = []
+    public private(set) var invitationsTruncated = false
+    public private(set) var isLoadingInvitations = false
+    public private(set) var isPerformingInvitationAction = false
+    public var invitationStatusMessage: String?
+    public private(set) var isCompletingStepUp = false
+    public private(set) var pendingStepUpRequiresReauth = false
+    public private(set) var enrolledPasskeyCount = 0
     public var errorMessage: String?
     public var pricingStatusMessage: String?
     public var customerActionMessage: String?
@@ -84,17 +131,37 @@ public final class AdminStore {
     @ObservationIgnored private var customerGeneration: UInt64 = 0
     @ObservationIgnored private var pendingLoginEmail = ""
     @ObservationIgnored private var pendingPremiumPct: Double?
+    @ObservationIgnored private var pendingCustomerAction: (userID: String, action: AdminCustomerAction)?
+    @ObservationIgnored private var pendingCustomerCreation: PendingCustomerCreation?
+    @ObservationIgnored private var pendingWebhookDraft: AdminWebhookDraft?
+    @ObservationIgnored private var pendingInvitationDraft: PendingInvitationDraft?
+    @ObservationIgnored private var pendingInvitationRevokeID: String?
+    @ObservationIgnored private let passkeyAuthorizer: any AdminPasskeyAuthorizing
+
+    private struct PendingCustomerCreation: Sendable, Equatable {
+        let email: String
+        let name: String
+        let password: String
+        let locale: String
+    }
+
+    private struct PendingInvitationDraft: Sendable, Equatable {
+        let email: String
+        let name: String?
+    }
 
     public init(
         transport: any AdminTransport,
         sessionStore: AdminSessionStore,
         reconnectDelays: [Duration] = [.seconds(2), .seconds(4), .seconds(8), .seconds(16), .seconds(30)],
-        isPreview: Bool = false
+        isPreview: Bool = false,
+        passkeyAuthorizer: (any AdminPasskeyAuthorizing)? = nil
     ) {
         self.transport = transport
         self.sessionStore = sessionStore
         self.reconnectDelays = reconnectDelays.isEmpty ? [.seconds(2)] : reconnectDelays
         self.isPreview = isPreview
+        self.passkeyAuthorizer = passkeyAuthorizer ?? SystemAdminPasskeyAuthorizer()
     }
 
     public static func preview(
@@ -108,7 +175,14 @@ public final class AdminStore {
         overview: AdminOverview? = nil,
         economics: AdminEconomics? = nil,
         events: [AdminEvent] = [],
-        customers: [AdminCustomerSummary] = []
+        customers: [AdminCustomerSummary] = [],
+        webhook: AdminWebhookEndpoint? = nil,
+        webhookDeliveries: [AdminWebhookDelivery] = [],
+        webhookSecret: String? = nil,
+        invitations: [AdminInvitation] = [],
+        selectedCustomerDetail: AdminCustomerDetail? = nil,
+        selectedCustomerID: String? = nil,
+        enrolledPasskeyCount: Int = 0
     ) -> AdminStore {
         let store = AdminStore(
             transport: PreviewAdminTransport(),
@@ -125,6 +199,14 @@ public final class AdminStore {
         store.economics = economics
         store.events = events
         store.customers = customers
+        store.webhookEndpoint = webhook
+        store.webhookDeliveries = webhookDeliveries
+        store.webhookVerifyingKey = webhook?.verifyingKey
+        store.webhookHMACSecret = webhookSecret
+        store.invitations = invitations
+        store.selectedCustomerDetail = selectedCustomerDetail
+        store.selectedCustomerID = selectedCustomerID
+        store.enrolledPasskeyCount = enrolledPasskeyCount
         store.lastUpdatedAt = Date()
         return store
     }
@@ -240,6 +322,7 @@ public final class AdminStore {
             case .success(let identity):
                 let wasAuthorized = isAuthorizedAdmin
                 authState = .authorized(identity)
+                enrolledPasskeyCount = me.mfa?.passkeys ?? 0
                 errorMessage = nil
                 if !wasAuthorized {
                     onAuthorizationChanged?(true)
@@ -316,8 +399,27 @@ public final class AdminStore {
         selectedCustomerDetail = nil
         selectedCustomerID = nil
         customerActionMessage = nil
+        customerDirectoryMessage = nil
+        createdCustomer = nil
+        createdCustomerPassword = nil
+        webhookEndpoint = nil
+        webhookDeliveries = []
+        webhookHMACSecret = nil
+        webhookVerifyingKey = nil
+        webhookTestResult = nil
+        webhookStatusMessage = nil
+        invitations = []
+        invitationsTruncated = false
+        invitationStatusMessage = nil
         pendingStepUpAction = nil
         pendingPremiumPct = nil
+        pendingCustomerAction = nil
+        pendingCustomerCreation = nil
+        pendingWebhookDraft = nil
+        pendingInvitationDraft = nil
+        pendingInvitationRevokeID = nil
+        pendingStepUpRequiresReauth = false
+        enrolledPasskeyCount = 0
         pricingStatusMessage = nil
         lastUpdatedAt = nil
         errorMessage = message
@@ -417,6 +519,13 @@ public final class AdminStore {
         } else if appliedCurrentData {
             lastUpdatedAt = Date()
         }
+
+        // Refresh the webhook and invitation data already on screen when the
+        // console has loaded them, so a pull-to-refresh does not leave them stale.
+        if isAuthorizedAdmin, !isPreview {
+            if webhookEndpoint != nil { await loadWebhook() }
+            if !invitations.isEmpty { await loadInvitations() }
+        }
     }
 
     public func selectWindow(_ window: AdminPulseWindow) async {
@@ -509,12 +618,33 @@ public final class AdminStore {
         customerActionMessage = nil
     }
 
+    /// Client-side mirror of the route guards: owner-only actions are refused
+    /// before a request is sent when a non-owner admin is somehow offered one.
+    public func canPerformCustomerAction(_ action: AdminCustomerAction) -> Bool {
+        guard isAuthorizedAdmin else { return false }
+        if action.requiresOwner && !isOwner { return false }
+        if let viewerID = verifiedIdentity?.userID, !viewerID.isEmpty, viewerID == selectedCustomerID,
+           !action.allowsSelfTarget {
+            return false
+        }
+        return true
+    }
+
     @discardableResult
     public func performCustomerAction(
         userID: String,
         action: AdminCustomerAction
     ) async -> Bool {
         guard isAuthorizedAdmin, !isPreview, !isPerformingCustomerAction else { return false }
+        if action.requiresOwner && !isOwner {
+            errorMessage = "Owner access is required for this action."
+            return false
+        }
+        if let viewerID = verifiedIdentity?.userID, !viewerID.isEmpty, viewerID == userID,
+           !action.allowsSelfTarget {
+            errorMessage = "You cannot perform this action on your own account."
+            return false
+        }
         isPerformingCustomerAction = true
         customerActionMessage = nil
         errorMessage = nil
@@ -522,7 +652,7 @@ public final class AdminStore {
         do {
             let result = try await transport.performCustomerAction(userID: userID, action: action)
             guard isAuthorizedAdmin else { return false }
-            let message = result.message?.isEmpty == false ? result.message! : action.successMessage
+            let message = customerActionMessage(for: action, result: result)
             customerActionMessage = result.notice == "not_configured"
                 ? "\(message) Mail is not configured, so hand over the reset link out of band."
                 : message
@@ -533,6 +663,384 @@ public final class AdminStore {
             }
             await refreshCustomers(reset: true)
             return true
+        } catch let error as AdminError where error == .stepUpRequired || error == .reauthRequired {
+            pendingCustomerAction = (userID, action)
+            setPendingStepUp(.customerAction, requiresReauth: error == .reauthRequired)
+            return false
+        } catch {
+            handleDataError(error)
+            return false
+        }
+    }
+
+    private func customerActionMessage(for action: AdminCustomerAction, result: AdminCustomerActionResult) -> String {
+        if let message = result.message, !message.isEmpty {
+            return message
+        }
+        switch action {
+        case .close:
+            if let revoked = result.sessionsRevoked {
+                return "Account closed. \(revoked) sessions revoked."
+            }
+            return "Account closed."
+        case .delete:
+            if result.erasurePending == true {
+                return "Customer erased. Live agent disposal is finishing and the erasure completes on the next sweep."
+            }
+            return "Customer erased."
+        case .setFreeModels(let requestedModels):
+            let models = result.freeModels ?? requestedModels
+            return models.isEmpty ? "Free-model entitlement cleared." : "Free models updated: \(models.joined(separator: ", "))."
+        case .setSubscription(let mutation):
+            switch mutation.action {
+            case .grant:
+                if mutation.grantBeta, result.beta ?? true {
+                    return "Subscription granted and beta access enabled."
+                }
+                return "Subscription granted."
+            case .cancel:
+                return "Subscription canceled at period end."
+            case .expire:
+                return "Subscription ended."
+            }
+        case .unsuspendAccount:
+            return "Account billing hold cleared."
+        default:
+            return action.successMessage
+        }
+    }
+
+    // MARK: - Customer creation
+
+    /// `POST /api/admin/customers` (owner or admin, step-up). The password is
+    /// write-only; the result only carries the created person and account id.
+    @discardableResult
+    public func createCustomer(
+        email: String,
+        name: String,
+        password: String,
+        locale: String = "en"
+    ) async -> Bool {
+        guard isAuthorizedAdmin, !isPreview, !isCreatingCustomer else { return false }
+        let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedEmail.isEmpty, !trimmedName.isEmpty, !password.isEmpty else {
+            errorMessage = "Enter an email, a name and a password."
+            return false
+        }
+        isCreatingCustomer = true
+        customerDirectoryMessage = nil
+        createdCustomer = nil
+        createdCustomerPassword = nil
+        errorMessage = nil
+        defer { isCreatingCustomer = false }
+        do {
+            let created = try await transport.createCustomer(
+                email: trimmedEmail,
+                name: trimmedName,
+                password: password,
+                locale: locale
+            )
+            guard isAuthorizedAdmin else { return false }
+            createdCustomer = created
+            createdCustomerPassword = password
+            customerDirectoryMessage = "Customer created. Hand over the password out of band."
+            pendingCustomerCreation = nil
+            await refreshCustomers(reset: true)
+            return true
+        } catch let error as AdminError where error == .stepUpRequired || error == .reauthRequired {
+            pendingCustomerCreation = PendingCustomerCreation(
+                email: trimmedEmail,
+                name: trimmedName,
+                password: password,
+                locale: locale
+            )
+            setPendingStepUp(.createCustomer, requiresReauth: error == .reauthRequired)
+            return false
+        } catch {
+            handleDataError(error)
+            return false
+        }
+    }
+
+    // MARK: - Outbound admin webhook
+
+    /// Loads `GET /api/admin/webhook` and, when an endpoint exists, its recent
+    /// delivery log. Readable by owner and admin; mutations are owner-only.
+    public func loadWebhook() async {
+        guard isAuthorizedAdmin, !isPreview else { return }
+        isLoadingWebhook = true
+        errorMessage = nil
+        defer { isLoadingWebhook = false }
+        do {
+            let answer = try await transport.fetchWebhook()
+            guard isAuthorizedAdmin else { return }
+            webhookEndpoint = answer.endpoint
+            if let key = answer.verifyingKey, !key.isEmpty {
+                webhookVerifyingKey = key
+            } else if let key = answer.endpoint?.verifyingKey, !key.isEmpty {
+                webhookVerifyingKey = key
+            } else if answer.endpoint == nil {
+                webhookVerifyingKey = nil
+                webhookDeliveries = []
+            }
+            await loadWebhookDeliveries()
+        } catch {
+            handleDataError(error)
+        }
+    }
+
+    public func loadWebhookDeliveries() async {
+        guard isAuthorizedAdmin, !isPreview, webhookEndpoint != nil else {
+            if webhookEndpoint == nil { webhookDeliveries = [] }
+            return
+        }
+        isLoadingWebhookDeliveries = true
+        defer { isLoadingWebhookDeliveries = false }
+        do {
+            let rows = try await transport.fetchWebhookDeliveries()
+            guard isAuthorizedAdmin else { return }
+            webhookDeliveries = rows
+        } catch {
+            handleDataError(error)
+        }
+    }
+
+    @discardableResult
+    public func saveWebhook(url: String, events: [String], enabled: Bool) async -> Bool {
+        let draft = AdminWebhookDraft(url: url, events: events, enabled: enabled).normalized
+        guard isAuthorizedAdmin, !isPreview, !isUpdatingWebhook else { return false }
+        guard isOwner else {
+            errorMessage = "Owner access is required to change the admin webhook."
+            return false
+        }
+        if let problem = draft.validationMessage {
+            errorMessage = problem
+            return false
+        }
+        isUpdatingWebhook = true
+        webhookStatusMessage = nil
+        webhookTestResult = nil
+        errorMessage = nil
+        defer { isUpdatingWebhook = false }
+        do {
+            let answer = try await transport.saveWebhook(draft)
+            guard isAuthorizedAdmin else { return false }
+            applyWebhookAnswer(answer)
+            pendingWebhookDraft = nil
+            webhookStatusMessage = "Admin webhook saved. Review the signing secret below before leaving."
+            await loadWebhookDeliveries()
+            return true
+        } catch let error as AdminError where error == .stepUpRequired || error == .reauthRequired {
+            pendingWebhookDraft = draft
+            setPendingStepUp(.webhookSave, requiresReauth: error == .reauthRequired)
+            return false
+        } catch {
+            handleDataError(error)
+            return false
+        }
+    }
+
+    @discardableResult
+    public func rotateWebhook() async -> Bool {
+        guard isAuthorizedAdmin, !isPreview, !isUpdatingWebhook else { return false }
+        guard isOwner else {
+            errorMessage = "Owner access is required to rotate the admin webhook keys."
+            return false
+        }
+        guard webhookEndpoint != nil else {
+            errorMessage = "Configure the admin webhook first."
+            return false
+        }
+        isUpdatingWebhook = true
+        webhookStatusMessage = nil
+        webhookTestResult = nil
+        errorMessage = nil
+        defer { isUpdatingWebhook = false }
+        do {
+            let answer = try await transport.rotateWebhook()
+            guard isAuthorizedAdmin else { return false }
+            applyWebhookAnswer(answer)
+            webhookStatusMessage = "Signing keys rotated. The previous key verifies deliveries until its expiry."
+            return true
+        } catch let error as AdminError where error == .stepUpRequired || error == .reauthRequired {
+            setPendingStepUp(.webhookRotate, requiresReauth: error == .reauthRequired)
+            return false
+        } catch {
+            handleDataError(error)
+            return false
+        }
+    }
+
+    @discardableResult
+    public func testWebhook() async -> Bool {
+        guard isAuthorizedAdmin, !isPreview, !isTestingWebhook else { return false }
+        guard isOwner else {
+            errorMessage = "Owner access is required to send a test delivery."
+            return false
+        }
+        guard webhookEndpoint != nil else {
+            errorMessage = "Configure the admin webhook first."
+            return false
+        }
+        isTestingWebhook = true
+        webhookTestResult = nil
+        webhookStatusMessage = nil
+        errorMessage = nil
+        defer { isTestingWebhook = false }
+        do {
+            let result = try await transport.testWebhook()
+            guard isAuthorizedAdmin else { return false }
+            webhookTestResult = result
+            if result.isDelivered {
+                webhookStatusMessage = "Test event delivered."
+            } else if let detail = result.detail, !detail.isEmpty {
+                webhookStatusMessage = "Test event failed: \(detail)"
+            } else {
+                webhookStatusMessage = "Test event was not delivered."
+            }
+            await loadWebhookDeliveries()
+            return true
+        } catch let error as AdminError where error == .stepUpRequired || error == .reauthRequired {
+            setPendingStepUp(.webhookTest, requiresReauth: error == .reauthRequired)
+            return false
+        } catch {
+            handleDataError(error)
+            return false
+        }
+    }
+
+    @discardableResult
+    public func deleteWebhook() async -> Bool {
+        guard isAuthorizedAdmin, !isPreview, !isUpdatingWebhook else { return false }
+        guard isOwner else {
+            errorMessage = "Owner access is required to remove the admin webhook."
+            return false
+        }
+        guard webhookEndpoint != nil else {
+            errorMessage = "No admin webhook is configured."
+            return false
+        }
+        isUpdatingWebhook = true
+        webhookStatusMessage = nil
+        webhookTestResult = nil
+        errorMessage = nil
+        defer { isUpdatingWebhook = false }
+        do {
+            try await transport.deleteWebhook()
+            guard isAuthorizedAdmin else { return false }
+            webhookEndpoint = nil
+            webhookVerifyingKey = nil
+            webhookHMACSecret = nil
+            webhookDeliveries = []
+            webhookStatusMessage = "Admin webhook removed."
+            return true
+        } catch let error as AdminError where error == .stepUpRequired || error == .reauthRequired {
+            setPendingStepUp(.webhookDelete, requiresReauth: error == .reauthRequired)
+            return false
+        } catch {
+            handleDataError(error)
+            return false
+        }
+    }
+
+    private func applyWebhookAnswer(_ answer: AdminWebhookAnswer) {
+        webhookEndpoint = answer.endpoint
+        if let secret = answer.hmacSecret, !secret.isEmpty {
+            webhookHMACSecret = secret
+        } else {
+            webhookHMACSecret = nil
+        }
+        if let key = answer.verifyingKey, !key.isEmpty {
+            webhookVerifyingKey = key
+        } else if let key = answer.endpoint?.verifyingKey, !key.isEmpty {
+            webhookVerifyingKey = key
+        } else if answer.endpoint == nil {
+            webhookVerifyingKey = nil
+        }
+    }
+
+    // MARK: - Staff registration invitations
+
+    /// `GET /api/admin/invitations` (owner or admin, second factor). Pending
+    /// invitations only; the mailed token is never in the answer.
+    public func loadInvitations() async {
+        guard isAuthorizedAdmin, !isPreview, !isLoadingInvitations else { return }
+        guard let identity = verifiedIdentity, identity.role.isAdminCapable else { return }
+        isLoadingInvitations = true
+        defer { isLoadingInvitations = false }
+        do {
+            let page = try await transport.fetchInvitations()
+            guard isAuthorizedAdmin else { return }
+            invitations = page.invitations.filter(\.isValid)
+            invitationsTruncated = page.truncated
+            errorMessage = nil
+        } catch {
+            handleDataError(error)
+        }
+    }
+
+    /// `POST /api/admin/invitations` (owner or admin, step-up, mail budget).
+    @discardableResult
+    public func createInvitation(email: String, name: String?) async -> Bool {
+        guard isAuthorizedAdmin, !isPreview, !isPerformingInvitationAction else { return false }
+        let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedName = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !trimmedEmail.isEmpty else {
+            errorMessage = "Enter an email address to invite."
+            return false
+        }
+        guard trimmedEmail.contains("@"), trimmedEmail.contains("."), !trimmedEmail.hasPrefix("@"), !trimmedEmail.hasSuffix("@") else {
+            errorMessage = "Enter a valid email address."
+            return false
+        }
+        isPerformingInvitationAction = true
+        invitationStatusMessage = nil
+        errorMessage = nil
+        defer { isPerformingInvitationAction = false }
+        do {
+            let invitation = try await transport.createInvitation(
+                email: trimmedEmail,
+                name: trimmedName.isEmpty ? nil : trimmedName
+            )
+            guard isAuthorizedAdmin else { return false }
+            let shown = invitation.email.isEmpty ? trimmedEmail : invitation.email
+            invitationStatusMessage = "Invitation sent to \(shown). It stays valid for seven days."
+            pendingInvitationDraft = nil
+            await loadInvitations()
+            return true
+        } catch let error as AdminError where error == .stepUpRequired || error == .reauthRequired {
+            pendingInvitationDraft = PendingInvitationDraft(email: trimmedEmail, name: trimmedName.isEmpty ? nil : trimmedName)
+            setPendingStepUp(.invitationCreate, requiresReauth: error == .reauthRequired)
+            return false
+        } catch {
+            handleDataError(error)
+            return false
+        }
+    }
+
+    /// `DELETE /api/admin/invitations/{id}` (owner or admin, step-up). A 404
+    /// means the row is no longer pending: refresh the list.
+    @discardableResult
+    public func revokeInvitation(id: String) async -> Bool {
+        guard isAuthorizedAdmin, !isPreview, !isPerformingInvitationAction else { return false }
+        let trimmedID = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedID.isEmpty else { return false }
+        isPerformingInvitationAction = true
+        invitationStatusMessage = nil
+        errorMessage = nil
+        defer { isPerformingInvitationAction = false }
+        do {
+            try await transport.revokeInvitation(id: trimmedID)
+            guard isAuthorizedAdmin else { return false }
+            invitationStatusMessage = "Invitation revoked."
+            pendingInvitationRevokeID = nil
+            await loadInvitations()
+            return true
+        } catch let error as AdminError where error == .stepUpRequired || error == .reauthRequired {
+            pendingInvitationRevokeID = trimmedID
+            setPendingStepUp(.invitationRevoke, requiresReauth: error == .reauthRequired)
+            return false
         } catch {
             handleDataError(error)
             return false
@@ -557,7 +1065,7 @@ public final class AdminStore {
             await refreshPricingContext()
         } catch let error as AdminError {
             if error == .stepUpRequired || error == .reauthRequired {
-                pendingStepUpAction = .updatePricingPolicy
+                setPendingStepUp(.updatePricingPolicy, requiresReauth: error == .reauthRequired)
             } else {
                 handleDataError(error)
             }
@@ -584,7 +1092,7 @@ public final class AdminStore {
             await refreshPricingContext()
         } catch let error as AdminError {
             if error == .stepUpRequired || error == .reauthRequired {
-                pendingStepUpAction = .applyPricing
+                setPendingStepUp(.applyPricing, requiresReauth: error == .reauthRequired)
             } else {
                 handleDataError(error)
             }
@@ -593,25 +1101,118 @@ public final class AdminStore {
         }
     }
 
+    /// Presents the step-up sheet for the operation that hit a 403. Both
+    /// `stepup_required` and `reauth_required` use the same proof: the server's
+    /// `/stepup` (and `/stepup/passkey/*`) refreshes `auth_at` beside
+    /// `stepped_up_at`, which is exactly what the recent-auth guard asks for.
+    /// The reason is kept so the sheet can say which proof is being requested.
+    private func setPendingStepUp(_ action: AdminPendingStepUpAction, requiresReauth: Bool) {
+        pendingStepUpAction = action
+        pendingStepUpRequiresReauth = requiresReauth
+    }
+
+    /// Completes the pending operation with one strong factor proof (TOTP code,
+    /// recovery code, or the password alone on an account with no second
+    /// factor) via `POST /api/auth/stepup`.
     public func completeStepUp(password: String?, code: String?, recoveryCode: String?) async {
-        guard isAuthorizedAdmin, let action = pendingStepUpAction else { return }
-        isUpdatingPricing = true
+        guard isAuthorizedAdmin, let action = pendingStepUpAction, !isCompletingStepUp else { return }
+        isCompletingStepUp = true
         errorMessage = nil
         do {
             try await transport.stepUp(password: password, code: code, recoveryCode: recoveryCode)
+            isCompletingStepUp = false
             pendingStepUpAction = nil
-            isUpdatingPricing = false
-            switch action {
-            case .updatePricingPolicy:
-                if let premium = pendingPremiumPct {
-                    await updatePricingPolicy(premiumPct: premium)
-                }
-            case .applyPricing:
-                await applyPricing()
-            }
+            pendingStepUpRequiresReauth = false
+            await resumePendingStepUpAction(action)
         } catch {
-            isUpdatingPricing = false
+            isCompletingStepUp = false
             handleDataError(error)
+        }
+    }
+
+    /// Completes the pending operation with a passkey assertion: begin, the
+    /// injected authorizer presents the assertion, finish verifies it on the
+    /// gateway (never locally) and marks the session stepped up. The same
+    /// pending operation then retries with the fresh proof.
+    public func completeStepUpWithPasskey() async {
+        guard isAuthorizedAdmin, let action = pendingStepUpAction, !isCompletingStepUp else { return }
+        isCompletingStepUp = true
+        errorMessage = nil
+        do {
+            let begin = try await transport.passkeyStepUpBegin()
+            let credential = try await passkeyAuthorizer.authorize(passkeyBegin: begin)
+            try await transport.passkeyStepUpFinish(challengeID: begin.challengeID, credential: credential)
+            isCompletingStepUp = false
+            pendingStepUpAction = nil
+            pendingStepUpRequiresReauth = false
+            await resumePendingStepUpAction(action)
+        } catch {
+            isCompletingStepUp = false
+            handleDataError(error)
+        }
+    }
+
+    private func resumePendingStepUpAction(_ action: AdminPendingStepUpAction) async {
+        switch action {
+        case .updatePricingPolicy:
+            if let premium = pendingPremiumPct {
+                await updatePricingPolicy(premiumPct: premium)
+            }
+        case .applyPricing:
+            await applyPricing()
+        case .customerAction:
+            guard let pending = pendingCustomerAction else { return }
+            pendingCustomerAction = nil
+            _ = await performCustomerAction(userID: pending.userID, action: pending.action)
+        case .createCustomer:
+            guard let pending = pendingCustomerCreation else { return }
+            pendingCustomerCreation = nil
+            _ = await createCustomer(
+                email: pending.email,
+                name: pending.name,
+                password: pending.password,
+                locale: pending.locale
+            )
+        case .webhookSave:
+            guard let draft = pendingWebhookDraft else { return }
+            pendingWebhookDraft = nil
+            _ = await saveWebhook(url: draft.url, events: draft.events, enabled: draft.enabled)
+        case .webhookRotate:
+            _ = await rotateWebhook()
+        case .webhookTest:
+            _ = await testWebhook()
+        case .webhookDelete:
+            _ = await deleteWebhook()
+        case .invitationCreate:
+            guard let draft = pendingInvitationDraft else { return }
+            pendingInvitationDraft = nil
+            _ = await createInvitation(email: draft.email, name: draft.name)
+        case .invitationRevoke:
+            guard let id = pendingInvitationRevokeID else { return }
+            pendingInvitationRevokeID = nil
+            _ = await revokeInvitation(id: id)
+        }
+    }
+
+    /// Passkey-only admin sign-in: `POST /api/auth/passkeys/login/begin` gives
+    /// the discoverable-credential request options, the injected authorizer
+    /// presents the system assertion and `.../finish` verifies it on the
+    /// gateway. This is a full second factor in one step, so no email, password
+    /// or authenticator code is involved.
+    public func signInWithPasskey() async {
+        guard !isSubmittingAuth else { return }
+        isSubmittingAuth = true
+        errorMessage = nil
+        defer { isSubmittingAuth = false }
+        do {
+            let begin = try await transport.passkeyLoginBegin()
+            let credential = try await passkeyAuthorizer.authorize(passkeyBegin: begin)
+            _ = try await transport.passkeyLoginFinish(challengeID: begin.challengeID, credential: credential)
+            await verifySessionAndActivate(isRestore: false)
+        } catch let error as AdminError {
+            errorMessage = error.errorDescription
+        } catch {
+            errorMessage = error.localizedDescription
         }
     }
 

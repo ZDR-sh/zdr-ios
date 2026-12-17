@@ -1013,6 +1013,7 @@ struct HostedAgentView: View {
                 HostedAgentApprovalRow(
                     approval: approval,
                     isResolving: store.resolvingApprovalIDs.contains(approval.id)
+                        || store.pendingApprovalDecisionIDs.contains(approval.id)
                 ) { decision in
                     Task { await store.resolve(approval, decision: decision) }
                 }

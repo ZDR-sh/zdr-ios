@@ -2,7 +2,7 @@
 
 This is the reproducible release runbook for **ZDR.sh iOS** (`sh.zdr.ios`).
 Everything below was exercised against App Store Connect on 2026-12-17 for
-build `0.1.0 (21)`.
+build `0.1.0 (22)`.
 
 ## 1. Signing identity
 
@@ -12,8 +12,10 @@ build `0.1.0 (21)`.
 | Distribution identity | `Apple Distribution: Alessandro Viti (NRS42SY5W7)` |
 | App bundle ID | `sh.zdr.ios` |
 | App App Store profile | `ZDR iOS App Store` |
+| App profile resource / UUID | `35M45XH65Q` / `b289ca6d-feec-49a9-8b0d-582936c4fbb5` |
 | Live Activity extension bundle ID | `sh.zdr.ios.live-activity` |
 | Extension App Store profile | `ZDR Live Activity App Store` |
+| Extension profile UUID | `0f3e9df7-e53e-4d6a-9fd0-9753db0e1377` |
 | App Store Connect app Apple ID | `6843836238` |
 | App Store Connect API key ID | `2RZTU626SV` |
 | App Store Connect issuer ID | `9ff5e1ba-95c4-4b9b-9efb-96ead98d43b9` |
@@ -41,17 +43,33 @@ Check what this Mac can sign with:
 
 ```sh
 security find-identity -v -p codesigning | grep 'Apple Distribution: Alessandro Viti'
-security cms -D -i "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/554cf8a2-97fb-40d2-bb0e-a37ef241391b.mobileprovision" | plutil -extract Name raw -
+security cms -D -i "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/b289ca6d-feec-49a9-8b0d-582936c4fbb5.mobileprovision" | plutil -extract Name raw -
 security cms -D -i "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/0f3e9df7-e53e-4d6a-9fd0-9753db0e1377.mobileprovision" | plutil -extract Name raw -
 ```
+
+### Time Sensitive Notifications entitlement
+
+The app target's `ZDRApp/Resources/ZDRApp.entitlements` contains
+`com.apple.developer.usernotifications.time-sensitive = true`. The App ID
+`sh.zdr.ios` (resource ID `4YVLBULLC6`) has the matching
+`USERNOTIFICATIONS_TIMESENSITIVE` capability enabled, and the installed
+`ZDR iOS App Store` profile was regenerated on 2026-12-17 so its Entitlements
+include that key. The extension does not post notifications and remains on its
+own profile without the key.
+
+If the App Store profile is ever regenerated, verify the capability stays on the
+App ID and install the new `profileContent` into
+`~/Library/Developer/Xcode/UserData/Provisioning Profiles/`. The release script
+now fails preflight if the installed app profile lacks this entitlement and
+also verifies the signed app's entitlements after archive.
 
 ## 2. Bump the build number before every upload
 
 `MARKETING_VERSION` is `0.1.0`; `CURRENT_PROJECT_VERSION` is the TestFlight
 build number. A build number can only be uploaded once. Increment it in **all
 Release and Debug target settings** for both `ZDRApp` and
-`ZDRLiveActivityExtension` in `ZDRApp.xcodeproj/project.pbxproj` (currently eight
-occurrences). Also update any release assertions in
+`ZDRLiveActivityExtension` in `ZDRApp.xcodeproj/project.pbxproj` (currently four
+occurrences: app Debug/Release and extension Debug/Release). Also update any release assertions in
 `ZDRAppTests/UITextComplianceTests.swift` and add
 `docs/release-notes/<version>-<build>.md`. Confirm with:
 
@@ -82,7 +100,7 @@ With no flags the script only archives, exports and verifies a signed IPA
 6. upload with `xcrun altool --upload-app`;
 7. wait for `processingState=VALID`;
 8. set the en-US TestFlight "What to Test" notes from
-   `docs/release-notes/0.1.0-21.md`, attach the external `ZDR Beta` group, and
+   `docs/release-notes/0.1.0-22.md`, attach the external `ZDR Beta` group, and
    submit Beta App Review;
 9. wait until `internalBuildState` and `externalBuildState` are both
    `IN_BETA_TESTING`.
@@ -96,7 +114,7 @@ below.
 Archive — note there is deliberately **no** global profile specifier:
 
 ```sh
-WORK="$PWD/build/release/0.1.0-21"
+WORK="$PWD/build/release/0.1.0-22"
 mkdir -p "$WORK/export"
 xcodebuild archive \
   -project ZDRApp.xcodeproj -scheme ZDRApp -configuration Release \
@@ -133,10 +151,10 @@ xcrun altool --upload-app --type ios --file "$WORK/export/ZDRApp.ipa" \
 
 ```sh
 scripts/asc.py builds --limit 10
-scripts/asc.py status --version 21                 # exits 0 only when VALID + external IN_BETA_TESTING
-scripts/asc.py wait --version 21 --mode processing --timeout 900
-scripts/asc.py publish --version 21 --whats-new-file docs/release-notes/0.1.0-21.md
-scripts/asc.py wait --version 21 --mode testflight --timeout 2400
+scripts/asc.py status --version 22                 # exits 0 only when VALID + external IN_BETA_TESTING
+scripts/asc.py wait --version 22 --mode processing --timeout 900
+scripts/asc.py publish --version 22 --whats-new-file docs/release-notes/0.1.0-22.md
+scripts/asc.py wait --version 22 --mode testflight --timeout 2400
 ```
 
 `publish` is idempotent: it PATCHes (or creates) the en-US
@@ -180,10 +198,10 @@ security cms -D -i "$EXT/embedded.mobileprovision" | plutil -extract Name raw -
 unzip -l "$WORK/export/ZDRApp.ipa" | grep -E 'PrivacyInfo.xcprivacy|embedded.mobileprovision|ZDRLiveActivityExtension.appex'
 ```
 
-Expected for `0.1.0 (21)`:
+Expected for `0.1.0 (22)`:
 
 - app `CFBundleIdentifier=sh.zdr.ios`, `CFBundleShortVersionString=0.1.0`,
-  `CFBundleVersion=21`, `ITSAppUsesNonExemptEncryption=false`;
+  `CFBundleVersion=22`, `ITSAppUsesNonExemptEncryption=false`;
 - extension `sh.zdr.ios.live-activity`, same version/build, embedded under
   `PlugIns/ZDRLiveActivityExtension.appex`;
 - app profile `ZDR iOS App Store`, extension profile
@@ -194,7 +212,9 @@ Expected for `0.1.0 (21)`:
 
 The app has no APNs entitlement. Notifications are local
 (`UNUserNotificationCenter`) from the admin WebSocket/background poll and hosted
-agent notifier; App Store `ITSAppUsesNonExemptEncryption` is `false`.
+agent notifier; the signed app carries
+`com.apple.developer.usernotifications.time-sensitive` so urgent local alerts can
+break through Focus. App Store `ITSAppUsesNonExemptEncryption` is `false`.
 
 ## 6. GitHub and release record
 
@@ -204,7 +224,7 @@ no self-hosted runners in this repository). After verification:
 ```sh
 git status --short
 git add README.md docs scripts ZDRApp Packages/ZDRKit
-git commit -m "Build 0.1.0 (21): Wave 124 admin console, real-time notifications, release automation & audit fixes"
+git commit -m "Build 0.1.0 (22): admin webhooks and customer operations, passkeys, notification reliability and Time Sensitive delivery"
 git push origin main
 git rev-parse HEAD origin/main
 ```
@@ -215,7 +235,7 @@ Xcode's UserData profiles directory, and `~/.appstoreconnect/private_keys/`.
 
 ## 7. Rollback / recovery
 
-- If processing fails, read `asc.py builds --version 21 --json` and upload a new
+- If processing fails, read `asc.py builds --version 22 --json` and upload a new
   build number; never reuse a processed build number.
 - If testers need the previous release, Build `0.1.0 (20)` remains available in
   both groups until it expires. New builds do not remove older approved builds.

@@ -137,6 +137,7 @@ final class ZDRAppSessionController {
             self?.crashSentinel.wipeForBurn()
             self?.adminRefreshScheduler.cancelRefresh()
             self?.endActiveTurnCompletionBackgroundTask()
+            self?.coordinator.clearHostedAgentPendingApprovalDecisions()
             self?.enqueueLiveActivityTransition { controller in
                 await controller.endAllImmediatelyForBurn()
             }
@@ -215,6 +216,7 @@ final class ZDRAppSessionController {
         await bootstrapIfUnlocked()
         await drainPendingIntentIfUnlocked()
         drainPendingNotificationRouteIfUnlocked()
+        await replayPendingApprovalDecisionsIfUnlocked()
     }
 
     func handleApplicationWillTerminate() {
@@ -259,13 +261,10 @@ final class ZDRAppSessionController {
     }
 
     func handleNotificationRoute(_ route: ZDRNotificationRoute) {
-        if isAppLocked {
-            pendingNotificationRoute = route
-            return
-        }
-        if case .admin = route, !coordinator.isAdminAuthorized, !hasBootstrapped {
-            // Admin authorization is restored asynchronously during bootstrap. Hold a
-            // cold-launch tap until that verification finishes instead of dropping it.
+        if isAppLocked || !hasBootstrapped {
+            // Hold every cold-launch route until bootstrap has restored sessions,
+            // hosted approvals and admin authorization. Applying `.session` or
+            // `.approval` to an empty pre-bootstrap state used to drop the route.
             pendingNotificationRoute = route
             return
         }
@@ -273,9 +272,17 @@ final class ZDRAppSessionController {
     }
 
     func drainPendingNotificationRouteIfUnlocked() {
-        guard !isAppLocked, let route = pendingNotificationRoute else { return }
+        guard !isAppLocked, hasBootstrapped, let route = pendingNotificationRoute else { return }
         pendingNotificationRoute = nil
         applyNotificationRoute(route)
+    }
+
+    /// Replays notification Allow/Deny actions retained while locked or before
+    /// bootstrap. Never runs while the Face ID lock is still up; the store's
+    /// inbox gate independently enforces the same boundary.
+    func replayPendingApprovalDecisionsIfUnlocked() async {
+        guard !isAppLocked, hasBootstrapped else { return }
+        await coordinator.hostedAgentStore().replayPendingApprovalDecisions()
     }
 
     private func applyNotificationRoute(_ route: ZDRNotificationRoute) {
@@ -287,6 +294,11 @@ final class ZDRAppSessionController {
             coordinator.activeSheet = nil
         case .hostedAgent:
             coordinator.activeSheet = .hostedAgent
+            if !isAppLocked {
+                Task { [weak coordinator] in
+                    await coordinator?.hostedAgentStore().replayPendingApprovalDecisions()
+                }
+            }
         case .approval:
             if let pending = coordinator.pendingApproval, !pending.isExpired() {
                 coordinator.isApprovalMinimized = false
@@ -402,6 +414,7 @@ final class ZDRAppSessionController {
             } else {
                 drainPendingNotificationRouteIfUnlocked()
                 Task {
+                    await self.replayPendingApprovalDecisionsIfUnlocked()
                     await coordinator.retryDeferredVaultWrites()
                     await drainPendingIntentIfUnlocked()
                     await coordinator.pollDeviceLoginNow()
@@ -641,6 +654,7 @@ final class ZDRAppSessionController {
                 }
                 await drainPendingIntentIfUnlocked()
                 drainPendingNotificationRouteIfUnlocked()
+                await replayPendingApprovalDecisionsIfUnlocked()
             } else {
                 requiresManualUnlockRetry = true
                 syncPrivacyOverlay(scenePhase: scenePhase)
@@ -728,6 +742,9 @@ struct ZDRApp: App {
         }
         HostedAgentNotificationRouter.shared.routeHandler = { [weak controller] route in
             controller?.handleNotificationRoute(route)
+        }
+        HostedAgentApprovalDecisionInbox.shared.isDeliveryAllowedProvider = { [weak controller] in
+            !(controller?.isAppLocked ?? true)
         }
         ZDRAppNotificationDelegate.adminBackgroundRefreshHandler = { [weak controller] in
             guard let controller else { return false }
