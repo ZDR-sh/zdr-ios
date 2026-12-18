@@ -304,7 +304,7 @@ struct HostedAgentWireTests {
         #expect(emptyHome.agent == nil)
         #expect(emptyHome.product.feeEUR == "0.00")
         #expect(emptyHome.kinds.isEmpty)
-        #expect(emptyHome.defaultKind == "hermes")
+        #expect(emptyHome.defaultKind == "")
 
         let emptyProduct = try JSONDecoder().decode(HostedAgentProduct.self, from: Data("{}".utf8))
         #expect(emptyProduct.feeEUR == "0.00")
@@ -589,7 +589,266 @@ struct HostedAgentWireTests {
         #expect(toolEvent.message == "ok")
 
         let interrupted = HostedAgentSSEFrame(data: #"{"error":{"code":"agent_interrupted","message":"Your agent stopped."}}"#)
-        #expect(HostedAgentTurnFrameDecoder.event(for: interrupted) == .failure(code: "agent_interrupted", message: "Your agent stopped."))
+        // The gateway normalizes a stopped run (run.stopped, or zdrAgent's
+        // run.failed code=stopped) to error.code=agent_interrupted. It is a
+        // stopped turn, never a generic failure.
+        #expect(HostedAgentTurnFrameDecoder.event(for: interrupted) == .stopped)
+
+        let unavailable = HostedAgentSSEFrame(data: #"{"error":{"code":"agent_unavailable","message":"Your agent could not answer."}}"#)
+        #expect(HostedAgentTurnFrameDecoder.event(for: unavailable) == .failure(
+            code: "agent_unavailable",
+            message: "Your agent could not answer."
+        ))
+    }
+
+    @Test("zdrAgent run frames: tools-only run.started, deltas, reasoning, tool events, cached usage and stopped")
+    func zdrAgentRunFrames() throws {
+        // zdrAgent's handshake advertises the tool contract and shell/file, and
+        // omits the approvals contract entirely: it never pauses a turn.
+        let startedFrame = HostedAgentSSEFrame(
+            event: "run.started",
+            data: #"{"run_id":"run-z1","conversation_id":"conv-z1","model":"glm-5.3","started_at":"2026-12-18T01:00:00.000Z","capabilities":{"contract":"agentkit.tools.v1","tools":["shell","file"],"version":"0.1.0"}}"#
+        )
+        guard case .started(let started)? = HostedAgentTurnFrameDecoder.event(for: startedFrame) else {
+            Issue.record("Expected run.started")
+            return
+        }
+        #expect(started.runID == "run-z1")
+        #expect(started.conversationID == "conv-z1")
+        #expect(started.model == "glm-5.3")
+        #expect(started.capabilities.contract == "agentkit.tools.v1")
+        #expect(started.capabilities.tools == ["shell", "file"])
+        #expect(started.capabilities.version == "0.1.0")
+        #expect(started.capabilities.approvals == nil)
+        #expect(started.capabilities.advertisesApprovals == false)
+
+        // The same handshake wrapped as agent_event, for a relay that
+        // normalizes raw run frames.
+        let wrappedStart = HostedAgentSSEFrame(
+            data: #"{"type":"agent_event","event_type":"run.started","run_id":"run-z2","event":{"run_id":"run-z2","conversation_id":"conv-z2","model":"glm-5.3","capabilities":{"contract":"agentkit.tools.v1","tools":["shell","file"]}}}"#
+        )
+        guard case .started(let wrapped)? = HostedAgentTurnFrameDecoder.event(for: wrappedStart) else {
+            Issue.record("Expected wrapped run.started")
+            return
+        }
+        #expect(wrapped.runID == "run-z2")
+        #expect(wrapped.capabilities.tools == ["shell", "file"])
+        #expect(wrapped.capabilities.advertisesApprovals == false)
+
+        // Raw zdrAgent delta/reasoning frames and the existing chat-chunk shape.
+        #expect(HostedAgentTurnFrameDecoder.event(
+            for: HostedAgentSSEFrame(event: "delta", data: #"{"text":"Hel"}"#)
+        ) == .text("Hel"))
+        #expect(HostedAgentTurnFrameDecoder.event(
+            for: HostedAgentSSEFrame(event: "reasoning", data: #"{"text":"think"}"#)
+        ) == .reasoning("think"))
+        #expect(HostedAgentTurnFrameDecoder.event(
+            for: HostedAgentSSEFrame(data: #"{"type":"delta","text":"lo"}"#)
+        ) == .text("lo"))
+        #expect(HostedAgentTurnFrameDecoder.event(
+            for: HostedAgentSSEFrame(data: #"{"choices":[{"index":0,"delta":{"reasoning_content":"plan"}}]}"#)
+        ) == .reasoning("plan"))
+
+        let toolCall = HostedAgentSSEFrame(
+            event: "tool_call",
+            data: #"{"run_id":"run-z1","call_id":"call-1","tool":"shell","subject":"ls -la","args":{"command":"ls -la"}}"#
+        )
+        guard case .tool(let call)? = HostedAgentTurnFrameDecoder.event(for: toolCall) else {
+            Issue.record("Expected tool_call")
+            return
+        }
+        #expect(call.kind == .toolCall)
+        #expect(call.rawType == "tool_call")
+        #expect(call.runID == "run-z1")
+        #expect(call.tool == "shell")
+        #expect(call.callID == "call-1")
+        #expect(call.subject == "ls -la")
+
+        let toolOutput = HostedAgentSSEFrame(
+            event: "tool_output",
+            data: #"{"run_id":"run-z1","call_id":"call-1","tool":"shell","subject":"ls -la","output":"README.md"}"#
+        )
+        guard case .tool(let output)? = HostedAgentTurnFrameDecoder.event(for: toolOutput) else {
+            Issue.record("Expected tool_output")
+            return
+        }
+        #expect(output.kind == .toolOutput)
+        #expect(output.message == "README.md")
+
+        let fileChange = HostedAgentSSEFrame(
+            event: "file_change",
+            data: #"{"run_id":"run-z1","call_id":"call-1","tool":"file","paths":["README.md"]}"#
+        )
+        guard case .tool(let changed)? = HostedAgentTurnFrameDecoder.event(for: fileChange) else {
+            Issue.record("Expected file_change")
+            return
+        }
+        #expect(changed.kind == .fileChange)
+        #expect(changed.subject == "README.md")
+
+        // zdrAgent's run.completed usage carries cached_tokens at the top.
+        let completed = HostedAgentSSEFrame(
+            event: "run.completed",
+            data: #"{"run_id":"run-z1","conversation_id":"conv-z1","usage":{"prompt_tokens":120,"completion_tokens":30,"total_tokens":150,"cached_tokens":80},"tool_calls":2}"#
+        )
+        #expect(HostedAgentTurnFrameDecoder.event(for: completed) == .usage(
+            HostedAgentTokenUsage(promptTokens: 120, completionTokens: 30, cachedTokens: 80)
+        ))
+
+        // The OpenAI-shaped usage tail may nest cached tokens under details.
+        let cachedUsage = HostedAgentSSEFrame(
+            data: #"{"choices":[],"usage":{"prompt_tokens":120,"completion_tokens":30,"prompt_tokens_details":{"cached_tokens":64}}}"#
+        )
+        #expect(HostedAgentTurnFrameDecoder.event(for: cachedUsage) == .usage(
+            HostedAgentTokenUsage(promptTokens: 120, completionTokens: 30, cachedTokens: 64)
+        ))
+
+        // A caller stop is a stopped run, never a generic failure.
+        #expect(HostedAgentTurnFrameDecoder.event(
+            for: HostedAgentSSEFrame(
+                event: "run.failed",
+                data: #"{"run_id":"run-z1","code":"stopped","message":"the caller stopped the run"}"#
+            )
+        ) == .stopped)
+        #expect(HostedAgentTurnFrameDecoder.event(
+            for: HostedAgentSSEFrame(data: #"{"type":"run.failed","code":"stopped","message":"stopped"}"#)
+        ) == .stopped)
+        #expect(HostedAgentTurnFrameDecoder.event(
+            for: HostedAgentSSEFrame(data: #"{"error":{"code":"stopped","message":"Your agent stopped."}}"#)
+        ) == .stopped)
+        #expect(HostedAgentTurnFrameDecoder.event(
+            for: HostedAgentSSEFrame(event: "run.stopped", data: #"{"run_id":"run-z1"}"#)
+        ) == .stopped)
+        #expect(HostedAgentTurnFrameDecoder.event(
+            for: HostedAgentSSEFrame(
+                data: #"{"type":"agent_event","event_type":"run.failed","run_id":"run-z1","event":{"run_id":"run-z1","code":"stopped","message":"stopped"}}"#
+            )
+        ) == .stopped)
+
+        // Other run.failed codes remain failures with their own code/message.
+        #expect(HostedAgentTurnFrameDecoder.event(
+            for: HostedAgentSSEFrame(
+                event: "run.failed",
+                data: #"{"run_id":"run-z1","code":"timeout","message":"the turn exceeded 5 minutes"}"#
+            )
+        ) == .failure(code: "timeout", message: "the turn exceeded 5 minutes"))
+    }
+
+    @Test("Home kind capabilities drive approvals; settings decode and patch round-trip")
+    func homeKindsAndSettings() throws {
+        let zdrHomeJSON = """
+        {
+          "product": {"fee_eur": "0.00", "period": "month", "model": "glm-5.3"},
+          "kinds": [
+            {"id": "hermes", "name": "Hermes", "summary": "Legacy", "available": true,
+             "capabilities": ["agentkit.tools.v1", "agentkit.approvals.v1"]},
+            {"id": "zdr-agent", "name": "zdrAgent", "summary": "Autonomous", "available": true,
+             "capabilities": ["agentkit.tools.v1", "shell", "file"]}
+          ],
+          "default_kind": "zdr-agent"
+        }
+        """
+        let zdrHome = try JSONDecoder().decode(HostedAgentHome.self, from: Data(zdrHomeJSON.utf8))
+        #expect(zdrHome.defaultKind == "zdr-agent")
+        let zdrKind = try #require(zdrHome.kinds.first(where: { $0.id == "zdr-agent" }))
+        #expect(zdrKind.capabilities == ["agentkit.tools.v1", "shell", "file"])
+        #expect(zdrKind.advertisesTools == true)
+        #expect(zdrKind.advertisesApprovals == false)
+        let hermesKind = try #require(zdrHome.kinds.first(where: { $0.id == "hermes" }))
+        #expect(hermesKind.advertisesApprovals == true)
+
+        // A missing default_kind falls back to the first startable kind, never
+        // to a hard-coded runtime.
+        let fallbackJSON = #"{"product":{"model":"glm-5.3"},"kinds":[{"id":"hermes","name":"Hermes","available":false},{"id":"zdr-agent","name":"zdrAgent","available":true}]}"#
+        let fallback = try JSONDecoder().decode(HostedAgentHome.self, from: Data(fallbackJSON.utf8))
+        #expect(fallback.defaultKind == "zdr-agent")
+
+        // An empty payload invents neither a kind nor a default.
+        let emptyHome = try JSONDecoder().decode(HostedAgentHome.self, from: Data("{}".utf8))
+        #expect(emptyHome.defaultKind == "")
+        let emptyAgent = try JSONDecoder().decode(HostedAgent.self, from: Data("{}".utf8))
+        #expect(emptyAgent.kind == "")
+        let emptyProduct = try JSONDecoder().decode(HostedAgentProduct.self, from: Data("{}".utf8))
+        #expect(emptyProduct.model == "")
+
+        let settingsJSON = """
+        {
+          "channels": {},
+          "applies": "next_rebuild",
+          "model": {
+            "value": "glm-5.3", "default": "glm-5.3", "in_effect": "glm-5.3",
+            "options": [{"id": "glm-5.3", "name": "GLM 5.3"}, {"id": "kimi-k2", "name": "Kimi K2"}],
+            "applies_at": "immediate"
+          },
+          "runtime": {"kind": "zdr-agent", "name": "zdrAgent", "changeable": false,
+                      "reason": "The runtime is fixed for this agent."},
+          "external_effects": {"value": "allow", "default": "allow",
+                               "options": ["ask", "allow", "deny"], "applies_at": "next_turn"},
+          "instructions": "Be brief.",
+          "reasoning_effort": "high",
+          "box_size": "m",
+          "keep_awake": true,
+          "vault_id": "vault-1"
+        }
+        """
+        let settings = try JSONDecoder().decode(HostedAgentSettings.self, from: Data(settingsJSON.utf8))
+        #expect(settings.model.value == "glm-5.3")
+        #expect(settings.model.defaultValue == "glm-5.3")
+        #expect(settings.model.inEffect == "glm-5.3")
+        #expect(settings.model.options.map(\.id) == ["glm-5.3", "kimi-k2"])
+        #expect(settings.model.appliesAt == "immediate")
+        #expect(settings.runtime.kind == "zdr-agent")
+        #expect(settings.runtime.name == "zdrAgent")
+        #expect(settings.runtime.changeable == false)
+        #expect(settings.externalEffects.effectiveValue == "allow")
+        #expect(settings.externalEffects.options == ["ask", "allow", "deny"])
+        #expect(settings.externalEffects.appliesAt == "next_turn")
+        #expect(settings.instructions == "Be brief.")
+        #expect(settings.reasoningEffort == "high")
+        #expect(settings.boxSize == "m")
+        #expect(settings.keepAwake == true)
+        #expect(settings.vaultID == "vault-1")
+        #expect(settings.applies == "next_rebuild")
+
+        // A deployment that omits optional fields still gets the allow default
+        // and the default box, not an invented policy.
+        let minimal = try JSONDecoder().decode(HostedAgentSettings.self, from: Data("{}".utf8))
+        #expect(minimal.externalEffects.defaultValue == "allow")
+        #expect(minimal.externalEffects.effectiveValue == "allow")
+        #expect(minimal.boxSize == "micro")
+        #expect(minimal.keepAwake == true)
+        #expect(minimal.vaultID == nil)
+
+        let patch = HostedAgentSettingsPatch(
+            model: "kimi-k2",
+            externalEffects: "allow",
+            instructions: "Be brief.",
+            reasoningEffort: "high",
+            boxSize: "m",
+            keepAwake: true,
+            vaultID: "vault-1"
+        )
+        let patchObject = try #require(
+            try JSONSerialization.jsonObject(with: JSONEncoder().encode(patch)) as? [String: Any]
+        )
+        #expect(patchObject["model"] as? String == "kimi-k2")
+        #expect(patchObject["external_effects"] as? String == "allow")
+        #expect(patchObject["instructions"] as? String == "Be brief.")
+        #expect(patchObject["reasoning_effort"] as? String == "high")
+        #expect(patchObject["box_size"] as? String == "m")
+        #expect(patchObject["keep_awake"] as? Bool == true)
+        #expect(patchObject["vault_id"] as? String == "vault-1")
+        #expect(patchObject.count == 7)
+
+        // Clearing the vault is an explicit null, distinct from omitting it.
+        let clear = HostedAgentSettingsPatch(clearVaultID: true)
+        let clearObject = try #require(
+            try JSONSerialization.jsonObject(with: JSONEncoder().encode(clear)) as? [String: Any]
+        )
+        #expect(clearObject["vault_id"] is NSNull)
+        #expect(clearObject.count == 1)
+        #expect(HostedAgentSettingsPatch().isEmpty)
+        #expect(!patch.isEmpty)
     }
 
     @Test("Connection state properties, error descriptions, Guideline 3.1.1 compliance, and retryability")
@@ -647,6 +906,7 @@ struct HostedAgentWireTests {
             .init(kind: .streamClosed),
             .init(kind: .turn, detail: "Interrupted"),
             .init(kind: .turn),
+            .init(kind: .unsupported, detail: "This agent does not support settings."),
         ]
         for err in errors {
             #expect(err.errorDescription?.isEmpty == false)
@@ -842,6 +1102,147 @@ struct HostedAgentHTTPTests {
         #expect(bodies[0] == ["decision": "approve", "scope": "once"])
         #expect(bodies[1] == ["decision": "deny"])
         #expect(bodies[2] == ["decision": "approve", "scope": "session"])
+    }
+
+    @Test("createAgent sends kind only when named; settings GET/PATCH routes and empty model omission")
+    func kindAndSettingsRoutes() async throws {
+        HostedAgentStub.reset()
+        let settingsJSON = """
+        {"channels":{},"applies":"next_rebuild",
+         "model":{"value":"glm-5.3","default":"glm-5.3","in_effect":"glm-5.3",
+                  "options":[{"id":"glm-5.3","name":"GLM 5.3"},{"id":"kimi-k2","name":"Kimi K2"}],
+                  "applies_at":"immediate"},
+         "runtime":{"kind":"zdr-agent","name":"zdrAgent","changeable":false,"reason":"The runtime is fixed for this agent."},
+         "external_effects":{"value":"allow","default":"allow","options":["ask","allow","deny"],"applies_at":"next_turn"},
+         "instructions":"Be brief.","reasoning_effort":"high","box_size":"m","keep_awake":true,"vault_id":"vault-1"}
+        """
+        HostedAgentStub.route = { request in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/settings") {
+                return .init(status: 200, headers: ["Content-Type": "application/json"], body: Data(settingsJSON.utf8))
+            }
+            if path == "/api/agents", request.httpMethod == "POST" {
+                return .init(status: 200, headers: [:], body: Data(homeJSON.utf8))
+            }
+            if path == "/api/chat/turns" {
+                let sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"}}]}\n\ndata: [DONE]\n\n"
+                return .init(status: 200, headers: ["Content-Type": "text/event-stream"], body: Data(sse.utf8))
+            }
+            return .init(status: 200, headers: [:], body: Data(homeJSON.utf8))
+        }
+
+        func bodyObject(_ request: URLRequest) throws -> [String: Any] {
+            guard let body = Self.body(of: request),
+                  let object = try JSONSerialization.jsonObject(with: body) as? [String: Any] else {
+                Issue.record("Expected a JSON object body")
+                return [:]
+            }
+            return object
+        }
+
+        let transport = try makeTransport()
+
+        // A named kind is sent on create; an absent/blank kind is omitted so an
+        // older gateway keeps its own default.
+        _ = try await transport.createAgent(name: "Atlas", purpose: "CI", kind: "zdr-agent")
+        let withKind = try #require(HostedAgentStub.recorded().last)
+        let withKindObject = try bodyObject(withKind)
+        #expect(withKindObject["kind"] as? String == "zdr-agent")
+        #expect(withKindObject["name"] as? String == "Atlas")
+        #expect(withKindObject["purpose"] as? String == "CI")
+
+        _ = try await transport.createAgent(name: "Atlas", purpose: "CI", kind: nil)
+        let withoutKind = try #require(HostedAgentStub.recorded().last)
+        let withoutKindObject = try bodyObject(withoutKind)
+        #expect(withoutKindObject["kind"] == nil)
+        #expect(withoutKindObject["name"] as? String == "Atlas")
+
+        _ = try await transport.createAgent(name: "Atlas", purpose: "CI", kind: "   ")
+        let blankKind = try #require(HostedAgentStub.recorded().last)
+        let blankKindObject = try bodyObject(blankKind)
+        #expect(blankKindObject["kind"] == nil)
+
+        // The pre-kind entry point still works and sends no kind.
+        _ = try await transport.createAgent(name: "Atlas", purpose: "CI")
+        let legacyCreate = try #require(HostedAgentStub.recorded().last)
+        let legacyObject = try bodyObject(legacyCreate)
+        #expect(legacyObject["kind"] == nil)
+
+        // GET /api/agents/{id}/settings.
+        let loaded = try await transport.fetchAgentSettings(agentID: "ag-1")
+        #expect(loaded.model.value == "glm-5.3")
+        #expect(loaded.model.options.map(\.id) == ["glm-5.3", "kimi-k2"])
+        #expect(loaded.externalEffects.effectiveValue == "allow")
+        #expect(loaded.reasoningEffort == "high")
+        #expect(loaded.boxSize == "m")
+        #expect(loaded.vaultID == "vault-1")
+        let getSettings = try #require(HostedAgentStub.recorded().last)
+        #expect(getSettings.httpMethod == "GET")
+        #expect(getSettings.url?.path == "/api/agents/ag-1/settings")
+
+        // PATCH sends only the edited fields and decodes the whole answer.
+        let patch = HostedAgentSettingsPatch(
+            model: "kimi-k2",
+            externalEffects: "allow",
+            instructions: "Be brief.",
+            reasoningEffort: "high",
+            boxSize: "m",
+            keepAwake: true,
+            vaultID: "vault-1"
+        )
+        let updated = try await transport.updateAgentSettings(agentID: "ag-1", patch: patch)
+        #expect(updated.instructions == "Be brief.")
+        let patchRequest = try #require(HostedAgentStub.recorded().last)
+        #expect(patchRequest.httpMethod == "PATCH")
+        #expect(patchRequest.url?.path == "/api/agents/ag-1/settings")
+        #expect(patchRequest.value(forHTTPHeaderField: "Content-Type") == "application/json")
+        let patchObject = try bodyObject(patchRequest)
+        #expect(patchObject["model"] as? String == "kimi-k2")
+        #expect(patchObject["external_effects"] as? String == "allow")
+        #expect(patchObject["instructions"] as? String == "Be brief.")
+        #expect(patchObject["reasoning_effort"] as? String == "high")
+        #expect(patchObject["box_size"] as? String == "m")
+        #expect(patchObject["keep_awake"] as? Bool == true)
+        #expect(patchObject["vault_id"] as? String == "vault-1")
+
+        // Clearing the vault is an explicit null.
+        _ = try await transport.updateAgentSettings(agentID: "ag-1", patch: HostedAgentSettingsPatch(clearVaultID: true))
+        let clearRequest = try #require(HostedAgentStub.recorded().last)
+        let clearObject = try bodyObject(clearRequest)
+        #expect(clearObject["vault_id"] is NSNull)
+        #expect(clearObject.count == 1)
+
+        // Path ids stay escaped on the settings route too.
+        _ = try await transport.fetchAgentSettings(agentID: "ag-1/../admin?x=1")
+        let escaped = try #require(HostedAgentStub.recorded().last)
+        #expect(escaped.url?.absoluteString.contains("ag-1%2F..%2Fadmin%3Fx=1/settings") == true)
+
+        // An empty product model is omitted from POST /api/chat/turns; a named
+        // model is sent as before.
+        let stream = await transport.turn(
+            agentID: "ag-1",
+            conversationID: "conv-1",
+            model: "",
+            turnID: "turn-no-model",
+            text: "Hello"
+        )
+        for try await _ in stream.events {}
+        let turnWithoutModel = try #require(HostedAgentStub.recorded().last)
+        let turnWithoutModelObject = try bodyObject(turnWithoutModel)
+        #expect(turnWithoutModelObject["model"] == nil)
+        #expect(turnWithoutModelObject["turn_id"] as? String == "turn-no-model")
+
+        let namedStream = await transport.turn(
+            agentID: "ag-1",
+            conversationID: "conv-1",
+            model: "glm-5.3",
+            turnID: "turn-model",
+            text: "Hello"
+        )
+        for try await _ in namedStream.events {}
+        let turnWithModel = try #require(HostedAgentStub.recorded().last)
+        let turnWithModelObject = try bodyObject(turnWithModel)
+        #expect(turnWithModelObject["model"] as? String == "glm-5.3")
     }
 
     @Test("fetchMessages attaches X-Account-Id and retries once on 400 account_required")
@@ -1238,6 +1639,12 @@ private actor FakeTurnTransport: HostedAgentTransport {
     private var continuation: AsyncThrowingStream<HostedAgentTurnEvent, Error>.Continuation?
     private(set) var decisions: [(String, HostedAgentApprovalDecision)] = []
     private(set) var lastTurnID: String?
+    private(set) var lastTurnModel: String?
+    private(set) var createKinds: [String?] = []
+    private(set) var fetchSettingsCount = 0
+    private(set) var lastSettingsPatch: HostedAgentSettingsPatch?
+    var settingsToReturn: HostedAgentSettings?
+    var settingsError: Error?
     private(set) var afterSequences: [Int?] = []
     private(set) var fetchHomeCount = 0
     private(set) var bootstrapCalls: [Bool] = []
@@ -1274,6 +1681,24 @@ private actor FakeTurnTransport: HostedAgentTransport {
     func createAgent(name: String, purpose: String) async throws -> HostedAgentHome {
         if let createError { throw createError }
         return home
+    }
+
+    func createAgent(name: String, purpose: String, kind: String?) async throws -> HostedAgentHome {
+        createKinds.append(kind)
+        if let createError { throw createError }
+        return home
+    }
+
+    func fetchAgentSettings(agentID: String) async throws -> HostedAgentSettings {
+        fetchSettingsCount += 1
+        if let settingsError { throw settingsError }
+        return settingsToReturn ?? HostedAgentSettings()
+    }
+
+    func updateAgentSettings(agentID: String, patch: HostedAgentSettingsPatch) async throws -> HostedAgentSettings {
+        lastSettingsPatch = patch
+        if let settingsError { throw settingsError }
+        return settingsToReturn ?? HostedAgentSettings()
     }
 
     func bindConversation(agentID: String) async throws -> HostedAgentConversation {
@@ -1328,6 +1753,7 @@ private actor FakeTurnTransport: HostedAgentTransport {
         text: String
     ) async -> HostedAgentTurnStream {
         lastTurnID = turnID
+        lastTurnModel = model
         let (stream, continuation) = AsyncThrowingStream<HostedAgentTurnEvent, Error>.makeStream()
         if let turnError {
             continuation.finish(throwing: turnError)
@@ -1351,6 +1777,10 @@ private actor FakeTurnTransport: HostedAgentTransport {
     func recordedDecisions() -> [(String, HostedAgentApprovalDecision)] { decisions }
     func recordedCancellations() -> Int { cancelCount }
     func recordedLastTurnID() -> String? { lastTurnID }
+    func recordedLastTurnModel() -> String? { lastTurnModel }
+    func recordedCreateKinds() -> [String?] { createKinds }
+    func recordedFetchSettingsCount() -> Int { fetchSettingsCount }
+    func recordedLastSettingsPatch() -> HostedAgentSettingsPatch? { lastSettingsPatch }
     func recordedAfterSequences() -> [Int?] { afterSequences }
     func recordedFetchHomeCount() -> Int { fetchHomeCount }
     func recordedBootstrapCalls() -> [Bool] { bootstrapCalls }
@@ -1366,6 +1796,8 @@ private actor FakeTurnTransport: HostedAgentTransport {
 
     func setHoldsOpen(_ open: Bool) { holdsOpen = open }
     func setHome(_ newHome: HostedAgentHome) { home = newHome }
+    func setSettings(_ settings: HostedAgentSettings?) { settingsToReturn = settings }
+    func setSettingsError(_ error: Error?) { settingsError = error }
     func setMessages(_ msgs: [HostedAgentMessage]) { messagesToReturn = msgs }
     func setRuns(_ runs: [HostedAgentRun]) { runsToReturn = runs }
     func setFetchHomeError(_ error: Error?) { fetchHomeError = error }
@@ -1802,6 +2234,283 @@ struct HostedAgentStoreTests {
         await store.start()
         #expect(await transport.recordedFetchHomeCount() == callsBefore)
     }
+
+    @MainActor
+    @Test("Store creates with the home default kind and sends the product model or none, never hermes")
+    func kindAndModelDefaults() async throws {
+        var zdrHome = try home()
+        zdrHome.agent = HostedAgent(id: "ag-z", name: "Zed", state: .ready, kind: "zdr-agent", health: .healthy)
+        zdrHome.kinds = [
+            HostedAgentKind(
+                id: "zdr-agent",
+                name: "zdrAgent",
+                summary: "Autonomous",
+                available: true,
+                capabilities: ["agentkit.tools.v1", "shell", "file"]
+            )
+        ]
+        zdrHome.defaultKind = "zdr-agent"
+        zdrHome.product = HostedAgentProduct(feeEUR: "0.00", period: "month", model: "glm-5.3")
+
+        let transport = FakeTurnTransport(home: zdrHome)
+        await transport.setScripted([.text("Done"), .done])
+        let store = HostedAgentStore(transport: transport)
+        await store.start()
+
+        #expect(store.defaultKind == "zdr-agent")
+        #expect(store.approvalsAdvertised == false)
+        #expect(store.statusSummary == "Ready")
+
+        store.draft = "Hi"
+        await store.send()
+        #expect(await transport.recordedLastTurnModel() == "glm-5.3")
+
+        // Creating sends the kind the home response named as default.
+        await store.createAgent(name: "Zed", purpose: "Work")
+        #expect(await transport.recordedCreateKinds() == ["zdr-agent"])
+
+        // A home response without default_kind falls back to the first
+        // startable kind from the same response, not to a client constant.
+        var fallback = zdrHome
+        fallback.defaultKind = ""
+        await transport.setHome(fallback)
+        await store.refreshAll()
+        #expect(store.defaultKind == "zdr-agent")
+
+        // Product model empty: the store passes an empty model (the transport
+        // omits the field) instead of inventing "hermes".
+        var noModel = zdrHome
+        noModel.product = HostedAgentProduct(feeEUR: "0.00", period: "month", model: "")
+        await transport.setHome(noModel)
+        await store.refreshAll()
+        store.draft = "Again"
+        await store.send()
+        #expect(await transport.recordedLastTurnModel() == "")
+        #expect(await transport.recordedLastTurnModel() != "hermes")
+    }
+
+    @MainActor
+    @Test("Approval copy follows the kind's advertised capability; zdrAgent stop settles as stopped")
+    func approvalsCapabilityAndStopped() async throws {
+        var hermesHome = try home()
+        hermesHome.agent?.kind = "hermes"
+        hermesHome.kinds = [
+            HostedAgentKind(
+                id: "hermes",
+                name: "Hermes",
+                available: true,
+                capabilities: ["agentkit.tools.v1", "agentkit.approvals.v1"]
+            )
+        ]
+        hermesHome.defaultKind = "hermes"
+        let hermesTransport = FakeTurnTransport(home: hermesHome)
+        let hermesStore = HostedAgentStore(transport: hermesTransport)
+        await hermesStore.start()
+        #expect(hermesStore.approvalsAdvertised == true)
+        await hermesTransport.setScripted([
+            .approval(HostedAgentApproval(id: "ap-cap", summary: "Run it", state: .pending)),
+            .done,
+        ])
+        hermesStore.draft = "Ask"
+        await hermesStore.send()
+        #expect(hermesStore.pendingApprovals.count == 1)
+        #expect(hermesStore.statusSummary == "Waiting for your approval")
+
+        // zdrAgent: tools only, no approvals contract.
+        var zdrHome = hermesHome
+        zdrHome.agent?.kind = "zdr-agent"
+        zdrHome.kinds = [
+            HostedAgentKind(
+                id: "zdr-agent",
+                name: "zdrAgent",
+                available: true,
+                capabilities: ["agentkit.tools.v1", "shell", "file"]
+            )
+        ]
+        zdrHome.defaultKind = "zdr-agent"
+        let transport = FakeTurnTransport(home: zdrHome)
+        let store = HostedAgentStore(transport: transport)
+        await store.start()
+        #expect(store.approvalsAdvertised == false)
+        #expect(store.currentKind?.advertisesApprovals == false)
+
+        let started = HostedAgentRunStarted(
+            runID: "run-z",
+            conversationID: "conv-1",
+            model: "glm-5.3",
+            capabilities: HostedAgentRunCapabilities(
+                contract: "agentkit.tools.v1",
+                tools: ["shell", "file"]
+            )
+        )
+        await transport.setScripted([
+            .started(started),
+            .text("Partial "),
+            .tool(HostedAgentToolEvent(kind: .toolCall, rawType: "tool_call", tool: "shell", subject: "ls")),
+            .usage(HostedAgentTokenUsage(promptTokens: 10, completionTokens: 4, cachedTokens: 6)),
+            .stopped,
+        ])
+        store.draft = "Work"
+        await store.send()
+        #expect(store.lastRunStarted == started)
+        #expect(store.lastRunStarted?.capabilities.advertisesApprovals == false)
+        #expect(store.messages.last?.role == .assistant)
+        #expect(store.messages.last?.text == "Partial ")
+        #expect(store.messages.last?.state == .stopped)
+        #expect(store.connection == .ready)
+        #expect(store.lastError == nil)
+        #expect(store.lastToolEvent?.tool == "shell")
+        #expect(store.isStreaming == false)
+        #expect(store.needsAttention == false)
+
+        // A pending approval on a runtime that never advertises approvals does
+        // not turn the ready copy into "Waiting for your approval".
+        await transport.setScripted([
+            .approval(HostedAgentApproval(id: "ap-z", state: .pending)),
+            .done,
+        ])
+        store.draft = "Unexpected"
+        await store.send()
+        #expect(store.pendingApprovals.count == 1)
+        #expect(store.statusSummary == "Ready")
+    }
+
+    @MainActor
+    @Test("Store reads and saves agent settings and keeps settings failures local")
+    func settingsLoadAndSave() async throws {
+        let transport = FakeTurnTransport(home: try home())
+        let store = HostedAgentStore(transport: transport)
+        await store.start()
+        #expect(store.settings == nil)
+
+        let initial = HostedAgentSettings(
+            model: HostedAgentSettingsModel(
+                value: "glm-5.3",
+                defaultValue: "glm-5.3",
+                inEffect: "glm-5.3",
+                options: [
+                    HostedAgentModelOption(id: "glm-5.3", name: "GLM 5.3"),
+                    HostedAgentModelOption(id: "kimi-k2", name: "Kimi K2"),
+                ],
+                appliesAt: "immediate"
+            ),
+            runtime: HostedAgentSettingsRuntime(
+                kind: "hermes",
+                name: "Hermes",
+                changeable: false,
+                reason: "The runtime is fixed for this agent."
+            ),
+            externalEffects: HostedAgentExternalEffects(
+                value: "ask",
+                defaultValue: "ask",
+                options: ["ask", "allow", "deny"],
+                appliesAt: "next_turn"
+            ),
+            instructions: "Old",
+            reasoningEffort: "medium",
+            boxSize: "micro",
+            keepAwake: true,
+            vaultID: "vault-1",
+            applies: "next_rebuild"
+        )
+
+        // A failed load surfaces a local settings error and leaves no settings.
+        await transport.setSettingsError(
+            HostedAgentError(kind: .unsupported, code: "settings_unavailable", detail: "This agent's settings are not available.")
+        )
+        await store.loadSettings()
+        #expect(store.settings == nil)
+        #expect(store.settingsError?.contains("settings are not available") == true)
+        #expect(store.connection == .ready)
+        #expect(await transport.recordedFetchSettingsCount() == 1)
+
+        await transport.setSettingsError(nil)
+        await transport.setSettings(initial)
+        await store.loadSettings()
+        #expect(store.settings == initial)
+        #expect(store.settingsError == nil)
+        #expect(await transport.recordedFetchSettingsCount() == 2)
+
+        // A second load without force is served from the loaded answer.
+        await store.loadSettings()
+        #expect(await transport.recordedFetchSettingsCount() == 2)
+
+        let updated = HostedAgentSettings(
+            model: HostedAgentSettingsModel(
+                value: "kimi-k2",
+                defaultValue: "glm-5.3",
+                inEffect: "kimi-k2",
+                options: initial.model.options,
+                appliesAt: "immediate"
+            ),
+            runtime: initial.runtime,
+            externalEffects: HostedAgentExternalEffects(
+                value: "allow",
+                defaultValue: "allow",
+                options: ["ask", "allow", "deny"],
+                appliesAt: "next_turn"
+            ),
+            instructions: "Be brief.",
+            reasoningEffort: "high",
+            boxSize: "m",
+            keepAwake: true,
+            vaultID: nil,
+            applies: "next_rebuild"
+        )
+        await transport.setSettings(updated)
+        let patch = HostedAgentSettingsPatch(
+            model: "kimi-k2",
+            externalEffects: "allow",
+            instructions: "Be brief.",
+            reasoningEffort: "high",
+            boxSize: "m",
+            clearVaultID: true
+        )
+        #expect(await store.updateSettings(patch) == true)
+        #expect(store.settings == updated)
+        #expect(await transport.recordedLastSettingsPatch() == patch)
+        #expect(store.isSavingSettings == false)
+
+        // An empty patch sends nothing and reports that nothing was saved.
+        #expect(await store.updateSettings(HostedAgentSettingsPatch()) == false)
+        #expect(await transport.recordedLastSettingsPatch() == patch)
+
+        // A failing save surfaces locally without failing the whole surface.
+        await transport.setSettingsError(
+            HostedAgentError(kind: .unsupported, code: "settings_unavailable", detail: "This agent's settings are not available.")
+        )
+        #expect(await store.updateSettings(HostedAgentSettingsPatch(instructions: "Nope")) == false)
+        #expect(store.settingsError?.contains("settings are not available") == true)
+        #expect(store.connection == .ready)
+        store.clearSettingsError()
+        #expect(store.settingsError == nil)
+
+        // A 400 from the platform's validation carries the field sentence in
+        // `detail`; the settings surface shows that instead of "unreadable".
+        await transport.setSettingsError(
+            HostedAgentError(
+                kind: .invalidResponse,
+                status: 400,
+                code: "invalid_instructions",
+                detail: "Instructions must be valid UTF-8 of at most 8000 characters without NUL bytes."
+            )
+        )
+        #expect(await store.updateSettings(HostedAgentSettingsPatch(instructions: String(repeating: "x", count: 8001))) == false)
+        #expect(store.settingsError == "Instructions must be valid UTF-8 of at most 8000 characters without NUL bytes.")
+        #expect(store.settings == updated)
+
+        // A forced reload reads again and keeps the last loaded answer on success.
+        await transport.setSettingsError(nil)
+        await store.loadSettings(force: true)
+        #expect(await transport.recordedFetchSettingsCount() == 3)
+        #expect(store.settings == updated)
+
+        // Burn wipes the loaded settings.
+        store.resetForBurn()
+        #expect(store.settings == nil)
+        #expect(store.settingsError == nil)
+        #expect(store.lastRunStarted == nil)
+    }
 }
 
 // MARK: - Notifier
@@ -2066,7 +2775,8 @@ struct HostedAgentCoordinatorIntegrationTests {
         #expect(store.agent?.name == "Atlas")
         #expect(store.agent?.state == .ready)
         #expect(store.agent?.health == .healthy)
-        #expect(store.agent?.kind == "agent")
+        #expect(store.agent?.kind == "hermes")
+        #expect(store.approvalsAdvertised == true)
         #expect(store.agent?.conversationID == "qa-conv-1")
         #expect(store.pendingApprovals.count == 1)
         #expect(store.pendingApprovals.first?.id == "qa-ap-1")

@@ -22,6 +22,14 @@ public protocol HostedAgentTransport: Sendable {
     func fetchHome() async throws -> HostedAgentHome
     /// POST /api/agents
     func createAgent(name: String, purpose: String) async throws -> HostedAgentHome
+    /// POST /api/agents with the runtime kind the home response named. The
+    /// gateway accepts `kind` as an optional field; an empty/nil kind leaves
+    /// the deployment's default in force.
+    func createAgent(name: String, purpose: String, kind: String?) async throws -> HostedAgentHome
+    /// GET /api/agents/{id}/settings
+    func fetchAgentSettings(agentID: String) async throws -> HostedAgentSettings
+    /// PATCH /api/agents/{id}/settings
+    func updateAgentSettings(agentID: String, patch: HostedAgentSettingsPatch) async throws -> HostedAgentSettings
     /// POST /api/agents/{id}/conversation
     func bindConversation(agentID: String) async throws -> HostedAgentConversation
     /// GET /api/agents/{id}/runs
@@ -55,6 +63,27 @@ public protocol HostedAgentTransport: Sendable {
 public extension HostedAgentTransport {
     func bootstrapSession(force: Bool) async throws {}
     func resetSessionForBurn() async {}
+    /// Transports written before the kind picker did not carry a kind; they
+    /// keep their old create behaviour. The HTTP transport sends it when set.
+    func createAgent(name: String, purpose: String, kind: String?) async throws -> HostedAgentHome {
+        try await createAgent(name: name, purpose: purpose)
+    }
+    /// A transport that does not serve the settings routes says so with a
+    /// typed error rather than inventing an empty answer.
+    func fetchAgentSettings(agentID: String) async throws -> HostedAgentSettings {
+        throw HostedAgentError(
+            kind: .unsupported,
+            code: "settings_unavailable",
+            detail: "This agent's settings are not available."
+        )
+    }
+    func updateAgentSettings(agentID: String, patch: HostedAgentSettingsPatch) async throws -> HostedAgentSettings {
+        throw HostedAgentError(
+            kind: .unsupported,
+            code: "settings_unavailable",
+            detail: "This agent's settings are not available."
+        )
+    }
 }
 
 /// One turn stream plus the handle that ends it.
@@ -676,7 +705,18 @@ public actor HostedAgentHTTPTransport: HostedAgentTransport {
     }
 
     public func createAgent(name: String, purpose: String) async throws -> HostedAgentHome {
-        let body = try JSONEncoder().encode(["name": name, "purpose": purpose])
+        try await createAgent(name: name, purpose: purpose, kind: nil)
+    }
+
+    public func createAgent(name: String, purpose: String, kind: String?) async throws -> HostedAgentHome {
+        var payload: [String: String] = ["name": name, "purpose": purpose]
+        // `kind` is optional on POST /api/agents: an absent or empty kind gets
+        // the deployment's default. Send it only when the home response named
+        // one, so an older gateway that ignores the field keeps working.
+        if let kind = kind?.trimmingCharacters(in: .whitespacesAndNewlines), !kind.isEmpty {
+            payload["kind"] = kind
+        }
+        let body = try JSONSerialization.data(withJSONObject: payload)
         // Provisioning a machine takes minutes, not seconds.
         let request = try request(path: "api/agents", method: "POST", body: body, timeout: 300)
         let data = try await perform(request)
@@ -691,6 +731,24 @@ public actor HostedAgentHTTPTransport: HostedAgentTransport {
         let request = try request(path: "api/agents/\(escaped(agentID))", method: "PATCH", body: body)
         let data = try await perform(request)
         return try decode(HostedAgentHome.self, data)
+    }
+
+    // MARK: Agent settings
+
+    public func fetchAgentSettings(agentID: String) async throws -> HostedAgentSettings {
+        let data = try await perform(try request(path: "api/agents/\(escaped(agentID))/settings"))
+        return try decode(HostedAgentSettings.self, data)
+    }
+
+    public func updateAgentSettings(agentID: String, patch: HostedAgentSettingsPatch) async throws -> HostedAgentSettings {
+        let body = try JSONEncoder().encode(patch)
+        let request = try request(
+            path: "api/agents/\(escaped(agentID))/settings",
+            method: "PATCH",
+            body: body
+        )
+        let data = try await perform(request)
+        return try decode(HostedAgentSettings.self, data)
     }
 
     public func bindConversation(agentID: String) async throws -> HostedAgentConversation {
@@ -796,14 +854,20 @@ public actor HostedAgentHTTPTransport: HostedAgentTransport {
 
         let task = Task { [weak self] in
             do {
-                let body = try JSONSerialization.data(withJSONObject: [
-                    "model": model,
+                var payload: [String: Any] = [
                     "messages": [["role": "user", "content": text]],
                     "stream": true,
                     "stream_options": ["include_usage": true],
                     "conversation_id": conversationID,
                     "turn_id": turnID,
-                ])
+                ]
+                // The product's model is the deployment default; when the home
+                // response named none, omit the field and let the platform pick
+                // its own default rather than inventing a model id here.
+                if !model.isEmpty {
+                    payload["model"] = model
+                }
+                let body = try JSONSerialization.data(withJSONObject: payload)
                 guard let transportForInit = self else {
                     continuation.finish()
                     return
@@ -888,7 +952,10 @@ public actor HostedAgentHTTPTransport: HostedAgentTransport {
                        let event = HostedAgentTurnFrameDecoder.event(for: frame) {
                         continuation.yield(event)
                         switch event {
-                        case .done, .failure:
+                        case .done, .failure, .stopped:
+                            // `run.failed code=stopped` / `run.stopped` is the
+                            // terminal frame of a stopped run; the stream is
+                            // over even when no `[DONE]` follows.
                             continuation.finish()
                             return true
                         default:
@@ -947,6 +1014,10 @@ public actor HostedAgentHTTPTransport: HostedAgentTransport {
                         return
                     }
                     if case .failure = event {
+                        continuation.finish()
+                        return
+                    }
+                    if case .stopped = event {
                         continuation.finish()
                         return
                     }

@@ -20,7 +20,16 @@ public final class HostedAgentStore {
     public private(set) var agent: HostedAgent?
     public private(set) var product: HostedAgentProduct?
     public private(set) var kinds: [HostedAgentKind] = []
-    public private(set) var defaultKind = "hermes"
+    /// The deployment's default kind, as the home response named it. Empty
+    /// until a home response has answered; never a client-side guess.
+    public private(set) var defaultKind = ""
+    /// The agent's settings, read on demand from GET /api/agents/{id}/settings.
+    public private(set) var settings: HostedAgentSettings?
+    public private(set) var isLoadingSettings = false
+    public private(set) var isSavingSettings = false
+    public private(set) var settingsError: String?
+    /// The newest `run.started` handshake, when the stream relayed it.
+    public private(set) var lastRunStarted: HostedAgentRunStarted?
     public private(set) var conversationID: String?
     public private(set) var messages: [HostedAgentMessage] = []
     public private(set) var runs: [HostedAgentRun] = []
@@ -158,6 +167,20 @@ public final class HostedAgentStore {
         approvals.filter { $0.state == .pending }
     }
 
+    /// The kind row the home response carries for the agent's runtime.
+    public var currentKind: HostedAgentKind? {
+        guard let agent else { return nil }
+        return kinds.first(where: { $0.id == agent.kind })
+    }
+
+    /// Whether the runtime advertises the approval contract. zdrAgent never
+    /// pauses for approvals (it omits `agentkit.approvals.v1`), so its surface
+    /// must not offer an approval the machine cannot ask for. Only the kind's
+    /// advertised capabilities count; a missing acknowledgement is "no".
+    public var approvalsAdvertised: Bool {
+        currentKind?.advertisesApprovals == true
+    }
+
     public var activeRun: HostedAgentRun? {
         runs.first(where: { $0.state == .running })
     }
@@ -189,7 +212,9 @@ public final class HostedAgentStore {
             }
             switch agent.state {
             case .ready:
-                return pendingApprovals.isEmpty ? "Ready" : "Waiting for your approval"
+                return approvalsAdvertised && !pendingApprovals.isEmpty
+                    ? "Waiting for your approval"
+                    : "Ready"
             case .starting: return "Starting"
             case .checking: return "Checking"
             case .rebuilding: return "Rebuilding"
@@ -208,6 +233,15 @@ public final class HostedAgentStore {
     }
 
     // MARK: Lifecycle
+
+    /// The kind a create should ask for: the deployment's declared default,
+    /// or the first startable kind the same home response listed. Never a
+    /// client-side constant.
+    private func resolvedDefaultKind(from home: HostedAgentHome) -> String {
+        let declared = home.defaultKind.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !declared.isEmpty { return declared }
+        return home.kinds.first(where: { $0.available })?.id ?? home.kinds.first?.id ?? ""
+    }
 
     /// Loads the agent once, binds its conversation and reads the transcript.
     /// Safe to call on every appearance: only the first call performs work.
@@ -245,6 +279,10 @@ public final class HostedAgentStore {
         agent = nil
         product = nil
         kinds = []
+        defaultKind = ""
+        settings = nil
+        settingsError = nil
+        lastRunStarted = nil
         conversationID = nil
         messages = []
         runs = []
@@ -283,6 +321,8 @@ public final class HostedAgentStore {
         agent: HostedAgent?,
         product: HostedAgentProduct? = nil,
         kinds: [HostedAgentKind] = [],
+        defaultKind: String = "",
+        settings: HostedAgentSettings? = nil,
         conversationID: String? = nil,
         messages: [HostedAgentMessage] = [],
         runs: [HostedAgentRun] = [],
@@ -294,6 +334,12 @@ public final class HostedAgentStore {
         self.agent = agent
         self.product = product
         self.kinds = kinds
+        self.defaultKind = defaultKind.isEmpty
+            ? (kinds.first(where: { $0.available })?.id ?? kinds.first?.id ?? "")
+            : defaultKind
+        self.settings = settings
+        self.settingsError = nil
+        self.lastRunStarted = nil
         self.conversationID = conversationID ?? agent?.conversationID
         self.messages = messages
         self.runs = runs
@@ -357,7 +403,7 @@ public final class HostedAgentStore {
             let previousAgentID = self.agent?.id
             product = home.product
             kinds = home.kinds
-            defaultKind = home.defaultKind
+            defaultKind = resolvedDefaultKind(from: home)
             agent = home.agent
             if let newAgent = home.agent,
                let previousAgentID,
@@ -367,6 +413,9 @@ public final class HostedAgentStore {
                 lastMessageSequence = nil
                 approvals = []
                 notifiedApprovalIDs.removeAll()
+                settings = nil
+                settingsError = nil
+                lastRunStarted = nil
             }
 
             guard let agent = home.agent else {
@@ -453,7 +502,7 @@ public final class HostedAgentStore {
             let previousAgentID = self.agent?.id
             product = home.product
             kinds = home.kinds
-            defaultKind = home.defaultKind
+            defaultKind = resolvedDefaultKind(from: home)
             agent = home.agent
             if let newAgent = home.agent,
                let previousAgentID,
@@ -463,6 +512,9 @@ public final class HostedAgentStore {
                 lastMessageSequence = nil
                 approvals = []
                 notifiedApprovalIDs.removeAll()
+                settings = nil
+                settingsError = nil
+                lastRunStarted = nil
             }
             if home.agent == nil {
                 transitions = []
@@ -547,7 +599,10 @@ public final class HostedAgentStore {
             let conversation = try await bindConversation(agent: agent)
             try Task.checkCancellation()
             guard burnGeneration == generation else { return }
-            let model = product?.model ?? "hermes"
+            // The product's model is the deployment default the platform
+            // named. When it named none, send no model at all; the transport
+            // omits the field so the platform chooses, never "hermes".
+            let model = product?.model.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let stream = await transport.turn(
                 agentID: agentID,
                 conversationID: conversation,
@@ -566,6 +621,7 @@ public final class HostedAgentStore {
             activeTasks.withLock { $0.turnStream = stream }
 
             var sawDoneEvent = false
+            var sawStoppedEvent = false
             for try await event in stream.events {
                 try Task.checkCancellation()
                 guard burnGeneration == generation else {
@@ -575,6 +631,9 @@ public final class HostedAgentStore {
                 if case .done = event {
                     sawDoneEvent = true
                 }
+                if case .stopped = event {
+                    sawStoppedEvent = true
+                }
                 await apply(event, agentID: agentID)
             }
 
@@ -582,7 +641,10 @@ public final class HostedAgentStore {
             if let turnFailure {
                 finishAssistantTurn(id: assistantID, turnID: turnID, state: .failed)
                 connection = .failed(turnFailure, nil)
-            } else if isStopping && !sawDoneEvent {
+            } else if sawStoppedEvent || (isStopping && !sawDoneEvent) {
+                // A stopped run is not a failure. zdrAgent reports a caller
+                // stop as `run.failed code=stopped`; the row keeps any partial
+                // answer and settles as stopped, with the surface still Ready.
                 finishAssistantTurn(id: assistantID, turnID: turnID, state: .stopped)
                 connection = .ready
             } else {
@@ -678,12 +740,21 @@ public final class HostedAgentStore {
             }
         }
         do {
-            let home = try await transport.createAgent(name: name, purpose: purpose)
+            // Create with the kind the deployment's home response named as its
+            // default. The gateway accepts `kind` as optional; an empty value
+            // is omitted by the transport so an older gateway keeps its own
+            // default.
+            let kind = defaultKind.trimmingCharacters(in: .whitespacesAndNewlines)
+            let home = try await transport.createAgent(
+                name: name,
+                purpose: purpose,
+                kind: kind.isEmpty ? nil : kind
+            )
             guard burnGeneration == generation else { return }
             let previousAgentID = self.agent?.id
             product = home.product
             kinds = home.kinds
-            defaultKind = home.defaultKind
+            defaultKind = resolvedDefaultKind(from: home)
             agent = home.agent
             if let newAgent = home.agent,
                let previousAgentID,
@@ -693,6 +764,9 @@ public final class HostedAgentStore {
                 lastMessageSequence = nil
                 approvals = []
                 notifiedApprovalIDs.removeAll()
+                settings = nil
+                settingsError = nil
+                lastRunStarted = nil
             }
             connection = .ready
             await reloadConversationIfNeeded()
@@ -737,13 +811,16 @@ public final class HostedAgentStore {
             guard burnGeneration == generation else { return }
             product = home.product
             kinds = home.kinds
-            defaultKind = home.defaultKind
+            defaultKind = resolvedDefaultKind(from: home)
             self.agent = home.agent
             conversationID = nil
             messages = []
             lastMessageSequence = nil
             approvals = []
             notifiedApprovalIDs.removeAll()
+            settings = nil
+            settingsError = nil
+            lastRunStarted = nil
             await reloadConversationIfNeeded()
             guard burnGeneration == generation else { return }
             startLifecyclePollingIfNeeded()
@@ -774,11 +851,83 @@ public final class HostedAgentStore {
             conversationID = nil
             lastMessageSequence = nil
             notifiedApprovalIDs.removeAll()
+            settings = nil
+            settingsError = nil
+            lastRunStarted = nil
             connection = .idle
         } catch {
             guard burnGeneration == generation else { return }
             applyConnectionError(error)
         }
+    }
+
+    // MARK: Agent settings
+
+    /// Reads GET /api/agents/{id}/settings on demand (the settings screen's
+    /// appearance or a pull to refresh). The whole answer is kept, so a save
+    /// can render exactly what the platform stored.
+    public func loadSettings(force: Bool = false) async {
+        guard let agent else { return }
+        if settings != nil, !force { return }
+        let generation = burnGeneration
+        let agentID = agent.id
+        isLoadingSettings = true
+        settingsError = nil
+        defer {
+            if burnGeneration == generation {
+                isLoadingSettings = false
+            }
+        }
+        do {
+            let loaded = try await transport.fetchAgentSettings(agentID: agentID)
+            guard burnGeneration == generation, self.agent?.id == agentID else { return }
+            settings = loaded
+        } catch {
+            guard burnGeneration == generation else { return }
+            settingsError = settingsErrorMessage(error)
+        }
+    }
+
+    /// Sends PATCH /api/agents/{id}/settings with only the edited fields and
+    /// applies the platform's whole answer. Returns whether the change landed.
+    @discardableResult
+    public func updateSettings(_ patch: HostedAgentSettingsPatch) async -> Bool {
+        guard let agent, !patch.isEmpty else { return false }
+        let generation = burnGeneration
+        let agentID = agent.id
+        isSavingSettings = true
+        settingsError = nil
+        defer {
+            if burnGeneration == generation {
+                isSavingSettings = false
+            }
+        }
+        do {
+            let updated = try await transport.updateAgentSettings(agentID: agentID, patch: patch)
+            guard burnGeneration == generation, self.agent?.id == agentID else { return false }
+            settings = updated
+            return true
+        } catch {
+            guard burnGeneration == generation else { return false }
+            settingsError = settingsErrorMessage(error)
+            return false
+        }
+    }
+
+    /// A rejected setting (400) carries the platform's own sentence about the
+    /// field; the generic "unreadable answer" wording would hide it.
+    private func settingsErrorMessage(_ error: Error) -> String {
+        guard let agentError = error as? HostedAgentError else {
+            return error.localizedDescription
+        }
+        if agentError.status == 400, let detail = agentError.detail, !detail.isEmpty {
+            return detail
+        }
+        return agentError.errorDescription ?? error.localizedDescription
+    }
+
+    public func clearSettingsError() {
+        settingsError = nil
     }
 
     private enum ApprovalResolutionOutcome: Sendable {
@@ -1148,6 +1297,12 @@ public final class HostedAgentStore {
 
     private func apply(_ event: HostedAgentTurnEvent, agentID: String) async {
         switch event {
+        case .started(let started):
+            // The image's capability handshake. The approval gate reads the
+            // kind's advertised capabilities from home; the handshake is kept
+            // for diagnostics and for a relay that only reports it here.
+            lastRunStarted = started
+
         case .text(let text):
             pendingLiveDraftBuffer.append(text)
             if connection != .streaming { connection = .streaming }
@@ -1178,6 +1333,12 @@ public final class HostedAgentStore {
             if case .settlement(let settled) = event {
                 lastSettlement = settled
             }
+
+        case .stopped:
+            // run.failed code=stopped (zdrAgent's caller stop), run.stopped, or
+            // a stopped finish_reason. The turn's caller settles the row as
+            // stopped; this is never a failure and never sets turnFailure.
+            flushPendingStreamDeltas()
 
         case .notice(_, let message):
             flushPendingStreamDeltas()
@@ -1236,7 +1397,7 @@ public final class HostedAgentStore {
             }
         case .offline, .serverUnavailable, .rateLimited, .streamClosed:
             connection = .offline
-        case .paymentRequired, .notFound, .conflict, .gone, .invalidResponse, .turn:
+        case .paymentRequired, .notFound, .conflict, .gone, .invalidResponse, .turn, .unsupported:
             connection = .failed(agentError.errorDescription ?? "Something went wrong.", agentError.requestID)
         }
     }
