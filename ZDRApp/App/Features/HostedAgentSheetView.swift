@@ -515,12 +515,16 @@ struct HostedAgentView: View {
         ScrollViewReader { scrollProxy in
             List {
                 statusSection
-                if !store.pendingApprovals.isEmpty {
+                // Approval cards are only offered for runtimes that advertise
+                // the approval contract. zdrAgent never pauses a turn, so a
+                // stray pending row would be a promise the machine cannot keep.
+                if store.approvalsAdvertised, !store.pendingApprovals.isEmpty {
                     approvalSection
                 }
                 conversationSection
                 if let agent = store.agent {
                     controlSection(for: agent)
+                    settingsSection
                     navigationSection
                     notificationSection
                 }
@@ -1124,6 +1128,28 @@ struct HostedAgentView: View {
 
     // MARK: Navigation & notifications
 
+    private var settingsSection: some View {
+        Section {
+            NavigationLink {
+                HostedAgentSettingsView(store: store)
+            } label: {
+                HStack(spacing: ZDRSpacing.sm) {
+                    rowIcon("slider.horizontal.3")
+                    Text("Agent settings")
+                        .font(.body)
+                        .foregroundStyle(ZDRColor.inkPrimary)
+                }
+            }
+            .accessibilityIdentifier("agent.settingsRow")
+        } header: {
+            sectionHeader("Settings")
+        } footer: {
+            Text("Model, reasoning effort, external effects, instructions, box size and vault.")
+        }
+        .listRowBackground(groupedRowBackground)
+        .listRowSeparatorTint(ZDRColor.hairline)
+    }
+
     private var navigationSection: some View {
         Section {
             NavigationLink {
@@ -1154,7 +1180,11 @@ struct HostedAgentView: View {
                         Text("Alerts on this device")
                             .font(.body)
                             .foregroundStyle(ZDRColor.inkPrimary)
-                        Text("Approve, finished and attention events.")
+                        Text(
+                            store.approvalsAdvertised
+                                ? "Approve, finished and attention events."
+                                : "Finished and attention events."
+                        )
                             .font(.footnote)
                             .foregroundStyle(ZDRColor.inkSecondary)
                     }
@@ -1202,7 +1232,11 @@ struct HostedAgentView: View {
         } header: {
             sectionHeader("Notifications")
         } footer: {
-            Text("Local notifications alert you when your agent needs approval or finishes a run.")
+            Text(
+                store.approvalsAdvertised
+                    ? "Local notifications alert you when your agent needs approval or finishes a run."
+                    : "Local notifications alert you when your agent finishes a run or needs attention."
+            )
         }
         .listRowBackground(groupedRowBackground)
         .listRowSeparatorTint(ZDRColor.hairline)
@@ -1892,7 +1926,7 @@ private struct HostedAgentRunRow: View {
 
 // MARK: - Layer-1 Opaque Capsule Buttons & Small Helpers
 
-private struct Layer1PrimaryCapsuleButtonStyle: ButtonStyle {
+struct Layer1PrimaryCapsuleButtonStyle: ButtonStyle {
     @Environment(\.isEnabled) private var isEnabled
 
     func makeBody(configuration: Configuration) -> some View {
@@ -1907,7 +1941,7 @@ private struct Layer1PrimaryCapsuleButtonStyle: ButtonStyle {
     }
 }
 
-private struct Layer1SecondaryCapsuleButtonStyle: ButtonStyle {
+struct Layer1SecondaryCapsuleButtonStyle: ButtonStyle {
     var foreground: Color = ZDRColor.inkPrimary
     var minHeight: CGFloat = ZDRSpacing.minTouchTarget
     @Environment(\.isEnabled) private var isEnabled

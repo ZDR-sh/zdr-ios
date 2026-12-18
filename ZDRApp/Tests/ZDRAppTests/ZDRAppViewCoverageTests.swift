@@ -4205,6 +4205,65 @@ struct ZDRAppViewCoverageTests {
             dynamicTypeSize: .accessibility2
         )
 
+        // Agent settings (loaded values, zdrAgent runtime with no approval
+        // contract: "ask" is filtered out and the default is allow).
+        let settingsStore = HostedAgentStore(transport: CoverageMockHostedAgentTransport())
+        let sampleSettings = HostedAgentSettings(
+            model: HostedAgentSettingsModel(
+                value: "glm-5.3",
+                defaultValue: "glm-5.3",
+                inEffect: "glm-5.3",
+                options: [
+                    HostedAgentModelOption(id: "glm-5.3", name: "GLM 5.3"),
+                    HostedAgentModelOption(id: "kimi-k2", name: "Kimi K2"),
+                ],
+                appliesAt: "immediate"
+            ),
+            runtime: HostedAgentSettingsRuntime(
+                kind: "zdr-agent",
+                name: "zdrAgent",
+                changeable: false,
+                reason: "The runtime is fixed for this agent."
+            ),
+            externalEffects: HostedAgentExternalEffects(
+                value: "allow",
+                defaultValue: "allow",
+                options: ["ask", "allow", "deny"],
+                appliesAt: "next_turn"
+            ),
+            instructions: "Be brief.",
+            reasoningEffort: "high",
+            boxSize: "m",
+            keepAwake: true,
+            vaultID: "vault-1",
+            applies: "next_rebuild"
+        )
+        settingsStore.applyQAPreviewState(
+            agent: HostedAgent(id: "ag-settings", name: "Atlas", state: .ready, kind: "zdr-agent", health: .healthy),
+            kinds: [
+                HostedAgentKind(
+                    id: "zdr-agent",
+                    name: "zdrAgent",
+                    available: true,
+                    capabilities: ["agentkit.tools.v1", "shell", "file"]
+                )
+            ],
+            defaultKind: "zdr-agent",
+            settings: sampleSettings,
+            connection: .ready
+        )
+        renderInLiveWindow(
+            HostedAgentSettingsView(store: settingsStore),
+            size: CGSize(width: 393, height: 1800),
+            colorScheme: .dark
+        )
+        renderInLiveWindow(
+            HostedAgentSettingsView(store: settingsStore),
+            size: CGSize(width: 393, height: 2200),
+            colorScheme: .light,
+            dynamicTypeSize: .accessibility2
+        )
+
         // Runs view populated (all run states + valid/invalid dates, Dark + Light + AX2)
         let runsStore = HostedAgentStore(transport: CoverageMockHostedAgentTransport())
         runsStore.applyQAPreviewState(

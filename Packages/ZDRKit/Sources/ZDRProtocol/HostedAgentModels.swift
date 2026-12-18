@@ -62,7 +62,7 @@ public struct HostedAgentHome: Codable, Sendable, Equatable {
         agent: HostedAgent? = nil,
         product: HostedAgentProduct,
         kinds: [HostedAgentKind] = [],
-        defaultKind: String = "hermes"
+        defaultKind: String = ""
     ) {
         self.agent = agent
         self.product = product
@@ -83,7 +83,17 @@ public struct HostedAgentHome: Codable, Sendable, Equatable {
         product = try container.decodeIfPresent(HostedAgentProduct.self, forKey: .product)
             ?? HostedAgentProduct(feeEUR: "0.00", period: "", model: "")
         kinds = try container.decodeIfPresent([HostedAgentKind].self, forKey: .kinds) ?? []
-        defaultKind = try container.decodeIfPresent(String.self, forKey: .defaultKind) ?? "hermes"
+        // The deployment owns the default kind. A response that omits it (or
+        // sends an empty word) falls back to the first kind the deployment can
+        // actually start, or the first kind it lists. The client never invents
+        // a runtime the home response did not name.
+        let declared = try container.decodeIfPresent(String.self, forKey: .defaultKind)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !declared.isEmpty {
+            defaultKind = declared
+        } else {
+            defaultKind = kinds.first(where: { $0.available })?.id ?? kinds.first?.id ?? ""
+        }
     }
 }
 
@@ -118,16 +128,52 @@ public struct HostedAgentKind: Codable, Sendable, Equatable, Identifiable {
     public var name: String
     public var summary: String
     public var available: Bool
+    /// What the runtime advertises, from the deployment's runtime catalogue:
+    /// the tool contract and tool names (`agentkit.tools.v1`, `shell`, `file`)
+    /// and, only for an image that can pause a turn, `agentkit.approvals.v1`.
+    /// The handshake is the single source of truth for whether the approval
+    /// UI may be offered; a runtime that omits the contract never pauses.
+    public var capabilities: [String]
 
-    public init(id: String, name: String, summary: String = "", available: Bool = true) {
+    /// The approval contract an image advertises when it can pause a turn
+    /// before an external effect. Absence is an image that never pauses.
+    public static let approvalsCapability = "agentkit.approvals.v1"
+
+    public init(
+        id: String,
+        name: String,
+        summary: String = "",
+        available: Bool = true,
+        capabilities: [String] = []
+    ) {
         self.id = id
         self.name = name
         self.summary = summary
         self.available = available
+        self.capabilities = capabilities
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, summary, available
+        case id, name, summary, available, capabilities
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(String.self, forKey: .id) ?? ""
+        name = try container.decodeIfPresent(String.self, forKey: .name) ?? ""
+        summary = try container.decodeIfPresent(String.self, forKey: .summary) ?? ""
+        available = try container.decodeIfPresent(Bool.self, forKey: .available) ?? true
+        capabilities = try container.decodeIfPresent([String].self, forKey: .capabilities) ?? []
+    }
+
+    /// Whether this runtime can pause a turn for an external-effect approval.
+    public var advertisesApprovals: Bool {
+        capabilities.contains(Self.approvalsCapability)
+    }
+
+    /// Whether this runtime advertises the tool contract (shell/file work).
+    public var advertisesTools: Bool {
+        capabilities.contains("agentkit.tools.v1")
     }
 }
 
@@ -272,7 +318,7 @@ public struct HostedAgent: Codable, Sendable, Equatable, Identifiable {
         purpose: String = "",
         state: HostedAgentState,
         billingSuspended: Bool = false,
-        kind: String = "hermes",
+        kind: String = "",
         conversationID: String? = nil,
         createdAt: String = "",
         health: HostedAgentHealth = .unknown,
@@ -308,7 +354,7 @@ public struct HostedAgent: Codable, Sendable, Equatable, Identifiable {
         purpose = try container.decodeIfPresent(String.self, forKey: .purpose) ?? ""
         state = try container.decodeIfPresent(HostedAgentState.self, forKey: .state) ?? .unknown
         billingSuspended = try container.decodeIfPresent(Bool.self, forKey: .billingSuspended) ?? false
-        kind = try container.decodeIfPresent(String.self, forKey: .kind) ?? "hermes"
+        kind = try container.decodeIfPresent(String.self, forKey: .kind) ?? ""
         conversationID = try container.decodeIfPresent(String.self, forKey: .conversationID)
         createdAt = try container.decodeIfPresent(String.self, forKey: .createdAt) ?? ""
         health = try container.decodeIfPresent(HostedAgentHealth.self, forKey: .health) ?? .unknown
@@ -810,10 +856,67 @@ public struct HostedAgentMessagePage: Sendable, Equatable {
 public struct HostedAgentTokenUsage: Sendable, Equatable {
     public var promptTokens: Int
     public var completionTokens: Int
+    /// Prompt tokens served from the provider's cache. zdrAgent reports the
+    /// count at the top of `usage`; OpenAI-shaped relays nest it under
+    /// `prompt_tokens_details.cached_tokens`. Both are read into this field.
+    public var cachedTokens: Int
 
-    public init(promptTokens: Int, completionTokens: Int) {
+    public init(promptTokens: Int, completionTokens: Int, cachedTokens: Int = 0) {
         self.promptTokens = promptTokens
         self.completionTokens = completionTokens
+        self.cachedTokens = cachedTokens
+    }
+}
+
+/// What an agent image advertises when it starts a run (the `run.started`
+/// handshake). `approvals` is absent for zdrAgent: it runs tools without
+/// pausing, so a surface must not promise an approval the machine cannot ask
+/// for. This is the live half of the same contract the home view carries on
+/// the kind (`HostedAgentKind.capabilities`).
+public struct HostedAgentRunCapabilities: Sendable, Equatable {
+    public var contract: String
+    public var tools: [String]
+    public var version: String?
+    /// `agentkit.approvals.v1` when the image can pause a turn; nil otherwise.
+    public var approvals: String?
+
+    public init(
+        contract: String = "",
+        tools: [String] = [],
+        version: String? = nil,
+        approvals: String? = nil
+    ) {
+        self.contract = contract
+        self.tools = tools
+        self.version = version
+        self.approvals = approvals
+    }
+
+    public var advertisesApprovals: Bool {
+        approvals?.isEmpty == false
+    }
+}
+
+/// The first frame of a zdrAgent run: which run, which conversation, which
+/// model, and what the image can do. The gateway may relay it directly or
+/// summarize it; the client reads the handshake when it arrives and ignores
+/// the frame otherwise.
+public struct HostedAgentRunStarted: Sendable, Equatable {
+    public var runID: String
+    public var conversationID: String
+    public var model: String
+    public var capabilities: HostedAgentRunCapabilities
+
+    public init(
+        runID: String = "",
+        conversationID: String = "",
+        model: String = "",
+        capabilities: HostedAgentRunCapabilities = HostedAgentRunCapabilities()
+    ) {
+        self.runID = runID
+        self.conversationID = conversationID
+        self.model = model
+        self.capabilities = capabilities
     }
 }
 
@@ -871,6 +974,8 @@ public struct HostedAgentToolEvent: Sendable, Equatable {
 /// and reasoning deltas, the machine's typed tool events, the approvals it
 /// raised, the usage and settlement tail, and the terminal `[DONE]`.
 public enum HostedAgentTurnEvent: Sendable, Equatable {
+    /// `run.started`: the image's capability handshake.
+    case started(HostedAgentRunStarted)
     case text(String)
     case reasoning(String)
     case tool(HostedAgentToolEvent)
@@ -880,9 +985,289 @@ public enum HostedAgentTurnEvent: Sendable, Equatable {
     case settlement(HostedAgentSettlement)
     case notice(code: String, message: String)
     case finished(reason: String)
+    /// The turn was stopped (the customer's Stop, a `run.stopped` frame, or
+    /// zdrAgent's `run.failed` with `code=stopped`). It is not a failure.
+    case stopped
     case done
     case failure(code: String, message: String)
     case unsupported(type: String)
+}
+
+// MARK: Agent settings (GET/PATCH /api/agents/{id}/settings)
+
+/// One model the deployment offers an agent. The settings answer lists the
+/// catalogue rows an agent may run; the client never invents a model id.
+public struct HostedAgentModelOption: Codable, Sendable, Equatable, Identifiable {
+    public var id: String
+    public var name: String
+
+    public init(id: String, name: String = "") {
+        self.id = id
+        self.name = name
+    }
+
+    private enum CodingKeys: String, CodingKey { case id, name }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(String.self, forKey: .id) ?? ""
+        name = try container.decodeIfPresent(String.self, forKey: .name) ?? ""
+    }
+}
+
+/// The model half of the settings answer: the value in force, the deployment
+/// default, the model actually answering, the offered catalogue and when a
+/// change applies (`immediate` for the model).
+public struct HostedAgentSettingsModel: Codable, Sendable, Equatable {
+    public var value: String
+    public var defaultValue: String
+    public var inEffect: String
+    public var options: [HostedAgentModelOption]
+    public var appliesAt: String
+
+    public init(
+        value: String = "",
+        defaultValue: String = "",
+        inEffect: String = "",
+        options: [HostedAgentModelOption] = [],
+        appliesAt: String = ""
+    ) {
+        self.value = value
+        self.defaultValue = defaultValue
+        self.inEffect = inEffect
+        self.options = options
+        self.appliesAt = appliesAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case value
+        case defaultValue = "default"
+        case inEffect = "in_effect"
+        case options
+        case appliesAt = "applies_at"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        value = try container.decodeIfPresent(String.self, forKey: .value) ?? ""
+        defaultValue = try container.decodeIfPresent(String.self, forKey: .defaultValue) ?? ""
+        inEffect = try container.decodeIfPresent(String.self, forKey: .inEffect) ?? ""
+        options = try container.decodeIfPresent([HostedAgentModelOption].self, forKey: .options) ?? []
+        appliesAt = try container.decodeIfPresent(String.self, forKey: .appliesAt) ?? ""
+    }
+
+    /// The model the surface should show as selected. A stored empty value
+    /// means the deployment default, which is the model the turn names.
+    public var effectiveValue: String {
+        if !value.isEmpty { return value }
+        if !defaultValue.isEmpty { return defaultValue }
+        return inEffect
+    }
+}
+
+/// The external-effect policy as the drawer edits it: the value in force, the
+/// default, the closed set in display order, and when a change applies.
+public struct HostedAgentExternalEffects: Codable, Sendable, Equatable {
+    public var value: String
+    public var defaultValue: String
+    public var options: [String]
+    public var appliesAt: String
+
+    public static let ask = "ask"
+    public static let allow = "allow"
+    public static let deny = "deny"
+
+    public init(
+        value: String = "",
+        defaultValue: String = HostedAgentExternalEffects.allow,
+        options: [String] = [ask, allow, deny],
+        appliesAt: String = ""
+    ) {
+        self.value = value
+        self.defaultValue = defaultValue
+        self.options = options
+        self.appliesAt = appliesAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case value
+        case defaultValue = "default"
+        case options
+        case appliesAt = "applies_at"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        value = try container.decodeIfPresent(String.self, forKey: .value) ?? ""
+        defaultValue = try container.decodeIfPresent(String.self, forKey: .defaultValue)
+            ?? HostedAgentExternalEffects.allow
+        options = try container.decodeIfPresent([String].self, forKey: .options)
+            ?? [HostedAgentExternalEffects.ask, HostedAgentExternalEffects.allow, HostedAgentExternalEffects.deny]
+        appliesAt = try container.decodeIfPresent(String.self, forKey: .appliesAt) ?? ""
+    }
+
+    public var effectiveValue: String {
+        value.isEmpty ? defaultValue : value
+    }
+}
+
+/// The runtime the agent was created as, disclosed read-only.
+public struct HostedAgentSettingsRuntime: Codable, Sendable, Equatable {
+    public var kind: String
+    public var name: String
+    public var changeable: Bool
+    public var reason: String
+
+    public init(kind: String = "", name: String = "", changeable: Bool = false, reason: String = "") {
+        self.kind = kind
+        self.name = name
+        self.changeable = changeable
+        self.reason = reason
+    }
+
+    private enum CodingKeys: String, CodingKey { case kind, name, changeable, reason }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        kind = try container.decodeIfPresent(String.self, forKey: .kind) ?? ""
+        name = try container.decodeIfPresent(String.self, forKey: .name) ?? ""
+        changeable = try container.decodeIfPresent(Bool.self, forKey: .changeable) ?? false
+        reason = try container.decodeIfPresent(String.self, forKey: .reason) ?? ""
+    }
+}
+
+/// The whole settings answer, shared by GET and PATCH. Optional Hermes/zdrAgent
+/// settings are included; a field the deployment omits keeps its default.
+public struct HostedAgentSettings: Codable, Sendable, Equatable {
+    public var model: HostedAgentSettingsModel
+    public var runtime: HostedAgentSettingsRuntime
+    public var externalEffects: HostedAgentExternalEffects
+    public var instructions: String
+    public var reasoningEffort: String
+    public var boxSize: String
+    public var keepAwake: Bool
+    public var vaultID: String?
+    public var applies: String
+
+    /// Closed sets from the lifecycle contract (migrations 0344/0347).
+    public static let reasoningEffortOptions = ["", "none", "minimal", "low", "medium", "high", "xhigh", "max", "auto"]
+    public static let boxSizeOptions = ["micro", "s", "m", "l"]
+    public static let defaultBoxSize = "micro"
+    public static let defaultExternalEffectsPolicy = HostedAgentExternalEffects.allow
+
+    public init(
+        model: HostedAgentSettingsModel = HostedAgentSettingsModel(),
+        runtime: HostedAgentSettingsRuntime = HostedAgentSettingsRuntime(),
+        externalEffects: HostedAgentExternalEffects = HostedAgentExternalEffects(),
+        instructions: String = "",
+        reasoningEffort: String = "",
+        boxSize: String = HostedAgentSettings.defaultBoxSize,
+        keepAwake: Bool = true,
+        vaultID: String? = nil,
+        applies: String = ""
+    ) {
+        self.model = model
+        self.runtime = runtime
+        self.externalEffects = externalEffects
+        self.instructions = instructions
+        self.reasoningEffort = reasoningEffort
+        self.boxSize = boxSize
+        self.keepAwake = keepAwake
+        self.vaultID = vaultID
+        self.applies = applies
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case model, runtime, instructions, applies
+        case externalEffects = "external_effects"
+        case reasoningEffort = "reasoning_effort"
+        case boxSize = "box_size"
+        case keepAwake = "keep_awake"
+        case vaultID = "vault_id"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        model = try container.decodeIfPresent(HostedAgentSettingsModel.self, forKey: .model)
+            ?? HostedAgentSettingsModel()
+        runtime = try container.decodeIfPresent(HostedAgentSettingsRuntime.self, forKey: .runtime)
+            ?? HostedAgentSettingsRuntime()
+        externalEffects = try container.decodeIfPresent(HostedAgentExternalEffects.self, forKey: .externalEffects)
+            ?? HostedAgentExternalEffects()
+        instructions = try container.decodeIfPresent(String.self, forKey: .instructions) ?? ""
+        reasoningEffort = try container.decodeIfPresent(String.self, forKey: .reasoningEffort) ?? ""
+        boxSize = try container.decodeIfPresent(String.self, forKey: .boxSize) ?? Self.defaultBoxSize
+        keepAwake = try container.decodeIfPresent(Bool.self, forKey: .keepAwake) ?? true
+        vaultID = try container.decodeIfPresent(String.self, forKey: .vaultID)
+        applies = try container.decodeIfPresent(String.self, forKey: .applies) ?? ""
+    }
+}
+
+/// A PATCH body for `/api/agents/{id}/settings`. Only the fields set are sent,
+/// so a surface never overwrites a setting it did not edit. `vault_id` has
+/// three states: omitted (nil), bound to a vault, or explicitly cleared
+/// (`clearVaultID` sends `null`).
+public struct HostedAgentSettingsPatch: Sendable, Equatable {
+    public var model: String?
+    public var externalEffects: String?
+    public var instructions: String?
+    public var reasoningEffort: String?
+    public var boxSize: String?
+    public var keepAwake: Bool?
+    public var vaultID: String?
+    public var clearVaultID: Bool
+
+    public init(
+        model: String? = nil,
+        externalEffects: String? = nil,
+        instructions: String? = nil,
+        reasoningEffort: String? = nil,
+        boxSize: String? = nil,
+        keepAwake: Bool? = nil,
+        vaultID: String? = nil,
+        clearVaultID: Bool = false
+    ) {
+        self.model = model
+        self.externalEffects = externalEffects
+        self.instructions = instructions
+        self.reasoningEffort = reasoningEffort
+        self.boxSize = boxSize
+        self.keepAwake = keepAwake
+        self.vaultID = vaultID
+        self.clearVaultID = clearVaultID
+    }
+
+    public var isEmpty: Bool {
+        model == nil && externalEffects == nil && instructions == nil && reasoningEffort == nil
+            && boxSize == nil && keepAwake == nil && vaultID == nil && !clearVaultID
+    }
+}
+
+extension HostedAgentSettingsPatch: Encodable {
+    private enum CodingKeys: String, CodingKey {
+        case model
+        case externalEffects = "external_effects"
+        case instructions
+        case reasoningEffort = "reasoning_effort"
+        case boxSize = "box_size"
+        case keepAwake = "keep_awake"
+        case vaultID = "vault_id"
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        if let model { try container.encode(model, forKey: .model) }
+        if let externalEffects { try container.encode(externalEffects, forKey: .externalEffects) }
+        if let instructions { try container.encode(instructions, forKey: .instructions) }
+        if let reasoningEffort { try container.encode(reasoningEffort, forKey: .reasoningEffort) }
+        if let boxSize { try container.encode(boxSize, forKey: .boxSize) }
+        if let keepAwake { try container.encode(keepAwake, forKey: .keepAwake) }
+        if clearVaultID {
+            try container.encodeNil(forKey: .vaultID)
+        } else if let vaultID {
+            try container.encode(vaultID, forKey: .vaultID)
+        }
+    }
 }
 
 // MARK: SSE
@@ -983,14 +1368,71 @@ public enum HostedAgentTurnFrameDecoder {
             return .unsupported(type: "unreadable")
         }
 
+        let declaredType = object["type"] as? String
+        let frameType = declaredType ?? frame.event
+
         if let error = object["error"] as? [String: Any] {
+            let code = error["code"] as? String ?? ""
+            // A stopped turn is not a failure. zdrAgent reports a caller stop
+            // as `run.failed code=stopped`; the relay may keep that word or
+            // normalize it to `stopped`. Either way the surface must settle
+            // the row as stopped, never as a generic failure.
+            if Self.isStoppedCode(code) {
+                return .stopped
+            }
             return .failure(
-                code: error["code"] as? String ?? "",
+                code: code,
                 message: error["message"] as? String ?? ""
             )
         }
 
-        if let type = object["type"] as? String {
+        if frameType == "agent_event" {
+            return agentEvent(frame: frame, object: object)
+        }
+
+        // zdrAgent's own run frame vocabulary. The gateway has historically
+        // normalized these (deltas as chat chunks, tools as agent_event, usage
+        // at the tail), but a relay may pass the run frames through verbatim;
+        // the client reads both shapes.
+        switch frameType {
+        case "run.started":
+            return .started(Self.runStarted(from: Self.payloadObject(object)))
+        case "run.failed":
+            let payload = Self.payloadObject(object)
+            let code = payload["code"] as? String ?? ""
+            let message = payload["message"] as? String ?? ""
+            return Self.isStoppedCode(code) ? .stopped : .failure(code: code, message: message)
+        case "run.stopped":
+            return .stopped
+        case "run.completed":
+            let payload = Self.payloadObject(object)
+            if let usagePayload = payload["usage"] as? [String: Any] {
+                return .usage(Self.usage(from: usagePayload))
+            }
+            return .finished(reason: "completed")
+        case "delta":
+            let payload = Self.payloadObject(object)
+            if let text = payload["text"] as? String ?? payload["content"] as? String, !text.isEmpty {
+                return .text(text)
+            }
+            // Not a zdrAgent delta payload: fall through to the chat-chunk
+            // reader below (an `event: delta` relay may still send choices).
+            break
+        case "reasoning":
+            let payload = Self.payloadObject(object)
+            if let text = payload["text"] as? String ?? payload["reasoning"] as? String, !text.isEmpty {
+                return .reasoning(text)
+            }
+            break
+        case "tool_call", "tool_output", "tool_error", "file_change", "security_notice":
+            let payload = Self.payloadObject(object)
+            let runID = payload["run_id"] as? String ?? object["run_id"] as? String ?? ""
+            return .tool(Self.toolEvent(eventType: frameType, payload: payload, runID: runID))
+        default:
+            break
+        }
+
+        if let type = declaredType {
             switch type {
             case "settled":
                 return .settlement(
@@ -1005,18 +1447,13 @@ public enum HostedAgentTurnFrameDecoder {
                     code: object["code"] as? String ?? "",
                     message: object["message"] as? String ?? ""
                 )
-            case "agent_event":
-                return agentEvent(frame: frame, object: object)
             default:
                 break
             }
         }
 
         if let usage = object["usage"] as? [String: Any] {
-            let parsed = HostedAgentTokenUsage(
-                promptTokens: usage["prompt_tokens"] as? Int ?? 0,
-                completionTokens: usage["completion_tokens"] as? Int ?? 0
-            )
+            let parsed = Self.usage(from: usage)
             if (object["choices"] as? [Any])?.isEmpty ?? true {
                 return .usage(parsed)
             }
@@ -1029,6 +1466,9 @@ public enum HostedAgentTurnFrameDecoder {
             return nil
         }
         if let reason = first["finish_reason"] as? String, !reason.isEmpty {
+            if Self.isStoppedCode(reason) {
+                return .stopped
+            }
             return .finished(reason: reason)
         }
         guard let delta = first["delta"] as? [String: Any] else {
@@ -1049,26 +1489,103 @@ public enum HostedAgentTurnFrameDecoder {
         guard let payload = object["event"] as? [String: Any] else {
             return eventType.isEmpty ? nil : .unsupported(type: eventType)
         }
-        let runID = object["run_id"] as? String ?? ""
+        let runID = object["run_id"] as? String ?? payload["run_id"] as? String ?? ""
 
-        if eventType == "approval_required" {
+        switch eventType {
+        case "approval_required":
             guard let approval = approval(from: payload, runID: runID) else {
                 return .unsupported(type: eventType)
             }
             return .approval(approval)
+        case "run.started":
+            return .started(runStarted(from: payload, fallbackRunID: runID))
+        case "run.failed":
+            let code = payload["code"] as? String ?? ""
+            let message = payload["message"] as? String ?? ""
+            return isStoppedCode(code) ? .stopped : .failure(code: code, message: message)
+        case "run.stopped":
+            return .stopped
+        case "run.completed":
+            if let usagePayload = payload["usage"] as? [String: Any] {
+                return .usage(usage(from: usagePayload))
+            }
+            return .finished(reason: "completed")
+        case "delta":
+            if let text = payload["text"] as? String ?? payload["content"] as? String, !text.isEmpty {
+                return .text(text)
+            }
+            return nil
+        case "reasoning":
+            if let text = payload["text"] as? String ?? payload["reasoning"] as? String, !text.isEmpty {
+                return .reasoning(text)
+            }
+            return nil
+        default:
+            return .tool(toolEvent(eventType: eventType, payload: payload, runID: runID))
         }
+    }
 
-        let kind = HostedAgentToolEvent.Kind(rawValue: eventType) ?? .other
-        return .tool(
-            HostedAgentToolEvent(
-                kind: kind,
-                rawType: eventType,
-                runID: runID,
-                tool: payload["tool"] as? String ?? "",
-                callID: payload["call_id"] as? String ?? "",
-                subject: payload["subject"] as? String ?? "",
-                message: (payload["message"] as? String) ?? (payload["output"] as? String) ?? ""
+    /// A run frame's payload is the object itself, or nested under `event` /
+    /// `data` when a relay wraps it.
+    private static func payloadObject(_ object: [String: Any]) -> [String: Any] {
+        if let event = object["event"] as? [String: Any] { return event }
+        if let data = object["data"] as? [String: Any] { return data }
+        return object
+    }
+
+    private static func isStoppedCode(_ code: String) -> Bool {
+        switch code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        // `agent_interrupted` is the gateway's normalized wording for a
+        // stopped run (both run.stopped and zdrAgent's run.failed
+        // code=stopped are emitted as error.code=agent_interrupted).
+        case "stopped", "agent_stopped", "agent_interrupted", "cancelled", "canceled":
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func runStarted(from payload: [String: Any], fallbackRunID: String = "") -> HostedAgentRunStarted {
+        let capabilities = payload["capabilities"] as? [String: Any]
+        return HostedAgentRunStarted(
+            runID: payload["run_id"] as? String ?? fallbackRunID,
+            conversationID: payload["conversation_id"] as? String ?? "",
+            model: payload["model"] as? String ?? "",
+            capabilities: HostedAgentRunCapabilities(
+                contract: capabilities?["contract"] as? String ?? "",
+                tools: capabilities?["tools"] as? [String] ?? [],
+                version: capabilities?["version"] as? String,
+                approvals: capabilities?["approvals"] as? String
             )
+        )
+    }
+
+    private static func toolEvent(eventType: String, payload: [String: Any], runID: String) -> HostedAgentToolEvent {
+        let paths = (payload["paths"] as? [String])?.joined(separator: ", ") ?? ""
+        return HostedAgentToolEvent(
+            kind: HostedAgentToolEvent.Kind(rawValue: eventType) ?? .other,
+            rawType: eventType,
+            runID: runID,
+            tool: payload["tool"] as? String ?? "",
+            callID: payload["call_id"] as? String ?? "",
+            subject: payload["subject"] as? String ?? paths,
+            message: (payload["message"] as? String) ?? (payload["output"] as? String) ?? ""
+        )
+    }
+
+    /// Reads usage from either the OpenAI-shaped tail or zdrAgent's
+    /// `run.completed` payload. Cached prompt tokens are reported at the top
+    /// (`cached_tokens`) or under `prompt_tokens_details.cached_tokens`.
+    private static func usage(from raw: [String: Any]) -> HostedAgentTokenUsage {
+        var cached = raw["cached_tokens"] as? Int ?? 0
+        if let details = raw["prompt_tokens_details"] as? [String: Any],
+           let nested = details["cached_tokens"] as? Int {
+            cached = nested
+        }
+        return HostedAgentTokenUsage(
+            promptTokens: raw["prompt_tokens"] as? Int ?? 0,
+            completionTokens: raw["completion_tokens"] as? Int ?? 0,
+            cachedTokens: cached
         )
     }
 
@@ -1175,6 +1692,9 @@ public struct HostedAgentError: Error, LocalizedError, Sendable, Equatable {
         case streamClosed
         /// An error frame inside a turn stream (`agent_interrupted`, plans, ...).
         case turn
+        /// The route exists but this deployment/agent does not offer it
+        /// (for example settings on a transport that predates the route).
+        case unsupported
     }
 
     public var kind: Kind
@@ -1248,6 +1768,8 @@ public struct HostedAgentError: Error, LocalizedError, Sendable, Equatable {
             sentence = "The connection to your agent closed."
         case .turn:
             sentence = detail?.isEmpty == false ? detail! : "Your agent stopped before it finished this answer."
+        case .unsupported:
+            sentence = detail?.isEmpty == false ? detail! : "This agent does not support that."
         }
         if let requestID, !requestID.isEmpty {
             sentence += " (request \(requestID))"

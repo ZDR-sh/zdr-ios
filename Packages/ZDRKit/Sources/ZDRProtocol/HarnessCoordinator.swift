@@ -9624,7 +9624,7 @@ public final class HarnessCoordinator {
                 purpose: "Monitor iOS releases and check pull requests",
                 state: .ready,
                 billingSuspended: false,
-                kind: "agent",
+                kind: "hermes",
                 conversationID: "qa-conv-1",
                 createdAt: "2026-12-01T09:00:00Z",
                 health: .healthy,
@@ -9702,14 +9702,58 @@ public final class HarnessCoordinator {
             let previewHome = HostedAgentHome(
                 agent: previewAgent,
                 product: previewProduct,
-                kinds: [HostedAgentKind(id: "agent", name: "Hosted agent", summary: "Managed cloud agent", available: true)],
-                defaultKind: "agent"
+                kinds: [
+                    HostedAgentKind(
+                        id: "hermes",
+                        name: "Hosted agent",
+                        summary: "Managed cloud agent",
+                        available: true,
+                        capabilities: [
+                            "agentkit.tools.v1",
+                            "shell",
+                            "file",
+                            "agentkit.approvals.v1",
+                        ]
+                    )
+                ],
+                defaultKind: "hermes"
+            )
+            let previewSettings = HostedAgentSettings(
+                model: HostedAgentSettingsModel(
+                    value: "glm-5.3",
+                    defaultValue: "glm-5.3",
+                    inEffect: "glm-5.3",
+                    options: [
+                        HostedAgentModelOption(id: "glm-5.3", name: "GLM 5.3"),
+                        HostedAgentModelOption(id: "kimi-k2", name: "Kimi K2"),
+                    ],
+                    appliesAt: "immediate"
+                ),
+                runtime: HostedAgentSettingsRuntime(
+                    kind: "hermes",
+                    name: "Hermes",
+                    changeable: false,
+                    reason: "The runtime is fixed for this agent."
+                ),
+                externalEffects: HostedAgentExternalEffects(
+                    value: "ask",
+                    defaultValue: "ask",
+                    options: ["ask", "allow", "deny"],
+                    appliesAt: "next_turn"
+                ),
+                instructions: "Keep answers short and check the release feed before replying.",
+                reasoningEffort: "medium",
+                boxSize: "micro",
+                keepAwake: true,
+                vaultID: nil,
+                applies: "next_rebuild"
             )
             let previewTransport = QAPreviewHostedAgentTransport(
                 home: previewHome,
                 messages: previewMessages,
                 runs: previewRuns,
-                transitions: previewTransitions
+                transitions: previewTransitions,
+                settings: previewSettings
             )
             let previewStore = HostedAgentStore(
                 transport: previewTransport,
@@ -9720,6 +9764,8 @@ public final class HarnessCoordinator {
                 agent: previewAgent,
                 product: previewProduct,
                 kinds: previewHome.kinds,
+                defaultKind: previewHome.defaultKind,
+                settings: previewSettings,
                 conversationID: "qa-conv-1",
                 messages: previewMessages,
                 runs: previewRuns,
@@ -9881,17 +9927,20 @@ private actor QAPreviewHostedAgentTransport: HostedAgentTransport {
     private let messages: [HostedAgentMessage]
     private let runs: [HostedAgentRun]
     private let transitions: [HostedAgentTransition]
+    private var settings: HostedAgentSettings
 
     init(
         home: HostedAgentHome,
         messages: [HostedAgentMessage],
         runs: [HostedAgentRun],
-        transitions: [HostedAgentTransition]
+        transitions: [HostedAgentTransition],
+        settings: HostedAgentSettings = HostedAgentSettings()
     ) {
         self.home = home
         self.messages = messages
         self.runs = runs
         self.transitions = transitions
+        self.settings = settings
     }
 
     func fetchHome() async throws -> HostedAgentHome { home }
@@ -9921,6 +9970,24 @@ private actor QAPreviewHostedAgentTransport: HostedAgentTransport {
     }
     func rebuild(agentID: String, note: String) async throws -> HostedAgentHome { home }
     func deleteAgent(agentID: String) async throws { home.agent = nil }
+    func fetchAgentSettings(agentID: String) async throws -> HostedAgentSettings { settings }
+    func updateAgentSettings(agentID: String, patch: HostedAgentSettingsPatch) async throws -> HostedAgentSettings {
+        if let model = patch.model {
+            settings.model.value = model
+            settings.model.inEffect = model
+        }
+        if let externalEffects = patch.externalEffects { settings.externalEffects.value = externalEffects }
+        if let instructions = patch.instructions { settings.instructions = instructions }
+        if let reasoningEffort = patch.reasoningEffort { settings.reasoningEffort = reasoningEffort }
+        if let boxSize = patch.boxSize { settings.boxSize = boxSize }
+        if let keepAwake = patch.keepAwake { settings.keepAwake = keepAwake }
+        if patch.clearVaultID {
+            settings.vaultID = nil
+        } else if let vaultID = patch.vaultID {
+            settings.vaultID = vaultID
+        }
+        return settings
+    }
     func turn(
         agentID: String,
         conversationID: String,
