@@ -1531,7 +1531,13 @@ struct Build21Protocol99CoverageTests {
             onDeviceCheck: nil
         )
         #expect(!defaultCheckOpts.isEmpty)
-        let autoSystem = ZDRVoiceLanguageCatalog.automaticCandidateLocales()
+        // The simulator may have no on-device speech assets after a host
+        // restart; exercise the automatic ordering with a deterministic
+        // installed set rather than depending on host speech state.
+        let autoSystem = ZDRVoiceLanguageCatalog.automaticCandidateLocales(
+            supportedLocales: [Locale(identifier: "en-US"), Locale(identifier: "it-IT")],
+            onDeviceCheck: { _ in true }
+        )
         #expect(!autoSystem.isEmpty)
         let matchedFallback = ZDRVoiceLanguageCatalog.resolveEffectiveLocale(
             selection: .automatic,

@@ -63,6 +63,7 @@ zdr-ios/
     ├── AUDIT-2026-12-17-build23.md     # Build 23 real-time sale/deposit alerts & fixes
     ├── AUDIT-2026-12-17-build24.md     # Build 24 alert permission reconciliation & crash stacks
     ├── AUDIT-2026-12-17-build25.md     # Build 25 BG refresh crash fix & model selection redesign
+    ├── AUDIT-2026-12-19-build26.md     # Build 26 hosted zdrAgent integration & E2E verification
     ├── APP-REVIEW-NOTES.md             # App Review walkthrough, demo access and privacy summary
     ├── DESIGN.md, SECURITY.md, AGENT-API.md, RFC-zdr-remote-v1.md
 ```
@@ -140,6 +141,8 @@ identity, profiles, and App Store Connect key are local.
 - [Build 23 real-time admin alerts and fixes](docs/AUDIT-2026-12-17-build23.md)
 - [Build 24 admin alert permission reconciliation and crash attribution](docs/AUDIT-2026-12-17-build24.md)
 - [Build 25 background refresh crash fix, test push and model selection redesign](docs/AUDIT-2026-12-17-build25.md)
+- [Build 26 hosted zdrAgent integration, memory scoping and E2E verification](docs/AUDIT-2026-12-19-build26.md)
+- [Hosted zdrAgent iOS contract](docs/HOSTED-ZDRAGENT-CONTRACT.md)
 - [Production telemetry watch and proactive fix loop](docs/MONITORING.md)
 - [App Review notes and demo access](docs/APP-REVIEW-NOTES.md)
 - [Design specification](docs/DESIGN.md)

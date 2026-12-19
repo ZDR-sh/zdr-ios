@@ -2,7 +2,7 @@
 
 This is the reproducible release runbook for **ZDR.sh iOS** (`sh.zdr.ios`).
 Everything below was exercised against App Store Connect on 2026-12-17 for
-build `0.1.0 (25)`.
+build `0.1.0 (26)`.
 
 ## 1. Signing identity
 
@@ -132,7 +132,7 @@ With no flags the script only archives, exports and verifies a signed IPA
 6. upload with `xcrun altool --upload-app`;
 7. wait for `processingState=VALID`;
 8. set the en-US TestFlight "What to Test" notes from
-   `docs/release-notes/0.1.0-25.md`, attach the external `ZDR Beta` group, and
+   `docs/release-notes/0.1.0-26.md`, attach the external `ZDR Beta` group, and
    submit Beta App Review;
 9. wait until `internalBuildState` and `externalBuildState` are both
    `IN_BETA_TESTING`.
@@ -146,7 +146,7 @@ below.
 Archive — note there is deliberately **no** global profile specifier:
 
 ```sh
-WORK="$PWD/build/release/0.1.0-25"
+WORK="$PWD/build/release/0.1.0-26"
 mkdir -p "$WORK/export"
 xcodebuild archive \
   -project ZDRApp.xcodeproj -scheme ZDRApp -configuration Release \
@@ -183,10 +183,10 @@ xcrun altool --upload-app --type ios --file "$WORK/export/ZDRApp.ipa" \
 
 ```sh
 scripts/asc.py builds --limit 10
-scripts/asc.py status --version 25                 # exits 0 only when VALID + external IN_BETA_TESTING
-scripts/asc.py wait --version 25 --mode processing --timeout 900
-scripts/asc.py publish --version 25 --whats-new-file docs/release-notes/0.1.0-25.md
-scripts/asc.py wait --version 25 --mode testflight --timeout 2400
+scripts/asc.py status --version 26                 # exits 0 only when VALID + external IN_BETA_TESTING
+scripts/asc.py wait --version 26 --mode processing --timeout 900
+scripts/asc.py publish --version 26 --whats-new-file docs/release-notes/0.1.0-26.md
+scripts/asc.py wait --version 26 --mode testflight --timeout 2400
 ```
 
 `publish` is idempotent: it PATCHes (or creates) the en-US
@@ -230,10 +230,10 @@ security cms -D -i "$EXT/embedded.mobileprovision" | plutil -extract Name raw -
 unzip -l "$WORK/export/ZDRApp.ipa" | grep -E 'PrivacyInfo.xcprivacy|embedded.mobileprovision|ZDRLiveActivityExtension.appex'
 ```
 
-Expected for `0.1.0 (25)`:
+Expected for `0.1.0 (26)`:
 
 - app `CFBundleIdentifier=sh.zdr.ios`, `CFBundleShortVersionString=0.1.0`,
-  `CFBundleVersion=25`, `ITSAppUsesNonExemptEncryption=false`;
+  `CFBundleVersion=26`, `ITSAppUsesNonExemptEncryption=false`;
 - extension `sh.zdr.ios.live-activity`, same version/build, embedded under
   `PlugIns/ZDRLiveActivityExtension.appex`;
 - app profile `ZDR iOS App Store`, extension profile
@@ -258,7 +258,7 @@ no self-hosted runners in this repository). After verification:
 ```sh
 git status --short
 git add README.md docs scripts ZDRApp Packages/ZDRKit
-git commit -m "Build 0.1.0 (25): fix background refresh actor-isolation crash and redesign model selection"
+git commit -m "Build 0.1.0 (26): hosted zdrAgent runtime, agent settings and live E2E verification"
 git push origin main
 git rev-parse HEAD origin/main
 ```
@@ -270,7 +270,7 @@ Xcode's UserData profiles directory, `~/.appstoreconnect/private_keys/`, and
 
 ## 7. Rollback / recovery
 
-- If processing fails, read `asc.py builds --version 25 --json` and upload a new
+- If processing fails, read `asc.py builds --version 26 --json` and upload a new
   build number; never reuse a processed build number.
 - If testers need the previous release, Build `0.1.0 (22)` remains available in
   both groups until it expires. New builds do not remove older approved builds.
