@@ -130,14 +130,19 @@ current iOS external-effects setting), `X-Duckling-Agent-Name`,
 The runtime is the source of truth for `run.started` capabilities, `delta`/`reasoning`,
 tool frames, `run.completed` usage, `run.failed` codes, and run_key idempotency.
 Observed error codes: `upstream` for an unavailable model, HTTP 401 `unauthorized` for a
-bad runtime bearer. Its current cloud contract advertises shell/file only; no vault,
-memory, web, plan or approval tools.
+bad runtime bearer. The zdrAgent runtime contract now also pins `bad_request`, `busy`,
+`stopped`, `timeout`, `tool_budget`, `workspace` and `guard_blocked` (optional
+`ZDR_GUARD_MODE=block`); iOS maps every non-stopped code to a failed turn with the
+runtime's message and maps `stopped` to Stopped. Its current cloud contract advertises
+shell/file only; no vault, memory, web, plan or approval tools. Optional guard tool
+errors use `tool_error` code `guard_blocked`.
 
 ## 5. Memory / vault scoping needs from the zdrAgent work
 
 The zdr.sh gateway owns vault memory for hosted agent keys; zdrAgent cloud has no vault
 tool. The owner-reported bug was confirmed by the zdrAgent chat and fixed in
-`rackduckai` `638318a7e`:
+`rackduckai` `638318a7e`, with vault-isolation residuals F2–F6 fixed by `v7.127.3`
+(deployed in production; production is `v7.127.3`):
 
 - before: every `KindAgent` key forced `Recall/Tools/InjectNote`, and a `NULL`
   `api_keys.vault_id` fell back to the account's oldest/default vault;
