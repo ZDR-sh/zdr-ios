@@ -672,6 +672,13 @@ final class ZDRAppSessionController {
 
     func unlockApp(scenePhase: ScenePhase = .active, userInitiated: Bool = false) async {
         guard isAppLocked, !isUnlockInProgress else { return }
+        // LocalAuthentication can only present its prompt while the scene is
+        // active. A cold or background launch of the root view used to call
+        // evaluatePolicy while the app was not interactive, which surfaced
+        // LAError.notInteractive ("User interaction required.") as a failed
+        // unlock. Leave the lock untouched here: the .active scene transition
+        // retries automatically once the prompt can actually be shown.
+        guard scenePhase == .active else { return }
         if userInitiated {
             requiresManualUnlockRetry = false
         } else if requiresManualUnlockRetry {
@@ -712,18 +719,39 @@ final class ZDRAppSessionController {
                 syncPrivacyOverlay(scenePhase: scenePhase)
             }
         } catch {
-            requiresManualUnlockRetry = true
-            lockErrorMessage = error.localizedDescription
-            if !Self.isUserCancelledBiometricError(error) {
-                coordinator.recordTelemetryError(
-                    category: .runtime,
-                    errorCode: "runtime.biometric_unlock_failed",
-                    summary: error.localizedDescription,
-                    context: ["user_initiated": .bool(userInitiated)]
-                )
+            if Self.isDeferredBiometricInteractionError(error) {
+                // The system could not present the prompt (for example the
+                // device was locked or another prompt was up). This is not a
+                // failure: keep the lock, do not latch manual retry, and do
+                // not emit failure telemetry. The next foreground attempt (or
+                // a tap on the privacy overlay) presents it normally.
+                requiresManualUnlockRetry = false
+                lockErrorMessage = nil
+            } else {
+                requiresManualUnlockRetry = true
+                lockErrorMessage = error.localizedDescription
+                if !Self.isUserCancelledBiometricError(error) {
+                    coordinator.recordTelemetryError(
+                        category: .runtime,
+                        errorCode: "runtime.biometric_unlock_failed",
+                        summary: error.localizedDescription,
+                        context: ["user_initiated": .bool(userInitiated)]
+                    )
+                }
             }
             syncPrivacyOverlay(scenePhase: scenePhase)
         }
+    }
+
+    /// LocalAuthentication's "User interaction required." (LAError.notInteractive,
+    /// code -1004): the prompt needs UI that cannot be presented right now.
+    nonisolated static func isDeferredBiometricInteractionError(_ error: Error) -> Bool {
+        if let laError = error as? LAError {
+            return laError.code == .notInteractive
+        }
+        let nsError = error as NSError
+        return nsError.domain == LAError.errorDomain
+            && LAError.Code(rawValue: nsError.code) == .notInteractive
     }
 
     nonisolated static func isUserCancelledBiometricError(_ error: Error) -> Bool {

@@ -64,6 +64,7 @@ zdr-ios/
     ├── AUDIT-2026-12-17-build24.md     # Build 24 alert permission reconciliation & crash stacks
     ├── AUDIT-2026-12-17-build25.md     # Build 25 BG refresh crash fix & model selection redesign
     ├── AUDIT-2026-12-19-build26.md     # Build 26 hosted zdrAgent integration & E2E verification
+    ├── AUDIT-2026-12-23-telemetry-triage.md # Production zdr-ios telemetry triage & fixes
     ├── APP-REVIEW-NOTES.md             # App Review walkthrough, demo access and privacy summary
     ├── DESIGN.md, SECURITY.md, AGENT-API.md, RFC-zdr-remote-v1.md
 ```

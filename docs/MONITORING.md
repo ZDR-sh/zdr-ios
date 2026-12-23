@@ -58,3 +58,19 @@ ssh rackduck-prod 'cat /opt/rackduck/.release-version'
   Time Sensitive.
 - Non-money admin alerts and hosted-agent notifications remain local WS/BG
   refresh notifications.
+
+## Triage classification (2026-12-23)
+
+- `tool.voice_dictation_error` context now carries `reason` and `expected` in
+  addition to `requires_settings`. `expected: true` covers the user-setting /
+  device-locale conditions (system dictation off, speech/microphone permission
+  denied, on-device locale unavailable); `expected: false` stays actionable.
+- `runtime.biometric_unlock_failed` with summary `User interaction required.`
+  is `LAError.notInteractive` (the prompt could not be presented), not a user
+  cancel. It is deferred and retried on the next active scene instead of being
+  reported as a failure.
+- `auth.hosted_agent_unauthorized` is only reported for a signed-in account
+  key; a signed-out 401 still renders the sign-in state but is not an error.
+- `crash.metrickit_crash` rows from Build 21 predate the Build 24 crash-stack
+  capture; the Build 25 BG refresh actor-isolation fix is the attribution. See
+  [AUDIT-2026-12-23-telemetry-triage.md](AUDIT-2026-12-23-telemetry-triage.md).

@@ -53,6 +53,11 @@ public final class HostedAgentStore {
     @ObservationIgnored public var onTurnCompleted: (@MainActor @Sendable (_ agentName: String, _ turnID: String) -> Void)?
     @ObservationIgnored public var onApprovalRequested: (@MainActor @Sendable (_ agentName: String, _ approval: HostedAgentApproval) -> Void)?
     @ObservationIgnored public var onTelemetryError: (@MainActor (_ category: ZDRTelemetryCategory, _ errorCode: String, _ summary: String, _ context: [String: ZDRTelemetryContextValue]) -> Void)?
+    /// Whether the app is signed in with a ZDR.sh account session. The hosted
+    /// agent routes authenticate with that session; when this is false a 401
+    /// is the expected signed-out state and must not be reported as an auth
+    /// failure.
+    @ObservationIgnored public var isSignedInWithAccountKey = true
     /// Wired by the coordinator so the "Alerts on this device" toggle writes
     /// the coordinator's notification preferences (the real delivery gate)
     /// instead of asking this store's notifier for authorization. `nil` keeps
@@ -1416,6 +1421,7 @@ public final class HostedAgentStore {
                 context["code"] = .string(code)
             }
             if agentError.kind == .notSignedIn {
+                guard isSignedInWithAccountKey else { return }
                 onTelemetryError(
                     .auth,
                     "auth.hosted_agent_unauthorized",

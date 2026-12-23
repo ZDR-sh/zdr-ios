@@ -32,6 +32,43 @@ public enum ZDRVoiceDictationError: Error, LocalizedError, Sendable, Equatable {
         }
     }
 
+    /// Stable, privacy-safe classification for telemetry triage. It separates
+    /// the expected user-setting / device-locale conditions (dictation off in
+    /// iOS Settings, permission denied, on-device model unavailable) from
+    /// failures that may indicate a real capture/recognition bug.
+    public var telemetryReason: String {
+        switch self {
+        case .speechPermissionDenied:
+            return "speech_permission_denied"
+        case .microphonePermissionDenied:
+            return "microphone_permission_denied"
+        case .onDeviceRecognitionUnavailable:
+            return "on_device_unavailable"
+        case .audioSessionFailed:
+            return "audio_session_failed"
+        case .recognitionFailed(let reason):
+            return Self.isSystemDictationDisabledReason(reason)
+                ? "system_dictation_disabled"
+                : "recognition_failed"
+        case .cancelled:
+            return "cancelled"
+        }
+    }
+
+    /// True when the failure is an expected user-setting or device-locale
+    /// condition that the user can resolve (or that the device simply does not
+    /// support), not a defect in the dictation pipeline.
+    public var isExpectedUserCondition: Bool {
+        switch self {
+        case .speechPermissionDenied, .microphonePermissionDenied, .onDeviceRecognitionUnavailable:
+            return true
+        case .recognitionFailed(let reason):
+            return Self.isSystemDictationDisabledReason(reason)
+        case .audioSessionFailed, .cancelled:
+            return false
+        }
+    }
+
     public var errorDescription: String? {
         switch self {
         case .speechPermissionDenied:

@@ -2688,7 +2688,11 @@ public final class HarnessCoordinator {
                         category: .tool,
                         errorCode: "tool.voice_dictation_error",
                         summary: mapped.localizedDescription,
-                        context: ["requires_settings": .bool(mapped.requiresSettingsPermission)]
+                        context: [
+                            "requires_settings": .bool(mapped.requiresSettingsPermission),
+                            "reason": .string(mapped.telemetryReason),
+                            "expected": .bool(mapped.isExpectedUserCondition)
+                        ]
                     )
                 }
             }
@@ -6861,6 +6865,7 @@ public final class HarnessCoordinator {
     public func hostedAgentStore() -> HostedAgentStore {
         let key = resolvedRedactionAPIKey() ?? ""
         if let hostedAgentStoreStorage, hostedAgentStoreKey == key {
+            hostedAgentStoreStorage.isSignedInWithAccountKey = isCloudSignedIn
             return hostedAgentStoreStorage
         }
         hostedAgentStoreStorage?.resetForBurn()
@@ -6876,6 +6881,7 @@ public final class HarnessCoordinator {
             approvalAuthorizer: makeHostedAgentApprovalAuthorizer(),
             approvalDecisionInbox: hostedAgentApprovalDecisionInbox
         )
+        store.isSignedInWithAccountKey = isCloudSignedIn
         wireHostedAgentNotifications(on: store)
         hostedAgentStoreStorage = store
         hostedAgentStoreKey = key
