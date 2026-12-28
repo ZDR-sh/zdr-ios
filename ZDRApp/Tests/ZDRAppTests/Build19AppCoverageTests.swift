@@ -175,69 +175,6 @@ private final class B19AppMockVoiceEngine: ZDRVoiceDictationEngine, @unchecked S
     }
 }
 
-private final class B19AppMockHostedTransport: HostedAgentTransport, @unchecked Sendable {
-    func fetchHome() async throws -> HostedAgentHome {
-        HostedAgentHome(
-            agent: HostedAgent(
-                id: "ag-b19",
-                name: "Desk",
-                purpose: "Daily work",
-                state: .ready,
-                billingSuspended: false,
-                kind: "openclaw",
-                health: .healthy,
-                lastCheckedAt: nil
-            ),
-            product: HostedAgentProduct(feeEUR: "0.00", period: "month", model: "gpt-5"),
-            kinds: [HostedAgentKind(id: "openclaw", name: "OpenClaw", summary: "", available: true)]
-        )
-    }
-    func createAgent(name: String, purpose: String) async throws -> HostedAgentHome {
-        try await fetchHome()
-    }
-    func setPaused(agentID: String, paused: Bool) async throws -> HostedAgentState {
-        paused ? .paused : .ready
-    }
-    func rebuild(agentID: String, note: String) async throws -> HostedAgentHome {
-        try await fetchHome()
-    }
-    func deleteAgent(agentID: String) async throws {}
-    func bindConversation(agentID: String) async throws -> HostedAgentConversation {
-        HostedAgentConversation(conversationID: "conv-b19")
-    }
-    func fetchMessages(conversationID: String, after sequence: Int?) async throws -> HostedAgentMessagePage {
-        HostedAgentMessagePage(messages: [], hasMore: false)
-    }
-    func decideApproval(
-        agentID: String,
-        approvalID: String,
-        decision: HostedAgentApprovalDecision
-    ) async throws -> HostedAgentApproval {
-        HostedAgentApproval(id: approvalID, state: decision == .allow ? .approved : .denied)
-    }
-    func fetchRuns(agentID: String) async throws -> HostedAgentRunList {
-        HostedAgentRunList(runs: [])
-    }
-    func fetchTransitions(agentID: String) async throws -> [HostedAgentTransition] { [] }
-    func turn(
-        agentID: String,
-        conversationID: String,
-        model: String,
-        turnID: String,
-        text: String
-    ) async -> HostedAgentTurnStream {
-        HostedAgentTurnStream(
-            events: AsyncThrowingStream<HostedAgentTurnEvent, Error> { c in
-                c.yield(.text("Done"))
-                c.yield(.done)
-                c.finish()
-            },
-            cancellation: {}
-        )
-    }
-    func resetSessionForBurn() async {}
-}
-
 // MARK: - Build 19 Comprehensive App Coverage Suite
 
 @Suite("Build 19 App Coverage", .serialized)
@@ -986,7 +923,7 @@ struct Build19AppCoverageTests {
     // MARK: 5. Onboarding, HostedAgent (Dictation + Morphing Composer), DeviceLogin, Pairing, Approval, Lightbox, CreateSandbox, UpdateGate, SessionChanges
 
     @MainActor
-    @Test("Onboarding, HostedAgent dictation & morphing composer, DeviceLogin, Pairing, Approval, Lightbox, CreateSandbox, UpdateGate & SessionChanges actions")
+    @Test("Onboarding, DeviceLogin, Pairing, Approval, Lightbox, CreateSandbox, UpdateGate & SessionChanges actions")
     func remainingFeatureViewsActions() async throws {
         let coord = makeCoordinator(scene: .canvasStreamingTools)
 
@@ -1014,107 +951,7 @@ struct Build19AppCoverageTests {
         onboarding.handleGoToConnect()
         onboarding.handleSkipToApp()
 
-        // HostedAgentView + HostedAgentVoiceDictationController pause/resume/discard/send/language + morphing composer
-        let haSuite = "sh.zdr.b19.ha.\(UUID().uuidString)"
-        let haDefaults = UserDefaults(suiteName: haSuite)!
-        defer { haDefaults.removePersistentDomain(forName: haSuite) }
-
-        let store = HostedAgentStore(transport: B19AppMockHostedTransport(), notifier: NoOpHostedAgentNotifier())
-        await store.refreshAll()
-        let dictation = HostedAgentVoiceDictationController(
-            engine: B19AppMockVoiceEngine(),
-            userDefaults: haDefaults,
-            candidatesProvider: { _ in [Locale(identifier: "en-US"), Locale(identifier: "it-IT")] }
-        )
-        dictation.loadAvailableVoiceLanguagesIfNeeded()
-        try? await Task.sleep(nanoseconds: 50_000_000)
-        #expect(!dictation.languageBadgeLabel.isEmpty)
-        dictation.toggle(into: store)
-        let startedDictation = await waitUntil { dictation.isDictating && store.draft.contains("Ciao") }
-        #expect(startedDictation)
-        dictation.togglePause(into: store)
-        let pausedDictation = await waitUntil { dictation.isPaused && !dictation.isDictating }
-        #expect(pausedDictation)
-        #expect(store.draft.contains("Ciao"))
-        dictation.resume(into: store)
-        let resumedDictation = await waitUntil { dictation.isDictating && !dictation.isPaused }
-        #expect(resumedDictation)
-        dictation.setLanguage(.fixed("it-IT"), into: store)
-        dictation.setLanguage(.automatic, into: store)
-        await dictation.sendDictatedDraft(into: store)
-        #expect(!dictation.isDictating && !dictation.isPaused)
-        dictation.discard(into: store)
-
-        let haView = HostedAgentView(
-            store: store,
-            onRequestSignIn: {},
-            disableKeyboardLearning: true,
-            initialSystemNotificationAuth: .denied,
-            initialDictation: dictation
-        )
-        // Render both empty composer (micButton) and populated composer (appendMicButton + sendButton)
-        store.draft = ""
-        renderInLiveWindow(NavigationStack { haView })
-        store.draft = "Check build"
-        renderInLiveWindow(VStack {
-            NavigationStack { haView }
-            haView.rebuildConfirmationActions
-            haView.deleteConfirmationActions
-        })
         var openedFeatureURLs: [URL] = []
-        haView.openValidatedExternalURL(URL(string: "https://zdr.sh")!, urlOpener: { openedFeatureURLs.append($0) })
-        haView.openValidatedExternalURL(URL(string: "http://insecure.example.com")!, urlOpener: { openedFeatureURLs.append($0) })
-        haView.handleOpenAppSettings(urlOpener: { openedFeatureURLs.append($0) })
-        haView.handleDismissDictationError()
-        haView.handleSelectVoiceLanguage("it-IT")
-        haView.handleSelectVoiceLanguage("auto")
-        haView.handleToggleDictationPause()
-        haView.handleDiscardDictation()
-        haView.handleSendDictatedDraft()
-        haView.handleStopDictation()
-        haView.handleToggleDictation()
-        haView.handlePrimaryComposerAction()
-        haView.handleRetryFailedMessage("Retry me")
-        haView.handleConfirmRebuild()
-        haView.handleConfirmDelete()
-        haView.handleStopActiveRun()
-        haView.handleRefreshAll()
-        haView.handleSetPaused(true)
-
-        let createView = HostedAgentCreateView(isWorking: false) { _, _ in }
-        renderInLiveWindow(createView)
-        createView.handleCreate()
-
-        let approvalObj = HostedAgentApproval(
-            id: "ap-1",
-            runID: "r1",
-            tool: "shell",
-            effect: "write",
-            summary: "Run migration",
-            command: "migrate",
-            state: .pending
-        )
-        var decided: HostedAgentApprovalDecision?
-        let approvalRow = HostedAgentApprovalRow(approval: approvalObj, isResolving: false) { decided = $0 }
-        renderInLiveWindow(approvalRow)
-        approvalRow.handleAllowDecision()
-        #expect(decided == .allow)
-        approvalRow.handleDenyDecision()
-        #expect(decided == .deny)
-
-        let haMsg = HostedAgentMessage(id: "m1", role: .assistant, text: "Answer", state: .completed)
-        let msgRow = HostedAgentMessageRow(message: haMsg, onOpenSafeURL: { _ in }, onRetry: nil)
-        renderInLiveWindow(VStack {
-            msgRow
-            msgRow.userMessageContextMenu
-            msgRow.assistantMessageContextMenu
-        })
-        msgRow.handleCopyText()
-
-        let runsView = HostedAgentRunsView(store: store)
-        renderInLiveWindow(NavigationStack { runsView })
-        runsView.handleStopRunFromList()
-        await runsView.handleRefreshRuns()
 
         // DeviceLoginSheetView & ManualAPIKeySheetView
         let deviceLogin = DeviceLoginSheetView(coordinator: coord)
@@ -1216,7 +1053,7 @@ struct Build19AppCoverageTests {
         })
         #expect(!updateGate.updateURL.absoluteString.isEmpty)
         updateGate.handleOpenUpdateURL(urlOpener: { openedFeatureURLs.append($0) })
-        #expect(openedFeatureURLs.count >= 5)
+        #expect(openedFeatureURLs.count >= 3)
         updateGate.handleConfirmBurnAllLocalData()
 
         // SessionChangesSheetView
@@ -1412,8 +1249,8 @@ struct Build19AppCoverageTests {
     @MainActor
     @Test("Local notification router delivers general routes and ignores retired hosted Agent actions")
     func notificationRouterLockAndRouting() {
-        let router = HostedAgentNotificationRouter()
-        let categories = HostedAgentNotificationRouter.allNotificationCategories()
+        let router = ZDRNotificationRouter()
+        let categories = ZDRNotificationRouter.allNotificationCategories()
         #expect(categories.count == 5)
         #expect(!categories.contains(where: { $0.identifier == LocalHostedAgentNotifier.approvalCategory }))
         #expect(!categories.contains(where: { $0.identifier == LocalHostedAgentNotifier.runCategory }))
@@ -1423,8 +1260,8 @@ struct Build19AppCoverageTests {
         let receivedDecisions = OSAllocatedUnfairLock<[String]>(initialState: [])
         let receivedOpenAgent = OSAllocatedUnfairLock<Int>(initialState: 0)
 
-        let tok1 = nc.addObserver(forName: HostedAgentNotificationRouter.routeNotification, object: nil, queue: nil) { note in
-            if let r = note.userInfo?[HostedAgentNotificationRouter.routeKey] as? ZDRNotificationRoute {
+        let tok1 = nc.addObserver(forName: ZDRNotificationRouter.routeNotification, object: nil, queue: nil) { note in
+            if let r = note.userInfo?[ZDRNotificationRouter.routeKey] as? ZDRNotificationRoute {
                 receivedRoutes.withLock { $0.append(r) }
             }
         }

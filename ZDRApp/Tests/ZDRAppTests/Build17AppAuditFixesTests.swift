@@ -1546,16 +1546,6 @@ struct Build17AppAuditFixesTests {
         ]
         renderInLiveWindow(RootAgentView(coordinator: emptyStreamCoord), colorScheme: .dark)
 
-        // 3. HostedAgentSheetView with ScrollViewReader bottom anchor & onRequestSignIn
-        let hostedCoord = makeCoordinator(scene: .hostedAgent)
-        let hostedStore = hostedCoord.hostedAgentStore()
-        renderInLiveWindow(
-            HostedAgentSheetView(store: hostedStore, onRequestSignIn: {}),
-            size: CGSize(width: 393, height: 1200),
-            colorScheme: .dark,
-            runLoopSeconds: 0.08
-        )
-
         // 4. SettingsSheetView async voice languages .task + fixed language selection
         let settingsCoord = makeCoordinator(scene: .settings)
         settingsCoord.setVoiceLanguage(.fixed("en-US"))

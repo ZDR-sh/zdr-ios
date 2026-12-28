@@ -41,7 +41,6 @@ public enum ActiveCoordinatorSheet: Identifiable, Sendable, Equatable, Hashable 
     case createCloudSandbox
     case hostedAgent
     case accountHub
-    case admin
 
     public var id: String {
         switch self {
@@ -54,7 +53,6 @@ public enum ActiveCoordinatorSheet: Identifiable, Sendable, Equatable, Hashable 
         case .createCloudSandbox: "createCloudSandbox"
         case .hostedAgent: "hostedAgent"
         case .accountHub: "accountHub"
-        case .admin: "admin"
         }
     }
 }
@@ -659,7 +657,6 @@ public enum ZDRQAScene: String, Sendable, CaseIterable {
     case hostedAgent = "hosted-agent"
     case accountHub = "account-hub"
     case appUpdateRequired = "app-update-required"
-    case admin = "admin"
 
     public static func fromArguments(_ arguments: [String] = ProcessInfo.processInfo.arguments) -> ZDRQAScene? {
         #if DEBUG
@@ -1124,9 +1121,7 @@ public final class HarnessCoordinator {
     public var cloudAuthState: CloudAuthState = .signedOut
     public var cloudAuthError: String?
     public var accountBalanceEur: Double?
-    public private(set) var accountProfile: ZdrAccountProfile? {
-        didSet { syncTelemetryPolicy() }
-    }
+    public private(set) var accountProfile: ZdrAccountProfile?
     public private(set) var usageSummary: ZdrUsageSummary?
     public var cloudBetaEnabled: Bool = false
     public var cloudBetaStatus: CloudBetaStatus?
@@ -1139,9 +1134,9 @@ public final class HarnessCoordinator {
     public var cloudSandboxOperationError: String? {
         didSet {
             if let message = cloudSandboxOperationError, !message.isEmpty {
-                recordTelemetryError(
+                recordError(
                     category: .tool,
-                    errorCode: "tool.sandbox_operation_failed",
+                    errorType: "tool.sandbox_operation_failed",
                     summary: "Cloud sandbox operation failed"
                 )
             }
@@ -1343,17 +1338,14 @@ public final class HarnessCoordinator {
     /// such as `ZDRMarkdownCache.shared.clearAll()` with zero RAM residue.
     @ObservationIgnored
     public var onVaultBurned: (@MainActor () -> Void)?
-    public var onAdminAuthorizationChanged: (@MainActor (Bool) -> Void)?
-    public private(set) var isAdminAuthorized: Bool = false
-
-    /// Hides even the operator sign-in entry when the signed-in account explicitly reports
-    /// a non-admin staff role (`user`, `support`, or `viewer`).
-    public var canShowOperatorSignIn: Bool {
+    /// True when the signed-in account reports an owner/admin platform role.
+    /// Used only to decide whether to offer the web admin console link.
+    public var isCloudAdminAccount: Bool {
         guard let rawRole = accountProfile?.role?.trimmingCharacters(in: .whitespacesAndNewlines),
               !rawRole.isEmpty else {
-            return true
+            return false
         }
-        return AdminRole(rawRole: rawRole).isAdminCapable
+        return ["owner", "admin"].contains(rawRole.lowercased())
     }
 
     public var isCloudSignedIn: Bool {
@@ -1532,20 +1524,13 @@ public final class HarnessCoordinator {
     public var disableKeyboardLearning: Bool = true {
         didSet { savePreferences() }
     }
-    public var telemetryEnabled: Bool = true {
+    /// Optional error-only diagnostics, default OFF. Beta/account policy can
+    /// never force this on; only the user's Settings toggle controls it.
+    public var errorReportingEnabled: Bool = false {
         didSet {
-            telemetryReporter.isUserEnabled = telemetryEnabled
+            errorReporter.isEnabled = errorReportingEnabled
             savePreferences()
         }
-    }
-    private var deviceLoginTelemetryRequired: Bool = false {
-        didSet { syncTelemetryPolicy() }
-    }
-    public var isTelemetryRequiredByPolicy: Bool {
-        accountProfile?.telemetryRequired == true || deviceLoginTelemetryRequired
-    }
-    public var isTelemetryEffectivelyEnabled: Bool {
-        isTelemetryRequiredByPolicy || telemetryEnabled
     }
 
     // MARK: - Computed Presentation Helpers
@@ -1719,7 +1704,7 @@ public final class HarnessCoordinator {
     private let bonjourDiscovery: BonjourHarnessDiscovery
     private let networkPathMonitor: any RemoteNetworkPathMonitoring
     private let cloudTransport: ZDRCloudTransport
-    public let telemetryReporter: ZDRClientTelemetryReporter
+    public let errorReporter: ZDRErrorReporter
     private let customImageGenerator: (any ZDRImageGenerating)?
     private let svgRasterizer: ZDRCloudImageGenerator.SVGRasterizer
     private let voiceDictationEngine: any ZDRVoiceDictationEngine
@@ -1741,13 +1726,7 @@ public final class HarnessCoordinator {
     @ObservationIgnored private var vaultBurnGeneration: UInt64 = 0
     @ObservationIgnored private var cloudAuthGeneration: UInt64 = 0
     @ObservationIgnored private var isDeviceLoginPollInFlight: Bool = false
-    @ObservationIgnored private let telemetryTokenBox = OSAllocatedUnfairLock<String?>(initialState: nil)
-    @ObservationIgnored private var redactionAPIKeySnapshot: String? {
-        didSet {
-            let snapshot = redactionAPIKeySnapshot
-            telemetryTokenBox.withLock { $0 = snapshot }
-        }
-    }
+    @ObservationIgnored private var redactionAPIKeySnapshot: String?
     @ObservationIgnored private var hasLoadedRedactionAPIKeySnapshot: Bool = false
     @ObservationIgnored private var isSceneActive: Bool = true
     @ObservationIgnored private var hasBootstrapped: Bool = false
@@ -1764,7 +1743,6 @@ public final class HarnessCoordinator {
     }
     @ObservationIgnored private var hostedAgentStoreKey: String?
     @ObservationIgnored private let hostedAgentApprovalDecisionInbox: HostedAgentApprovalDecisionInbox
-    @ObservationIgnored internal var adminStoreStorage: AdminStore?
     @ObservationIgnored private var cachedVoiceLanguages: [ZDRVoiceLanguageOption]?
     @ObservationIgnored private var deliveredNotificationDedupKeys: Set<String> = []
 
@@ -1837,7 +1815,7 @@ public final class HarnessCoordinator {
         preferredLanguagesProvider: (@Sendable () -> [String])? = nil,
         supportedVoiceLocalesProvider: (@Sendable () -> Set<Locale>?)? = nil,
         voiceLanguageOptionsProvider: (@Sendable () -> [ZDRVoiceLanguageOption])? = nil,
-        telemetryReporter: ZDRClientTelemetryReporter? = nil
+        errorReporter: ZDRErrorReporter? = nil
     ) {
         self.keychain = keychain
         self.userDefaults = userDefaults
@@ -1880,23 +1858,14 @@ public final class HarnessCoordinator {
             resolvedCloudTransport = try! ZDRCloudTransport()
         }
         self.cloudTransport = resolvedCloudTransport
-        let resolvedTelemetryReporter: ZDRClientTelemetryReporter
-        if let telemetryReporter {
-            resolvedTelemetryReporter = telemetryReporter
-        } else {
-            let tokenBox = self.telemetryTokenBox
-            resolvedTelemetryReporter = ZDRClientTelemetryReporter(
-                transport: ZDRHTTPTelemetryTransport(apiOrigin: resolvedCloudTransport.origin),
-                tokenProvider: { tokenBox.withLock { $0 } }
-            )
-        }
-        self.telemetryReporter = resolvedTelemetryReporter
+        let resolvedErrorReporter = errorReporter ?? ZDRErrorReporter()
+        self.errorReporter = resolvedErrorReporter
         self.persistenceQueue = SessionVaultPersistenceQueue(
             localVault: self.localVault,
             onWriteFailure: {
-                resolvedTelemetryReporter.record(
+                resolvedErrorReporter.record(
+                    errorType: "runtime.vault_save_failed",
                     category: .runtime,
-                    errorCode: "runtime.vault_save_failed",
                     summary: "Encrypted local vault persistence failed"
                 )
             }
@@ -1911,8 +1880,7 @@ public final class HarnessCoordinator {
         )
 
         loadPreferences()
-        self.telemetryReporter.isUserEnabled = telemetryEnabled
-        syncTelemetryPolicy()
+        self.errorReporter.isEnabled = errorReportingEnabled
 
         #if DEBUG
         if let qaScene = ZDRQAScene.fromArguments() {
@@ -1939,8 +1907,7 @@ public final class HarnessCoordinator {
         async let localHarnesses: Void = reloadPairedHarnesses()
         async let localSessions: Void = restoreLocalSessionsIfPermitted()
         async let cloudRestore: Void = restoreCloudSessionFromKeychain()
-        async let adminRestore: Void = restoreAdminSessionIfStored()
-        _ = await (localHarnesses, localSessions, cloudRestore, adminRestore)
+        _ = await (localHarnesses, localSessions, cloudRestore)
 
         migrateExistingUserOnboardingIfNeeded(includeAsyncRestoredState: true)
         updateBonjourDiscoveryState()
@@ -1975,7 +1942,6 @@ public final class HarnessCoordinator {
             }
         }
         updateBonjourDiscoveryState()
-        adminStoreStorage?.setSceneActive(isActive)
     }
 
     /// Flushes any debounced off-MainActor encrypted vault writes immediately (e.g. on `.background`).
@@ -2684,15 +2650,10 @@ public final class HarnessCoordinator {
                 if mapped != .cancelled {
                     self.dictationError = mapped.localizedDescription
                     self.dictationErrorRequiresSettings = mapped.requiresSettingsPermission
-                    self.recordTelemetryError(
+                    self.recordError(
                         category: .tool,
-                        errorCode: "tool.voice_dictation_error",
-                        summary: mapped.localizedDescription,
-                        context: [
-                            "requires_settings": .bool(mapped.requiresSettingsPermission),
-                            "reason": .string(mapped.telemetryReason),
-                            "expected": .bool(mapped.isExpectedUserCondition)
-                        ]
+                        errorType: "tool.voice_dictation_error",
+                        summary: mapped.localizedDescription
                     )
                 }
             }
@@ -3196,11 +3157,10 @@ public final class HarnessCoordinator {
                         : clean
                 }
                 if (error as? ZDRImageGenerationError) != .cancelled {
-                    self.recordTelemetryError(
+                    self.recordError(
                         category: .tool,
-                        errorCode: "tool.image_generation_failed",
-                        summary: "Image generation failed",
-                        context: ["style": .string(style.rawValue)]
+                        errorType: "tool.image_generation_failed",
+                        summary: "Image generation failed"
                     )
                 }
                 if let mIdx = self.messages.firstIndex(where: { $0.id == messageID }),
@@ -6707,11 +6667,10 @@ public final class HarnessCoordinator {
         case .slowDown(let newInterval):
             interval = max(Double(newInterval), interval)
             return false
-        case .approved(let apiKey, let accountName, _, _, let telemetryRequired):
+        case .approved(let apiKey, let accountName, _, _):
             activeDeviceLoginCode = nil
             activeDeviceLoginExpiresAt = nil
             cloudAuthError = nil
-            deviceLoginTelemetryRequired = (telemetryRequired == true)
             try await completeCloudSignIn(apiKey: apiKey, fallbackName: accountName)
             return true
         case .denied:
@@ -6839,7 +6798,6 @@ public final class HarnessCoordinator {
         cloudAuthState = .signedOut
         cloudAuthError = nil
         accountBalanceEur = nil
-        deviceLoginTelemetryRequired = false
         clearHostedAgentStateAndCookies()
         cloudBetaStatus = nil
         cloudBetaEnabled = false
@@ -6856,7 +6814,7 @@ public final class HarnessCoordinator {
         }
         if case .cloudSandboxDetail = activeSheet {
             activeSheet = nil
-        } else if activeSheet == .createCloudSandbox || activeSheet == .admin {
+        } else if activeSheet == .createCloudSandbox {
             activeSheet = nil
         }
     }
@@ -6892,90 +6850,6 @@ public final class HarnessCoordinator {
         hostedAgentStoreStorage = store
         hostedAgentStoreKey = key
         return store
-    }
-
-    /// Isolated interactive admin console store backed by `ZDRKeychainService.adminSession`.
-    /// Never shares cookies, bearer tokens, or sessions with `HostedAgentHTTPTransport`.
-    public func adminStore() -> AdminStore {
-        if let adminStoreStorage {
-            return adminStoreStorage
-        }
-        let sessionStore = AdminSessionStore(keychain: keychain, userDefaults: userDefaults)
-        let transport = try! AdminHTTPTransport(
-            appOrigin: cloudTransport.accountOrigin,
-            sessionStore: sessionStore,
-            allowLoopbackForTesting: cloudTransport.allowsLoopbackForTesting
-        )
-        let store = AdminStore(transport: transport, sessionStore: sessionStore)
-        store.setSceneActive(isSceneActive)
-        store.onAuthorizationChanged = { [weak self] authorized in
-            guard let self else { return }
-            self.isAdminAuthorized = authorized
-            if !authorized && self.activeSheet == .admin {
-                self.activeSheet = nil
-            }
-            self.onAdminAuthorizationChanged?(authorized)
-        }
-        store.onEventNotification = { [weak self] event in
-            guard let self, self.isAdminAuthorized else { return }
-            self.notifyIfEligible(
-                .adminEvent(
-                    id: event.id,
-                    kind: event.kind.rawValue,
-                    severity: event.severity,
-                    title: event.title,
-                    detail: event.detail,
-                    amountEur: event.amountEur,
-                    rail: event.rail
-                ),
-                requireBackground: false
-            )
-        }
-        adminStoreStorage = store
-        return store
-    }
-
-    /// Restores a previously stored interactive admin session only if cookies are present
-    /// in the dedicated admin Keychain service, performing zero network calls for regular users.
-    public func restoreAdminSessionIfStored() async {
-        guard !isRunningQAScene else { return }
-        let sessionStore = AdminSessionStore(keychain: keychain, userDefaults: userDefaults)
-        guard sessionStore.loadCredentials() != nil else { return }
-        await adminStore().restoreSessionIfAvailable()
-    }
-
-    /// Executes one `BGAppRefreshTask` event poll strictly when an interactive admin session exists.
-    @discardableResult
-    public func pollAdminEventsInBackground() async -> Bool {
-        let sessionStore = AdminSessionStore(keychain: keychain, userDefaults: userDefaults)
-        guard sessionStore.loadCredentials() != nil else { return false }
-        return await adminStore().pollEventsInBackground(
-            deliverer: notificationDeliverer,
-            preferences: notificationPreferences
-        )
-    }
-
-    /// True while an interactive admin session is still stored (including after
-    /// a transient background-poll failure). Used by the app to reschedule the
-    /// next BGAppRefresh instead of cancelling the chain on a cold launch.
-    public func hasStoredAdminSession() -> Bool {
-        AdminSessionStore(keychain: keychain, userDefaults: userDefaults).loadCredentials() != nil
-    }
-
-    /// Uploads the APNs device token after an admin session is verified so the
-    /// gateway can push sale/deposit alerts even while the app is suspended.
-    @discardableResult
-    public func registerAdminPushDevice(
-        token: String,
-        environment: String,
-        deviceName: String?
-    ) async -> Bool {
-        guard isAdminAuthorized else { return false }
-        return await adminStore().registerPushDevice(
-            token: token,
-            environment: environment,
-            deviceName: deviceName
-        )
     }
 
     /// True when a signed-in cloud account has notifications enabled and has
@@ -7079,12 +6953,11 @@ public final class HarnessCoordinator {
                 requireBackground: false
             )
         }
-        store.onTelemetryError = { [weak self] category, errorCode, summary, context in
-            self?.recordTelemetryError(
+        store.onTelemetryError = { [weak self] category, errorCode, summary in
+            self?.recordError(
                 category: category,
-                errorCode: errorCode,
-                summary: summary,
-                context: context
+                errorType: errorCode,
+                summary: summary
             )
         }
     }
@@ -7141,30 +7014,6 @@ public final class HarnessCoordinator {
         syncHostedAgentNotificationPreference()
     }
 
-    /// The first time an admin session is verified on this install, opt into
-    /// sale/deposit/admin alerts (requesting system notification permission if
-    /// it has not been asked yet). A later explicit choice in Settings is never
-    /// overwritten: the one-time marker is persisted before any prompt.
-    public func enableAdminAlertsOnFirstAuthorization() async {
-        guard !isRunningQAScene else { return }
-        guard !userDefaults.bool(forKey: PrefKey.adminAlertsAutoEnabled) else { return }
-        if notificationAuthorizationState == .notDetermined {
-            await setNotificationsEnabled(true)
-        }
-        guard notificationAuthorizationState.canDeliverLocally else { return }
-        var updated = notificationPreferences
-        updated.isEnabled = true
-        updated.notifyOnAdminEvents = true
-        if updated != notificationPreferences {
-            notificationPreferences = updated
-        }
-        // Only consume the one-time opt-in once permission actually allows
-        // delivery. If the prompt was denied, leave the marker unset so that
-        // granting permission later in iOS Settings still turns admin alerts on;
-        // after this marker is set, a later explicit in-app choice is respected.
-        userDefaults.set(true, forKey: PrefKey.adminAlertsAutoEnabled)
-    }
-
     internal func notifyIfEligible(
         _ event: ZDRAppNotificationEvent,
         requireBackground: Bool = true
@@ -7216,11 +7065,10 @@ public final class HarnessCoordinator {
             applyEvaluatedReleaseManifest(manifest, currentVersion: currentVersion, now: now, notify: true)
         } catch {
             // Fail-open on transport/fetcher error; surface calm message only on manual force check.
-            recordTelemetryError(
+            recordError(
                 category: .updater,
-                errorCode: "updater.manifest_fetch_failed",
-                summary: "Release manifest fetch failed",
-                context: ["forced": .bool(force)]
+                errorType: "updater.manifest_fetch_failed",
+                summary: "Release manifest fetch failed"
             )
             if force {
                 let redacted = SecretScanner.redact(error.localizedDescription).redacted
@@ -7342,14 +7190,6 @@ public final class HarnessCoordinator {
         hostedAgentStoreStorage?.resetForBurn()
         hostedAgentStoreStorage = nil
         hostedAgentStoreKey = nil
-        let wasAdmin = isAdminAuthorized
-        adminStoreStorage?.resetForBurn()
-        adminStoreStorage = nil
-        AdminSessionStore(keychain: keychain, userDefaults: userDefaults).clearAll()
-        isAdminAuthorized = false
-        if wasAdmin {
-            onAdminAuthorizationChanged?(false)
-        }
         accountProfile = nil
         usageSummary = nil
         Self.purgeZDRCookies(in: .shared)
@@ -8007,8 +7847,7 @@ public final class HarnessCoordinator {
         sandboxWorkspaceFilesCache.removeAll()
         redactionAPIKeySnapshot = nil
         hasLoadedRedactionAPIKeySnapshot = false
-        deviceLoginTelemetryRequired = false
-        telemetryReporter.resetForBurn()
+        errorReporter.resetForBurn()
         clearHostedAgentStateAndCookies()
         deliveredNotificationDedupKeys.removeAll()
         let delivererToClear = notificationDeliverer
@@ -8378,103 +8217,47 @@ public final class HarnessCoordinator {
         pairedHarnesses[idx].connectionLabel = "Reconnecting..."
     }
 
-    // MARK: - Privacy-First Client Diagnostics Telemetry
+    // MARK: - Optional Error-Only Diagnostics
 
-    public func recordTelemetryError(
-        category: ZDRTelemetryCategory,
-        errorCode: String,
-        summary: String,
-        context: [String: ZDRTelemetryContextValue] = [:]
+    public func recordError(
+        category: ZDRErrorCategory,
+        errorType: String,
+        summary: String
     ) {
         guard !isRunningQAScene else { return }
-        telemetryReporter.record(
+        errorReporter.record(
+            errorType: errorType,
             category: category,
-            errorCode: errorCode,
-            summary: summary,
-            context: context
+            summary: summary
         )
     }
 
-    private func syncTelemetryPolicy() {
-        telemetryReporter.isRequiredByPolicy = isTelemetryRequiredByPolicy
-    }
-
-    private var telemetryTargetKind: String {
-        switch activeTarget {
-        case .zdrCloud:
-            return "cloud"
-        case .cloudSandbox:
-            return "cloud_sandbox"
-        case .loopback:
-            return "loopback"
-        case .pairedHarness:
-            return "paired_harness"
-        }
-    }
-
     private func recordTransportTelemetry(_ error: Error) {
-        let targetCtx: [String: ZDRTelemetryContextValue] = ["target": .string(telemetryTargetKind)]
         guard let transportError = error as? ZDRTransportError else {
-            recordTelemetryError(
+            recordError(
                 category: .network,
-                errorCode: "network.transport_error",
-                summary: "Transport operation failed",
-                context: targetCtx
+                errorType: "network.transport_error",
+                summary: "Transport operation failed"
             )
             return
         }
         switch transportError {
         case .unauthorized:
-            recordTelemetryError(
-                category: .auth,
-                errorCode: "auth.unauthorized",
-                summary: "Authentication rejected",
-                context: targetCtx
-            )
-        case .rateLimited(let retryAfter):
-            recordTelemetryError(
-                category: .network,
-                errorCode: "network.rate_limited",
-                summary: "Rate limit encountered",
-                context: ["target": .string(telemetryTargetKind), "retry_after_s": .int(Int64(retryAfter))]
-            )
+            recordError(category: .auth, errorType: "auth.unauthorized", summary: "Authentication rejected")
+        case .rateLimited:
+            recordError(category: .network, errorType: "network.rate_limited", summary: "Rate limit encountered")
         case .timeout:
-            recordTelemetryError(
-                category: .network,
-                errorCode: "network.timeout",
-                summary: "Transport request timed out",
-                context: targetCtx
-            )
-        case .serverError(let statusCode):
-            recordTelemetryError(
-                category: .network,
-                errorCode: "network.server_error",
-                summary: "Server returned HTTP error",
-                context: ["target": .string(telemetryTargetKind), "status": .int(Int64(statusCode))]
-            )
+            recordError(category: .network, errorType: "network.timeout", summary: "Transport request timed out")
+        case .serverError:
+            recordError(category: .network, errorType: "network.server_error", summary: "Server returned HTTP error")
         case .zdrRetentionUnverified, .zdrRouteUnavailable:
-            recordTelemetryError(
-                category: .network,
-                errorCode: "network.zdr_verification_failed",
-                summary: "Zero-retention verification failed",
-                context: targetCtx
-            )
+            recordError(category: .network, errorType: "network.zdr_verification_failed", summary: "Zero-retention verification failed")
         case .contextWindowExceeded:
-            recordTelemetryError(
-                category: .network,
-                errorCode: "network.context_window_exceeded",
-                summary: "Context window exceeded",
-                context: targetCtx
-            )
+            recordError(category: .network, errorType: "network.context_window_exceeded", summary: "Context window exceeded")
         case .notConnected, .networkFailure, .insufficientBalance:
             break
         default:
-            recordTelemetryError(
-                category: .network,
-                errorCode: "network.transport_error",
-                summary: "Transport operation failed",
-                context: targetCtx
-            )
+            recordError(category: .network, errorType: "network.transport_error", summary: "Transport operation failed")
         }
     }
 
@@ -8546,9 +8329,8 @@ public final class HarnessCoordinator {
         static let voiceLanguageSelection = "sh.zdr.voiceLanguageSelection"
         static let recentVoiceLocales = "sh.zdr.recentVoiceLocales"
         static let notificationPreferences = "sh.zdr.notificationPreferences"
-        static let adminAlertsAutoEnabled = "sh.zdr.adminAlertsAutoEnabled.v1"
         static let liveActivitiesEnabled = "sh.zdr.liveActivitiesEnabled"
-        static let telemetryEnabled = "sh.zdr.telemetryEnabled"
+        static let errorReportingEnabled = "sh.zdr.errorReporting.enabled"
         static let updateLastCheckedAt = "sh.zdr.appUpdate.lastCheckedAt"
         static let updateLastKnownAppVersion = "sh.zdr.appUpdate.lastKnownAppVersion"
         static let updateFirstObservedVersionKey = "sh.zdr.appUpdate.firstObservedVersionKey"
@@ -8594,8 +8376,8 @@ public final class HarnessCoordinator {
         if userDefaults.object(forKey: PrefKey.liveActivitiesEnabled) != nil {
             liveActivitiesEnabled = userDefaults.bool(forKey: PrefKey.liveActivitiesEnabled)
         }
-        if userDefaults.object(forKey: PrefKey.telemetryEnabled) != nil {
-            telemetryEnabled = userDefaults.bool(forKey: PrefKey.telemetryEnabled)
+        if userDefaults.object(forKey: PrefKey.errorReportingEnabled) != nil {
+            errorReportingEnabled = userDefaults.bool(forKey: PrefKey.errorReportingEnabled)
         }
         if userDefaults.object(forKey: PrefKey.lockWithFaceID) != nil {
             lockWithFaceID = userDefaults.bool(forKey: PrefKey.lockWithFaceID)
@@ -8651,7 +8433,7 @@ public final class HarnessCoordinator {
         userDefaults.set(appearance.rawValue, forKey: PrefKey.appearance)
         userDefaults.set(hapticsEnabled, forKey: PrefKey.hapticsEnabled)
         userDefaults.set(liveActivitiesEnabled, forKey: PrefKey.liveActivitiesEnabled)
-        userDefaults.set(telemetryEnabled, forKey: PrefKey.telemetryEnabled)
+        userDefaults.set(errorReportingEnabled, forKey: PrefKey.errorReportingEnabled)
         userDefaults.set(lockWithFaceID, forKey: PrefKey.lockWithFaceID)
         userDefaults.set(requireBiometricsForHighRisk, forKey: PrefKey.requireBiometricsForHighRisk)
         userDefaults.set(disableKeyboardLearning, forKey: PrefKey.disableKeyboardLearning)
@@ -8852,9 +8634,6 @@ public final class HarnessCoordinator {
         hostedAgentStoreStorage?.resetForBurn()
         hostedAgentStoreStorage = nil
         hostedAgentStoreKey = nil
-        adminStoreStorage?.resetForBurn()
-        adminStoreStorage = nil
-        isAdminAuthorized = false
         accountProfile = nil
         usageSummary = nil
         cloudAuthState = .signedIn(email: "alessandro@zdr.sh", accountName: "alessandro", balanceEur: 24.50)
@@ -9915,87 +9694,6 @@ public final class HarnessCoordinator {
             isUpdateBannerDismissed = false
             activeSheet = nil
 
-        case .admin:
-            activeTarget = .zdrCloud
-            connectionState = .disconnected
-            messages = []
-            let samplePulse = AdminPulseResponse(
-                generatedAt: "2026-12-16T20:00:00Z",
-                window: "24h",
-                rails: AdminRailsStatus(
-                    depositsOpen: true,
-                    moneroOpen: true,
-                    trocadorOpen: true,
-                    anyOpen: true,
-                    moneroHeight: 3_350_000,
-                    moneroDaemon: "node-eu-1",
-                    moneroRateEur: 185.50,
-                    moneroPendingCount: 1
-                ),
-                totals: AdminPulseTotals(
-                    revenue24hEur: 420.00,
-                    cost24hEur: 226.80,
-                    margin24hPct: 46.0,
-                    revenue30dEur: 11_400.00,
-                    cost30dEur: 6_156.00,
-                    margin30dPct: 46.0,
-                    requests24h: 48_200,
-                    errorRate24hPct: 0.2,
-                    activeAccounts: 312,
-                    activeUsers24h: 128,
-                    newAccounts7d: 29,
-                    activeSubscriptions: 94,
-                    runningSandboxes: 14,
-                    prepaidLiabilityEur: 3_820.00
-                ),
-                topUsers: [
-                    AdminTopUser(accountID: "acc-1", accountName: "Acme Lab", ownerEmail: "ops@example.com", planCode: "max", balanceEur: 120.00, spendEur: 84.50, requests: 9_120, tokens: 4_200_000)
-                ],
-                recentSales: [
-                    AdminRecentSale(id: "sale-1", kind: "subscription", rail: "card", status: "settled", amountEur: 50.00, planCode: "pro", accountName: "Acme Lab", ownerEmail: "ops@example.com", createdAt: "2026-12-16T19:45:00Z")
-                ],
-                providerBalances: [
-                    AdminProviderBalance(providerID: "prov-1", name: "Primary", kind: "inference", enabled: true, balanceUSD: 1_250.00, currency: "USD", status: "ok"),
-                    AdminProviderBalance(providerID: "lutheos", name: "Lutheos", kind: "inference", enabled: true, balanceUSD: nil, currency: "USD", status: "unsupported")
-                ],
-                moneroTreasury: AdminMoneroTreasury(balanceXMR: 12.5, unlockedXMR: 11.2, balanceEur: 2_318.75, status: "ok"),
-                warnings: [
-                    AdminWarning(id: "warn-1", severity: "warning", code: "provider_latency", title: "Elevated latency", detail: "One upstream route is slower than baseline.")
-                ],
-                degraded: []
-            )
-            let sampleOverview = AdminOverview(
-                activeAccounts: 312,
-                newAccounts7d: 29,
-                moneroOpen: true,
-                trocadorOpen: true,
-                anyDepositsOpen: true,
-                moneroOpenDeposits: 1,
-                premiumPct: 16.0,
-                targetMarginPct: 46.0,
-                floorMarginPct: 30.0,
-                belowFloorModels: 0,
-                pricingMode: "auto"
-            )
-            let sampleEconomics = AdminEconomics(
-                live: AdminEconomicsLive(usageRevenue30dEur: 11_400.00, upstreamCost30dEur: 6_156.00, contributionMargin30dPct: 46.0, activeSandboxes: 14, fixedOpexExcluded: true),
-                constants: AdminEconomicsConstants(floorPct: 30.0, premiumPct: 16.0, targetMarginPct: 46.0, fixedOpexExcluded: true)
-            )
-            let sampleEvents = [
-                AdminEvent(id: 101, kind: .depositCredited, severity: "info", title: "Deposit credited", detail: "Monero deposit confirmed.", amountEur: 50.00, rail: "monero", accountName: "Acme Lab", createdAt: "2026-12-16T19:50:00Z")
-            ]
-            let sampleCustomers = [
-                AdminCustomerSummary(userID: "usr-1", email: "ops@example.com", name: "Acme Lab", planCode: "max", balanceEur: 120.00, spend30dEur: 410.00, requests30d: 42_000, createdAt: "2026-11-01T10:00:00Z")
-            ]
-            adminStoreStorage = AdminStore.preview(
-                pulse: samplePulse,
-                overview: sampleOverview,
-                economics: sampleEconomics,
-                events: sampleEvents,
-                customers: sampleCustomers
-            )
-            isAdminAuthorized = true
-            activeSheet = .admin
         }
     }
     #endif

@@ -5,7 +5,7 @@
 > **Product Family Alignment:** `zdr.sh` (`visual-system.md` DASH edition), `zdr-desktop/DESIGN.md`, `zdr-cli/DESIGN.md`  
 > **Philosophy:** **Private by default. Local first. Calm by design.** Private AI inference. Zero data retention.  
 > **Surface Mode:** Hybrid **Operate** (remote harness control, high-trust approvals, device pairing) + **Read** (editorial assistant prose, code diffs, collapsible tool traces)  
-> **Scope Doctrine (Build 28):** *ZDR Cloud chat, secure remote control of paired computers, encrypted local history, Cloud Sandboxes, Account Hub, operator console, Live Activities and notifications, all in a calm single-canvas shell with focused sheets.* The separate hosted Agent surface was retired in Build 28; any remaining protocol types are unreachable from the app. The current surface inventory is in Section 4 and evaluated by the same craft rules.
+> **Scope Doctrine (Build 29):** *ZDR Cloud chat, secure remote control of paired computers, encrypted local history, Cloud Sandboxes, Account Hub, Live Activities and notifications, all in a calm single-canvas shell with focused sheets.* The hosted Agent surface was retired in Build 28 and its dead views removed in Build 29. The legacy native admin console was removed in Build 29; owner/admin accounts open the web console at `https://zdr.sh/admin` from Settings in SFSafariViewController. Error reports are optional, default off, error-only, and never forced. The current surface inventory is in Section 4 and evaluated by the same craft rules.
 
 ---
 
@@ -245,7 +245,7 @@ extension View {
 
 ## 4. Screen & Component Inventory (Single Canvas + Focused Sheets; Build 28)
 
-ZDR.sh iOS has **no tab bar**. It is a single-focus conversation canvas supported by focused native sheets. The current `ActiveCoordinatorSheet` routes are `harnessSwitcher`, `pairing`, `sessionDrawer`, `settings`, `approval`, `cloudSandboxDetail`, `createCloudSandbox`, `accountHub`, and `admin`. The retired `hostedAgent` route presents nothing. Every screen follows a formal Design Contract and strictly obeys our Copy & Non-Disclosure Bans (zero crypto jargon, zero em dashes, zero emojis, zero trailing arrows, sentence case).
+ZDR.sh iOS has **no tab bar**. It is a single-focus conversation canvas supported by focused native sheets. The current `ActiveCoordinatorSheet` routes are `harnessSwitcher`, `pairing`, `sessionDrawer`, `settings`, `approval`, `cloudSandboxDetail`, `createCloudSandbox`, and `accountHub`. The retired `hostedAgent` route presents nothing; the native admin sheet was removed and admin access opens the web console. Every screen follows a formal Design Contract and strictly obeys our Copy & Non-Disclosure Bans (zero crypto jargon, zero em dashes, zero emojis, zero trailing arrows, sentence case).
 
 ### 4.1 Screen 1: Main Conversation Canvas
 
@@ -439,7 +439,7 @@ ZDR.sh iOS has **no tab bar**. It is a single-focus conversation canvas supporte
 - **Primary Job:** Manage paired devices, ZDR retention posture, ZDR Cloud account sign-in, and appearance inside a clean native `.insetGrouped` `List` with zero bloat.
 - **Presentation:** Native `.sheet` (`NavigationStack` + `List` `.listStyle(.insetGrouped)`).
 
-**Current Settings groups:** Account & model, Product navigation (Account Hub, Cloud Sandboxes), Paired devices, Privacy & security, Voice & dictation, Notifications, Appearance, and About. The retired hosted Agent row is gone; the initial Build 1 group sketches below remain the design lineage and the shipped list is the source of truth.
+**Current Settings groups:** Account & model, Product navigation (Account Hub, Cloud Sandboxes, and a single `Open admin console` row for owner/admin accounts that opens `https://zdr.sh/admin` in SFSafariViewController), Paired devices, Privacy & security (including the always-editable, default-off `Send error reports` toggle), Voice & dictation, Notifications, Appearance, and About. The retired hosted Agent and native admin console rows are gone; the initial Build 1 group sketches below remain the design lineage and the shipped list is the source of truth.
 1. **Paired devices**
    - Each paired harness row (shows device alias + `"Connected"` / `"Offline"`). Tapping opens minimal detail view (Device name, Connection preference `Automatic` / `Private relay only`, Last seen, and full-width destructive **`Revoke device`** button; swipe-to-revoke also works directly on the list).
    - `"Pair new device"` button row.
@@ -551,5 +551,5 @@ Score each dimension `0-5`:
 - [ ] Any text failing 4.5:1 contrast (3:1 large) in Light Mode, Dark Mode, or Reduce Transparency mode.
 - [ ] Any clipping or overlap under Dynamic Island, home indicator, keyboard, compact `iPhone 17e` width, or `AX2` Dynamic Type.
 - [ ] Any pending Approval Sheet dismissible via accidental background swipe/tap, or High/Critical approval missing server-aligned Hold-to-Confirm (`900 ms` / `1400 ms`).
-- [ ] Management chrome or operational metrics on the reading canvas that duplicate or crowd a dedicated sheet (operator console, Account Hub, Cloud Sandboxes).
+- [ ] Management chrome or operational metrics on the reading canvas that duplicate or crowd a dedicated sheet (Account Hub, Cloud Sandboxes).
 - [ ] Any user-reachable hosted Agent row, tab, onboarding card, settings entry, approval, or notification. The retired surface must stay unreachable.

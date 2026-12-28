@@ -263,8 +263,7 @@ public enum DeviceLoginPollResult: Sendable, Equatable {
         apiKey: String,
         accountName: String,
         baseURL: String,
-        isBeta: Bool? = nil,
-        telemetryRequired: Bool? = nil
+        isBeta: Bool? = nil
     )
     case denied
     case expired

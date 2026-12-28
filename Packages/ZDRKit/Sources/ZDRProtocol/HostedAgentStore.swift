@@ -52,7 +52,7 @@ public final class HostedAgentStore {
 
     @ObservationIgnored public var onTurnCompleted: (@MainActor @Sendable (_ agentName: String, _ turnID: String) -> Void)?
     @ObservationIgnored public var onApprovalRequested: (@MainActor @Sendable (_ agentName: String, _ approval: HostedAgentApproval) -> Void)?
-    @ObservationIgnored public var onTelemetryError: (@MainActor (_ category: ZDRTelemetryCategory, _ errorCode: String, _ summary: String, _ context: [String: ZDRTelemetryContextValue]) -> Void)?
+    @ObservationIgnored public var onTelemetryError: (@MainActor (_ category: ZDRErrorCategory, _ errorType: String, _ summary: String) -> Void)?
     /// Whether the app is signed in with a ZDR.sh account session. The hosted
     /// agent routes authenticate with that session; when this is false a 401
     /// is the expected signed-out state and must not be reported as an auth
@@ -1360,11 +1360,11 @@ public final class HostedAgentStore {
             // dropped when the platform answered.
             turnFailure = message.isEmpty ? code : message
             lastError = turnFailure
+            _ = code
             onTelemetryError?(
                 .network,
                 "network.hosted_agent_error",
-                "Hosted agent turn failed",
-                ["operation": .string("turn_stream"), "code": .string(code)]
+                "Hosted agent turn failed"
             )
 
         case .unsupported:
@@ -1408,41 +1408,17 @@ public final class HostedAgentStore {
     }
 
     private func emitTelemetryError(_ error: Error, operation: String) {
+        _ = operation
         guard let onTelemetryError else { return }
         if let agentError = error as? HostedAgentError {
-            var context: [String: ZDRTelemetryContextValue] = [
-                "operation": .string(operation),
-                "kind": .string(agentError.kind.rawValue)
-            ]
-            if let status = agentError.status {
-                context["status"] = .int(Int64(status))
-            }
-            if let code = agentError.code, !code.isEmpty {
-                context["code"] = .string(code)
-            }
             if agentError.kind == .notSignedIn {
                 guard isSignedInWithAccountKey else { return }
-                onTelemetryError(
-                    .auth,
-                    "auth.hosted_agent_unauthorized",
-                    "Hosted agent unauthorized",
-                    context
-                )
+                onTelemetryError(.auth, "auth.hosted_agent_unauthorized", "Hosted agent unauthorized")
             } else {
-                onTelemetryError(
-                    .network,
-                    "network.hosted_agent_error",
-                    "Hosted agent request failed",
-                    context
-                )
+                onTelemetryError(.network, "network.hosted_agent_error", "Hosted agent request failed")
             }
         } else {
-            onTelemetryError(
-                .network,
-                "network.hosted_agent_error",
-                "Hosted agent operation failed",
-                ["operation": .string(operation)]
-            )
+            onTelemetryError(.network, "network.hosted_agent_error", "Hosted agent operation failed")
         }
     }
 

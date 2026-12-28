@@ -25,13 +25,13 @@ struct SettingsSheetView: View {
     enum SettingsAuthModal: String, Identifiable {
         case deviceLogin
         case apiKey
-        case adminSignIn
 
         var id: String { rawValue }
     }
 
     @State private var showBurnLocalConfirmation = false
     @State private var showSignOutConfirmation = false
+    @State private var showWebAdmin = false
     @State private var harnessPendingRevoke: PairedHarnessStatus?
     @State private var pendingHistoryPolicyDowngrade: SessionHistoryPolicy?
     @State private var didCheckUpdatesUpToDate = false
@@ -171,6 +171,10 @@ struct SettingsSheetView: View {
                 Text(historyDowngradeDialogMessage)
             }
             .sheet(item: $activeAuthModal, content: authModalSheetView)
+            .sheet(isPresented: $showWebAdmin) {
+                ZDRWebAdminView()
+                    .ignoresSafeArea()
+            }
         }
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
@@ -220,19 +224,25 @@ struct SettingsSheetView: View {
             .settingsIconSeparatorInset(iconSeparatorInset)
             .accessibilityIdentifier("settings.accountHubRow")
 
-            if coordinator.isAdminAuthorized {
-                NavigationLink {
-                    AdminConsoleView(store: coordinator.adminStore())
+            if coordinator.isCloudAdminAccount {
+                Button {
+                    selectionHapticTick += 1
+                    showWebAdmin = true
                 } label: {
                     HStack(spacing: ZDRSpacing.sm) {
-                        rowIcon("shield.lefthalf.filled")
-                        Text("Admin console")
+                        rowIcon("globe")
+                        Text("Open admin console")
                             .font(.body)
                             .foregroundStyle(ZDRColor.inkPrimary)
+                        Spacer(minLength: ZDRSpacing.xs)
+                        Image(systemName: "arrow.up.right")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(ZDRColor.inkTertiary)
+                            .accessibilityHidden(true)
                     }
                 }
                 .settingsIconSeparatorInset(iconSeparatorInset)
-                .accessibilityIdentifier("settings.adminConsoleRow")
+                .accessibilityIdentifier("settings.openAdminConsoleButton")
             }
         } header: {
             sectionHeader("ZDR")
@@ -441,8 +451,6 @@ struct SettingsSheetView: View {
             DeviceLoginSheetView(coordinator: coordinator)
         case .apiKey:
             ManualAPIKeySheetView(coordinator: coordinator)
-        case .adminSignIn:
-            AdminConsoleSheetView(store: coordinator.adminStore())
         }
     }
 
@@ -751,56 +759,23 @@ struct SettingsSheetView: View {
         }
     }
 
-    @ViewBuilder
     private var errorDiagnosticsRow: some View {
-        if coordinator.isTelemetryRequiredByPolicy {
-            if dynamicTypeSize.isAccessibilitySize {
-                HStack(alignment: .top, spacing: ZDRSpacing.sm) {
-                    rowIcon("waveform.path.ecg")
-                        .padding(.top, 2)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Error diagnostics")
-                            .font(.body)
-                            .foregroundStyle(ZDRColor.inkPrimary)
-                        Text("Required for beta")
-                            .font(.subheadline)
-                            .foregroundStyle(ZDRColor.inkSecondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .accessibilityElement(children: .combine)
-                .accessibilityIdentifier("settings.telemetryRequiredRow")
-            } else {
-                HStack(spacing: ZDRSpacing.xs) {
-                    HStack(spacing: ZDRSpacing.sm) {
-                        rowIcon("waveform.path.ecg")
-                        Text("Error diagnostics")
-                            .font(.body)
-                            .foregroundStyle(ZDRColor.inkPrimary)
-                            .lineLimit(1)
-                    }
-                    .layoutPriority(1)
-                    Spacer(minLength: 0)
-                    Text("Required for beta")
-                        .font(.subheadline)
-                        .foregroundStyle(ZDRColor.inkSecondary)
-                        .lineLimit(1)
-                }
-                .accessibilityElement(children: .combine)
-                .accessibilityIdentifier("settings.telemetryRequiredRow")
-            }
-        } else {
-            Toggle(isOn: $coordinator.telemetryEnabled) {
-                HStack(spacing: ZDRSpacing.sm) {
-                    rowIcon("waveform.path.ecg")
-                    Text("Error diagnostics")
+        Toggle(isOn: $coordinator.errorReportingEnabled) {
+            HStack(spacing: ZDRSpacing.sm) {
+                rowIcon("waveform.path.ecg")
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Send error reports")
                         .font(.body)
                         .foregroundStyle(ZDRColor.inkPrimary)
+                    Text("Off by default. Scrubbed error summaries only.")
+                        .font(.footnote)
+                        .foregroundStyle(ZDRColor.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            .tint(ZDRColor.positive)
-            .accessibilityIdentifier("settings.telemetryToggle")
         }
+        .tint(ZDRColor.positive)
+        .accessibilityIdentifier("settings.errorReportingToggle")
     }
 
     private var privacyFooterCopy: String {
@@ -821,13 +796,10 @@ struct SettingsSheetView: View {
         case .ephemeralRAMOnly:
             baseCopy = "Conversations stay in temporary memory only and are erased when you close ZDR."
         }
-        if coordinator.isTelemetryRequiredByPolicy {
-            return baseCopy + " Beta builds send scrubbed crash and error diagnostics without prompts, replies, keys, or files."
+        if coordinator.errorReportingEnabled {
+            return baseCopy + " Error reports are on. Only scrubbed error summaries are sent, never prompts, replies, account IDs, keys, or files."
         }
-        if coordinator.telemetryEnabled {
-            return baseCopy + " Error diagnostics send scrubbed crash and error codes without prompts, replies, keys, or files."
-        }
-        return baseCopy
+        return baseCopy + " Error reports are off by default and never required."
     }
 
     // MARK: - Section 3b: Voice and Dictation
@@ -963,7 +935,7 @@ struct SettingsSheetView: View {
                 .settingsIconSeparatorInset(iconSeparatorInset)
                 .accessibilityIdentifier("settings.notifyUpdatesToggle")
 
-                if coordinator.isAdminAuthorized {
+                if coordinator.isCloudSignedIn {
                     Toggle(isOn: $coordinator.notificationPreferences.notifyOnAdminEvents) {
                         HStack(spacing: ZDRSpacing.sm) {
                             rowIcon("shield")
@@ -1150,27 +1122,6 @@ struct SettingsSheetView: View {
             }
             .settingsIconSeparatorInset(iconSeparatorInset)
             .accessibilityIdentifier("settings.setupGuideButton")
-
-            if !coordinator.isAdminAuthorized && coordinator.canShowOperatorSignIn {
-                Button {
-                    selectionHapticTick += 1
-                    activeAuthModal = .adminSignIn
-                } label: {
-                    HStack(spacing: ZDRSpacing.sm) {
-                        rowIcon("lock.shield")
-                        Text("Operator sign-in")
-                            .font(.body)
-                            .foregroundStyle(ZDRColor.inkPrimary)
-                        Spacer(minLength: ZDRSpacing.xs)
-                        Image(systemName: "chevron.right")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(ZDRColor.inkTertiary)
-                            .accessibilityHidden(true)
-                    }
-                }
-                .settingsIconSeparatorInset(iconSeparatorInset)
-                .accessibilityIdentifier("settings.operatorSignInButton")
-            }
 
             if coordinator.isCloudSignedIn {
                 externalLinkRow(

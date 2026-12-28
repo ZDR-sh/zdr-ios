@@ -155,63 +155,6 @@ private final class B20AppDelayedVoiceEngine: ZDRVoiceDictationEngine, @unchecke
     }
 }
 
-private actor B20AppHostedTransport: HostedAgentTransport {
-    private let sampleAgent = HostedAgent(
-        id: "ag-b20app",
-        name: "Atlas",
-        purpose: "Audit",
-        state: .ready,
-        billingSuspended: false,
-        kind: "hermes",
-        health: .healthy,
-        lastCheckedAt: nil
-    )
-    private let sampleProduct = HostedAgentProduct(
-        feeEUR: "0.00",
-        period: "monthly",
-        model: "deepseek-v4"
-    )
-
-    func fetchHome() async throws -> HostedAgentHome {
-        HostedAgentHome(agent: sampleAgent, product: sampleProduct, kinds: [], defaultKind: "hermes")
-    }
-    func createAgent(name: String, purpose: String) async throws -> HostedAgentHome { try await fetchHome() }
-    func bindConversation(agentID: String) async throws -> HostedAgentConversation {
-        HostedAgentConversation(conversationID: "conv-b20app")
-    }
-    func fetchRuns(agentID: String) async throws -> HostedAgentRunList { HostedAgentRunList(runs: []) }
-    func fetchTransitions(agentID: String) async throws -> [HostedAgentTransition] { [] }
-    func fetchMessages(conversationID: String, after sequence: Int?) async throws -> HostedAgentMessagePage {
-        HostedAgentMessagePage(messages: [], hasMore: false)
-    }
-    func decideApproval(
-        agentID: String,
-        approvalID: String,
-        decision: HostedAgentApprovalDecision
-    ) async throws -> HostedAgentApproval {
-        HostedAgentApproval(id: approvalID, state: decision == .allow ? .approved : .denied)
-    }
-    func setPaused(agentID: String, paused: Bool) async throws -> HostedAgentState { paused ? .paused : .ready }
-    func rebuild(agentID: String, note: String) async throws -> HostedAgentHome { try await fetchHome() }
-    func deleteAgent(agentID: String) async throws {}
-    func turn(
-        agentID: String,
-        conversationID: String,
-        model: String,
-        turnID: String,
-        text: String
-    ) async -> HostedAgentTurnStream {
-        HostedAgentTurnStream(
-            events: AsyncThrowingStream<HostedAgentTurnEvent, Error> { cont in
-                cont.yield(.text("Done"))
-                cont.yield(.done)
-                cont.finish()
-            },
-            cancellation: {}
-        )
-    }
-}
-
 // MARK: - Build 20 Audit & Coverage Test Suite
 
 @Suite("Build 20 App Audit, Regressions & Coverage", .serialized)
@@ -366,7 +309,7 @@ struct Build20AppAuditAndCoverageTests {
         session.handleScenePhaseChange(.active)
     }
 
-    @Test("Host-app UNUserNotificationCenter wrappers & HostedAgentNotificationRouter routes")
+    @Test("Host-app UNUserNotificationCenter wrappers & ZDRNotificationRouter routes")
     @MainActor
     func hostAppNotificationDeliverersAndRouter() async {
         // Inside ZDRApp.app host, UNUserNotificationCenter.current() is safely available for non-prompting calls.
@@ -383,11 +326,11 @@ struct Build20AppAuditAndCoverageTests {
         LocalHostedAgentNotifier.registerCategories(center: .current())
 
         // Retired hosted Agent notification actions are inert; general routes still deliver.
-        let router = HostedAgentNotificationRouter()
+        let router = ZDRNotificationRouter()
         let nc = NotificationCenter()
         let routeCount = OSAllocatedUnfairLock(initialState: 0)
         let decisionCount = OSAllocatedUnfairLock(initialState: 0)
-        let obs1 = nc.addObserver(forName: HostedAgentNotificationRouter.routeNotification, object: nil, queue: nil) { _ in
+        let obs1 = nc.addObserver(forName: ZDRNotificationRouter.routeNotification, object: nil, queue: nil) { _ in
             routeCount.withLock { $0 += 1 }
         }
         let obs2 = nc.addObserver(forName: HostedAgentNotificationAction.decisionNotification, object: nil, queue: nil) { _ in
@@ -827,15 +770,6 @@ struct Build20AppAuditAndCoverageTests {
         editorVM.isBinary = true
         editorVM.totalBytes = 4096
         await renderInWindow(NavigationStack { SandboxFileEditorSubView(model: editorVM) })
-
-        // 6. HostedAgentView with AX3 notifications-off notice + isSending/isStopping states.
-        let hostedStore = HostedAgentStore(transport: B20AppHostedTransport())
-        await hostedStore.refreshAll()
-        await renderInWindow(
-            HostedAgentSheetView(store: hostedStore),
-            colorScheme: .dark,
-            dynamicTypeSize: .accessibility3
-        )
 
         // 7. OnboardingSetupView back & scenePhase helpers + RootAgentView edge drag + compact iPhone 17e AX3 + dictated plan feedback flush.
         let onboardCoord = makeCoordinator(scene: .onboarding)
@@ -1764,27 +1698,7 @@ struct Build21App99CoverageTests {
         setenv("ZDR_APP_ORIGIN", "http://127.0.0.1:18089", 1)
         defer { unsetenv("ZDR_APP_ORIGIN") }
         _ = ZDRApp()
-        _ = HostedAgentNotificationRouter.shared.isAppLockedProvider?()
-
-        // 2. HostedAgentVoiceDictationController & HostedAgentView
-        let haVoiceEngine = B21AppMockVoiceEngine()
-        let haVoiceCtrl = HostedAgentVoiceDictationController(engine: haVoiceEngine)
-        let haStore = HostedAgentStore(transport: B20AppHostedTransport())
-        await haStore.refreshAll()
-        haVoiceCtrl.toggle(into: haStore)
-        try? await Task.sleep(for: .milliseconds(25))
-        haVoiceCtrl.togglePause(into: haStore)
-        haVoiceCtrl.togglePause(into: haStore)
-        haVoiceCtrl.togglePause(into: haStore)
-        haVoiceCtrl.stop(into: haStore) // paused-only stop
-        haVoiceEngine.throwCancellation = true
-        haVoiceCtrl.toggle(into: haStore)
-        try? await Task.sleep(for: .milliseconds(30))
-
-        let signedOutHA = HostedAgentStore(transport: B20AppHostedTransport())
-        let haView = HostedAgentView(store: signedOutHA, onRequestSignIn: {})
-        await renderInWindow(haView)
-        haView.handlePrimaryComposerAction()
+        _ = ZDRNotificationRouter.shared.isAppLockedProvider?()
 
         // 3. SessionSidebarView high-contrast + vertical drag + nil callbacks
         let drawerCoord = await makeCoordinator(scene: .sessionDrawer)
@@ -2077,19 +1991,6 @@ struct Build21App99CoverageTests {
         await renderInWindow(chView2)
         await chView2.performRewind(to: cp)
 
-        // 10. HostedAgentView: handlePrimaryComposerAction when busy + VoiceDictation toggle while paused
-        let haMockStore = HostedAgentStore(transport: B20AppHostedTransport())
-        await haMockStore.refreshAll()
-        let haView2 = HostedAgentView(store: haMockStore)
-        await renderInWindow(haView2)
-        let haVoice2 = HostedAgentVoiceDictationController(engine: B21AppMockVoiceEngine())
-        haVoice2.setLanguage(.automatic, into: haMockStore)
-        haVoice2.toggle(into: haMockStore)
-        try? await Task.sleep(for: .milliseconds(20))
-        haVoice2.togglePause(into: haMockStore) // paused
-        haVoice2.toggle(into: haMockStore) // resumes from paused!
-        haVoice2.cancel()
-
         // 11. ZDRApp init with ZDR_API_ORIGIN + LiveThinkingContainerView + DictationTranscriptPreview
         setenv("ZDR_API_ORIGIN", "http://127.0.0.1:18090", 1)
         defer { unsetenv("ZDR_API_ORIGIN") }
@@ -2187,7 +2088,7 @@ struct Build21App99CoverageTests {
         netVM.statusMessage = "saved"
         netVM.dismissStatus()
 
-        // 2. TargetsSheetView, SettingsSheetView, SessionChangesSheetView, HostedAgentView action helpers & states
+        // 2. TargetsSheetView, SettingsSheetView and SessionChangesSheetView action helpers & states
         let targetsView = TargetsSheetView(coordinator: coord, initialShowAllModels: true, initialSandboxFeedback: "Updated")
         await renderInWindow(targetsView)
         targetsView.dismissSandboxFeedback()
@@ -2207,43 +2108,6 @@ struct Build21App99CoverageTests {
         let chView3 = SessionChangesSheetView(coordinator: chCoord3, initialIsRewinding: false)
         await renderInWindow(chView3)
         chView3.handleDismissRewindError()
-
-        // HostedAgentView: handlePullToRefresh, handlePrimaryComposerAction when busy, HostedAgentApprovalRow, agent == nil streaming, notificationsEnabled flip
-        let haStore3 = HostedAgentStore(transport: B20AppHostedTransport())
-        await haStore3.refreshAll()
-        let haView3 = HostedAgentView(store: haStore3)
-        await renderInWindow(haView3)
-        await haView3.handlePullToRefresh()
-        haStore3.draft = "test stop"
-        haView3.handlePrimaryComposerAction()
-        try? await Task.sleep(for: .milliseconds(25))
-        haView3.handlePrimaryComposerAction() // busy branch -> stopTurn()
-
-        let appr3 = HostedAgentApproval(
-            id: "ap-ui-3",
-            runID: "r-3",
-            callID: "c-3",
-            tool: "shell",
-            effect: "write",
-            summary: "Restart service",
-            command: "systemctl restart app",
-            target: "prod",
-            state: .pending,
-            expiresAt: nil
-        )
-        await renderInWindow(HostedAgentApprovalRow(approval: appr3, isResolving: false, onDecision: { _ in }))
-
-        struct HostedNotifFlipHost: View {
-            @Bindable var store: HostedAgentStore
-            var body: some View {
-                HostedAgentView(store: store)
-                    .task {
-                        try? await Task.sleep(for: .milliseconds(15))
-                        store.notificationsEnabled.toggle()
-                    }
-            }
-        }
-        await renderInWindow(HostedNotifFlipHost(store: haStore3), settleMs: 60)
 
         // 3. DeviceLoginSheetView: live SwiftUI .task(id: countdownTaskKey) ticking runCountdownLoop with scenePhase == .active!
         let dlCoord3 = await makeCoordinator(signedIn: false)
@@ -2465,9 +2329,9 @@ struct Build21App99CoverageTests {
                         controller.intentRouter.enqueue(.newPrivateChat)
                         controller.coordinator.liveActivitiesEnabled.toggle()
                         NotificationCenter.default.post(
-                            name: HostedAgentNotificationRouter.routeNotification,
+                            name: ZDRNotificationRouter.routeNotification,
                             object: nil,
-                            userInfo: [HostedAgentNotificationRouter.routeKey: ZDRNotificationRoute.approval]
+                            userInfo: [ZDRNotificationRouter.routeKey: ZDRNotificationRoute.approval]
                         )
                         NotificationCenter.default.post(
                             name: HostedAgentNotificationAction.openAgentNotification,

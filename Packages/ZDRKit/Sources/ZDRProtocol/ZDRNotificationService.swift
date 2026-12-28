@@ -179,7 +179,6 @@ public enum ZDRAppNotificationEvent: Sendable, Equatable {
     case approvalRequired(targetName: String, summary: String, approvalID: String, isHostedAgent: Bool)
     case hostedAgentCompleted(agentName: String, dedupKey: String)
     case appUpdateAvailable(version: String, isUrgent: Bool, graceHoursRemaining: Int?)
-    case adminEvent(id: Int64, kind: String, severity: String, title: String, detail: String, amountEur: Double?, rail: String?)
 
     public struct RenderedPayload: Sendable, Equatable {
         public let identifier: String
@@ -203,8 +202,6 @@ public enum ZDRAppNotificationEvent: Sendable, Equatable {
             return "sh.zdr.hosted.\(dedupKey)"
         case .appUpdateAvailable(let version, let isUrgent, _):
             return isUrgent ? "sh.zdr.update.urgent.\(version)" : "sh.zdr.update.\(version)"
-        case .adminEvent(let id, _, _, _, _, _, _):
-            return "sh.zdr.admin.event.\(id)"
         }
     }
 
@@ -222,8 +219,6 @@ public enum ZDRAppNotificationEvent: Sendable, Equatable {
                 : ZDRNotificationCategory.approval
         case .appUpdateAvailable:
             return ZDRNotificationCategory.update
-        case .adminEvent:
-            return ZDRNotificationCategory.admin
         }
     }
 
@@ -239,8 +234,6 @@ public enum ZDRAppNotificationEvent: Sendable, Equatable {
             return .hostedAgent
         case .appUpdateAvailable:
             return .appUpdate
-        case .adminEvent:
-            return .admin
         }
     }
 
@@ -253,8 +246,6 @@ public enum ZDRAppNotificationEvent: Sendable, Equatable {
             return preferences.notifyOnApprovals
         case .appUpdateAvailable:
             return preferences.notifyOnAppUpdates
-        case .adminEvent:
-            return preferences.notifyOnAdminEvents
         }
     }
 
@@ -378,51 +369,6 @@ public enum ZDRAppNotificationEvent: Sendable, Equatable {
                 isTimeSensitive: isUrgent
             )
 
-        case .adminEvent(let id, let kind, let severity, let title, let detail, let amountEur, let rail):
-            let kindLabel = AdminEventKind(rawValue: kind).displayTitle
-            let safeTitle = Self.sanitizedLabel(title, fallback: kindLabel)
-            let fallbackBody = "\(kindLabel). Open ZDR.sh to review."
-            let body: String
-            if preferences.showBriefPreviews {
-                var parts: [String] = []
-                if let amountEur {
-                    parts.append(String(format: "EUR %.2f", amountEur))
-                }
-                if let rail = rail?.trimmingCharacters(in: .whitespacesAndNewlines), !rail.isEmpty {
-                    parts.append(rail)
-                }
-                if let snippet = Self.sanitizedPreview(detail, maxLength: 96) {
-                    parts.append(snippet)
-                }
-                body = parts.isEmpty ? fallbackBody : Self.sanitizedPreview(parts.joined(separator: " · "), maxLength: 120) ?? fallbackBody
-            } else {
-                body = fallbackBody
-            }
-            let normalizedSeverity = severity.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            // Every sale and deposit is money arriving: alert even under Focus,
-            // not only disputes and provider warnings. The app also carries the
-            // Time Sensitive Notifications entitlement since Build 22.
-            let isMoneyMovement = kind == AdminEventKind.depositDetected.rawValue
-                || kind == AdminEventKind.depositCredited.rawValue
-                || kind == AdminEventKind.planActivated.rawValue
-                || kind == AdminEventKind.planRenewed.rawValue
-            let isUrgent = normalizedSeverity == "critical"
-                || normalizedSeverity == "error"
-                || kind == AdminEventKind.paymentDisputed.rawValue
-                || kind == AdminEventKind.providerWarning.rawValue
-                || isMoneyMovement
-            return RenderedPayload(
-                identifier: dedupIdentifier,
-                title: safeTitle,
-                body: body,
-                categoryIdentifier: ZDRNotificationCategory.admin,
-                threadIdentifier: "sh.zdr.thread.admin",
-                userInfo: [
-                    ZDRNotificationCategory.routeKey: ZDRNotificationCategory.routeAdmin,
-                    ZDRNotificationCategory.eventIDKey: String(id)
-                ],
-                isTimeSensitive: isUrgent
-            )
         }
     }
 

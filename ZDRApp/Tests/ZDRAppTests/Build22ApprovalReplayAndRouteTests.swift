@@ -131,7 +131,7 @@ struct Build22ApprovalReplayAndRouteTests {
 
         inbox.removeAll()
         inbox.isDeliveryAllowedProvider = { !controller.isAppLocked }
-        let router = HostedAgentNotificationRouter()
+        let router = ZDRNotificationRouter()
         router.isAppLockedProvider = { controller.isAppLocked }
         router.routeHandler = { controller.handleNotificationRoute($0) }
 

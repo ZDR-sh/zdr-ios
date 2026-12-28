@@ -1484,11 +1484,14 @@ final class ZDRAppUITests: XCTestCase {
             app.buttons["sessions.settingsButton"].tap()
             XCTAssertTrue(app.navigationBars["Settings"].existsOrWait(timeout: 5))
             XCTAssertFalse(app.buttons["settings.hostedAgentRow"].exists)
+            XCTAssertFalse(app.buttons["settings.adminConsoleRow"].exists)
+            XCTAssertFalse(app.staticTexts["Operator sign-in"].exists)
             let list = app.collectionViews.firstMatch
             for _ in 0..<3 where list.exists {
                 list.swipeUp()
             }
             XCTAssertFalse(app.buttons["settings.hostedAgentRow"].exists)
+            XCTAssertFalse(app.buttons["settings.adminConsoleRow"].exists)
         }
     }
 

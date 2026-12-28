@@ -570,7 +570,7 @@ struct TransportsAndCoordinatorCoverageTests {
 
         statusBox.set(404)
         fallbackStatusBox.set(200)
-        if case .approved(let k, _, _, _, _) = try await cloud.pollDeviceLogin(deviceCode: "d") { #expect(k == "zdr_fb_tok") } else { Issue.record("Expected approved") }
+        if case .approved(let k, _, _, _) = try await cloud.pollDeviceLogin(deviceCode: "d") { #expect(k == "zdr_fb_tok") } else { Issue.record("Expected approved") }
         fallbackStatusBox.set(428); #expect(try await cloud.pollDeviceLogin(deviceCode: "d") == .pending)
         fallbackStatusBox.set(429); #expect(try await cloud.pollDeviceLogin(deviceCode: "d") == .slowDown(intervalSeconds: 8))
         fallbackStatusBox.set(403); #expect(try await cloud.pollDeviceLogin(deviceCode: "d") == .denied)

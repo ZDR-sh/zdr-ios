@@ -13,89 +13,199 @@ import ZDRProtocol
 /// Build 28 (2026-12-28) Harness Refresh guards: emerald brand, retired hosted
 /// Agent entry points, passkey-first sign-in copy, and named pairing states.
 struct Build28RefreshTests {
-    // MARK: - Retired hosted Agent surface
+    // MARK: - Build 29 removals and web admin entry
 
-    @Test @MainActor func noHostedAgentEntryPointsInAppSources() throws {
+    @Test @MainActor func hostedAgentViewsAreRemovedAndRouterStaysGeneral() throws {
         let root = try resolveRepoRoot()
         let appRoot = root.appendingPathComponent("ZDRApp/App")
-        let deadViews = ["HostedAgentSheetView.swift", "HostedAgentSettingsView.swift"]
-        let ownedUI = [
-            "Features/SettingsSheetView.swift",
-            "Features/AccountHubView.swift",
-            "Features/SessionDrawerSheetView.swift",
-            "Features/OnboardingSetupView.swift",
-            "Features/TargetsSheetView.swift",
-            "RootAgentView.swift",
-            "ZDRApp.swift"
-        ]
+        for removed in [
+            "Features/HostedAgentSheetView.swift",
+            "Features/HostedAgentSettingsView.swift",
+            "HostedAgentNotificationRouter.swift"
+        ] {
+            #expect(!FileManager.default.fileExists(atPath: appRoot.appendingPathComponent(removed).path))
+        }
 
         var violations: [String] = []
-
-        for file in collectFiles(under: appRoot, pathExtension: "swift") where !deadViews.contains(file.lastPathComponent) {
+        for file in collectFiles(under: appRoot, pathExtension: "swift") {
             let source = try String(contentsOf: file, encoding: .utf8)
-            for needle in ["HostedAgentView(", "HostedAgentSheetView(", "HostedAgentSettingsView(", "HostedAgentRunsView("] where source.contains(needle) {
-                violations.append("\(file.lastPathComponent): references \(needle)")
+            for needle in [
+                "HostedAgentView(", "HostedAgentSheetView(", "HostedAgentSettingsView(",
+                "HostedAgentRunsView(", "HostedAgentNotificationRouter", "sessions.agentButton",
+                "account.hostedAgentRow", "settings.hostedAgentRow", "Hosted agent"
+            ] where source.contains(needle) {
+                violations.append("\(file.lastPathComponent): \(needle)")
             }
         }
+        #expect(violations.isEmpty, "Hosted Agent UI references remain:\n\(violations.joined(separator: "\n"))")
 
-        for relative in ownedUI {
-            let file = appRoot.appendingPathComponent(relative)
-            let source = try String(contentsOf: file, encoding: .utf8)
-            for needle in ["Hosted agent", "Hosted Agent", "hostedAgentRow", "hostedAgentButton", "sessions.agentButton", "activeSheet = .hostedAgent", "handleNotificationRoute(.hostedAgent)", "replayPendingApprovalDecisions()"] where source.contains(needle) {
-                violations.append("\(relative): contains \(needle)")
-            }
-        }
+        let routerSrc = try String(
+            contentsOf: appRoot.appendingPathComponent("ZDRNotificationRouter.swift"),
+            encoding: .utf8
+        )
+        #expect(routerSrc.contains("final class ZDRNotificationRouter"))
+        #expect(!routerSrc.contains("BGTaskScheduler"))
+        #expect(!routerSrc.contains("adminBackgroundRefresh"))
 
-        let settingsSrc = try String(contentsOf: appRoot.appendingPathComponent("Features/SettingsSheetView.swift"), encoding: .utf8)
-        #expect(!settingsSrc.contains("hostedAgentStore()"))
-        #expect(settingsSrc.contains("settings.accountHubRow"))
-        #expect(settingsSrc.contains("settings.signInButton"))
-
-        let accountSrc = try String(contentsOf: appRoot.appendingPathComponent("Features/AccountHubView.swift"), encoding: .utf8)
-        #expect(!accountSrc.contains("hostedAgentStore()"))
-        #expect(!accountSrc.contains("Your agent"))
-        #expect(accountSrc.contains("account.signInButton"))
-        #expect(accountSrc.contains("account.cloudSandboxesRow"))
-
-        let sidebarSrc = try String(contentsOf: appRoot.appendingPathComponent("Features/SessionDrawerSheetView.swift"), encoding: .utf8)
-        #expect(!sidebarSrc.contains("onOpenAgent"))
-        #expect(!sidebarSrc.contains("Your agent"))
-        #expect(sidebarSrc.contains("sessions.accountRow"))
-
-        let rootSrc = try String(contentsOf: appRoot.appendingPathComponent("RootAgentView.swift"), encoding: .utf8)
-        #expect(!rootSrc.contains("HostedAgentSheetView"))
-        #expect(!rootSrc.contains("handleSidebarOpenAgent"))
-        #expect(RootCanvasUIState.modalSheet(from: .hostedAgent) == nil)
-        #expect(RootCanvasUIState.modalSheet(from: .accountHub) == .accountHub)
-        #expect(RootCanvasUIState.modalSheet(from: .settings) == .settings)
-
-        let appEntrySrc = try String(contentsOf: appRoot.appendingPathComponent("ZDRApp.swift"), encoding: .utf8)
-        #expect(!appEntrySrc.contains("hostedAgentStore()"))
-        #expect(!appEntrySrc.contains("openAgentNotification"))
-
-        #expect(violations.isEmpty, "Hosted Agent entry points remain:\n\(violations.joined(separator: "\n"))")
-    }
-
-    @Test func notificationRouterIgnoresRetiredHostedActions() throws {
-        #expect(HostedAgentNotificationRouter.isRetiredHostedAction(HostedAgentNotificationAction.allow))
-        #expect(HostedAgentNotificationRouter.isRetiredHostedAction(HostedAgentNotificationAction.deny))
-        #expect(HostedAgentNotificationRouter.isRetiredHostedAction(HostedAgentNotificationAction.open))
-        #expect(!HostedAgentNotificationRouter.isRetiredHostedAction(UNNotificationDefaultActionIdentifier))
-
-        let categories = HostedAgentNotificationRouter.allNotificationCategories()
+        let categories = ZDRNotificationRouter.allNotificationCategories()
         #expect(categories.count == 5)
+        #expect(categories.contains(where: { $0.identifier == ZDRNotificationCategory.admin }))
+        #expect(categories.contains(where: { $0.identifier == ZDRNotificationCategory.approval }))
         #expect(!categories.contains(where: { $0.identifier == LocalHostedAgentNotifier.approvalCategory }))
         #expect(!categories.contains(where: { $0.identifier == LocalHostedAgentNotifier.runCategory }))
 
+        let appEntry = try String(contentsOf: appRoot.appendingPathComponent("ZDRApp.swift"), encoding: .utf8)
+        #expect(appEntry.contains("ZDRNotificationRouter.shared.isAppLockedProvider"))
+        #expect(!appEntry.contains("adminRefreshScheduler"))
+        #expect(appEntry.contains("registerForRemoteNotifications"))
+        #expect(appEntry.contains("registerAccountAdminPushDevice"))
+    }
+
+    @Test @MainActor func legacyAdminConsoleRemovedAndWebAdminEntryPresent() throws {
         let root = try resolveRepoRoot()
-        let routerSrc = try String(
-            contentsOf: root.appendingPathComponent("ZDRApp/App/HostedAgentNotificationRouter.swift"),
+        let appRoot = root.appendingPathComponent("ZDRApp/App")
+        let sources = root.appendingPathComponent("Packages/ZDRKit/Sources")
+
+        var violations: [String] = []
+        for file in collectFiles(under: appRoot, pathExtension: "swift") {
+            let source = try String(contentsOf: file, encoding: .utf8)
+            for needle in [
+                "AdminConsoleView", "AdminConsoleSheetView", "AdminStore(", "AdminTransport",
+                "AdminHTTPTransport", "AdminSessionStore", "AdminPasskey", "AdminPulse",
+                "AdminCustomer", "AdminWebhook", "adminStore()", "isAdminAuthorized",
+                "adminConsoleRow", "operatorSignInButton", "adminSignIn", "/api/admin/",
+                "/api/auth/login", "/api/auth/passkeys", "/api/auth/stepup"
+            ] where source.contains(needle) {
+                violations.append("\(file.lastPathComponent): \(needle)")
+            }
+        }
+        for file in collectFiles(under: sources, pathExtension: "swift") {
+            let source = try String(contentsOf: file, encoding: .utf8)
+            for needle in [
+                "AdminStore", "AdminTransport", "AdminHTTPTransport", "AdminSessionStore",
+                "AdminPasskey", "AdminModels", "AdminManagementModels", "AdminWebhookModels",
+                "isAdminAuthorized", "/api/admin/", "/api/auth/login", "/api/auth/stepup"
+            ] where source.contains(needle) {
+                violations.append("\(file.lastPathComponent): \(needle)")
+            }
+        }
+        #expect(violations.isEmpty, "Legacy native admin references remain:\n\(violations.joined(separator: "\n"))")
+
+        for removed in [
+            "Packages/ZDRKit/Sources/ZDRProtocol/AdminTransport.swift",
+            "Packages/ZDRKit/Sources/ZDRProtocol/AdminStore.swift",
+            "Packages/ZDRKit/Sources/ZDRProtocol/AdminModels.swift",
+            "Packages/ZDRKit/Sources/ZDRProtocol/AdminManagementModels.swift",
+            "Packages/ZDRKit/Sources/ZDRProtocol/AdminWebhookModels.swift",
+            "Packages/ZDRKit/Sources/ZDRProtocol/AdminPasskey.swift",
+            "ZDRApp/App/Features/AdminConsoleView.swift",
+            "ZDRApp/App/Features/AdminCustomerDetailView.swift",
+            "ZDRApp/App/Features/AdminCustomerManagementSections.swift",
+            "ZDRApp/App/Features/AdminDirectoryViews.swift",
+            "ZDRApp/App/Features/AdminWebhookView.swift"
+        ] {
+            #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent(removed).path))
+        }
+
+        let settings = try String(
+            contentsOf: appRoot.appendingPathComponent("Features/SettingsSheetView.swift"),
             encoding: .utf8
         )
-        #expect(!routerSrc.contains("decisionInbox.enqueue"))
-        #expect(!routerSrc.contains("openAgentNotification"))
-        #expect(routerSrc.contains("route != .hostedAgent"))
-        #expect(routerSrc.contains("isRetiredHostedAction"))
+        #expect(settings.contains("Open admin console"))
+        #expect(settings.contains("settings.openAdminConsoleButton"))
+        #expect(settings.contains("ZDRWebAdminView()"))
+        #expect(settings.contains("coordinator.isCloudAdminAccount"))
+        #expect(!settings.contains("settings.adminConsoleRow"))
+        #expect(!settings.contains("Operator sign-in"))
+        #expect(settings.contains("settings.notifyAdminToggle"))
+        #expect(settings.contains("if coordinator.isCloudSignedIn {"))
+
+        let webAdminURL = appRoot.appendingPathComponent("Features/ZDRWebAdminView.swift")
+        #expect(FileManager.default.fileExists(atPath: webAdminURL.path))
+        let webAdmin = try String(contentsOf: webAdminURL, encoding: .utf8)
+        #expect(webAdmin.contains("SFSafariViewController"))
+        #expect(webAdmin.contains("https://zdr.sh/admin"))
+        #expect(ZDRWebAdmin.consoleURL.absoluteString == "https://zdr.sh/admin")
+
+        // Account-session push registration remains and no legacy admin transport is used.
+        let coordinator = try String(
+            contentsOf: sources.appendingPathComponent("ZDRProtocol/HarnessCoordinator.swift"),
+            encoding: .utf8
+        )
+        #expect(coordinator.contains("registerAccountAdminPushDevice"))
+        #expect(coordinator.contains("registerAdminPushDevice"))
+        #expect(coordinator.contains("sendAccountAdminPushTest"))
+        let cloud = try String(
+            contentsOf: sources.appendingPathComponent("ZDRProtocol/ZDRCloudTransport.swift"),
+            encoding: .utf8
+        )
+        #expect(cloud.contains("v1/admin/push/devices"))
+        #expect(cloud.contains("v1/admin/push/test"))
+        #expect(cloud.contains("v1/admin/push/devices/"))
+    }
+
+    @Test @MainActor func legacyTelemetryRemovedAndErrorReportingDefaultsOff() throws {
+        let root = try resolveRepoRoot()
+        let appSources = root.appendingPathComponent("ZDRApp/App")
+        let packageSources = root.appendingPathComponent("Packages/ZDRKit/Sources")
+
+        let forbidden = [
+            "ZDRClientTelemetry", "ZDRTelemetryErrorEvent", "ZDRTelemetryCategory",
+            "ZDRTelemetryContextValue", "ZDRHTTPTelemetryTransport", "ZDRTelemetryChannel",
+            "ZDRCrashSentinel", "ZDRCrashSentinelStore", "ZDRMetricKit", "MetricKit",
+            "isTelemetryRequiredByPolicy", "telemetry_required", "telemetryEnabled",
+            "isRequiredByPolicy", "isUserEnabled", "/v1/telemetry/errors",
+            "telemetryReporter", "crashSentinel"
+        ]
+        var violations: [String] = []
+        for rootURL in [appSources, packageSources] {
+            for file in collectFiles(under: rootURL, pathExtension: "swift") {
+                let source = try String(contentsOf: file, encoding: .utf8)
+                for needle in forbidden where source.contains(needle) {
+                    violations.append("\(file.lastPathComponent): \(needle)")
+                }
+            }
+        }
+        #expect(violations.isEmpty, "Legacy telemetry references remain:\n\(violations.joined(separator: "\n"))")
+        for removed in ["ZDRApp/App/ZDRMetricKitCrashBridge.swift", "Packages/ZDRKit/Sources/ZDRProtocol/ZDRClientTelemetry.swift"] {
+            #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent(removed).path))
+        }
+
+        let settings = try String(
+            contentsOf: appSources.appendingPathComponent("Features/SettingsSheetView.swift"),
+            encoding: .utf8
+        )
+        #expect(settings.contains("settings.errorReportingToggle"))
+        #expect(settings.contains("Send error reports"))
+        #expect(settings.contains("Off by default"))
+        #expect(!settings.contains("settings.telemetryRequiredRow"))
+        #expect(!settings.contains("Required for beta"))
+
+        let infoData = try Data(contentsOf: root.appendingPathComponent("ZDRApp/Resources/Info.plist"))
+        let infoObj = try PropertyListSerialization.propertyList(from: infoData, format: nil)
+        let info = try #require(infoObj as? [String: Any])
+        #expect(info["ZDROtelLogsEndpoint"] is String)
+        #expect(info["BGTaskSchedulerPermittedIdentifiers"] == nil)
+        #expect(info["UIBackgroundModes"] == nil)
+
+        // Fresh installs (and upgraded installs with the retired key) default OFF.
+        let suite = "zdr.test.b29.telemetry.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "sh.zdr.telemetryEnabled")
+        let coordinator = HarnessCoordinator(
+            keychain: InMemoryKeychainStorage(),
+            userDefaults: defaults,
+            allowLoopbackForTesting: true
+        )
+        #expect(coordinator.errorReportingEnabled == false)
+        #expect(coordinator.errorReporter.isEnabled == false)
+
+        // The Settings toggle is always editable and flips reporter state.
+        coordinator.errorReportingEnabled = true
+        #expect(coordinator.errorReporter.isEnabled == true)
+        coordinator.errorReportingEnabled = false
+        #expect(coordinator.errorReporter.isEnabled == false)
     }
 
     // MARK: - Emerald brand
@@ -225,76 +335,6 @@ struct Build28RefreshTests {
         #endif
     }
 
-    // MARK: - Admin operator surface preserved
-
-    @Test func adminOperatorSurfaceIsPreserved() throws {
-        let root = try resolveRepoRoot()
-        let transport = try String(
-            contentsOf: root.appendingPathComponent("Packages/ZDRKit/Sources/ZDRProtocol/AdminTransport.swift"),
-            encoding: .utf8
-        )
-        for endpoint in [
-            "/api/auth/login",
-            "/api/auth/login/mfa",
-            "/api/auth/stepup",
-            "/api/auth/me",
-            "/api/auth/logout",
-            "/api/auth/passkeys/login/begin",
-            "/api/auth/passkeys/login/finish",
-            "/api/auth/stepup/passkey/begin",
-            "/api/auth/stepup/passkey/finish",
-            "/api/admin/pulse",
-            "/api/admin/events",
-            "/api/admin/overview",
-            "/api/admin/economics",
-            "/api/admin/customers",
-            "/api/admin/pricing/policy",
-            "/api/admin/pricing/apply",
-            "/api/admin/webhook",
-            "/api/admin/invitations",
-            "/api/admin/push/devices"
-        ] {
-            #expect(transport.contains(endpoint), "Admin endpoint was removed: \(endpoint)")
-        }
-        #expect(transport.contains("admin/push/devices") && transport.contains("registerPushDevice"))
-        #expect(transport.contains("unregisterPushDevice"))
-        #expect(transport.contains("/api/ws"))
-
-        let console = try String(
-            contentsOf: root.appendingPathComponent("ZDRApp/App/Features/AdminConsoleView.swift"),
-            encoding: .utf8
-        )
-        #expect(console.contains("admin.passkeySignInButton"))
-        #expect(console.contains("admin.mfaPasskeyButton"))
-        #expect(console.contains("Use a passkey instead"))
-        #expect(console.contains("Sign in with a passkey"))
-        #expect(!console.lowercased().contains("purple"))
-        #expect(!console.contains("LinearGradient"))
-        #expect(!console.contains("HostedAgentView"))
-        #expect(!console.contains("Hosted agent"))
-
-        let store = try String(
-            contentsOf: root.appendingPathComponent("ZDRApp/Tests/ZDRAppTests/Wave125AdminManagementAppTests.swift"),
-            encoding: .utf8
-        )
-        #expect(store.contains("passkey") || store.contains("Passkey"))
-
-        let appEntry = try String(
-            contentsOf: root.appendingPathComponent("ZDRApp/App/ZDRApp.swift"),
-            encoding: .utf8
-        )
-        #expect(appEntry.contains("registerForRemoteNotifications"))
-        #expect(appEntry.contains("registerAdminPushDevice"))
-        #expect(appEntry.contains("adminBackgroundRefreshHandler"))
-        #expect(appEntry.contains("adminPushTokenHandler"))
-
-        let categories = HostedAgentNotificationRouter.allNotificationCategories()
-        #expect(categories.contains(where: { $0.identifier == ZDRNotificationCategory.admin }))
-        #expect(categories.contains(where: { $0.identifier == ZDRNotificationCategory.approval }))
-        #expect(ZDRNotificationCategory.admin == "sh.zdr.notify.admin")
-        #expect(ZDRNotificationCategoryRegistry.allCategories().count == 5)
-    }
-
     // MARK: - Account-session admin push alerts
 
     @Test func adminPushRegistrationEligibility() {
@@ -302,8 +342,7 @@ struct Build28RefreshTests {
             ZDRAppSessionController.shouldRegisterForAdminPush(
                 isUnitTestingHost: false,
                 isQASceneActive: false,
-                isAdminAuthorized: true,
-                wantsAccountAdminAlerts: false,
+                wantsAccountAdminAlerts: true,
                 canDeliverLocally: true
             )
         )
@@ -311,17 +350,15 @@ struct Build28RefreshTests {
             ZDRAppSessionController.shouldRegisterForAdminPush(
                 isUnitTestingHost: false,
                 isQASceneActive: false,
-                isAdminAuthorized: false,
                 wantsAccountAdminAlerts: true,
                 canDeliverLocally: true
             ),
-            "A signed-in owner/admin account should register even without the legacy admin console"
+            "A signed-in account with alerts and permission should register"
         )
         #expect(
             !ZDRAppSessionController.shouldRegisterForAdminPush(
                 isUnitTestingHost: false,
                 isQASceneActive: false,
-                isAdminAuthorized: false,
                 wantsAccountAdminAlerts: false,
                 canDeliverLocally: true
             )
@@ -330,7 +367,6 @@ struct Build28RefreshTests {
             !ZDRAppSessionController.shouldRegisterForAdminPush(
                 isUnitTestingHost: false,
                 isQASceneActive: false,
-                isAdminAuthorized: true,
                 wantsAccountAdminAlerts: true,
                 canDeliverLocally: false
             )
@@ -339,7 +375,6 @@ struct Build28RefreshTests {
             !ZDRAppSessionController.shouldRegisterForAdminPush(
                 isUnitTestingHost: true,
                 isQASceneActive: false,
-                isAdminAuthorized: true,
                 wantsAccountAdminAlerts: true,
                 canDeliverLocally: true
             )
@@ -348,7 +383,6 @@ struct Build28RefreshTests {
             !ZDRAppSessionController.shouldRegisterForAdminPush(
                 isUnitTestingHost: false,
                 isQASceneActive: true,
-                isAdminAuthorized: true,
                 wantsAccountAdminAlerts: true,
                 canDeliverLocally: true
             )
@@ -488,11 +522,6 @@ struct Build28RefreshTests {
         controller.handleNotificationRoute(.admin)
         #expect(coordinator.activeSheet == .accountHub)
         coordinator.activeSheet = nil
-
-        coordinator.applyQAScene(.admin)
-        coordinator.activeSheet = nil
-        controller.handleNotificationRoute(.admin)
-        #expect(coordinator.activeSheet == .admin)
     }
 
     // MARK: - Pairing confirmation and success

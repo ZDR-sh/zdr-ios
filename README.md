@@ -1,6 +1,6 @@
 # zdr-ios
 
-Native SwiftUI iOS 26+ private AI chat, remote harness companion, Cloud Sandboxes client, and operator console for **ZDR.sh**. **Private by default. Local first. Calm by design.**
+Native SwiftUI iOS 26+ private AI chat, remote harness companion, and Cloud Sandboxes client for **ZDR.sh**. **Private by default. Local first. Calm by design.**
 
 ## Overview
 
@@ -9,8 +9,9 @@ Native SwiftUI iOS 26+ private AI chat, remote harness companion, Cloud Sandboxe
 - **Secure remote harness control:** Discover and pair `zdr-cli` / `zdr-desktop` computers over Bonjour, LAN/Tailscale WebSocket, or blind relay using the existing `zdr-remote/v1` protocol. Scanning or pasting the signed invitation leads to one clear **Pair <computer name>** confirmation with the verification code visible, then **Paired with <computer name>**. Paired computers can be revoked from Settings.
 - **Cloud Sandboxes:** Create and inspect Cloud Sandboxes and active running sessions.
 - **Account Hub, Live Activities, Voice & Attachments:** Account usage and balances, Live Activities / Dynamic Island progress for active work, on-device multilingual dictation, markdown/code/diff rendering, generated images, and device actions.
-- **Retired hosted Agent surface (Build 28):** the hosted Agent is no longer reachable from any tab, drawer entry, settings row, onboarding option, notification or approval path. The underlying protocol models remain in `ZDRKit` for source compatibility and are not instantiated by the app.
-- **Operator console (admin):** Interactive owner/admin sign-in with password, authenticator, recovery code or passkey plus step-up verification; live pulse and rails, provider balances, Monero treasury, recent sales, event feed, customer directory with the full operator lifecycle (limits, entitlements, subscription, close/erase, invitations, create), outbound event-webhook management, and owner-only pricing controls. Real-time WebSocket plus `BGAppRefreshTask` local notifications cover admin events; sale and deposit events (`deposit_detected`, `deposit_credited`, `plan_activated`, `plan_renewed`) are also delivered by APNs as Time Sensitive pushes when the app is suspended or closed. See [`docs/ADMIN-API.md`](docs/ADMIN-API.md).
+- **Retired surfaces (Builds 28-29):** the hosted Agent surface and the legacy native admin console are gone. Retired hosted Agent views/files and the native `AdminStore`/`AdminTransport`/passkey/MFA console stack were removed in Build 29; the underlying hosted-agent protocol models remain in `ZDRKit` for source compatibility and are not reachable from the app.
+- **Admin access:** owner/admin accounts open the web admin console at <https://zdr.sh/admin> from **Settings → Open admin console** in SFSafariViewController. Admin sale, deposit and plan alerts register through the signed-in account session (`POST /v1/admin/push/devices`) with account API key Bearer auth, independent of the removed legacy console. Passkey sign-in, normal account auth, notification handling and account-session push registration remain.
+- **Optional error reports:** error reporting is off by default and always user-controlled. When enabled in Settings, the app sends error-only OTLP/HTTP JSON logs to `https://otel.zdr.sh/v1/logs` (resource attrs service/os/host/environment, scope `zdr.error-reporting`, severity ERROR, only `error.type` and `error.category`). No prompts, replies, user/device/account IDs, context maps, metrics, crash sentries or MetricKit paths are collected, and beta/account policy can never force it on. See `ZDRErrorReporting.swift`.
 
 ## Requirements & Xcode Setup
 
@@ -41,8 +42,8 @@ zdr-ios/
 ├── ZDRApp.xcodeproj/                  # Synchronized-folder project + shared ZDRApp scheme
 ├── ZDRApp/
 │   ├── App/                           # ZDRApp lifecycle, RootAgentView, privacy overlay, router
-│   │   └── Features/                  # AdminConsoleView, AdminCustomerDetailView, Settings,
-│   │                                  # AccountHub, CloudSandboxes, Pairing, Drawer, image lightbox
+│   │   └── Features/                  # Settings, AccountHub, CloudSandboxes, Pairing,
+│   │                                  # Drawer, ZDRWebAdminView (web console), image lightbox
 │   ├── Resources/                     # Info.plist, PrivacyInfo.xcprivacy, Assets.xcassets
 │   └── Tests/                         # ZDRAppTests (unit/UI/compliance) + ZDRAppUITests
 ├── ZDRLiveActivityExtension/          # Live Activity widget extension + its privacy manifest
@@ -50,7 +51,7 @@ zdr-ios/
 │   └── Sources/
 │       ├── ZDRCrypto/                 # XWing, ML-DSA-65, ChaChaPoly framing, pairing, encrypted vault
 │       ├── ZDRProtocol/               # Cloud/PQC/loopback transports, coordinator,
-│       │                              # AdminModels/Store/Transport, notifications, catalog
+│       │                              # notifications, error-only OTLP reporting, catalog
 │       └── ZDRDesignSystem/           # Tokens, Liquid Glass chrome, markdown, hold-to-confirm, diff well
 ├── scripts/
 │   ├── release.sh                     # Archive, sign, export, validate, upload, publish TestFlight
@@ -58,17 +59,16 @@ zdr-ios/
 │   └── ExportOptions.plist            # Manual signing + both provisioning profile mappings
 └── docs/
     ├── RELEASE.md                     # Signing, archive/export/upload, TestFlight runbook
-    ├── ADMIN-API.md                   # Backend admin/notification contract + coordination gaps
     ├── AUDIT-2026-12-17.md             # Build 21 audit and release record
     ├── AUDIT-2026-12-17-build22.md     # Build 22 follow-up audit, fixes and verification
     ├── AUDIT-2026-12-17-build23.md     # Build 23 real-time sale/deposit alerts & fixes
     ├── AUDIT-2026-12-17-build24.md     # Build 24 alert permission reconciliation & crash stacks
     ├── AUDIT-2026-12-17-build25.md     # Build 25 BG refresh crash fix & model selection redesign
     ├── AUDIT-2026-12-19-build26.md     # Build 26 hosted zdrAgent integration & E2E verification
-    ├── AUDIT-2026-12-23-telemetry-triage.md # Production zdr-ios telemetry triage & fixes
-    ├── release-notes/0.1.0-28.md       # Build 28 Harness Refresh notes / TestFlight What to Test
+    ├── release-notes/0.1.0-28.md       # Build 28 Harness Refresh notes
+    ├── release-notes/0.1.0-29.md       # Build 29 cleanup, web admin and optional error reports
     ├── APP-REVIEW-NOTES.md             # App Review walkthrough, demo access and privacy summary
-    ├── DESIGN.md, SECURITY.md, AGENT-API.md, RFC-zdr-remote-v1.md
+    ├── DESIGN.md, SECURITY.md, RFC-zdr-remote-v1.md
 ```
 
 ## Pairing with `zdr-cli` / `zdr-desktop`
@@ -146,7 +146,6 @@ identity, profiles, and App Store Connect key are local.
 ## Documentation
 
 - [Signing & TestFlight deployment](docs/RELEASE.md)
-- [Admin console, notifications & backend coordination](docs/ADMIN-API.md)
 - [Release audit and verification record](docs/AUDIT-2026-12-17.md)
 - [Build 22 follow-up audit and verification](docs/AUDIT-2026-12-17-build22.md)
 - [Build 23 real-time admin alerts and fixes](docs/AUDIT-2026-12-17-build23.md)
@@ -154,10 +153,8 @@ identity, profiles, and App Store Connect key are local.
 - [Build 25 background refresh crash fix, test push and model selection redesign](docs/AUDIT-2026-12-17-build25.md)
 - [Build 26 hosted zdrAgent integration, memory scoping and E2E verification](docs/AUDIT-2026-12-19-build26.md)
 - [Build 28 release notes: Harness Refresh](docs/release-notes/0.1.0-28.md)
-- [Hosted zdrAgent iOS contract (protocol reference; surface retired)](docs/HOSTED-ZDRAGENT-CONTRACT.md)
-- [Production telemetry watch and proactive fix loop](docs/MONITORING.md)
+- [Build 29 release notes: cleanup, web admin and optional error reports](docs/release-notes/0.1.0-29.md)
 - [App Review notes and demo access](docs/APP-REVIEW-NOTES.md)
 - [Design specification](docs/DESIGN.md)
 - [Security & zero-retention architecture](docs/SECURITY.md)
-- [Hosted agent API contract (protocol reference; surface retired)](docs/AGENT-API.md)
 - [`zdr-remote/v1` protocol RFC](docs/RFC-zdr-remote-v1.md)

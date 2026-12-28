@@ -1,4 +1,3 @@
-import BackgroundTasks
 import LocalAuthentication
 import Observation
 import SwiftUI
@@ -9,31 +8,6 @@ import ZDRCrypto
 import ZDRDesignSystem
 import ZDRProtocol
 
-@MainActor
-protocol AdminBackgroundRefreshScheduling: AnyObject {
-    func scheduleNextRefresh()
-    func cancelRefresh()
-}
-
-@MainActor
-final class SystemAdminBackgroundRefreshScheduler: AdminBackgroundRefreshScheduling {
-    static let shared = SystemAdminBackgroundRefreshScheduler()
-
-    func scheduleNextRefresh() {
-        guard Bundle.main.bundleURL.pathExtension == "app",
-              !ZDRAppSessionController.isUnitTestingHost() else { return }
-        let request = BGAppRefreshTaskRequest(identifier: AdminSessionStore.backgroundRefreshTaskIdentifier)
-        request.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
-        try? BGTaskScheduler.shared.submit(request)
-    }
-
-    func cancelRefresh() {
-        guard Bundle.main.bundleURL.pathExtension == "app",
-              !ZDRAppSessionController.isUnitTestingHost() else { return }
-        BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: AdminSessionStore.backgroundRefreshTaskIdentifier)
-    }
-}
-
 /// Encapsulates top-level app lock, scene phase, incoming URL, and AppIntents routing
 /// so both `ZDRApp` and `ZDRAppTests` share identical, deterministic lifecycle behavior.
 @MainActor
@@ -42,13 +16,9 @@ final class ZDRAppSessionController {
     let coordinator: HarnessCoordinator
     let intentRouter: ZDRIntentRouter
     let liveActivityController: ZDRLiveActivityController
-    let crashSentinel: ZDRCrashSentinelStore
-    let metricKitBridge: ZDRMetricKitCrashBridge
-    private let isCrashSentinelEnabled: Bool
     private let appLockGate: any BiometricAuthenticating
     private let overlayPresenter: @MainActor (PrivacyOverlayMode, @escaping @MainActor () -> Void) -> Void
     private let processArgumentsProvider: () -> [String]
-    private let adminRefreshScheduler: any AdminBackgroundRefreshScheduling
 
     var isAppLocked: Bool
     var lockErrorMessage: String?
@@ -58,7 +28,6 @@ final class ZDRAppSessionController {
     private(set) var pendingNotificationRoute: ZDRNotificationRoute?
     private(set) var hasBootstrapped = false
     @ObservationIgnored private var isBootstrapping = false
-    @ObservationIgnored private var hasEvaluatedCrashSentinel = false
     #if canImport(UIKit)
     @ObservationIgnored private var activeTurnBackgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     @ObservationIgnored private let beginBackgroundTaskHandler: (String, @escaping @MainActor @Sendable () -> Void) -> UIBackgroundTaskIdentifier
@@ -83,27 +52,19 @@ final class ZDRAppSessionController {
         },
         processArgumentsProvider: @escaping () -> [String] = { ProcessInfo.processInfo.arguments },
         liveActivityController: ZDRLiveActivityController = ZDRLiveActivityController(),
-        crashSentinel: ZDRCrashSentinelStore? = nil,
-        metricKitBridge: ZDRMetricKitCrashBridge? = nil,
         backgroundMonitorInterval: Duration = .milliseconds(500),
         beginBackgroundTaskHandler: ((String, @escaping @MainActor @Sendable () -> Void) -> UIBackgroundTaskIdentifier)? = nil,
-        endBackgroundTaskHandler: ((UIBackgroundTaskIdentifier) -> Void)? = nil,
-        adminRefreshScheduler: any AdminBackgroundRefreshScheduling = SystemAdminBackgroundRefreshScheduler.shared
+        endBackgroundTaskHandler: ((UIBackgroundTaskIdentifier) -> Void)? = nil
     ) {
         self.coordinator = coordinator
         self.intentRouter = intentRouter
         self.liveActivityController = liveActivityController
         let args = processArgumentsProvider()
         let isQAScene = Self.isQASceneActive(arguments: args)
-        let isUnitHost = Self.isUnitTestingHost(arguments: args)
-        self.crashSentinel = crashSentinel ?? ZDRCrashSentinelStore()
-        self.isCrashSentinelEnabled = (crashSentinel != nil) || (!isQAScene && !isUnitHost)
-        self.metricKitBridge = metricKitBridge ?? ZDRMetricKitCrashBridge(reporter: coordinator.telemetryReporter)
         self.appLockGate = appLockGate
         self.overlayPresenter = overlayPresenter
         self.processArgumentsProvider = processArgumentsProvider
         self.backgroundMonitorInterval = backgroundMonitorInterval
-        self.adminRefreshScheduler = adminRefreshScheduler
         #if canImport(UIKit)
         self.beginBackgroundTaskHandler = beginBackgroundTaskHandler ?? { name, handler in
             UIApplication.shared.beginBackgroundTask(withName: name, expirationHandler: handler)
@@ -117,31 +78,16 @@ final class ZDRAppSessionController {
         liveActivityController.isEnabled = coordinator.liveActivitiesEnabled
         liveActivityController.onStartFailed = { [weak coordinator] reason in
             Task { @MainActor in
-                coordinator?.recordTelemetryError(
+                coordinator?.recordError(
                     category: .runtime,
-                    errorCode: "runtime.live_activity_start_failed",
+                    errorType: "runtime.live_activity_start_failed",
                     summary: reason
                 )
             }
         }
         intentRouter.attachedCoordinator = coordinator
-        coordinator.onAdminAuthorizationChanged = { [weak self] authorized in
-            if authorized {
-                self?.adminRefreshScheduler.scheduleNextRefresh()
-                if !Self.isUnitTestingHost() {
-                    Task { @MainActor [weak self] in
-                        await self?.coordinator.enableAdminAlertsOnFirstAuthorization()
-                        self?.registerForAdminPushIfAuthorized()
-                    }
-                }
-            } else {
-                self?.adminRefreshScheduler.cancelRefresh()
-            }
-        }
         coordinator.onVaultBurned = { [weak self] in
             ZDRIntentRouter.wipeVolatileCaches()
-            self?.crashSentinel.wipeForBurn()
-            self?.adminRefreshScheduler.cancelRefresh()
             self?.endActiveTurnCompletionBackgroundTask()
             self?.coordinator.clearHostedAgentPendingApprovalDecisions()
             self?.enqueueLiveActivityTransition { controller in
@@ -209,10 +155,7 @@ final class ZDRAppSessionController {
 
     func performInitialTask(scenePhase: ScenePhase) async {
         currentScenePhase = scenePhase
-        metricKitBridge.start()
-        evaluatePreviousCrashSentinelIfNeeded()
         if scenePhase == .active {
-            markCrashSentinelActive(phase: "active")
             startForegroundLiveActivityObserverIfNeeded()
         }
         syncPrivacyOverlay(scenePhase: scenePhase)
@@ -225,35 +168,6 @@ final class ZDRAppSessionController {
         await replayPendingApprovalDecisionsIfUnlocked()
     }
 
-    func handleApplicationWillTerminate() {
-        crashSentinel.markCleanExit()
-    }
-
-    private func evaluatePreviousCrashSentinelIfNeeded() {
-        guard isCrashSentinelEnabled, !hasEvaluatedCrashSentinel else { return }
-        hasEvaluatedCrashSentinel = true
-        guard let previous = crashSentinel.consumePreviousUncleanMarker() else { return }
-        coordinator.recordTelemetryError(
-            category: .crash,
-            errorCode: "crash.unclean_termination",
-            summary: "Previous session ended unexpectedly",
-            context: [
-                "prev_version": .string(previous.version),
-                "prev_channel": .string(previous.channel),
-                "last_phase": .string(previous.lastPhase)
-            ]
-        )
-    }
-
-    private func markCrashSentinelActive(phase: String) {
-        guard isCrashSentinelEnabled else { return }
-        crashSentinel.markActive(
-            version: ZDRTelemetryErrorEvent.currentAppVersion(),
-            channel: ZDRTelemetryChannel.detectCurrent().rawValue,
-            phase: phase
-        )
-    }
-
     func bootstrapIfUnlocked() async {
         guard !isAppLocked, !hasBootstrapped, !isBootstrapping else { return }
         isBootstrapping = true
@@ -262,47 +176,33 @@ final class ZDRAppSessionController {
         hasBootstrapped = true
         Task {
             await coordinator.refreshNotificationAuthorizationStatus()
-            await enableAdminAlertsIfAuthorizedAndNeeded()
             registerForAdminPushIfAuthorized()
             await coordinator.checkForAppUpdates()
         }
     }
 
-    /// Reconciles the one-time admin alert opt-in after a foreground refresh.
-    /// If the system prompt was denied and the admin later enables notifications
-    /// in iOS Settings, this turns the in-app admin preference on without
-    /// overriding a choice made after the marker was consumed.
-    func enableAdminAlertsIfAuthorizedAndNeeded() async {
-        guard coordinator.isAdminAuthorized else { return }
-        await coordinator.enableAdminAlertsOnFirstAuthorization()
-    }
-
     /// Pure registration-eligibility rule so the default path can be tested
-    /// without UIKit. The legacy admin console is optional: a normal signed-in
-    /// owner/admin account with notification permission and the admin-alerts
-    /// preference enabled also registers its APNs token. Non-admin accounts
-    /// reach the backend, get 403, and are ignored.
+    /// without UIKit. A normal signed-in owner/admin account with notification
+    /// permission and the admin-alerts preference enabled registers its APNs
+    /// token. Non-admin accounts reach the backend, get 403, and are ignored.
     nonisolated static func shouldRegisterForAdminPush(
         isUnitTestingHost: Bool,
         isQASceneActive: Bool,
-        isAdminAuthorized: Bool,
         wantsAccountAdminAlerts: Bool,
         canDeliverLocally: Bool
     ) -> Bool {
         guard !isUnitTestingHost, !isQASceneActive else { return false }
-        return (isAdminAuthorized || wantsAccountAdminAlerts) && canDeliverLocally
+        return wantsAccountAdminAlerts && canDeliverLocally
     }
 
-    /// Registers with APNs once an admin session, or a signed-in account with
-    /// the admin-alerts preference and notification permission, is available.
-    /// The delegate uploads the token to both the legacy admin transport (when
-    /// a legacy admin session exists) and the account-session `/v1` endpoint.
+    /// Registers with APNs once a signed-in account with the admin-alerts
+    /// preference and notification permission is available. The delegate
+    /// uploads the token to the account-session `/v1` endpoint.
     func registerForAdminPushIfAuthorized() {
         #if canImport(UIKit)
         guard Self.shouldRegisterForAdminPush(
             isUnitTestingHost: Self.isUnitTestingHost(),
             isQASceneActive: Self.isQASceneActive(arguments: processArgumentsProvider()),
-            isAdminAuthorized: coordinator.isAdminAuthorized,
             wantsAccountAdminAlerts: coordinator.wantsAccountAdminPushAlerts,
             canDeliverLocally: coordinator.notificationAuthorizationState.canDeliverLocally
         ) else { return }
@@ -318,7 +218,7 @@ final class ZDRAppSessionController {
     }
 
     func registerAdminPushDevice(token: String) async {
-        guard coordinator.isAdminAuthorized || coordinator.isCloudSignedIn else { return }
+        guard coordinator.isCloudSignedIn else { return }
         #if DEBUG
         let environment = "sandbox"
         #else
@@ -329,21 +229,12 @@ final class ZDRAppSessionController {
         #else
         let deviceName: String? = nil
         #endif
-        if coordinator.isAdminAuthorized {
-            _ = await coordinator.registerAdminPushDevice(
-                token: token,
-                environment: environment,
-                deviceName: deviceName
-            )
-        }
-        if coordinator.isCloudSignedIn {
-            // Account-session path. Non-admin accounts get 403 and are ignored.
-            _ = await coordinator.registerAccountAdminPushDevice(
-                token: token,
-                environment: environment,
-                deviceName: deviceName
-            )
-        }
+        // Account-session path. Non-admin accounts get 403 and are ignored.
+        _ = await coordinator.registerAccountAdminPushDevice(
+            token: token,
+            environment: environment,
+            deviceName: deviceName
+        )
     }
 
     func handleNotificationRoute(_ route: ZDRNotificationRoute) {
@@ -388,16 +279,9 @@ final class ZDRAppSessionController {
         case .appUpdate:
             coordinator.activeSheet = .settings
         case .admin:
-            if coordinator.isAdminAuthorized {
-                coordinator.activeSheet = .admin
-            } else if coordinator.isCloudSignedIn {
-                // Admin alerts can now arrive for the signed-in account even
-                // when the legacy admin console transport is not active. Open
-                // the account surface instead of dropping the tap.
-                coordinator.activeSheet = .accountHub
-            } else {
-                coordinator.activeSheet = nil
-            }
+            // Admin event notifications open the account surface, which offers
+            // the web admin console link for owner/admin accounts.
+            coordinator.activeSheet = coordinator.isCloudSignedIn ? .accountHub : nil
         }
     }
 
@@ -453,7 +337,6 @@ final class ZDRAppSessionController {
         currentScenePhase = newPhase
         switch newPhase {
         case .background:
-            crashSentinel.markCleanExit()
             stopForegroundLiveActivityObserver()
             coordinator.setSceneActive(false)
             liveActivityController.isEnabled = coordinator.liveActivitiesEnabled
@@ -465,11 +348,6 @@ final class ZDRAppSessionController {
             }
             flushPendingVaultWritesWithBackgroundTask()
             beginActiveTurnCompletionBackgroundTaskIfNeeded()
-            if coordinator.isAdminAuthorized {
-                adminRefreshScheduler.scheduleNextRefresh()
-            } else {
-                adminRefreshScheduler.cancelRefresh()
-            }
             requiresManualUnlockRetry = false
             let isQAScene = Self.isQASceneActive(arguments: processArgumentsProvider())
             if coordinator.lockWithFaceID && !isQAScene {
@@ -478,10 +356,8 @@ final class ZDRAppSessionController {
             }
             syncPrivacyOverlay(scenePhase: newPhase)
         case .inactive:
-            markCrashSentinelActive(phase: "inactive")
             syncPrivacyOverlay(scenePhase: newPhase)
         case .active:
-            markCrashSentinelActive(phase: "active")
             endActiveTurnCompletionBackgroundTask()
             coordinator.setSceneActive(true)
             liveActivityController.isEnabled = coordinator.liveActivitiesEnabled
@@ -507,7 +383,6 @@ final class ZDRAppSessionController {
                 }
                 Task {
                     await coordinator.refreshNotificationAuthorizationStatus()
-                    await self.enableAdminAlertsIfAuthorizedAndNeeded()
                     self.registerForAdminPushIfAuthorized()
                     await coordinator.checkForAppUpdates()
                 }
@@ -741,7 +616,6 @@ final class ZDRAppSessionController {
                 await coordinator.pollDeviceLoginNow()
                 Task {
                     await coordinator.refreshNotificationAuthorizationStatus()
-                    await self.enableAdminAlertsIfAuthorizedAndNeeded()
                     self.registerForAdminPushIfAuthorized()
                     await coordinator.checkForAppUpdates()
                 }
@@ -769,11 +643,10 @@ final class ZDRAppSessionController {
                 requiresManualUnlockRetry = true
                 lockErrorMessage = error.localizedDescription
                 if !Self.isUserCancelledBiometricError(error) {
-                    coordinator.recordTelemetryError(
+                    coordinator.recordError(
                         category: .runtime,
-                        errorCode: "runtime.biometric_unlock_failed",
-                        summary: error.localizedDescription,
-                        context: ["user_initiated": .bool(userInitiated)]
+                        errorType: "runtime.biometric_unlock_failed",
+                        summary: error.localizedDescription
                     )
                 }
             }
@@ -855,33 +728,16 @@ struct ZDRApp: App {
         let coord = HarnessCoordinator(allowLoopbackForTesting: allowLoopback)
         #endif
         let controller = ZDRAppSessionController(coordinator: coord)
-        HostedAgentNotificationRouter.shared.isAppLockedProvider = { [weak controller] in
+        ZDRNotificationRouter.shared.isAppLockedProvider = { [weak controller] in
             controller?.isAppLocked ?? true
         }
-        HostedAgentNotificationRouter.shared.routeHandler = { [weak controller] route in
+        ZDRNotificationRouter.shared.routeHandler = { [weak controller] route in
             controller?.handleNotificationRoute(route)
         }
         HostedAgentApprovalDecisionInbox.shared.isDeliveryAllowedProvider = { [weak controller] in
             !(controller?.isAppLocked ?? true)
         }
-        ZDRAppNotificationDelegate.adminBackgroundRefreshHandler = { [weak controller] in
-            guard let controller else { return false }
-            let success = await controller.coordinator.pollAdminEventsInBackground()
-            // A BGTask launch can poll a valid stored admin session before foreground
-            // bootstrap sets `isAdminAuthorized`; reschedule on that verified success
-            // too. A transient network failure leaves the stored session intact, so
-            // keep the BG refresh chain alive; only a missing/invalidated session
-            // cancels it.
-            if success
-                || controller.coordinator.isAdminAuthorized
-                || controller.coordinator.hasStoredAdminSession() {
-                SystemAdminBackgroundRefreshScheduler.shared.scheduleNextRefresh()
-            } else {
-                SystemAdminBackgroundRefreshScheduler.shared.cancelRefresh()
-            }
-            return success
-        }
-        ZDRAppNotificationDelegate.adminPushTokenHandler = { [weak controller] token in
+        ZDRAppNotificationDelegate.pushTokenHandler = { [weak controller] token in
             await controller?.registerAdminPushDevice(token: token)
         }
         _sessionController = State(initialValue: controller)
@@ -951,19 +807,12 @@ internal struct ZDRRootWindowContent: View {
             Task { await sessionController.refreshAdminPushRegistrationIfNeeded() }
         }
         .onReceive(
-            NotificationCenter.default.publisher(for: HostedAgentNotificationRouter.routeNotification)
+            NotificationCenter.default.publisher(for: ZDRNotificationRouter.routeNotification)
         ) { notification in
-            if let route = notification.userInfo?[HostedAgentNotificationRouter.routeKey] as? ZDRNotificationRoute {
+            if let route = notification.userInfo?[ZDRNotificationRouter.routeKey] as? ZDRNotificationRoute {
                 sessionController.handleNotificationRoute(route)
             }
         }
-        #if canImport(UIKit)
-        .onReceive(
-            NotificationCenter.default.publisher(for: UIApplication.willTerminateNotification)
-        ) { _ in
-            sessionController.handleApplicationWillTerminate()
-        }
-        #endif
     }
 }
 

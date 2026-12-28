@@ -1090,14 +1090,12 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
                 let accountName: String?
                 let baseURL: String?
                 let isBeta: Bool?
-                let telemetryRequired: Bool?
 
                 private enum CodingKeys: String, CodingKey {
                     case apiKey = "api_key"
                     case accountName = "account_name"
                     case baseURL = "base_url"
                     case isBeta = "beta"
-                    case telemetryRequired = "telemetry_required"
                 }
             }
             let ok = try decoder.decode(TokenOK.self, from: data)
@@ -1106,8 +1104,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
                 apiKey: ok.apiKey,
                 accountName: ok.accountName ?? "zdr.sh",
                 baseURL: normalizedBase,
-                isBeta: ok.isBeta,
-                telemetryRequired: ok.telemetryRequired
+                isBeta: ok.isBeta
             )
         case 428:
             return .pending
@@ -1140,12 +1137,10 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
                 struct NativeToken: Decodable {
                     let token: String
                     let isBeta: Bool?
-                    let telemetryRequired: Bool?
 
                     private enum CodingKeys: String, CodingKey {
                         case token
                         case isBeta = "beta"
-                        case telemetryRequired = "telemetry_required"
                     }
                 }
                 let tok = try decoder.decode(NativeToken.self, from: fbData)
@@ -1153,8 +1148,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
                     apiKey: tok.token,
                     accountName: "zdr.sh",
                     baseURL: apiOrigin.absoluteString,
-                    isBeta: tok.isBeta,
-                    telemetryRequired: tok.telemetryRequired
+                    isBeta: tok.isBeta
                 )
             case 428:
                 return .pending

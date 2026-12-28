@@ -9,47 +9,7 @@ import ZDRDesignSystem
 import ZDRProtocol
 @testable import ZDRApp
 
-private struct B20PerfMockHostedTransport: HostedAgentTransport {
-    func fetchHome() async throws -> HostedAgentHome {
-        HostedAgentHome(
-            agent: nil,
-            product: HostedAgentProduct(feeEUR: "0.00", period: "month", model: "deepseek-v4"),
-            kinds: [],
-            defaultKind: "hermes"
-        )
-    }
-    func createAgent(name: String, purpose: String) async throws -> HostedAgentHome { try await fetchHome() }
-    func bindConversation(agentID: String) async throws -> HostedAgentConversation {
-        HostedAgentConversation(conversationID: "c-1")
-    }
-    func fetchRuns(agentID: String) async throws -> HostedAgentRunList { HostedAgentRunList(runs: []) }
-    func fetchTransitions(agentID: String) async throws -> [HostedAgentTransition] { [] }
-    func fetchMessages(conversationID: String, after sequence: Int?) async throws -> HostedAgentMessagePage {
-        HostedAgentMessagePage(messages: [], hasMore: false)
-    }
-    func decideApproval(agentID: String, approvalID: String, decision: HostedAgentApprovalDecision) async throws -> HostedAgentApproval {
-        throw HostedAgentError(kind: .notFound)
-    }
-    func setPaused(agentID: String, paused: Bool) async throws -> HostedAgentState { .ready }
-    func rebuild(agentID: String, note: String) async throws -> HostedAgentHome { try await fetchHome() }
-    func deleteAgent(agentID: String) async throws {}
-    func turn(agentID: String, conversationID: String, model: String, turnID: String, text: String) async -> HostedAgentTurnStream {
-        HostedAgentTurnStream(
-            events: AsyncThrowingStream { continuation in
-                continuation.yield(.reasoning("Inspecting workspace files."))
-                continuation.yield(.tool(HostedAgentToolEvent(kind: .toolCall, rawType: "tool_call", tool: "read_file")))
-                continuation.yield(.text("Streaming **markdown** reply."))
-                Task {
-                    try? await Task.sleep(for: .milliseconds(250))
-                    continuation.finish()
-                }
-            },
-            cancellation: {}
-        )
-    }
-}
-
-@Suite("Build 20 App Performance, HTML Streaming Tokenizer, PNG Fast Copy & Telemetry Fixes")
+@Suite("Build 20 App Performance, HTML Streaming Tokenizer & PNG Fast Copy")
 @MainActor
 struct Build20AppPerfAndTelemetryFixesTests {
 
@@ -117,61 +77,6 @@ struct Build20AppPerfAndTelemetryFixesTests {
         #expect(ImageLightboxView.copyPNGToPasteboard(uiImage: nil, fallbackData: nonPNG))
         // Empty returns false
         #expect(!ImageLightboxView.copyPNGToPasteboard(uiImage: nil, fallbackData: Data()))
-    }
-
-    @Test func hostedAgentManualAPIKeySignedOutGuidanceAndIsolatedLeaves() async throws {
-        let store = HostedAgentStore(transport: B20PerfMockHostedTransport())
-        store.applyQAPreviewState(agent: nil, connection: .signedOut)
-
-        #if canImport(UIKit)
-        let windowScene = try #require(
-            UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
-        )
-        func mount<V: View>(_ view: V) async {
-            let window = UIWindow(windowScene: windowScene)
-            let host = UIHostingController(rootView: view)
-            window.rootViewController = host
-            window.isHidden = false
-            host.view.frame = window.bounds
-            host.view.setNeedsLayout()
-            host.view.layoutIfNeeded()
-            try? await Task.sleep(for: .milliseconds(30))
-            window.isHidden = true
-            window.rootViewController = nil
-        }
-
-        // 1. Signed in with manual API key -> shows Device Login guidance
-        await mount(
-            HostedAgentSheetView(
-                store: store,
-                onRequestSignIn: {},
-                isSignedInWithAccountKey: true
-            )
-        )
-
-        // 2. Active agent streaming with live reasoning, tool event & live draft -> exercises HostedAgentLiveStreamLeaf
-        let activeAgent = HostedAgent(
-            id: "ag-b20",
-            name: "Atlas",
-            state: .ready,
-            kind: "hermes",
-            conversationID: "c-b20",
-            health: .healthy
-        )
-        store.applyQAPreviewState(
-            agent: activeAgent,
-            conversationID: "c-b20",
-            connection: .ready
-        )
-        store.draft = "Check status"
-        let sendTask = Task { await store.send() }
-        for _ in 0..<40 {
-            if store.isStreaming && !store.liveDraft.isEmpty { break }
-            try? await Task.sleep(for: .milliseconds(10))
-        }
-        await mount(HostedAgentView(store: store, onRequestSignIn: {}, isSignedInWithAccountKey: true))
-        await sendTask.value
-        #endif
     }
 
     @Test func sessionControllerUnitHostAndWrappedBiometricCancelGuard() {

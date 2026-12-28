@@ -476,8 +476,6 @@ struct RootAgentView: View {
                     canvasState.queueActiveSheetTransition(to: .harnessSwitcher, on: coordinator)
                 }
             )
-        case .admin:
-            AdminConsoleSheetView(store: coordinator.adminStore())
         }
     }
 
@@ -1047,26 +1045,16 @@ struct RootAgentView: View {
         message: String?,
         into coordinator: HarnessCoordinator
     ) {
-        let reason: String
         switch failure {
-        case .notRegularFile:
-            reason = "not_regular_file"
-        case .emptyFile:
-            reason = "empty_file"
-        case .fileTooLarge:
-            reason = "file_too_large"
-        case .emptyOrUnreadableDocument:
-            reason = "unreadable_document"
-        case .unsupportedBinary:
-            reason = "unsupported_binary"
         case .text, .image:
             return
+        default:
+            break
         }
-        coordinator.recordTelemetryError(
+        coordinator.recordError(
             category: .tool,
-            errorCode: "tool.attachment_extract_failed",
-            summary: message ?? "Attachment extraction failed",
-            context: ["reason": .string(reason)]
+            errorType: "tool.attachment_extract_failed",
+            summary: message ?? "Attachment extraction failed"
         )
     }
 
@@ -1075,11 +1063,11 @@ struct RootAgentView: View {
         coordinator: HarnessCoordinator
     ) -> @MainActor (ZDRDeviceActionKind, String) -> Void {
         { [weak coordinator] kind, message in
-            coordinator?.recordTelemetryError(
+            _ = kind
+            coordinator?.recordError(
                 category: .ui,
-                errorCode: "ui.device_action_failed",
-                summary: message,
-                context: ["action_kind": .string(kind.rawValue)]
+                errorType: "ui.device_action_failed",
+                summary: message
             )
         }
     }
@@ -5207,8 +5195,7 @@ final class RootCanvasUIState {
              .settings,
              .cloudSandboxDetail,
              .createCloudSandbox,
-             .accountHub,
-             .admin:
+             .accountHub:
             return sheet
         }
     }

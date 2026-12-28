@@ -11,15 +11,6 @@ import UIKit
 
 // MARK: - Build 20 Wave 1 Test Doubles
 
-private final class B20W1RecordingTelemetryTransport: ZDRTelemetryTransporting, @unchecked Sendable {
-    private let lock = OSAllocatedUnfairLock<Int>(initialState: 0)
-    var callCount: Int { lock.withLock { $0 } }
-    func send(payload: Data, bearerToken: String?) async -> Int? {
-        lock.withLock { $0 += 1 }
-        return 202
-    }
-}
-
 private final class B20W1FailingKeychain: KeychainStorage, @unchecked Sendable {
     private let lock = OSAllocatedUnfairLock<Bool>(initialState: false)
     private let inner = InMemoryKeychainStorage()
@@ -211,58 +202,9 @@ private func makeB20W1PCMBuffer(durationSeconds: TimeInterval = 0.2, amplitude: 
 @Suite("Build 20 Wave 1 Telemetry, Voice, Parser, HostedAgent & Media Vault")
 struct Build20Wave1PerfAndTelemetryTests {
 
-    @Test("Telemetry suppression in XCTest/QA, TestFlight channel detection, and Siri/Dictation disabled UX")
+    @Test("Siri and Dictation disabled UX")
     @MainActor
-    func telemetrySuppressionChannelAndDictationErrorUX() async throws {
-        // 1. ZDRClientTelemetryEnvironment detection matrix
-        #expect(ZDRClientTelemetryEnvironment.isAutomatedTestOrQARun())
-        #expect(ZDRClientTelemetryEnvironment.isAutomatedTestOrQARun(
-            environment: ["XCTestConfigurationFilePath": "/tmp/run.xctestconfiguration"],
-            arguments: ["zdr"]
-        ))
-        #expect(ZDRClientTelemetryEnvironment.isAutomatedTestOrQARun(
-            environment: [:],
-            arguments: ["zdr", "--qa-scene", "canvas-empty"]
-        ))
-        #expect(!ZDRClientTelemetryEnvironment.isAutomatedTestOrQARun(
-            environment: [:],
-            arguments: ["zdr"]
-        ))
-
-        // 2. Default ZDRHTTPTelemetryTransport suppresses live network sends in automated tests
-        let defaultTransport = ZDRHTTPTelemetryTransport()
-        let suppressedStatus = await defaultTransport.send(
-            payload: Data(#"{"app":"zdr-ios"}"#.utf8),
-            bearerToken: nil
-        )
-        #expect(suppressedStatus == nil)
-
-        // 3. HarnessCoordinator suppresses telemetry during QA scenes
-        let recTransport = B20W1RecordingTelemetryTransport()
-        let reporter = ZDRClientTelemetryReporter(transport: recTransport)
-        let suite = "sh.zdr.b20w1.qa.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let coord = HarnessCoordinator(
-            keychain: InMemoryKeychainStorage(),
-            userDefaults: defaults,
-            telemetryReporter: reporter
-        )
-        coord.applyQAScene(.accountHub)
-        coord.recordTelemetryError(category: .ui, errorCode: "ui.qa_ignored", summary: "Should not send")
-        try? await Task.sleep(for: .milliseconds(20))
-        #expect(recTransport.callCount == 0)
-        // Verify QA fixture has plan code without allowance
-        #expect(coord.usageSummary?.plan?.code == "pro")
-
-        // 4. TestFlight / embedded.mobileprovision channel detection
-        let prodReceipt = URL(fileURLWithPath: "/private/var/StoreKit/receipt")
-        let sandboxReceipt = URL(fileURLWithPath: "/private/var/StoreKit/sandboxReceipt")
-        #expect(ZDRTelemetryChannel.detectCurrent(isDebug: false, receiptURL: prodReceipt, hasEmbeddedProvisioningProfile: true) == .beta)
-        #expect(ZDRTelemetryChannel.detectCurrent(isDebug: false, receiptURL: prodReceipt, hasEmbeddedProvisioningProfile: false) == .stable)
-        #expect(ZDRTelemetryChannel.detectCurrent(isDebug: false, receiptURL: sandboxReceipt, hasEmbeddedProvisioningProfile: false) == .beta)
-        #expect(ZDRTelemetryChannel.detectCurrent(isDebug: false, receiptURL: prodReceipt, hasEmbeddedProvisioningProfile: nil) == .stable)
-
+    func dictationDisabledUX() async throws {
         // 5. Siri / Dictation disabled UX
         let siriDisabled = ZDRVoiceDictationError.recognitionFailed("Siri and Dictation are disabled")
         #expect(siriDisabled.requiresSettingsPermission == true)

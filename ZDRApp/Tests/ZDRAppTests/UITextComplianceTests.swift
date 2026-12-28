@@ -231,54 +231,40 @@ struct UITextComplianceTests {
         #expect(!accountHubSrc.contains("\"Beta program\""))
         #expect(!accountHubSrc.contains("\"Beta client\""))
 
-        // Build 21 AdminConsoleView compliance & isolation guards
-        let adminViewURL = repoRoot.appendingPathComponent("ZDRApp/App/Features/AdminConsoleView.swift")
-        let adminViewSrc = try String(contentsOf: adminViewURL, encoding: .utf8)
-        #expect(adminViewSrc.contains(".listStyle(.insetGrouped)"))
-        #expect(!adminViewSrc.contains(".glassEffect"))
-        #expect(!adminViewSrc.contains(".zdrGlassChrome"))
-        #expect(!adminViewSrc.contains(".buttonStyle(.glass"))
-        #expect(!adminViewSrc.contains("ZDRSettingIcon("))
-        #expect(!adminViewSrc.lowercased().contains("microvm"))
-        #expect(!adminViewSrc.lowercased().contains("hermes"))
-        #expect(!adminViewSrc.contains("\"Top up\""))
-        #expect(!adminViewSrc.contains("app/billing"))
-        #expect(!adminViewSrc.contains("iPhone"))
-        #expect(!adminViewSrc.contains("ISO8601DateFormatter()"))
-        #expect(adminViewSrc.contains("password = \"\""))
-        #expect(adminViewSrc.contains("scenePhase"))
-        #expect(adminViewSrc.contains("HostedAgentDateParsing.parse"))
+        // Build 28/29: legacy admin console, hosted-agent views and native
+        // telemetry are removed. Source files must stay gone.
+        for removed in [
+            "ZDRApp/App/Features/AdminConsoleView.swift",
+            "ZDRApp/App/Features/AdminCustomerDetailView.swift",
+            "ZDRApp/App/Features/AdminCustomerManagementSections.swift",
+            "ZDRApp/App/Features/AdminDirectoryViews.swift",
+            "ZDRApp/App/Features/AdminWebhookView.swift",
+            "ZDRApp/App/Features/HostedAgentSheetView.swift",
+            "ZDRApp/App/Features/HostedAgentSettingsView.swift",
+            "ZDRApp/App/ZDRMetricKitCrashBridge.swift",
+            "Packages/ZDRKit/Sources/ZDRProtocol/AdminTransport.swift",
+            "Packages/ZDRKit/Sources/ZDRProtocol/AdminStore.swift",
+            "Packages/ZDRKit/Sources/ZDRProtocol/AdminModels.swift",
+            "Packages/ZDRKit/Sources/ZDRProtocol/AdminManagementModels.swift",
+            "Packages/ZDRKit/Sources/ZDRProtocol/AdminWebhookModels.swift",
+            "Packages/ZDRKit/Sources/ZDRProtocol/AdminPasskey.swift",
+            "Packages/ZDRKit/Sources/ZDRProtocol/ZDRClientTelemetry.swift"
+        ] {
+            #expect(
+                !FileManager.default.fileExists(atPath: repoRoot.appendingPathComponent(removed).path),
+                "Retired file still exists: \(removed)"
+            )
+        }
 
-        let adminTransportURL = repoRoot.appendingPathComponent("Packages/ZDRKit/Sources/ZDRProtocol/AdminTransport.swift")
-        let adminTransportSrc = try String(contentsOf: adminTransportURL, encoding: .utf8)
-        #expect(!adminTransportSrc.contains("/api/auth/session"))
-        #expect(!adminTransportSrc.contains("HTTPCookieStorage.shared"))
-        #expect(!adminTransportSrc.contains("Authorization"))
-
-        let hostedAgentURL = repoRoot.appendingPathComponent("ZDRApp/App/Features/HostedAgentSheetView.swift")
-        let hostedAgentSrc = try String(contentsOf: hostedAgentURL, encoding: .utf8)
-        #expect(hostedAgentSrc.contains(".listStyle(.insetGrouped)"))
-        #expect(!hostedAgentSrc.contains("ZDRSettingIcon("))
-        #expect(!hostedAgentSrc.contains(".glassEffect"))
-        #expect(!hostedAgentSrc.contains(".zdrGlassChrome"))
-        #expect(!hostedAgentSrc.contains(".buttonStyle(.glass"))
-        #expect(!hostedAgentSrc.lowercased().contains("microvm"))
-        #expect(!hostedAgentSrc.lowercased().contains("hermes"))
-        #expect(!hostedAgentSrc.contains("\"Top up\""))
-        #expect(!hostedAgentSrc.contains("app/billing"))
-        #expect(!hostedAgentSrc.contains("ISO8601DateFormatter()"))
-        #expect(!hostedAgentSrc.contains("Alerts on this iPhone"))
-        #expect(hostedAgentSrc.contains("EditorialMarkdownView("))
-        #expect(hostedAgentSrc.contains("HostedAgentDateParsing.parse"))
-
-        let notifRouterURL = repoRoot.appendingPathComponent("ZDRApp/App/HostedAgentNotificationRouter.swift")
+        let notifRouterURL = repoRoot.appendingPathComponent("ZDRApp/App/ZDRNotificationRouter.swift")
         let notifRouterSrc = try String(contentsOf: notifRouterURL, encoding: .utf8)
         #expect(notifRouterSrc.contains("didRegisterForRemoteNotifications"))
-        #expect(notifRouterSrc.contains("{ @Sendable task in"))
-        #expect(notifRouterSrc.contains("nonisolated(unsafe) let bgTask = task"))
+        #expect(notifRouterSrc.contains("pushTokenHandler"))
         #expect(!notifRouterSrc.contains("zdr.agent.pushToken"))
         #expect(!notifRouterSrc.contains("UserDefaults.standard.set("))
         #expect(notifRouterSrc.contains("isAppLockedProvider"))
+        #expect(!notifRouterSrc.contains("BGTaskScheduler"))
+        #expect(!notifRouterSrc.contains("adminBackgroundRefresh"))
 
         // Build 16 AppUpdateRequiredView compliance guards
         let updateGateURL = repoRoot.appendingPathComponent("ZDRApp/App/Features/AppUpdateRequiredView.swift")
@@ -500,22 +486,17 @@ struct UITextComplianceTests {
         #expect(dict["NSPrivacyTracking"] as? Bool == false)
         #expect((dict["NSPrivacyTrackingDomains"] as? [Any])?.isEmpty == true)
         let collectedTypes = try #require(dict["NSPrivacyCollectedDataTypes"] as? [[String: Any]])
-        #expect(collectedTypes.count == 2)
-        let collectedByType = Dictionary(
-            uniqueKeysWithValues: collectedTypes.compactMap { entry -> (String, [String: Any])? in
-                guard let key = entry["NSPrivacyCollectedDataType"] as? String else { return nil }
-                return (key, entry)
-            }
-        )
-        for expectedType in ["NSPrivacyCollectedDataTypeCrashData", "NSPrivacyCollectedDataTypeOtherDiagnosticData"] {
-            let entry = try #require(collectedByType[expectedType], "Missing \(expectedType) in PrivacyInfo.xcprivacy")
-            // Diagnostics are sent with the signed-in account bearer token, so
-            // they are linked to the person's account (privacy manifest must be honest).
-            #expect(entry["NSPrivacyCollectedDataTypeLinked"] as? Bool == true)
-            #expect(entry["NSPrivacyCollectedDataTypeTracking"] as? Bool == false)
-            let purposes = try #require(entry["NSPrivacyCollectedDataTypePurposes"] as? [String])
-            #expect(purposes == ["NSPrivacyCollectedDataTypePurposeAppFunctionality"])
-        }
+        // Build 29: error reports are optional, default off, and carry no
+        // account, device or user identifiers. Only unlinked diagnostic data is
+        // declared; crash metrics/MetricKit are gone.
+        #expect(collectedTypes.count == 1)
+        let entry = try #require(collectedTypes.first)
+        #expect(entry["NSPrivacyCollectedDataType"] as? String == "NSPrivacyCollectedDataTypeOtherDiagnosticData")
+        #expect(entry["NSPrivacyCollectedDataTypeLinked"] as? Bool == false)
+        #expect(entry["NSPrivacyCollectedDataTypeTracking"] as? Bool == false)
+        let purposes = try #require(entry["NSPrivacyCollectedDataTypePurposes"] as? [String])
+        #expect(purposes == ["NSPrivacyCollectedDataTypePurposeAppFunctionality"])
+        #expect(!collectedTypes.contains(where: { ($0["NSPrivacyCollectedDataType"] as? String) == "NSPrivacyCollectedDataTypeCrashData" }))
 
         let apiTypes = try #require(dict["NSPrivacyAccessedAPITypes"] as? [[String: Any]])
         let byType = Dictionary(
@@ -534,8 +515,9 @@ struct UITextComplianceTests {
         // lock-screen router guard, admin push entitlement/registration & zero token allowance references
         let pbxprojURL = repoRoot.appendingPathComponent("ZDRApp.xcodeproj/project.pbxproj")
         let pbxproj = try String(contentsOf: pbxprojURL, encoding: .utf8)
-        #expect(pbxproj.contains("CURRENT_PROJECT_VERSION = 28;"))
-        #expect(pbxproj.components(separatedBy: "CURRENT_PROJECT_VERSION = 28;").count - 1 == 4)
+        #expect(pbxproj.contains("CURRENT_PROJECT_VERSION = 29;"))
+        #expect(pbxproj.components(separatedBy: "CURRENT_PROJECT_VERSION = 29;").count - 1 == 4)
+        #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 28;"))
         #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 27;"))
         #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 26;"))
         #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 20;"))
@@ -597,7 +579,7 @@ struct UITextComplianceTests {
         }
 
         let appEntrySrc = try String(contentsOf: repoRoot.appendingPathComponent("ZDRApp/App/ZDRApp.swift"), encoding: .utf8)
-        #expect(appEntrySrc.contains("HostedAgentNotificationRouter.shared.isAppLockedProvider"))
+        #expect(appEntrySrc.contains("ZDRNotificationRouter.shared.isAppLockedProvider"))
 
         #expect(appEntrySrc.contains("registerForRemoteNotifications"))
 
@@ -642,10 +624,9 @@ struct UITextComplianceTests {
         #expect(infoDict["ITSAppUsesNonExemptEncryption"] as? Bool == false)
         #expect(infoDict["CADisableMinimumFrameDurationOnPhone"] as? Bool == true)
         #expect(infoDict["NSSupportsLiveActivities"] as? Bool == true)
-        let bgModes = try #require(infoDict["UIBackgroundModes"] as? [String])
-        #expect(bgModes.contains("fetch"))
-        let bgIDs = try #require(infoDict["BGTaskSchedulerPermittedIdentifiers"] as? [String])
-        #expect(bgIDs.contains(AdminSessionStore.backgroundRefreshTaskIdentifier))
+        #expect(infoDict["UIBackgroundModes"] == nil)
+        #expect(infoDict["BGTaskSchedulerPermittedIdentifiers"] == nil)
+        #expect(infoDict["ZDROtelLogsEndpoint"] as? String == "")
 
         let requiredUsageKeys = [
             "NSCameraUsageDescription",
@@ -808,15 +789,12 @@ struct UITextComplianceTests {
             }
         }
 
-        // 12. Wave 124 catalog & Trocador KYC rating guards
+        // 12. Built-in model catalog guards (Trocador KYC ratings moved to the
+        // web admin console).
         let builtinIDs = Set(ZDRModelCatalog.builtinModels.map(\.id))
         #expect(!builtinIDs.contains("deepseek-v4-flash"))
         #expect(builtinIDs.contains("kimi-k3.1-pro-abliterated"))
         #expect(builtinIDs.contains("qwen4-35b-abliterated"))
-        #expect(TrocadorKYCRating.validated("A") == .a)
-        #expect(TrocadorKYCRating.validated("B") == .b)
-        #expect(TrocadorKYCRating.validated("C") == nil)
-        #expect(TrocadorKYCRating.validated("D") == nil)
     }
 
     // MARK: - Helpers
