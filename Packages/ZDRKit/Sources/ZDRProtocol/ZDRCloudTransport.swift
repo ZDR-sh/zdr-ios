@@ -1012,7 +1012,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
 
             let (fbData, fbHTTP) = try await performDataRequest(fallbackReq)
             guard (200..<300).contains(fbHTTP.statusCode) else {
-                throw mapSimpleHTTPStatus(fbHTTP.statusCode, headers: fbHTTP)
+                throw mapSimpleHTTPStatus(fbHTTP.statusCode, headers: fbHTTP, data: fbData)
             }
 
             struct NativeLoginStart: Decodable {
@@ -1056,7 +1056,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         }
 
         guard (200..<300).contains(http.statusCode) else {
-            throw mapSimpleHTTPStatus(http.statusCode, headers: http)
+            throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
         }
 
         let start = try decoder.decode(DeviceLoginStartResponse.self, from: data)
@@ -1112,6 +1112,9 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
             let retry = http.value(forHTTPHeaderField: "Retry-After").flatMap(UInt64.init) ?? 6
             return .slowDown(intervalSeconds: max(retry, 1))
         case 403:
+            if let reason = Self.deviceLoginForbiddenError(statusCode: 403, data: data, headers: http) {
+                throw reason
+            }
             return .denied
         case 400:
             let primaryBody = (String(data: data, encoding: .utf8) ?? "").lowercased()
@@ -1156,6 +1159,9 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
                 let retry = fbHTTP.value(forHTTPHeaderField: "Retry-After").flatMap(UInt64.init) ?? 6
                 return .slowDown(intervalSeconds: max(retry, 1))
             case 403:
+                if let reason = Self.deviceLoginForbiddenError(statusCode: 403, data: fbData, headers: fbHTTP) {
+                    throw reason
+                }
                 return .denied
             case 400:
                 let fallbackBody = (String(data: fbData, encoding: .utf8) ?? "").lowercased()
@@ -1166,10 +1172,10 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
             case 409:
                 return .keyLimitReached
             default:
-                throw mapSimpleHTTPStatus(fbHTTP.statusCode, headers: fbHTTP)
+                throw mapSimpleHTTPStatus(fbHTTP.statusCode, headers: fbHTTP, data: fbData)
             }
         default:
-            throw mapSimpleHTTPStatus(http.statusCode, headers: http)
+            throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
         }
     }
 
@@ -1182,9 +1188,9 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         var req = makeAuthorizedRequest(url: url, method: "POST", apiKey: key, isWrite: true)
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = Data("{}".utf8)
-        let (_, http) = try await performDataRequest(req)
+        let (data, http) = try await performDataRequest(req)
         guard (200..<300).contains(http.statusCode) || http.statusCode == 401 else {
-            throw mapSimpleHTTPStatus(http.statusCode, headers: http)
+            throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
         }
     }
 
@@ -1199,12 +1205,20 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         let url = apiOrigin.appendingPathComponent("v1/models")
         try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
         let req = makeAuthorizedRequest(url: url, method: "GET", apiKey: trimmed, isWrite: false)
-        let (_, http) = try await performDataRequest(req)
-        if http.statusCode == 401 || http.statusCode == 403 {
+        let (data, http) = try await performDataRequest(req)
+        if http.statusCode == 401 {
             throw ZDRTransportError.unauthorized
         }
         guard (200..<300).contains(http.statusCode) else {
-            throw mapSimpleHTTPStatus(http.statusCode, headers: http)
+            let mapped = mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
+            if http.statusCode == 403, case .serverError = mapped {
+                // A bare 403 is still a permission refusal, never a bad key.
+                throw ZDRTransportError.commandRejected(
+                    code: "forbidden",
+                    message: "This key doesn't have permission to sign in. Check your account or workspace access."
+                )
+            }
+            throw mapped
         }
     }
 
@@ -1456,6 +1470,9 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         case 200..<300:
             return .success
         case 401, 403:
+            // Optional admin-push registration: the caller ignores this outcome.
+            // A 403 here is a capability denial (for example admin_required),
+            // never shown as an invalid API key.
             return .notAuthorized
         case 404, 405, 501:
             return .unavailable
@@ -1606,13 +1623,13 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         let (data, http) = try await performDataRequest(req)
         if http.statusCode == 403 {
             let parsed = Self.parseServerError(statusCode: 403, data: data, headers: http)
-            if case .commandRejected = parsed {
-                throw parsed
+            if case .serverError = parsed {
+                throw ZDRTransportError.commandRejected(
+                    code: "beta_required",
+                    message: "Cloud sandboxes are not enabled on this account yet."
+                )
             }
-            throw ZDRTransportError.commandRejected(
-                code: "beta_required",
-                message: "Cloud sandboxes are not enabled on this account yet."
-            )
+            throw parsed
         }
         guard (200..<300).contains(http.statusCode) else {
             throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
@@ -2661,7 +2678,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
 
         let (data, http) = try await performDataRequest(req)
         guard (200..<300).contains(http.statusCode) else {
-            throw mapSimpleHTTPStatus(http.statusCode, headers: http)
+            throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
         }
 
         struct SearchEnvelope: Decodable {
@@ -2693,7 +2710,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
 
         let (data, http) = try await performDataRequest(req)
         guard (200..<300).contains(http.statusCode) else {
-            throw mapSimpleHTTPStatus(http.statusCode, headers: http)
+            throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
         }
         return try decoder.decode(CloudWebBrowseResult.self, from: data)
     }
@@ -2740,7 +2757,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
 
         let (data, http) = try await performDataRequest(req)
         guard (200..<300).contains(http.statusCode) else {
-            throw mapImageHTTPStatus(http.statusCode, headers: http, allowUnserved404: true)
+            throw mapImageHTTPStatus(http.statusCode, headers: http, allowUnserved404: true, data: data)
         }
         guard Self.verifyNonStreamingZDRHeaders(http) != nil else {
             throw ZDRTransportError.zdrRetentionUnverified
@@ -2838,7 +2855,7 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
 
         let (data, http) = try await performDataRequest(req)
         guard (200..<300).contains(http.statusCode) else {
-            throw mapImageHTTPStatus(http.statusCode, headers: http, allowUnserved404: false)
+            throw mapImageHTTPStatus(http.statusCode, headers: http, allowUnserved404: false, data: data)
         }
         guard Self.verifyNonStreamingZDRHeaders(http) != nil else {
             throw ZDRTransportError.zdrRetentionUnverified
@@ -3473,6 +3490,13 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
             return (.insecureTransportBlocked, false, nil)
         case 401:
             return (.unauthorized, false, nil)
+        case 403:
+            // Permission, suspension, IP, abuse, and legal refusals must keep
+            // the server's own code and message. Only an explicit invalid-key
+            // code is a credential failure.
+            let reason = Self.parsedEnvelopeError(statusCode: 403, data: Data(body.utf8))
+                ?? .serverError(statusCode: 403)
+            return (reason, false, nil)
         case 402:
             return (.insufficientBalance, false, nil)
         case 429:
@@ -3764,15 +3788,22 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
     private func mapImageHTTPStatus(
         _ statusCode: Int,
         headers: HTTPURLResponse,
-        allowUnserved404: Bool
+        allowUnserved404: Bool,
+        data: Data = Data()
     ) -> ZDRTransportError {
-        Self.mapImageHTTPStatusStatic(statusCode, headers: headers, allowUnserved404: allowUnserved404)
+        Self.mapImageHTTPStatusStatic(
+            statusCode,
+            headers: headers,
+            allowUnserved404: allowUnserved404,
+            data: data
+        )
     }
 
     private nonisolated static func mapImageHTTPStatusStatic(
         _ statusCode: Int,
         headers: HTTPURLResponse,
-        allowUnserved404: Bool
+        allowUnserved404: Bool,
+        data: Data = Data()
     ) -> ZDRTransportError {
         switch statusCode {
         case 300..<400:
@@ -3789,11 +3820,14 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
         case 503:
             return .zdrRouteUnavailable
         default:
-            return .serverError(statusCode: statusCode)
+            return Self.parseServerError(statusCode: statusCode, data: data, headers: headers)
         }
     }
 
-    /// Parses gateway JSON error envelopes `{"error":"...","code":"..."}` into typed `ZDRTransportError` values.
+    /// Parses gateway JSON error envelopes (nested `{"error":{"code","message"}}`
+    /// and legacy flat `{"error":"...","code":"..."}`) into typed errors. Only
+    /// HTTP 401 or an explicit invalid-key code maps to `.unauthorized`; any
+    /// other 403 keeps the server's code and message.
     public nonisolated static func parseServerError(
         statusCode: Int,
         data: Data,
@@ -3813,33 +3847,103 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
             break
         }
 
-        struct ServerErrorEnvelope: Decodable {
-            let error: String?
-            let code: String?
+        // 5xx stays a server error so retry/transient handling keeps working;
+        // the 4xx branch preserves permission and policy reasons verbatim.
+        guard statusCode < 500 else {
+            return .serverError(statusCode: statusCode)
         }
-
-        if !data.isEmpty,
-           let envelope = try? JSONDecoder().decode(ServerErrorEnvelope.self, from: data) {
-            let rawCode = envelope.code?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-            let rawMessage = envelope.error?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if rawCode == "insufficient_balance" {
-                return .insufficientBalance
-            }
-            if !rawCode.isEmpty || !rawMessage.isEmpty {
-                let effectiveCode = rawCode.isEmpty ? "http_\(statusCode)" : rawCode
-                let fallbackMessage = plainEnglishMessage(forServerCode: effectiveCode, statusCode: statusCode)
-                let scrubbedServer = SecretScanner.redact(rawMessage).redacted.trimmingCharacters(in: .whitespacesAndNewlines)
-                let message: String
-                if !scrubbedServer.isEmpty && scrubbedServer.lowercased() != effectiveCode {
-                    message = scrubbedServer
-                } else {
-                    message = fallbackMessage
-                }
-                return .commandRejected(code: effectiveCode, message: message)
-            }
+        if let envelopeError = parsedEnvelopeError(statusCode: statusCode, data: data) {
+            return envelopeError
         }
-
         return .serverError(statusCode: statusCode)
+    }
+
+    /// Decodes the gateway's real error envelope
+    /// (`{"error":{"code":"...","message":"..."}}`) and the legacy flat
+    /// `{"error":"...","code":"..."}` form. 403 reasons such as an inactive
+    /// account or a refused IP must survive classification verbatim.
+    private nonisolated static func parseErrorEnvelope(data: Data) -> (code: String, message: String)? {
+        guard !data.isEmpty,
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        var rawCode = ""
+        var rawMessage = ""
+        if let nested = object["error"] as? [String: Any] {
+            rawCode = nested["code"] as? String ?? ""
+            rawMessage = nested["message"] as? String ?? ""
+        } else if let flatMessage = object["error"] as? String {
+            rawMessage = flatMessage
+        }
+        if rawCode.isEmpty {
+            rawCode = object["code"] as? String ?? ""
+        }
+        if rawMessage.isEmpty {
+            rawMessage = object["message"] as? String ?? ""
+        }
+        let code = rawCode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let message = rawMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !code.isEmpty || !message.isEmpty else { return nil }
+        return (code, message)
+    }
+
+    /// Codes that explicitly mean the presented API key is not valid. A 403
+    /// carrying one of these is still a credential failure; every other 403
+    /// (permission, suspension, IP, abuse, legal) keeps its own reason.
+    private nonisolated static func isInvalidAPIKeyCode(_ code: String) -> Bool {
+        switch code {
+        case "invalid_api_key", "invalid_key", "invalid api key", "invalid key",
+             "invalid api key.", "invalid key.":
+            return true
+        default:
+            return false
+        }
+    }
+
+    private nonisolated static func parsedEnvelopeError(statusCode: Int, data: Data) -> ZDRTransportError? {
+        guard let envelope = parseErrorEnvelope(data: data) else { return nil }
+        if isInvalidAPIKeyCode(envelope.code) || isInvalidAPIKeyCode(envelope.message) {
+            return .unauthorized
+        }
+        if envelope.code == "insufficient_balance" {
+            return .insufficientBalance
+        }
+        let effectiveCode = envelope.code.isEmpty ? "http_\(statusCode)" : envelope.code
+        let fallbackMessage = plainEnglishMessage(forServerCode: effectiveCode, statusCode: statusCode)
+        let scrubbedServer = SecretScanner.redact(envelope.message).redacted
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let message: String
+        if !scrubbedServer.isEmpty && scrubbedServer.lowercased() != effectiveCode {
+            message = scrubbedServer
+        } else {
+            message = fallbackMessage
+        }
+        return .commandRejected(code: effectiveCode, message: message)
+    }
+
+    /// Device-login polling uses 403 for a user who declined the browser
+    /// approval. Preserve any other 403 reason (suspension, IP refusal, abuse,
+    /// legal hold) instead of misreporting it as a canceled sign-in.
+    private nonisolated static func deviceLoginForbiddenError(
+        statusCode: Int,
+        data: Data,
+        headers: HTTPURLResponse
+    ) -> ZDRTransportError? {
+        guard let envelope = parseErrorEnvelope(data: data) else { return nil }
+        let code = envelope.code
+        if ["access_denied", "denied", "authorization_denied"].contains(code) {
+            return nil
+        }
+        let loweredMessage = envelope.message.lowercased()
+        let looksDenied = loweredMessage.contains("denied")
+            || loweredMessage.contains("canceled")
+            || loweredMessage.contains("cancelled")
+            || loweredMessage == "access_denied"
+        if (code.isEmpty || code.hasPrefix("http_")) && looksDenied {
+            return nil
+        }
+        return parsedEnvelopeError(statusCode: statusCode, data: data)
+            ?? .serverError(statusCode: statusCode)
     }
 
     private nonisolated static func plainEnglishMessage(forServerCode code: String, statusCode: Int) -> String {
@@ -3862,6 +3966,12 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
             return "That sandbox or resource could not be found."
         case "length_required":
             return "Could not upload the file because its size was missing."
+        case "forbidden":
+            return "You do not have access to this resource."
+        case "account_suspended":
+            return "This account is suspended."
+        case "ip_not_allowed":
+            return "This API key is not allowed from this IP address."
         default:
             return statusCode >= 500
                 ? "The service returned an unexpected error. Please try again."

@@ -8319,6 +8319,30 @@ public final class HarnessCoordinator {
                     message: transportError.localizedDescription,
                     retryable: false
                 )
+            case .commandRejected(let code, _):
+                let normalizedCode = code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let isPermissionOrPolicy = normalizedCode.hasPrefix("http_403")
+                    || [
+                        "account_suspended", "workspace_suspended", "member_suspended",
+                        "forbidden", "insufficient_scope", "ip_not_allowed",
+                        "abuse", "abuse_mitigation", "legal_hold"
+                    ].contains(normalizedCode)
+                if isPermissionOrPolicy {
+                    // A permission/suspension refusal will not succeed on retry;
+                    // show the server's reason and let the user dismiss it.
+                    bannerError = CanvasBannerError(
+                        kind: .general,
+                        message: transportError.localizedDescription,
+                        retryable: true
+                    )
+                } else {
+                    bannerError = CanvasBannerError(
+                        kind: .general,
+                        message: transportError.localizedDescription,
+                        retryable: true,
+                        recovery: connectionRecovery
+                    )
+                }
             default:
                 bannerError = CanvasBannerError(
                     kind: .general,
