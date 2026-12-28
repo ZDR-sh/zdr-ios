@@ -3,8 +3,9 @@
 > **Status:** Authoritative Design Bible for Engineering & Visual QA  
 > **Platform Target:** Native SwiftUI · **iOS 26.0+** (built with local **Xcode 27.2 / Swift 6.4.2 / iOS 27.2 SDK**), native Apple Liquid Glass with Accessibility (`Reduce Transparency`, `Increase Contrast`, `Reduce Motion`) & clean availability wrappers  
 > **Product Family Alignment:** `zdr.sh` (`visual-system.md` DASH edition), `zdr-desktop/DESIGN.md`, `zdr-cli/DESIGN.md`  
-> **Surface Mode:** Hybrid **Operate** (remote harness control, high-trust approvals, device pairing) + **Read** (editorial agent prose, code diffs, collapsible tool traces)  
-> **Scope Doctrine (Build 21):** *Agent Chat, secure remote control, hosted agent, encrypted local history, Cloud Sandboxes, Account Hub, operator console, Live Activities and notifications, all in a calm single-canvas shell with focused sheets.* The original Build 1 scope was narrower; the current surface inventory is in Section 4 and evaluated by the same craft rules.
+> **Philosophy:** **Private by default. Local first. Calm by design.** Private AI inference. Zero data retention.  
+> **Surface Mode:** Hybrid **Operate** (remote harness control, high-trust approvals, device pairing) + **Read** (editorial assistant prose, code diffs, collapsible tool traces)  
+> **Scope Doctrine (Build 28):** *ZDR Cloud chat, secure remote control of paired computers, encrypted local history, Cloud Sandboxes, Account Hub, operator console, Live Activities and notifications, all in a calm single-canvas shell with focused sheets.* The separate hosted Agent surface was retired in Build 28; any remaining protocol types are unreachable from the app. The current surface inventory is in Section 4 and evaluated by the same craft rules.
 
 ---
 
@@ -43,21 +44,21 @@ Any screen or string violating any rule below fails QA immediately as a **P0 def
 
 ## 2. ZDR.sh iOS Visual Identity
 
-### 2.1 Product Family Identity (`zdr.sh` Wordmark & Surgical Accent)
+### 2.1 Product Family Identity (`ZDR.sh` Wordmark & Emerald Accent)
 
 Direct alignment with `zdr-desktop/DESIGN.md`, `zdr-cli/DESIGN.md`, and `https://zdr.sh`:
-- **Wordmark (`zdr.sh`):** Lowercase **`zdr.sh`** set in SF Pro Semibold (`-0.03em` tracking):
-  - **`zdr`** in `zdrInkPrimary` (`#EDEAE4` Dark / `#141416` Light)
-  - **`.`** (period) in `zdrBrandAccentText` (`#C9A0FF` Dark / `#7C3AED` Light)
-  - **`sh`** in `zdrInkSecondary` (`#B3B0AA` Dark / `#575652` Light)
+- **Wordmark (`ZDR.sh`):** Canonical emerald identity set in SF Pro Semibold (`-0.03em` tracking):
+  - **`ZDR`** in `#FAFAFA` Dark / `#0A0A0B` Light
+  - **`.sh`** in emerald `#10B981` Dark / `#059669` Light
   - Zero decorative glyphs, zero spinning orbs, zero ambient radial glows, zero dot-grid wallpapers.
-- **Primary Action Treatment:** Crisp monochrome inverted fill (`#EDEAE4` fill with `#08080B` ink in Dark Mode; `#141416` fill with `#F8F7F4` ink in Light Mode) — matching `zdr-desktop`, `zdr-cli`, `getshipframe`, and `uistacks`.
-- **Surgical Violet Accent (`#A855F7` / `#C9A0FF` Dark; `#7C3AED` Light):** Restricted **strictly** to four micro-roles:
-  1. The period `.` in the `zdr.sh` wordmark and App Icon.
+- **App Icon:** Dark rounded square `#0A0A0B` carrying the `ZDR.sh` wordmark (white `ZDR`, emerald `.sh`), matching the canonical `zdr.sh` favicon and logo assets. The system applies the rounded mask.
+- **Primary Action Treatment:** Crisp monochrome inverted fill (`#EDEAE4` fill with `#08080B` ink in Dark Mode; `#141416` fill with `#F8F7F4` ink in Light Mode) matching `zdr-desktop`, `zdr-cli`, `getshipframe`, and `uistacks`.
+- **Emerald Brand Accent (`#10B981` Dark / `#059669` Light; high contrast `#34D399` / `#047857`):** The only brand accent. Restricted **strictly** to four micro-roles:
+  1. The `.sh` suffix in the `ZDR.sh` wordmark and App Icon.
   2. Keyboard / VoiceOver focus rings.
   3. Subtle 1px Plan-mode border cue when a remote harness is switched to `Plan` mode (matching `zdr-desktop`).
   4. Active inline slash/command highlight token if typed in the composer.
-  - **NEVER** used for primary CTA buttons, chat bubbles, navigation tints, gradients, or card backgrounds.
+  - **NEVER** used for primary CTA buttons, chat bubbles, navigation tints, gradients, or card backgrounds. Purple, violet and neon accents are retired everywhere.
 
 ### 2.2 Color & Surface Tokens (Adaptive Light, Dark & High Contrast)
 
@@ -77,8 +78,8 @@ Define all colors as Asset Catalog Color Sets (`Assets.xcassets`) wrapped in `en
 | `zdrHairlineStrong` | `#6B6C76` | `#87857E` | Dark `#8C8D98` / Light `#5E5C56` | Control boundaries & focused outlines (**>= 3.2:1** WCAG 1.4.11) |
 | `zdrPrimaryActionFill` | `#EDEAE4` | `#141416` | `#FFFFFF` / `#000000` | Primary button fill (`Send`, `Allow once`, `Confirm and pair`) |
 | `zdrPrimaryActionInk` | `#08080B` | `#F8F7F4` | `#000000` / `#FFFFFF` | Primary button text & glyph (**>15:1**) |
-| `zdrBrandAccent` | `#A855F7` | `#7C3AED` | `#C084FC` / `#6D28D9` | Surgical only: Plan-mode 1px cue, focus ring |
-| `zdrBrandAccentText` | `#C9A0FF` | `#7C3AED` | `#DCBFFF` / `#5B21B6` | Surgical only: `.` period in `zdr.sh` wordmark |
+| `zdrBrandAccent` | `#10B981` | `#059669` | `#34D399` / `#047857` | Emerald brand accent: Plan-mode 1px cue, focus ring |
+| `zdrBrandAccentText` | `#10B981` | `#059669` | `#34D399` / `#047857` | Emerald brand accent: `.sh` suffix in `ZDR.sh` wordmark |
 | `zdrPositive` | `#3DDC97` | `#16794B` | `#5EEAA9` / `#0E603A` | Connected harness, verified device, approved check, diff additions (**>= 4.6:1**) |
 | `zdrPositiveTint` | `rgba(61,220,151,0.12)` | `rgba(22,121,75,0.10)` | `0.18` alpha | Diff added line tint, verified status pill backing |
 | `zdrWarning` | `#D8A968` | `#9A6008` | `#EAC084` / `#7A4B04` | Pending approval, reconnecting, expiry countdown (**>= 4.7:1**) |
@@ -95,7 +96,7 @@ Use SwiftUI semantic text styles exclusively so every view honors Dynamic Type f
 
 | Role | SwiftUI Font Specification | Base Size | Tracking / Line Spacing | Usage |
 |---|---|---|---|---|
-| **Wordmark (`zdr.sh`)** | `.title2.weight(.semibold)` | 22 pt | `.tracking(-0.6)` | Empty-canvas centered wordmark |
+| **Wordmark (`ZDR.sh`)** | `.title2.weight(.semibold)` | 22 pt | `.tracking(-0.6)` | Empty-canvas centered wordmark |
 | **Sheet / Screen Title** | `.title3.weight(.semibold)` | 20 pt | `.tracking(-0.3)` | Native navigation bar / sheet headers (sentence case) |
 | **Assistant Heading (H1/H2)** | `.headline` / `.subheadline.weight(.semibold)` | 17 pt / 15 pt | `top +18 pt, bottom +4 pt` | Markdown headings inside assistant answers |
 | **Assistant Editorial Prose** | `.body` | 17 pt | `.lineSpacing(4)` | Main agent prose directly on `zdrCanvas` (zero bubble) |
@@ -242,11 +243,11 @@ extension View {
 
 ---
 
-## 4. Screen & Component Inventory (Single Canvas + Focused Sheets; Build 21)
+## 4. Screen & Component Inventory (Single Canvas + Focused Sheets; Build 28)
 
-ZDR.sh iOS has **no tab bar**. It is a single-focus Agent Canvas supported by focused native sheets. Build 21's `ActiveCoordinatorSheet` routes are `harnessSwitcher`, `pairing`, `sessionDrawer`, `settings`, `approval`, `cloudSandboxDetail`, `createCloudSandbox`, `hostedAgent`, `accountHub`, and `admin`. Every screen follows a formal Design Contract and strictly obeys our Copy & Non-Disclosure Bans (zero crypto jargon, zero em dashes, zero emojis, zero trailing arrows, sentence case).
+ZDR.sh iOS has **no tab bar**. It is a single-focus conversation canvas supported by focused native sheets. The current `ActiveCoordinatorSheet` routes are `harnessSwitcher`, `pairing`, `sessionDrawer`, `settings`, `approval`, `cloudSandboxDetail`, `createCloudSandbox`, `accountHub`, and `admin`. The retired `hostedAgent` route presents nothing. Every screen follows a formal Design Contract and strictly obeys our Copy & Non-Disclosure Bans (zero crypto jargon, zero em dashes, zero emojis, zero trailing arrows, sentence case).
 
-### 4.1 Screen 1: Main Agent Canvas
+### 4.1 Screen 1: Main Conversation Canvas
 
 **Design Contract**
 - **Primary Job:** Converse with ZDR Cloud or a paired remote CLI/Desktop harness, inspect streamed answers and collapsible tool diffs, and switch targets without clutter.
@@ -293,7 +294,7 @@ ZDR.sh iOS has **no tab bar**. It is a single-focus Agent Canvas supported by fo
   - Center **Harness Target Pill** (`zdrGlassChrome(in: Capsule(), interactive: true)`): shows leading status symbol (`lock.shield.fill` in `zdrPositive` for connected harness, `cloud` for ZDR Cloud, `wifi.slash` in `zdrWarning` while reconnecting) + target name (`macbook-pro` or `ZDR Cloud`) + optional muted `· main` (git branch when connected to a harness) + `chevron.down`. Tapping opens **Harness Switcher**.
   - Trailing `44x44` circular glass button (`square.and.pencil`) starts a new ephemeral thread.
 - **Empty State (Calm Typographic Focus):**
-  - Centered **`zdr.sh`** wordmark (`zdr` primary, `.` violet `zdrBrandAccentText`, `sh` secondary).
+  - Centered **`ZDR.sh`** wordmark (`ZDR` primary, `.sh` emerald `zdrBrandAccentText`).
   - One concise subtitle: `"Zero-retention chat on ZDR Cloud"` or `"Connected to macbook-pro · ~/dev/zdr-ios"` (with leading `lock.shield.fill`).
   - At most **3 concise quick-action chips** (e.g., on paired harness: `"Summarize git status"`, `"Run tests"`, `"Review uncommitted changes"`; on Cloud: `"Review a Swift snippet"`, `"Draft a migration plan"`, `"Explain an error"`). Chips dissolve cleanly on first character typed.
 - **Collapsible Reasoning & Tool / Diff Rows:**
@@ -399,18 +400,18 @@ ZDR.sh iOS has **no tab bar**. It is a single-focus Agent Canvas supported by fo
 - **Presentation:** Full-focus `.sheet` (`.large`) with its own `NavigationStack`.
 
 **3-Step Flow:**
-1. **Step 1: Scan QR or Enter Code**
+1. **Step 1: Scan the signed invitation or paste the link**
    - Live camera viewfinder clipped to `ConcentricRectangle(corners: .concentric)` / `24 pt` continuous rounded rect with crisp corner registration ticks.
-   - Instruction below frame: `"Run zdr pair on your computer and scan the code shown in your terminal."` (`zdr pair` styled in inline `SF Mono` pill).
-   - Single secondary glass button: `"Enter code manually"` (toggles clean monospace input field).
+   - Instruction below frame: `"Run zdr remote pair on your computer and scan the code shown in your terminal."` (`zdr remote pair` styled in inline `SF Mono` pill).
+   - Single secondary glass button: `"Enter code manually"` with a monospace link field and `"Paste"` fallback. A scanned or pasted signed invitation is the authenticated out-of-band channel and needs no second computer-side confirmation.
    - **Camera Permission Denied State:** Calm card explaining camera access is off with `"Open Settings"` and `"Enter code manually"`.
-2. **Step 2: Confirm Verification Code**
-   - Displays detected device name (`macbook-pro`), connection path (`"Direct on Wi-Fi"` or `"Private relay"`), and a large **6-character Verification Code** in `title2.weight(.semibold).monospaced()` (`482 917`).
-   - Calm prompt: `"Confirm this verification code matches your computer."`
-   - Bottom actions: **Confirm and pair** (primary inverted) and **Codes do not match** (destructive-tinted cancel aborting immediately).
+2. **Step 2: One clear confirmation, named for the computer**
+   - Headline `"Pair <computer name>"` (for example `"Pair macbook-pro"`), the connection path (`"Direct on Wi-Fi"` or `"Private relay"`), and the large **6-character Verification Code** in `title2.weight(.semibold).monospaced()` (`482 917`) remain visible.
+   - Calm prompt: `"Check that the code on <computer name> matches this one."`
+   - Bottom actions: **`Pair <computer name>`** (the single primary action) and **Codes do not match** (destructive-tinted cancel aborting immediately). No extra steps are added between scanning and pairing.
    - **Never display** algorithm names (`X25519MLKEM768`, `ML-DSA-65`, `SAS`, `PQC`).
-3. **Step 3: Verified Handoff**
-   - Quiet `checkmark.shield.fill` in `zdrPositive` + `"Device paired"` + `.sensoryFeedback(.success)` -> dismisses after `0.6 s` and activates the paired device in the Agent Canvas.
+3. **Step 3: Clear success naming the computer**
+   - Quiet `checkmark.shield.fill` in `zdrPositive` + `"Paired with <computer name>"` + `"<computer name> is ready for private remote sessions."` + `.sensoryFeedback(.success)` -> dismisses after `0.6 s` and activates the paired computer in the conversation canvas. Revoke/unpair lives in Settings and takes effect immediately.
 
 ---
 
@@ -438,7 +439,7 @@ ZDR.sh iOS has **no tab bar**. It is a single-focus Agent Canvas supported by fo
 - **Primary Job:** Manage paired devices, ZDR retention posture, ZDR Cloud account sign-in, and appearance inside a clean native `.insetGrouped` `List` with zero bloat.
 - **Presentation:** Native `.sheet` (`NavigationStack` + `List` `.listStyle(.insetGrouped)`).
 
-**Current Settings groups:** Account & model, Product navigation (Account Hub, Cloud Sandboxes, Hosted Agent), Paired devices, Privacy & security, Voice & dictation, Notifications, Appearance, and About. The initial Build 1 group sketches below remain the design lineage; the shipped list is the source of truth.
+**Current Settings groups:** Account & model, Product navigation (Account Hub, Cloud Sandboxes), Paired devices, Privacy & security, Voice & dictation, Notifications, Appearance, and About. The retired hosted Agent row is gone; the initial Build 1 group sketches below remain the design lineage and the shipped list is the source of truth.
 1. **Paired devices**
    - Each paired harness row (shows device alias + `"Connected"` / `"Offline"`). Tapping opens minimal detail view (Device name, Connection preference `Automatic` / `Private relay only`, Last seen, and full-width destructive **`Revoke device`** button; swipe-to-revoke also works directly on the list).
    - `"Pair new device"` button row.
@@ -448,7 +449,7 @@ ZDR.sh iOS has **no tab bar**. It is a single-focus Agent Canvas supported by fo
    - `Require Face ID for high-risk approvals` Toggle (**default ON**).
    - `Burn all local data` destructive row (confirmation dialog).
 3. **ZDR Cloud**
-   - If signed out: **`Sign in with zdr.sh`** primary row (launches clean browser Device Login flow via `ASWebAuthenticationSession`, plus subtle `"Enter API key"` secondary option).
+   - If signed out: **`Sign in with ZDR.sh`** primary row (launches the clean browser Device Login flow via `ASWebAuthenticationSession`; passkey is the first-class option on `zdr.sh`, with password, Google and GitHub fallbacks handled by the browser). API keys live behind the explicitly secondary **`Advanced: use an API key`** row and are never pushed as the normal path.
    - If signed in: Account email/slug row (`alessandro@zdr.sh` + `"Zero retention active"`), **`Default model`** push picker (clean list of ZDR catalog models, no pricing tables or charts), and **`Sign out`** destructive row (revokes token & clears Keychain).
 4. **App**
    - `Appearance` Picker (`System` / `Light` / `Dark`).
@@ -516,7 +517,7 @@ Our visual verifier runs captures on real Xcode 27.2 Simulators (`xcrun simctl i
 - **Accessibility Stress Pass (on `iPhone 18 Pro`):** Light Mode, Dark Mode, Dynamic Type `AX2`, and Reduce Transparency ON.
 
 **8 Mandatory Capture Scenarios:**
-1. `01-canvas-empty-{light,dark}` — Empty Agent Canvas (`zdr.sh` wordmark, breathing room, top glass bar, floating composer, <= 3 starter chips).
+1. `01-canvas-empty-{light,dark}` — Empty Conversation Canvas (`ZDR.sh` wordmark, breathing room, top glass bar, floating composer, <= 3 starter chips).
 2. `02-canvas-streaming-tools-{light,dark}` — Active conversation with user bubble, borderless editorial assistant prose, collapsed + expanded tool trace, horizontal-scroll code/diff block, Stop button morph.
 3. `03-harness-switcher-{light,dark}` — Targets sheet showing ZDR Cloud, connected CLI/Desktop device (`Direct on Wi-Fi` / `Private relay`), offline device, and active running status.
 4. `04-approval-standard-{light,dark}` — Approval sheet for standard risk (`Deny` + `Allow once`, provenance strip, command well, tabular expiry countdown).
@@ -539,7 +540,7 @@ Score each dimension `0-5`:
 
 ### 6.3 Automatic P0 Rejection Checklist (Any Hit = Immediate Fail)
 
-- [ ] Any purple, indigo, or multi-stop gradient anywhere in chrome, buttons, bubbles, or indicators.
+- [ ] Any purple, violet, indigo, or multi-stop gradient anywhere in chrome, buttons, bubbles, or indicators.
 - [ ] `.glassEffect()` applied to chat prose, user bubbles, code/diff wells, tool traces, or list rows.
 - [ ] Any nested card-in-card or left-side vertical colored accent bar on a rounded container.
 - [ ] Any uppercase eyebrow/kicker label above a heading, or font weight above `.semibold`.
@@ -550,4 +551,5 @@ Score each dimension `0-5`:
 - [ ] Any text failing 4.5:1 contrast (3:1 large) in Light Mode, Dark Mode, or Reduce Transparency mode.
 - [ ] Any clipping or overlap under Dynamic Island, home indicator, keyboard, compact `iPhone 17e` width, or `AX2` Dynamic Type.
 - [ ] Any pending Approval Sheet dismissible via accidental background swipe/tap, or High/Critical approval missing server-aligned Hold-to-Confirm (`900 ms` / `1400 ms`).
-- [ ] Management chrome or operational metrics on the reading canvas that duplicate or crowd a dedicated sheet (operator console, Account Hub, Cloud Sandboxes, Hosted Agent).
+- [ ] Management chrome or operational metrics on the reading canvas that duplicate or crowd a dedicated sheet (operator console, Account Hub, Cloud Sandboxes).
+- [ ] Any user-reachable hosted Agent row, tab, onboarding card, settings entry, approval, or notification. The retired surface must stay unreachable.

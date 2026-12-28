@@ -554,7 +554,6 @@ public enum ZDRLiveActivityDismissalPolicy: Sendable, Equatable {
 
 /// Semantic accent palette category shared across Lock Screen, StandBy, and Dynamic Island surfaces.
 public enum ZDRLiveActivityAccentTone: String, Sendable, Equatable, CaseIterable {
-    case violet
     case emerald
     case amber
 }
@@ -590,7 +589,7 @@ public enum ZDRLiveActivityPresentationSpec: Sendable {
         case .waitingApproval, .failed:
             return .amber
         case .thinking, .runningTools, .streaming, .generatingImage, .agentWorking:
-            return .violet
+            return .emerald
         }
     }
 

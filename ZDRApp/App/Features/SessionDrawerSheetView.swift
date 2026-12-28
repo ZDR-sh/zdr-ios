@@ -15,7 +15,6 @@ struct SessionSidebarView: View {
     let onOpenSettings: () -> Void
     let onOpenSignIn: () -> Void
     let onOpenAccount: (() -> Void)?
-    let onOpenAgent: (() -> Void)?
     let onCloseDragChanged: (CGFloat) -> Void
     let onCloseDragEnded: (CGFloat, CGFloat) -> Void
 
@@ -45,7 +44,6 @@ struct SessionSidebarView: View {
         onOpenSettings: @escaping () -> Void,
         onOpenSignIn: @escaping () -> Void,
         onOpenAccount: (() -> Void)? = nil,
-        onOpenAgent: (() -> Void)? = nil,
         onCloseDragChanged: @escaping (CGFloat) -> Void,
         onCloseDragEnded: @escaping (CGFloat, CGFloat) -> Void,
         initialSearchQuery: String = ""
@@ -58,7 +56,6 @@ struct SessionSidebarView: View {
         self.onOpenSettings = onOpenSettings
         self.onOpenSignIn = onOpenSignIn
         self.onOpenAccount = onOpenAccount
-        self.onOpenAgent = onOpenAgent
         self.onCloseDragChanged = onCloseDragChanged
         self.onCloseDragEnded = onCloseDragEnded
         _searchQuery = State(initialValue: initialSearchQuery)
@@ -859,22 +856,6 @@ struct SessionSidebarView: View {
                     .accessibilityLabel(Text("Burn all sessions"))
                 }
 
-                if coordinator.isCloudSignedIn, onOpenAgent != nil {
-                    Button(action: performOpenAgent) {
-                        Image(systemName: "sparkles")
-                            .font(.footnote.weight(.medium))
-                            .foregroundStyle(ZDRColor.inkPrimary)
-                            .frame(width: 36, height: 36)
-                            .background(ZDRColor.surfaceElevated, in: Circle())
-                            .zdrHairlineBorder(in: Circle())
-                            .frame(width: ZDRSpacing.minTouchTarget, height: ZDRSpacing.minTouchTarget)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("sessions.agentButton")
-                    .accessibilityLabel(Text("Your agent"))
-                }
-
                 Button {
                     isSearchFocused = false
                     selectionHapticTick += 1
@@ -1018,12 +999,6 @@ struct SessionSidebarView: View {
         isSearchFocused = false
         selectionHapticTick += 1
         showBurnAllConfirmation = true
-    }
-
-    internal func performOpenAgent() {
-        isSearchFocused = false
-        selectionHapticTick += 1
-        onOpenAgent?()
     }
 
     // MARK: - Compact Timestamp Formatting

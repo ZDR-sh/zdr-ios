@@ -6,32 +6,15 @@ import ZDRProtocol
 
 /// Bridges the local system notification centre to in-app ZDR.sh routes.
 ///
-/// Categories and actions for both hosted agent notifications and general
-/// privacy-first local notifications are registered together in `install()`.
-/// This router translates local notification responses into in-app navigation
-/// or approval actions while strictly enforcing the Face ID lock boundary so
-/// approval decisions can never be resolved while the app is locked.
+/// The name is retained for source compatibility, but the hosted Agent
+/// surface (and its Allow/Deny/Open actions) was retired. Only the general
+/// privacy-first notifications for sessions, remote-harness approvals, app
+/// updates and admin events route into the app.
 final class HostedAgentNotificationRouter: NSObject, UNUserNotificationCenterDelegate, @unchecked Sendable {
-    @MainActor static let shared = HostedAgentNotificationRouter(decisionInbox: .shared)
+    @MainActor static let shared = HostedAgentNotificationRouter()
     static let foregroundPresentationOptions: UNNotificationPresentationOptions = [.banner, .list, .sound]
     static let routeNotification = Notification.Name("sh.zdr.notification.route")
     static let routeKey = "zdr_route"
-
-    /// Retains Allow/Deny taps while Face ID is locked or the store has not
-    /// bootstrapped yet. Tests get an isolated in-memory inbox by default; the
-    /// app's `shared` router uses the persistent shared inbox.
-    private let decisionInbox: HostedAgentApprovalDecisionInbox
-
-    @MainActor
-    override convenience init() {
-        self.init(decisionInbox: HostedAgentApprovalDecisionInbox(defaults: nil))
-    }
-
-    @MainActor
-    init(decisionInbox: HostedAgentApprovalDecisionInbox) {
-        self.decisionInbox = decisionInbox
-        super.init()
-    }
 
     /// Supplies the current Face ID app-lock state. Wired by `ZDRApp` at launch.
     @MainActor
@@ -61,24 +44,19 @@ final class HostedAgentNotificationRouter: NSObject, UNUserNotificationCenterDel
         Self.foregroundPresentationOptions
     }
 
-    nonisolated static func parseResponsePayload(
-        userInfo: [AnyHashable: Any]
-    ) -> (approvalID: String?, route: ZDRNotificationRoute) {
-        (
-            HostedAgentNotificationAction.approvalID(from: userInfo),
-            ZDRNotificationRoute.from(userInfo: userInfo) ?? .hostedAgent
-        )
+    nonisolated static func isRetiredHostedAction(_ actionIdentifier: String) -> Bool {
+        HostedAgentNotificationAction.decision(for: actionIdentifier) != nil
+            || actionIdentifier == HostedAgentNotificationAction.open
     }
 
     func userNotificationCenter(
         _ center: UNUserNotificationCenter,
         didReceive response: UNNotificationResponse
     ) async {
-        let payload = Self.parseResponsePayload(userInfo: response.notification.request.content.userInfo)
+        let route = ZDRNotificationRoute.from(userInfo: response.notification.request.content.userInfo)
         await dispatchNotificationResponse(
             actionIdentifier: response.actionIdentifier,
-            approvalID: payload.approvalID,
-            route: payload.route
+            route: route
         )
     }
 
@@ -88,11 +66,9 @@ final class HostedAgentNotificationRouter: NSObject, UNUserNotificationCenterDel
         userInfo: [AnyHashable: Any],
         notificationCenter: NotificationCenter = .default
     ) {
-        let payload = Self.parseResponsePayload(userInfo: userInfo)
         dispatchNotificationResponse(
             actionIdentifier: actionIdentifier,
-            approvalID: payload.approvalID,
-            route: payload.route,
+            route: ZDRNotificationRoute.from(userInfo: userInfo),
             notificationCenter: notificationCenter
         )
     }
@@ -100,33 +76,11 @@ final class HostedAgentNotificationRouter: NSObject, UNUserNotificationCenterDel
     @MainActor
     private func dispatchNotificationResponse(
         actionIdentifier: String,
-        approvalID: String?,
-        route: ZDRNotificationRoute,
+        route: ZDRNotificationRoute?,
         notificationCenter: NotificationCenter = .default
     ) {
-        let isLocked = isAppLockedProvider?() ?? false
-        if let decision = HostedAgentNotificationAction.decision(for: actionIdentifier),
-           let approvalID {
-            // Retain the decision before routing: a locked tap or a cold launch
-            // whose approval is not loaded yet must never lose the action. The
-            // store replays it after unlock/bootstrap and removes it only once
-            // the approval is resolved.
-            decisionInbox.enqueue(approvalID: approvalID, decision: decision)
-            // Always keep the route so the hosted agent surface is presented
-            // after unlock (and so the pending decision is visible inline).
-            deliverRoute(route, notificationCenter: notificationCenter)
-            guard !isLocked else { return }
-            notificationCenter.post(
-                name: HostedAgentNotificationAction.decisionNotification,
-                object: nil,
-                userInfo: [
-                    HostedAgentNotificationAction.approvalIDKey: approvalID,
-                    "decision": decision.rawValue,
-                ]
-            )
-            return
-        }
-
+        guard !Self.isRetiredHostedAction(actionIdentifier) else { return }
+        guard let route, route != .hostedAgent else { return }
         deliverRoute(route, notificationCenter: notificationCenter)
     }
 
@@ -144,12 +98,6 @@ final class HostedAgentNotificationRouter: NSObject, UNUserNotificationCenterDel
             object: nil,
             userInfo: [Self.routeKey: route]
         )
-        if route == .hostedAgent {
-            notificationCenter.post(
-                name: HostedAgentNotificationAction.openAgentNotification,
-                object: nil
-            )
-        }
     }
 }
 

@@ -176,7 +176,7 @@ struct TargetsSheetView: View {
                         Text(
                             coordinator.isCloudSignedIn
                                 ? "Zero data retention active"
-                                : "Sign in for zero-retention chat"
+                                : "Sign in with your passkey to chat"
                         )
                         .font(.footnote)
                         .foregroundStyle(

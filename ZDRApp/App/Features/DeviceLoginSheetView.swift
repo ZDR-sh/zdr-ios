@@ -147,6 +147,12 @@ final class DeviceLoginFlowController {
 
 /// Clean browser Device Login sheet for ZDR Cloud sign-in via ASWebAuthenticationSession.
 struct DeviceLoginSheetView: View {
+    /// First-class sign-in copy. The browser session on zdr.sh is the single
+    /// place credentials are entered, with passkey offered first there.
+    nonisolated static let signInHeadline = "Sign in with ZDR.sh"
+    nonisolated static let signInMethodsSummary = "Passkey first. Use your passkey, password, Google or GitHub account on zdr.sh. Your device key stays in this device's Keychain."
+    nonisolated static let apiKeySecondaryTitle = "Advanced: use an API key"
+
     @Bindable var coordinator: HarnessCoordinator
 
     @Environment(\.dismiss) private var dismiss
@@ -217,11 +223,11 @@ struct DeviceLoginSheetView: View {
                         switch coordinator.cloudAuthState {
                         case .signedOut:
                             VStack(spacing: ZDRSpacing.sm) {
-                                Text("Sign in with your ZDR.sh account")
+                                Text(Self.signInHeadline)
                                     .font(ZDRTypography.sheetTitle)
                                     .foregroundStyle(ZDRColor.inkPrimary)
                                     .multilineTextAlignment(.center)
-                                Text("Confirm sign-in in your browser to receive a dedicated device key stored in this device's Keychain.")
+                                Text(Self.signInMethodsSummary)
                                     .font(ZDRTypography.metadata)
                                     .foregroundStyle(ZDRColor.inkSecondary)
                                     .multilineTextAlignment(.center)
@@ -233,7 +239,7 @@ struct DeviceLoginSheetView: View {
                             VStack(spacing: ZDRSpacing.md) {
                                 VerificationCodeDisplay(
                                     code: userCode,
-                                    caption: "Enter this code on zdr.sh to finish signing in."
+                                    caption: "Approve on zdr.sh with your passkey. This code is copied automatically when the link needs it."
                                 )
 
                                 VStack(spacing: ZDRSpacing.xxs) {
@@ -243,7 +249,7 @@ struct DeviceLoginSheetView: View {
                                                 .controlSize(.small)
                                                 .tint(ZDRColor.inkSecondary)
                                         }
-                                        Text(remaining > 0 ? "Waiting for browser confirmation" : "Code expired")
+                                        Text(remaining > 0 ? "Waiting for approval in browser" : "Code expired")
                                             .font(ZDRTypography.metadata)
                                             .foregroundStyle(remaining > 0 ? ZDRColor.inkSecondary : ZDRColor.warning)
                                     }
@@ -319,7 +325,7 @@ struct DeviceLoginSheetView: View {
                                         .controlSize(.small)
                                         .tint(ZDRColor.primaryActionInk)
                                 }
-                                Text(flow.isStarting ? "Starting sign-in" : "Continue in browser")
+                                Text(flow.isStarting ? "Starting sign-in" : "Continue to ZDR.sh")
                                     .font(ZDRTypography.control)
                             }
                             .frame(maxWidth: .infinity, minHeight: 50)
@@ -328,7 +334,7 @@ struct DeviceLoginSheetView: View {
                         .disabled(flow.isStarting)
 
                         Button(action: handleOpenManualAPIKey) {
-                            Text("Enter API key")
+                            Text(Self.apiKeySecondaryTitle)
                                 .font(ZDRTypography.control)
                                 .frame(maxWidth: .infinity, minHeight: 46)
                         }
@@ -345,7 +351,7 @@ struct DeviceLoginSheetView: View {
                                             .controlSize(.small)
                                             .tint(ZDRColor.primaryActionInk)
                                     }
-                                    Text(flow.isStarting ? "Starting sign-in" : "Request new code")
+                                    Text(flow.isStarting ? "Starting sign-in" : "Get a new code")
                                         .font(ZDRTypography.control)
                                 }
                                 .frame(maxWidth: .infinity, minHeight: 50)

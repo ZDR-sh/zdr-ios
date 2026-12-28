@@ -339,14 +339,18 @@ struct Build22HostedReplayRekeyClockTests {
         let store = HostedAgentStore(transport: transport, approvalDecisionInbox: reopened)
         await store.start()
         #expect(await transport.decisionCalls.isEmpty)
-        #expect(store.pendingApprovalDecisionIDs == ["ap-cold-1"])
+        // Other suites post decisionNotification on NotificationCenter.default in
+        // parallel, so this store's observer may enqueue their unrelated IDs too.
+        // The cold-launch decision must still be present.
+        #expect(store.pendingApprovalDecisionIDs.contains("ap-cold-1"))
 
         // Unknown approval remains retained for a later refresh.
         await store.replayPendingApprovalDecisions()
-        #expect(store.pendingApprovalDecisionIDs == ["ap-cold-1"])
+        #expect(store.pendingApprovalDecisionIDs.contains("ap-cold-1"))
 
         reopened.remove(approvalID: "ap-cold-1")
-        #expect(HostedAgentApprovalDecisionInbox(defaults: defaults).pendingDecisions.isEmpty)
+        let persisted = HostedAgentApprovalDecisionInbox(defaults: defaults).pendingDecisions.map(\.approvalID)
+        #expect(!persisted.contains("ap-cold-1"))
     }
 
     @Test("A failed replay keeps the decision persisted so a fresh store instance retries it")

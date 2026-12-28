@@ -6823,6 +6823,12 @@ public final class HarnessCoordinator {
             task.cancel()
         }
         activeSandboxEventSubscriptions.removeAll()
+        if let pushToken = lastRegisteredAccountAdminPushToken {
+            // Remove the account-session admin push registration before the
+            // account key is revoked so alerts stop after sign-out.
+            _ = try? await cloudTransport.unregisterAdminPushDevice(token: pushToken)
+        }
+        lastRegisteredAccountAdminPushToken = nil
         if let key = loadCloudAPIKey() {
             try? await cloudTransport.logout(apiKey: key)
         }
@@ -6971,6 +6977,74 @@ public final class HarnessCoordinator {
             deviceName: deviceName
         )
     }
+
+    /// True when a signed-in cloud account has notifications enabled and has
+    /// not turned off the admin-alerts preference. Non-admin accounts are
+    /// allowed to attempt registration; the backend answers 403 and the app
+    /// ignores it, so no admin state is required on the device.
+    public var wantsAccountAdminPushAlerts: Bool {
+        isCloudSignedIn
+            && notificationPreferences.isEnabled
+            && notificationPreferences.notifyOnAdminEvents
+    }
+
+    /// Registers the APNs token for admin sale/deposit/plan alerts using the
+    /// normal signed-in account API key (`POST /v1/admin/push/devices`).
+    /// This path is independent of the legacy admin cookie console.
+    @discardableResult
+    public func registerAccountAdminPushDevice(
+        token: String,
+        environment: String,
+        deviceName: String?
+    ) async -> Bool {
+        guard isCloudSignedIn else { return false }
+        do {
+            let outcome = try await cloudTransport.registerAdminPushDevice(
+                token: token,
+                environment: environment,
+                deviceName: deviceName
+            )
+            if outcome == .success {
+                lastRegisteredAccountAdminPushToken = token
+                return true
+            }
+            return false
+        } catch {
+            return false
+        }
+    }
+
+    /// Removes the account-session APNs registration. Safe to call when the
+    /// token was never registered; failures are ignored.
+    @discardableResult
+    public func unregisterAccountAdminPushDevice(token: String) async -> Bool {
+        guard isCloudSignedIn else { return false }
+        do {
+            let outcome = try await cloudTransport.unregisterAdminPushDevice(token: token)
+            if outcome == .success {
+                if lastRegisteredAccountAdminPushToken == token {
+                    lastRegisteredAccountAdminPushToken = nil
+                }
+                return true
+            }
+            return false
+        } catch {
+            return false
+        }
+    }
+
+    /// Sends a backend-initiated admin test alert to this account's devices.
+    @discardableResult
+    public func sendAccountAdminPushTest() async -> Bool {
+        guard isCloudSignedIn else { return false }
+        do {
+            return try await cloudTransport.sendAdminPushTest() == .success
+        } catch {
+            return false
+        }
+    }
+
+    @ObservationIgnored private var lastRegisteredAccountAdminPushToken: String?
 
     private func wireHostedAgentNotifications(on store: HostedAgentStore) {
         store.syncNotificationsEnabled(

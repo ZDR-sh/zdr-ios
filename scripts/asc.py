@@ -240,6 +240,81 @@ def cmd_wait(args: argparse.Namespace) -> int:
     return 1
 
 
+def paged(path: str) -> list[dict]:
+    """Follow JSON:API `links.next` pagination for a collection endpoint."""
+    items: list[dict] = []
+    next_path: str | None = path
+    while next_path:
+        body = require("GET", next_path)
+        items.extend(body.get("data", []))
+        link = (body.get("links") or {}).get("next")
+        if link and link.startswith(API):
+            next_path = link[len(API):]
+        else:
+            next_path = None
+    return items
+
+
+def group_build_states(group_id: str) -> dict[str, str]:
+    builds = paged(f"/betaGroups/{group_id}/builds?limit=200&fields[builds]=version,processingState,expired")
+    states: dict[str, str] = {}
+    for build in builds:
+        attrs = build.get("attributes", {})
+        version = attrs.get("version")
+        if version is not None:
+            states[str(version)] = attrs.get("processingState") or "-"
+    return states
+
+
+def cmd_public_link(args: argparse.Namespace) -> int:
+    group = require("GET", f"/betaGroups/{EXTERNAL_GROUP_ID}")
+    attrs = (group.get("data") or {}).get("attributes", {}) if isinstance(group, dict) else {}
+    name = attrs.get("name") or "external beta group"
+    link = attrs.get("publicLink")
+    link_id = attrs.get("publicLinkId")
+    enabled = attrs.get("publicLinkEnabled") is True
+    ok = bool(link) and enabled
+
+    if args.json:
+        result = {
+            "groupId": EXTERNAL_GROUP_ID,
+            "name": name,
+            "publicLink": link,
+            "publicLinkId": link_id,
+            "publicLinkEnabled": enabled,
+        }
+        if args.version is not None:
+            result["externalBuilds"] = group_build_states(EXTERNAL_GROUP_ID)
+            result["internalBuilds"] = group_build_states(INTERNAL_GROUP_ID)
+        print(json.dumps(result, indent=2))
+        if args.version is not None:
+            ext = result["externalBuilds"]
+            internal = result["internalBuilds"]
+            ok = ok and str(args.version) in ext and str(args.version) in internal
+        return 0 if ok else 2
+
+    print(f"Group: {name} ({EXTERNAL_GROUP_ID})")
+    print(f"Public link: {link or '(none)'}")
+    print(f"Public link ID: {link_id or '-'}")
+    print(f"Public link enabled: {enabled}")
+
+    if args.version is not None:
+        expected = "https://testflight.apple.com/join/mUumbqft"
+        if link and link != expected:
+            print(f"warning: expected {expected}, got {link}")
+        external = group_build_states(EXTERNAL_GROUP_ID)
+        internal = group_build_states(INTERNAL_GROUP_ID)
+        ext_state = external.get(str(args.version))
+        internal_state = internal.get(str(args.version))
+        print(f"Build {args.version} in external {name}: {'yes (' + ext_state + ')' if ext_state else 'no'}")
+        print(f"Build {args.version} in internal ZDR Internal Beta: {'yes (' + internal_state + ')' if internal_state else 'no'}")
+        if ext_state is None or internal_state is None:
+            ok = False
+
+    print(f"Message: {'verified' if ok else 'NOT verified'}")
+    return 0 if ok else 2
+
+
 def cmd_publish(args: argparse.Namespace) -> int:
     build = find_build(args.version)
     build_id = build["id"]
@@ -335,6 +410,11 @@ def main() -> int:
     p.add_argument("--timeout", type=int, default=1800)
     p.add_argument("--interval", type=int, default=15)
     p.set_defaults(func=cmd_wait)
+
+    p = sub.add_parser("public-link", help="Print the external group's public TestFlight link and optionally verify build membership")
+    p.add_argument("--version", type=int, help="Also verify this build number is in the external and internal groups")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_public_link)
 
     p = sub.add_parser("publish", help="Set What to Test notes, attach external group, submit beta review")
     p.add_argument("--version", type=int, required=True)

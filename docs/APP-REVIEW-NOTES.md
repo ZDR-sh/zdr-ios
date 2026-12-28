@@ -1,4 +1,4 @@
-# App Review Notes — 0.1.0 (26)
+# App Review Notes - 0.1.0 (28)
 
 Prepared for the App Store version submission. The current submission is still
 `PREPARE_FOR_SUBMISSION`; these notes and the demo credentials belong in App
@@ -7,7 +7,7 @@ Store Connect's **App Review Information** (do not commit a live API key).
 ## Review contact
 
 - Product: ZDR.sh iOS (`sh.zdr.ios`), native client for the privacy-first
-  ZDR.sh inference, hosted agent, Cloud Sandboxes and secure remote devices.
+  ZDR.sh inference, Cloud Sandboxes and secure remote devices.
 - Site: <https://zdr.sh>
 - Support: support@rackduck.com
 - Privacy policy: <https://zdr.sh/legal/privacy>
@@ -17,10 +17,13 @@ Store Connect's **App Review Information** (do not commit a live API key).
 
 - Tap **Continue without signing in** to explore the local canvas and setup
   guide without an account.
-- For hosted-agent, usage and Cloud Sandboxes, open the sidebar → **Account** →
-  **Enter API key**, and paste the App Review API key supplied in App Store
-  Connect. The app specifically supports API-key entry so reviewers do not need
-  to complete a browser device login.
+- For usage and Cloud Sandboxes, open the sidebar -> **Account** -> **Sign in
+  with ZDR.sh** and approve the browser sign-in (passkey, password, Google or
+  GitHub work there). Reviewers who cannot complete a browser login can use the
+  explicitly secondary **Advanced: use an API key** path and paste the App
+  Review API key supplied in App Store Connect. The hosted Agent surface was
+  retired in Build 28 and no longer appears in Account, Settings, navigation,
+  onboarding or notifications.
 - For the operator console, open **Settings** → **Operator sign-in** and use
   a provisioned staff account. If the account has MFA, enter
   authenticator code (or recovery code), or choose **Use a passkey instead**.
@@ -35,17 +38,21 @@ App Store Connect before submitting the version.
 ## Suggested review path
 
 1. Launch the app, complete or skip onboarding (**Continue without signing
-   in**), and verify the calm single-canvas agent surface and settings.
-2. Sign in with the demo API key through Account. Confirm Account shows the
-   plan, balance and usage, and open **Cloud Sandboxes** and **Hosted agent**.
-3. In Hosted agent, run a turn or open the pending approval surface. If the app
-   is locked, unlock with Face ID and choose Allow/Deny; notification actions
-   are retained until bootstrap and replayed once.
-4. In **Settings → Notifications**, enable alerts. Allow notifications and
-   confirm the local preview. There is no remote APNs push dependency; alerts
-   are local from the app's hosted-agent/admin flows. The app requests the
-   Time Sensitive Notifications capability so urgent approvals can break
-   through Focus.
+   in**), and verify the calm single-canvas conversation surface, the emerald
+   ZDR.sh wordmark and the settings.
+2. Sign in with **Sign in with ZDR.sh** (passkey first), or use the secondary
+   **Advanced: use an API key** path with the demo API key. Confirm Account
+   shows the plan, balance and usage, and open **Cloud Sandboxes**. Confirm
+   **Hosted agent** is absent from Account, Settings and the session drawer.
+3. In **Settings -> Paired devices**, choose **Pair new device**. Scan or paste
+   the signed invitation, check the verification code, tap **Pair <computer
+   name>**, and confirm the success screen reads **Paired with <computer
+   name>**. Revoke the device afterward from Settings.
+4. In **Settings -> Notifications**, enable alerts. Allow notifications and
+   confirm the local preview. Reply and non-money admin alerts are local;
+   sale/deposit admin events can also arrive over APNs. The app requests the
+   Time Sensitive Notifications capability so urgent alerts can break through
+   Focus. Hosted Agent approval and run notifications were removed.
 5. In **Settings → Operator sign-in**, sign in with the demo staff account and
    inspect Pulse, Events, Customers and Pricing. Customer rows open a detail
    sheet with audited operator actions; role/free-model/limits changes and

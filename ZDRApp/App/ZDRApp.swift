@@ -277,20 +277,48 @@ final class ZDRAppSessionController {
         await coordinator.enableAdminAlertsOnFirstAuthorization()
     }
 
-    /// Registers with APNs only once an admin session and notification
-    /// permission both exist. The delegate uploads the token to the gateway.
+    /// Pure registration-eligibility rule so the default path can be tested
+    /// without UIKit. The legacy admin console is optional: a normal signed-in
+    /// owner/admin account with notification permission and the admin-alerts
+    /// preference enabled also registers its APNs token. Non-admin accounts
+    /// reach the backend, get 403, and are ignored.
+    nonisolated static func shouldRegisterForAdminPush(
+        isUnitTestingHost: Bool,
+        isQASceneActive: Bool,
+        isAdminAuthorized: Bool,
+        wantsAccountAdminAlerts: Bool,
+        canDeliverLocally: Bool
+    ) -> Bool {
+        guard !isUnitTestingHost, !isQASceneActive else { return false }
+        return (isAdminAuthorized || wantsAccountAdminAlerts) && canDeliverLocally
+    }
+
+    /// Registers with APNs once an admin session, or a signed-in account with
+    /// the admin-alerts preference and notification permission, is available.
+    /// The delegate uploads the token to both the legacy admin transport (when
+    /// a legacy admin session exists) and the account-session `/v1` endpoint.
     func registerForAdminPushIfAuthorized() {
         #if canImport(UIKit)
-        guard !Self.isUnitTestingHost(),
-              !Self.isQASceneActive(arguments: processArgumentsProvider()),
-              coordinator.isAdminAuthorized,
-              coordinator.notificationAuthorizationState.canDeliverLocally else { return }
+        guard Self.shouldRegisterForAdminPush(
+            isUnitTestingHost: Self.isUnitTestingHost(),
+            isQASceneActive: Self.isQASceneActive(arguments: processArgumentsProvider()),
+            isAdminAuthorized: coordinator.isAdminAuthorized,
+            wantsAccountAdminAlerts: coordinator.wantsAccountAdminPushAlerts,
+            canDeliverLocally: coordinator.notificationAuthorizationState.canDeliverLocally
+        ) else { return }
         UIApplication.shared.registerForRemoteNotifications()
         #endif
     }
 
+    /// Re-checks notification permission and registers for APNs when the
+    /// signed-in account becomes eligible (sign-in or preference change).
+    func refreshAdminPushRegistrationIfNeeded() async {
+        await coordinator.refreshNotificationAuthorizationStatus()
+        registerForAdminPushIfAuthorized()
+    }
+
     func registerAdminPushDevice(token: String) async {
-        guard coordinator.isAdminAuthorized else { return }
+        guard coordinator.isAdminAuthorized || coordinator.isCloudSignedIn else { return }
         #if DEBUG
         let environment = "sandbox"
         #else
@@ -301,11 +329,21 @@ final class ZDRAppSessionController {
         #else
         let deviceName: String? = nil
         #endif
-        _ = await coordinator.registerAdminPushDevice(
-            token: token,
-            environment: environment,
-            deviceName: deviceName
-        )
+        if coordinator.isAdminAuthorized {
+            _ = await coordinator.registerAdminPushDevice(
+                token: token,
+                environment: environment,
+                deviceName: deviceName
+            )
+        }
+        if coordinator.isCloudSignedIn {
+            // Account-session path. Non-admin accounts get 403 and are ignored.
+            _ = await coordinator.registerAccountAdminPushDevice(
+                token: token,
+                environment: environment,
+                deviceName: deviceName
+            )
+        }
     }
 
     func handleNotificationRoute(_ route: ZDRNotificationRoute) {
@@ -325,13 +363,9 @@ final class ZDRAppSessionController {
         applyNotificationRoute(route)
     }
 
-    /// Replays notification Allow/Deny actions retained while locked or before
-    /// bootstrap. Never runs while the Face ID lock is still up; the store's
-    /// inbox gate independently enforces the same boundary.
-    func replayPendingApprovalDecisionsIfUnlocked() async {
-        guard !isAppLocked, hasBootstrapped else { return }
-        await coordinator.hostedAgentStore().replayPendingApprovalDecisions()
-    }
+    /// The hosted Agent surface and its notification approvals were retired.
+    /// Kept as a no-op so legacy call sites stay harmless.
+    func replayPendingApprovalDecisionsIfUnlocked() async {}
 
     private func applyNotificationRoute(_ route: ZDRNotificationRoute) {
         switch route {
@@ -341,25 +375,29 @@ final class ZDRAppSessionController {
             }
             coordinator.activeSheet = nil
         case .hostedAgent:
-            coordinator.activeSheet = .hostedAgent
-            if !isAppLocked {
-                Task { [weak coordinator] in
-                    await coordinator?.hostedAgentStore().replayPendingApprovalDecisions()
-                }
-            }
+            // The retired hosted surface ignores stale notifications and
+            // deep links instead of opening anything.
+            coordinator.activeSheet = nil
         case .approval:
             if let pending = coordinator.pendingApproval, !pending.isExpired() {
                 coordinator.isApprovalMinimized = false
                 coordinator.activeSheet = .approval
-            } else if !coordinator.hostedAgentStore().pendingApprovals.isEmpty {
-                coordinator.activeSheet = .hostedAgent
             } else if coordinator.pendingApproval != nil {
                 coordinator.isApprovalMinimized = false
             }
         case .appUpdate:
             coordinator.activeSheet = .settings
         case .admin:
-            coordinator.activeSheet = coordinator.isAdminAuthorized ? .admin : nil
+            if coordinator.isAdminAuthorized {
+                coordinator.activeSheet = .admin
+            } else if coordinator.isCloudSignedIn {
+                // Admin alerts can now arrive for the signed-in account even
+                // when the legacy admin console transport is not active. Open
+                // the account surface instead of dropping the tap.
+                coordinator.activeSheet = .accountHub
+            } else {
+                coordinator.activeSheet = nil
+            }
         }
     }
 
@@ -904,17 +942,20 @@ internal struct ZDRRootWindowContent: View {
         .onChange(of: sessionController.coordinator.liveActivitiesEnabled) { _, enabled in
             sessionController.handleLiveActivitiesSettingChanged(enabled)
         }
+        .onChange(of: sessionController.coordinator.isCloudSignedIn) { _, signedIn in
+            guard signedIn else { return }
+            Task { await sessionController.refreshAdminPushRegistrationIfNeeded() }
+        }
+        .onChange(of: sessionController.coordinator.notificationPreferences) { _, preferences in
+            guard preferences.isEnabled, preferences.notifyOnAdminEvents else { return }
+            Task { await sessionController.refreshAdminPushRegistrationIfNeeded() }
+        }
         .onReceive(
             NotificationCenter.default.publisher(for: HostedAgentNotificationRouter.routeNotification)
         ) { notification in
             if let route = notification.userInfo?[HostedAgentNotificationRouter.routeKey] as? ZDRNotificationRoute {
                 sessionController.handleNotificationRoute(route)
             }
-        }
-        .onReceive(
-            NotificationCenter.default.publisher(for: HostedAgentNotificationAction.openAgentNotification)
-        ) { _ in
-            sessionController.handleNotificationRoute(.hostedAgent)
         }
         #if canImport(UIKit)
         .onReceive(

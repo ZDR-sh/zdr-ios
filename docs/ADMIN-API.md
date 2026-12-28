@@ -7,6 +7,41 @@ Source of truth for the server: `ZDR-sh/zdr-ios` sibling repository
 last reconciled on 2026-12-17 against backend `v7.123.0` (`248bfc731`); the iOS
 implementation began against the verified `v7.122.0` Wave 124 handoff.
 
+> **Production compatibility note (2026-12-28, Build 28 audit).**
+> Production `https://zdr.sh` now serves the Rust ZDR-web backend under
+> `/api/v1/*`. The legacy `/api/auth/*`, `/api/admin/*`, and `/api/ws` paths
+> this build calls return **404** on production (verified with unauthenticated
+> probes on 2026-12-28). Until the backend adds compatibility routes or the app
+> gets a `/api/v1` adapter, the admin console, admin realtime/background feed,
+> and APNs registration below cannot work against production:
+>
+> - **Missing legacy auth routes:** `/api/auth/login/mfa`,
+>   `/api/auth/stepup`, `/api/auth/stepup/passkey/{begin,finish}`. The new
+>   backend uses `/api/v1/auth/login`, `/2fa/verify` (`mfa_token` + `code`),
+>   `/passkey/login/{start,finish}`, and `/passkey/register/{start,finish}`;
+>   `AdminUser` checks `platform_role` only (no MFA-passed guard or step-up).
+> - **Missing admin data routes:** `pulse`, `events`, `economics`,
+>   `customers` (list/detail/lifecycle), `invitations`, `pricing/policy`,
+>   `pricing/apply`, singular `webhook*`, and all of `/api/admin/push/devices`.
+>   The new backend exposes `/api/v1/admin/overview`, `/analytics/profitability`,
+>   `/providers`, `/routes`, `/pricing*`, `/management`, `/webhooks` and related
+>   control-plane resources with different response shapes.
+> - **Missing realtime/APNs implementation:** there is no `/api/ws`, no
+>   `admin_event` feed, no push-device storage/route, no APNs sender or payload
+>   builder, and no sale/deposit/plan push trigger. The outbound admin webhook
+>   triggers already exist in `billing.rs` (`deposit_credited`,
+>   `deposit_detected`, `plan_activated`/`plan_canceled`, refunds/disputes) and
+>   `admin.rs` (`shirudo_containment`); `plan_renewed` is allowlisted but has no
+>   trigger.
+> - **Auth differences:** the new backend accepts the `zdr_session` cookie or
+>   `Authorization: Bearer zdr_sess_...` and does not use the old
+>   `__Host-rd_csrf` / `X-CSRF-Token` pair.
+> - **Expected push contract when restored:** register
+>   `{token, environment: "sandbox"|"production", device_name}` with the admin
+>   session; APNs `userInfo` must include top-level `route: "admin"`, an alert,
+>   `sound: "default"`, `interruption-level: "time-sensitive"`,
+>   `thread-id: "sh.zdr.thread.admin"`, and an event ID for deduplication.
+
 ## 1. Interactive admin session
 
 API-key sessions are deliberately **not** used for admin access. The app opens
@@ -145,9 +180,22 @@ verification and closes it on backgrounding.
 - **Foreground gap:** on background→active the store pulls events since the
   cursor and refreshes pulse before resuming the socket; a reconnect/subscribed
   event also performs catch-up. `lag` does the same.
-- **APNs sale/deposit push (Build 23):** the app registers its APNs device token
-  with `POST /api/admin/push/devices` after an admin session is verified and
-  notification permission is granted. The gateway pushes every
+- **Account-session APNs registration (Build 28):** independent of the legacy
+  admin cookie console, a signed-in account with notification permission and
+  the admin-alerts preference enabled registers `{token, environment,
+  device_name}` with `POST {apiOrigin}/v1/admin/push/devices` using
+  `Authorization: Bearer <account API key>`. Sign-out calls
+  `DELETE /v1/admin/push/devices/{token}` before the account key is revoked.
+  The backend returns 403 for non-admin accounts and the app ignores it. A
+  `POST /v1/admin/push/test` helper exists in the transport for verification.
+  The planned payload is `aps.alert.title/body`, `sound=default`,
+  `interruption-level=time-sensitive`, `thread-id=sh.zdr.thread.admin`, and
+  top-level `route=admin` plus `kind` and an event ID. This path is deployed by
+  the backend separately; see the production compatibility note at the top of
+  this document for the legacy console routes.
+- **APNs sale/deposit push (Build 23, legacy admin session):** the app also
+  registers its APNs device token with `POST /api/admin/push/devices` after a
+  legacy admin session is verified and notification permission is granted. The gateway pushes every
   `deposit_detected`, `deposit_credited`, `plan_activated` and `plan_renewed`
   event over APNs with `sound=default`, `interruption-level=time-sensitive`,
   thread `sh.zdr.thread.admin`, and `route=admin` so a tap opens the operator

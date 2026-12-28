@@ -27,8 +27,7 @@ struct AccountHubSheetView: View {
     }
 }
 
-/// Account, read-only usage, cloud sandboxes, and hosted agent entry point in one calm
-/// native iOS grouped list.
+/// Account, read-only usage, and cloud sandboxes in one calm native iOS grouped list.
 struct AccountHubView: View {
     @Bindable var coordinator: HarnessCoordinator
     var onOpenTargets: (() -> Void)? = nil
@@ -81,7 +80,6 @@ struct AccountHubView: View {
                 usageSection
                 cloudSandboxesSection
             }
-            agentSection
         }
         .listStyle(.insetGrouped)
         .listSectionSpacing(ZDRSpacing.lg)
@@ -108,7 +106,7 @@ struct AccountHubView: View {
         ) {
             signOutConfirmationActions
         } message: {
-            Text("The agent keeps running. This device forgets the account key until you sign in again.")
+            Text("This device forgets the account key until you sign in again.")
         }
     }
 
@@ -235,7 +233,7 @@ struct AccountHubView: View {
                 Button(action: performOpenAPIKeyModal) {
                     HStack(spacing: ZDRSpacing.sm) {
                         rowIcon("key")
-                        Text("Enter API key")
+                        Text("Advanced: use an API key")
                             .font(.body)
                             .foregroundStyle(ZDRColor.inkPrimary)
                     }
@@ -384,56 +382,6 @@ struct AccountHubView: View {
         }
         .listRowBackground(groupedRowBackground)
         .listRowSeparatorTint(ZDRColor.hairline)
-    }
-
-    // MARK: Agent
-
-    private var agentSection: some View {
-        Section {
-            NavigationLink {
-                HostedAgentView(
-                    store: coordinator.hostedAgentStore(),
-                    onRequestSignIn: { activeAuthModal = .deviceLogin },
-                    disableKeyboardLearning: coordinator.disableKeyboardLearning,
-                    isSignedInWithAccountKey: coordinator.isCloudSignedIn
-                )
-                .navigationTitle("Hosted agent")
-                .navigationBarTitleDisplayMode(.inline)
-            } label: {
-                HStack(alignment: .center, spacing: ZDRSpacing.sm) {
-                    rowIcon("sparkles")
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(hostedAgentTitle)
-                            .font(.body)
-                            .foregroundStyle(ZDRColor.inkPrimary)
-                        Text(hostedAgentSubtitle)
-                            .font(.footnote)
-                            .foregroundStyle(ZDRColor.inkSecondary)
-                    }
-                }
-            }
-            .accessibilityIdentifier("account.hostedAgentRow")
-        } header: {
-            sectionHeader("Hosted agent")
-        } footer: {
-            Text("Your agent's runs, approvals and conversation in one place.")
-        }
-        .listRowBackground(groupedRowBackground)
-        .listRowSeparatorTint(ZDRColor.hairline)
-    }
-
-    private var hostedAgentTitle: String {
-        if coordinator.isCloudSignedIn {
-            return "Open your agent"
-        }
-        return "Sign in to reach your agent"
-    }
-
-    private var hostedAgentSubtitle: String {
-        if coordinator.isCloudSignedIn {
-            return "Runs, approvals and the conversation."
-        }
-        return "Your agent runs on the account above."
     }
 
     // MARK: Row helpers

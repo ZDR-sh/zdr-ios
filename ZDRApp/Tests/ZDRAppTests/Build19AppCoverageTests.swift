@@ -539,7 +539,6 @@ struct Build19AppCoverageTests {
             onOpenSettings: {},
             onOpenSignIn: {},
             onOpenAccount: {},
-            onOpenAgent: {},
             onCloseDragChanged: { _ in },
             onCloseDragEnded: { _, _ in }
         )
@@ -560,7 +559,6 @@ struct Build19AppCoverageTests {
             onOpenSettings: {},
             onOpenSignIn: {},
             onOpenAccount: nil,
-            onOpenAgent: {},
             onCloseDragChanged: { _ in },
             onCloseDragEnded: { _, _ in }
         )
@@ -582,7 +580,6 @@ struct Build19AppCoverageTests {
         sidebarView.performClearSearch()
         sidebarView.performAccountRowTap()
         sidebarView.performRequestBurnAll()
-        sidebarView.performOpenAgent()
     }
 
     // MARK: 3. RootAgentView & All Isolated Leaf Views
@@ -626,7 +623,6 @@ struct Build19AppCoverageTests {
         rootView.handleSidebarOpenSettings()
         rootView.handleSidebarOpenSignIn()
         rootView.handleSidebarOpenAccount()
-        rootView.handleSidebarOpenAgent()
         var openedRootURLs: [URL] = []
         if let validated = SafeURLValidator.validateExternalLink("https://zdr.sh") {
             rootView.handleOpenExternalLink(validated, urlOpener: { openedRootURLs.append($0) })
@@ -1414,10 +1410,13 @@ struct Build19AppCoverageTests {
     }
 
     @MainActor
-    @Test("HostedAgentNotificationRouter enforces Face ID lock boundary and dispatches approval & route notifications")
+    @Test("Local notification router delivers general routes and ignores retired hosted Agent actions")
     func notificationRouterLockAndRouting() {
         let router = HostedAgentNotificationRouter()
-        #expect(!HostedAgentNotificationRouter.allNotificationCategories().isEmpty)
+        let categories = HostedAgentNotificationRouter.allNotificationCategories()
+        #expect(categories.count == 5)
+        #expect(!categories.contains(where: { $0.identifier == LocalHostedAgentNotifier.approvalCategory }))
+        #expect(!categories.contains(where: { $0.identifier == LocalHostedAgentNotifier.runCategory }))
 
         let nc = NotificationCenter()
         let receivedRoutes = OSAllocatedUnfairLock<[ZDRNotificationRoute]>(initialState: [])
@@ -1443,32 +1442,70 @@ struct Build19AppCoverageTests {
             nc.removeObserver(tok3)
         }
 
-        // 1. Face ID locked -> NEVER posts approval decision; posts route + openAgent so sessionController defers until unlock!
-        router.isAppLockedProvider = { true }
-        router.handleNotificationResponse(
-            actionIdentifier: HostedAgentNotificationAction.allow,
-            userInfo: [HostedAgentNotificationAction.approvalIDKey: "ap-lock-1"],
-            notificationCenter: nc
-        )
+        // 1. Hosted Agent allow/deny/open actions are inert at every lock state.
+        for locked in [true, false] {
+            router.isAppLockedProvider = { locked }
+            router.handleNotificationResponse(
+                actionIdentifier: HostedAgentNotificationAction.allow,
+                userInfo: [HostedAgentNotificationAction.approvalIDKey: "ap-retired"],
+                notificationCenter: nc
+            )
+            router.handleNotificationResponse(
+                actionIdentifier: HostedAgentNotificationAction.deny,
+                userInfo: [HostedAgentNotificationAction.approvalIDKey: "ap-retired"],
+                notificationCenter: nc
+            )
+            router.handleNotificationResponse(
+                actionIdentifier: HostedAgentNotificationAction.open,
+                userInfo: [HostedAgentNotificationAction.approvalIDKey: "ap-retired"],
+                notificationCenter: nc
+            )
+        }
         #expect(receivedDecisions.withLock { $0 }.isEmpty)
-        #expect(receivedRoutes.withLock { $0 } == [.hostedAgent] && receivedOpenAgent.withLock { $0 } == 1)
+        #expect(receivedRoutes.withLock { $0 }.isEmpty)
+        #expect(receivedOpenAgent.withLock { $0 } == 0)
 
-        // 2. Unlocked approval decision -> posts decisionNotification!
-        router.isAppLockedProvider = { false }
-        router.handleNotificationResponse(
-            actionIdentifier: HostedAgentNotificationAction.allow,
-            userInfo: [HostedAgentNotificationAction.approvalIDKey: "ap-unlock-1"],
-            notificationCenter: nc
-        )
-        #expect(receivedDecisions.withLock { $0 } == [HostedAgentApprovalDecision.allow.rawValue])
-
-        // 3. Unlocked default tap -> posts route + openAgent
+        // 2. A stale hosted-agent route is ignored without delivering anything.
         router.handleNotificationResponse(
             actionIdentifier: UNNotificationDefaultActionIdentifier,
-            userInfo: [:],
+            userInfo: [ZDRNotificationCategory.routeKey: "hosted_agent"],
             notificationCenter: nc
         )
-        // Locked allow (1) + unlocked allow also routes to hosted agent (2) + default tap (3).
-        #expect(receivedOpenAgent.withLock { $0 } == 3)
+        #expect(receivedRoutes.withLock { $0 }.isEmpty)
+        #expect(receivedOpenAgent.withLock { $0 } == 0)
+
+        // 3. General routes still deliver: session, approval, update and admin.
+        router.handleNotificationResponse(
+            actionIdentifier: UNNotificationDefaultActionIdentifier,
+            userInfo: [
+                ZDRNotificationCategory.routeKey: "session",
+                ZDRNotificationCategory.sessionIDKey: "session-1"
+            ],
+            notificationCenter: nc
+        )
+        router.handleNotificationResponse(
+            actionIdentifier: UNNotificationDefaultActionIdentifier,
+            userInfo: [ZDRNotificationCategory.routeKey: "approval"],
+            notificationCenter: nc
+        )
+        #expect(receivedRoutes.withLock { $0 } == [.session(id: "session-1"), .approval])
+        #expect(receivedDecisions.withLock { $0 }.isEmpty)
+
+        // 4. A direct route handler receives general routes and never the retired one.
+        let handled = OSAllocatedUnfairLock<[ZDRNotificationRoute]>(initialState: [])
+        router.routeHandler = { route in handled.withLock { $0.append(route) } }
+        router.handleNotificationResponse(
+            actionIdentifier: UNNotificationDefaultActionIdentifier,
+            userInfo: [ZDRNotificationCategory.routeKey: "app_update"],
+            notificationCenter: nc
+        )
+        router.handleNotificationResponse(
+            actionIdentifier: UNNotificationDefaultActionIdentifier,
+            userInfo: [ZDRNotificationCategory.routeKey: "hosted_agent"],
+            notificationCenter: nc
+        )
+        #expect(handled.withLock { $0 } == [.appUpdate])
+        router.routeHandler = nil
     }
+
 }

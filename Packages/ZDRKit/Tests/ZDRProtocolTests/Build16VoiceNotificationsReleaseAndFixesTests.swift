@@ -1143,8 +1143,9 @@ struct Build16VoiceNotificationsReleaseAndFixesTests {
         #expect(snap.registerCalls == 1)
         #expect(snap.categories.contains(ZDRNotificationCategory.reply))
         #expect(snap.categories.contains(ZDRNotificationCategory.approval))
-        #expect(snap.categories.contains(LocalHostedAgentNotifier.approvalCategory))
-        #expect(snap.categories.contains(LocalHostedAgentNotifier.runCategory))
+        // Hosted Agent approval/run categories were retired from the registry.
+        #expect(!snap.categories.contains(LocalHostedAgentNotifier.approvalCategory))
+        #expect(!snap.categories.contains(LocalHostedAgentNotifier.runCategory))
         #expect(snap.requests[0].content.interruptionLevel == .active)
         #expect(snap.requests[1].content.interruptionLevel == .timeSensitive)
 

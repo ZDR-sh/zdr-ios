@@ -200,7 +200,7 @@ struct SettingsSheetView: View {
         }
     }
 
-    // MARK: - Section 0: Product Navigation (Account, Usage, Agent)
+    // MARK: - Section 0: Product Navigation (Account, Sandboxes)
 
     private var productNavigationSection: some View {
         Section {
@@ -219,26 +219,6 @@ struct SettingsSheetView: View {
             }
             .settingsIconSeparatorInset(iconSeparatorInset)
             .accessibilityIdentifier("settings.accountHubRow")
-
-            NavigationLink {
-                HostedAgentView(
-                    store: coordinator.hostedAgentStore(),
-                    onRequestSignIn: performOpenDeviceLoginModal,
-                    disableKeyboardLearning: coordinator.disableKeyboardLearning,
-                    isSignedInWithAccountKey: coordinator.isCloudSignedIn
-                )
-                .navigationTitle("Hosted agent")
-                .navigationBarTitleDisplayMode(.inline)
-            } label: {
-                HStack(spacing: ZDRSpacing.sm) {
-                    rowIcon("sparkles")
-                    Text("Hosted agent")
-                        .font(.body)
-                        .foregroundStyle(ZDRColor.inkPrimary)
-                }
-            }
-            .settingsIconSeparatorInset(iconSeparatorInset)
-            .accessibilityIdentifier("settings.hostedAgentRow")
 
             if coordinator.isAdminAuthorized {
                 NavigationLink {
@@ -299,7 +279,7 @@ struct SettingsSheetView: View {
                 Button(action: performOpenAPIKeyModal) {
                     HStack(spacing: ZDRSpacing.sm) {
                         rowIcon("key")
-                        Text("Enter API key")
+                        Text("Advanced: use an API key")
                             .font(.body)
                             .foregroundStyle(ZDRColor.inkPrimary)
                     }
@@ -388,7 +368,7 @@ struct SettingsSheetView: View {
     private func authorizingHeroRow(userCode: String) -> some View {
         HStack(spacing: ZDRSpacing.sm) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("Waiting for browser confirmation")
+                Text("Waiting for approval in browser")
                     .font(.headline)
                     .foregroundStyle(ZDRColor.inkPrimary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -409,7 +389,7 @@ struct SettingsSheetView: View {
             Text("ZDR Cloud")
                 .font(.headline)
                 .foregroundStyle(ZDRColor.inkPrimary)
-            Text("Sign in for zero-retention chat")
+            Text("Sign in with your passkey for zero-retention chat")
                 .font(.footnote)
                 .foregroundStyle(ZDRColor.inkSecondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -1035,9 +1015,9 @@ struct SettingsSheetView: View {
             sectionHeader("Notifications")
         } footer: {
             if coordinator.notificationPreferences.isEnabled {
-                sectionFooter("Local notifications only. Lock screen previews are off by default so message content stays hidden on the lock screen. Active replies, Hosted Agent runs, and approvals appear on the Lock Screen and Dynamic Island while backgrounded and clear automatically when idle.")
+                sectionFooter("Local notifications only. Lock screen previews are off by default so message content stays hidden on the lock screen. Active replies and approvals appear on the Lock Screen and Dynamic Island while backgrounded and clear automatically when idle.")
             } else {
-                sectionFooter("Local alerts notify you on this device when replies finish, approvals wait, or updates are available. Active replies, Hosted Agent runs, and approvals appear on the Lock Screen and Dynamic Island while backgrounded and clear automatically when idle.")
+                sectionFooter("Local alerts notify you on this device when replies finish, approvals wait, or updates are available. Active replies and approvals appear on the Lock Screen and Dynamic Island while backgrounded and clear automatically when idle.")
             }
         }
         .listRowBackground(groupedRowBackground)

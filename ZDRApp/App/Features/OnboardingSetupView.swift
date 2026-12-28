@@ -406,6 +406,10 @@ final class OnboardingFlowController {
 /// over the live root canvas. Supports full Obsidian Dark, Warm Paper Light,
 /// High Contrast, AX2 Dynamic Type, and Reduce Motion parity.
 struct OnboardingSetupView: View {
+    nonisolated static let connectSubtitle = "Passkey first. Use your passkey, password, Google or GitHub account on zdr.sh."
+    nonisolated static let apiKeySecondaryTitle = "Advanced: use an API key"
+    nonisolated static let apiKeySecondarySubtitle = "For existing keys. Stored in this device's Keychain."
+    nonisolated static let welcomeHeadline = "Private AI inference. Zero data retention."
     @Bindable var coordinator: HarnessCoordinator
     let onPairComputer: () -> Void
     let onComplete: () -> Void
@@ -665,7 +669,7 @@ struct OnboardingSetupView: View {
 
         return VStack(spacing: ZDRSpacing.lg) {
             VStack(spacing: ZDRSpacing.xs) {
-                Text("Fast AI. Zero retention.")
+                Text(Self.welcomeHeadline)
                     .font(.title2.weight(.semibold))
                     .tracking(-0.4)
                     .foregroundStyle(ZDRColor.inkPrimary)
@@ -673,7 +677,7 @@ struct OnboardingSetupView: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityAddTraits(.isHeader)
 
-                Text("Private cloud intelligence and encrypted control for your computer.")
+                Text("Private AI inference and encrypted control for your computer.")
                     .font(ZDRTypography.metadata)
                     .foregroundStyle(ZDRColor.inkSecondary)
                     .multilineTextAlignment(.center)
@@ -778,7 +782,7 @@ struct OnboardingSetupView: View {
                 Text(
                     coordinator.isCloudSignedIn
                         ? "Your account is active with zero data retention."
-                        : "Sign in with your account or paste an API key to start chatting."
+                        : Self.connectSubtitle
                 )
                 .font(ZDRTypography.metadata)
                 .foregroundStyle(ZDRColor.inkSecondary)
@@ -1014,7 +1018,7 @@ struct OnboardingSetupView: View {
             VStack(spacing: ZDRSpacing.md) {
                 VerificationCodeDisplay(
                     code: userCode,
-                    caption: "Enter this code on zdr.sh to finish signing in."
+                    caption: "Approve on zdr.sh with your passkey. This code is copied automatically when the link needs it."
                 )
                 .accessibilityIdentifier("onboarding.deviceLoginCode")
 
@@ -1025,7 +1029,7 @@ struct OnboardingSetupView: View {
                                 .controlSize(.small)
                                 .tint(ZDRColor.inkSecondary)
                         }
-                        Text(remaining > 0 ? "Waiting for confirmation" : "Code expired")
+                        Text(remaining > 0 ? "Waiting for approval in browser" : "Code expired")
                             .font(ZDRTypography.metadata)
                             .foregroundStyle(remaining > 0 ? ZDRColor.inkSecondary : ZDRColor.warning)
                     }
@@ -1055,7 +1059,7 @@ struct OnboardingSetupView: View {
                                     .controlSize(.small)
                                     .tint(ZDRColor.primaryActionInk)
                             }
-                            Text(flow.isStartingDeviceLogin ? "Starting sign-in" : "Request new code")
+                            Text(flow.isStartingDeviceLogin ? "Starting sign-in" : "Get a new code")
                                 .font(ZDRTypography.control)
                         }
                         .frame(maxWidth: .infinity, minHeight: 48)
@@ -1165,11 +1169,11 @@ struct OnboardingSetupView: View {
                             .accessibilityHidden(true)
 
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Enter an API key")
+                            Text(Self.apiKeySecondaryTitle)
                                 .font(ZDRTypography.listTitle)
                                 .foregroundStyle(ZDRColor.inkPrimary)
                                 .fixedSize(horizontal: false, vertical: true)
-                            Text("Verify directly against your account")
+                            Text(Self.apiKeySecondarySubtitle)
                                 .font(ZDRTypography.metadata)
                                 .foregroundStyle(ZDRColor.inkSecondary)
                                 .fixedSize(horizontal: false, vertical: true)

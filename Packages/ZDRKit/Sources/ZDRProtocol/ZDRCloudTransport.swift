@@ -695,6 +695,14 @@ public struct ZDRSandboxEventsSSEParser: Sendable {
 
 public typealias ZDRCloudModel = ZdrModelInfo
 
+/// Result of an account-session admin alert push request. Non-admin accounts
+/// get 403 from the backend; the app ignores that instead of surfacing an error.
+public enum ZDRAdminPushOutcome: Sendable, Equatable {
+    case success
+    case notAuthorized
+    case unavailable
+}
+
 public actor ZDRCloudTransport: CloudInferenceTransport {
     public static let defaultAppOrigin = URL(string: "https://zdr.sh")!
     public static let defaultAPIOrigin = URL(string: "https://api.zdr.sh")!
@@ -1434,6 +1442,86 @@ public actor ZDRCloudTransport: CloudInferenceTransport {
             throw mapSimpleHTTPStatus(http.statusCode, headers: http, data: data)
         }
         return (try? decoder.decode(CloudBetaStatus.self, from: data)) ?? CloudBetaStatus(enabled: false)
+    }
+
+    // MARK: - Admin Alert Push Registration (`/v1/admin/push/devices`)
+
+    private struct AdminPushDeviceBody: Encodable {
+        let token: String
+        let environment: String
+        let deviceName: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case token, environment
+            case deviceName = "device_name"
+        }
+    }
+
+    private func mapAdminPushStatus(_ statusCode: Int, headers: HTTPURLResponse, data: Data) throws -> ZDRAdminPushOutcome {
+        switch statusCode {
+        case 200..<300:
+            return .success
+        case 401, 403:
+            return .notAuthorized
+        case 404, 405, 501:
+            return .unavailable
+        default:
+            throw mapSimpleHTTPStatus(statusCode, headers: headers, data: data)
+        }
+    }
+
+    /// Registers the owner/admin account's APNs token with the account-session
+    /// endpoint (`Authorization: Bearer <account API key>`), independent of the
+    /// legacy admin cookie transport.
+    @discardableResult
+    public func registerAdminPushDevice(
+        token: String,
+        environment: String,
+        deviceName: String?
+    ) async throws -> ZDRAdminPushOutcome {
+        let key = try requireAPIKey()
+        let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedToken.isEmpty else {
+            throw ZDRTransportError.validationFailed(.invalidIdentifier("push token"))
+        }
+        let url = apiOrigin.appendingPathComponent("v1/admin/push/devices")
+        try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
+        var req = makeAuthorizedRequest(url: url, method: "POST", apiKey: key, isWrite: true)
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let trimmedName = deviceName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = AdminPushDeviceBody(
+            token: trimmedToken,
+            environment: environment,
+            deviceName: (trimmedName?.isEmpty ?? true) ? nil : trimmedName
+        )
+        req.httpBody = try encoder.encode(body)
+        let (data, http) = try await performDataRequest(req)
+        return try mapAdminPushStatus(http.statusCode, headers: http, data: data)
+    }
+
+    /// Removes an APNs token for the signed-in account.
+    @discardableResult
+    public func unregisterAdminPushDevice(token: String) async throws -> ZDRAdminPushOutcome {
+        let key = try requireAPIKey()
+        let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedToken.isEmpty else { return .unavailable }
+        let encoded = trimmedToken.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? trimmedToken
+        let url = apiOrigin.appendingPathComponent("v1/admin/push/devices/\(encoded)")
+        try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
+        let req = makeAuthorizedRequest(url: url, method: "DELETE", apiKey: key, isWrite: true)
+        let (data, http) = try await performDataRequest(req)
+        return try mapAdminPushStatus(http.statusCode, headers: http, data: data)
+    }
+
+    /// Asks the backend to push a test admin alert to this account's devices.
+    @discardableResult
+    public func sendAdminPushTest() async throws -> ZDRAdminPushOutcome {
+        let key = try requireAPIKey()
+        let url = apiOrigin.appendingPathComponent("v1/admin/push/test")
+        try Self.validateOriginURL(url, allowLoopback: allowLoopbackForTesting)
+        let req = makeAuthorizedRequest(url: url, method: "POST", apiKey: key, isWrite: true)
+        let (data, http) = try await performDataRequest(req)
+        return try mapAdminPushStatus(http.statusCode, headers: http, data: data)
     }
 
     public func listCloudSandboxImages() async throws -> [CloudSandboxImage] {

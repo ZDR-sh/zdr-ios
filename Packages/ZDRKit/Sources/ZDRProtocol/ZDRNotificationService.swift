@@ -100,35 +100,11 @@ public enum ZDRNotificationCategory: Sendable {
     internal static let routeAdmin = "admin"
 }
 
-/// Single canonical registry of all 7 local notification categories used by ZDR.sh so
-/// `SystemZDRNotificationDeliverer` and `LocalHostedAgentNotifier` never overwrite each other.
+/// Single canonical registry of the local notification categories used by
+/// ZDR.sh. The hosted Agent and its approval/run categories were retired; their
+/// protocol types remain only so existing stored models keep decoding.
 public enum ZDRNotificationCategoryRegistry: Sendable {
     public static func allCategories() -> Set<UNNotificationCategory> {
-        let allow = UNNotificationAction(
-            identifier: HostedAgentNotificationAction.allow,
-            title: "Allow once"
-        )
-        let deny = UNNotificationAction(
-            identifier: HostedAgentNotificationAction.deny,
-            title: "Deny",
-            options: [.destructive]
-        )
-        let open = UNNotificationAction(
-            identifier: HostedAgentNotificationAction.open,
-            title: "Open agent"
-        )
-        let hostedApproval = UNNotificationCategory(
-            identifier: LocalHostedAgentNotifier.approvalCategory,
-            actions: [allow, deny, open],
-            intentIdentifiers: [],
-            options: []
-        )
-        let hostedRun = UNNotificationCategory(
-            identifier: LocalHostedAgentNotifier.runCategory,
-            actions: [open],
-            intentIdentifiers: [],
-            options: []
-        )
         let reply = UNNotificationCategory(
             identifier: ZDRNotificationCategory.reply,
             actions: [],
@@ -159,7 +135,7 @@ public enum ZDRNotificationCategoryRegistry: Sendable {
             intentIdentifiers: [],
             options: []
         )
-        return [hostedApproval, hostedRun, reply, image, approval, update, admin]
+        return [reply, image, approval, update, admin]
     }
 }
 

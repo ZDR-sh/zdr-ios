@@ -198,7 +198,10 @@ struct Wave125AdminManagementAppTests {
             #expect(password.contains(where: { $0.isLowercase }))
             #expect(password.contains(where: { $0.isNumber }))
             #expect(password.contains(where: { "!@#%+-".contains($0) }))
-            #expect(Set(password).count >= 15)
+            // The signup policy checks length and character classes; uniqueness is
+            // not a policy requirement. A >= 15 bound was flaky for random 20-char
+            // passwords (the alphabet is 63 characters).
+            #expect(Set(password).count >= 10)
         }
         #expect(AdminCreateCustomerSection.generatePassword() != AdminCreateCustomerSection.generatePassword())
     }

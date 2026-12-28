@@ -488,11 +488,13 @@ struct PairingSheetView: View {
                 .symbolEffect(.bounce, value: pairSuccessBounceTick)
                 .accessibilityHidden(true)
 
-            Text("Device paired")
+            Text(Self.successTitle(for: deviceName))
                 .font(ZDRTypography.sheetTitle)
                 .foregroundStyle(ZDRColor.inkPrimary)
+                .multilineTextAlignment(.center)
+                .accessibilityIdentifier("pairing.successTitle")
 
-            Text("\(deviceName) is ready for private remote sessions.")
+            Text(Self.successDetail(for: deviceName))
                 .font(ZDRTypography.metadata)
                 .foregroundStyle(ZDRColor.inkSecondary)
                 .multilineTextAlignment(.center)
@@ -528,6 +530,25 @@ struct PairingSheetView: View {
         guard let raw = readPasteboard() else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// One clear confirmation naming the computer being paired.
+    nonisolated static func confirmationTitle(for deviceName: String) -> String {
+        "Pair \(deviceName)"
+    }
+
+    /// The single primary action on the confirmation screen.
+    nonisolated static func confirmationButtonTitle(for deviceName: String) -> String {
+        "Pair \(deviceName)"
+    }
+
+    /// Clear success state naming the computer that is now paired.
+    nonisolated static func successTitle(for deviceName: String) -> String {
+        "Paired with \(deviceName)"
+    }
+
+    nonisolated static func successDetail(for deviceName: String) -> String {
+        "\(deviceName) is ready for private remote sessions."
     }
 
     nonisolated static func remainingSeconds(until expiresAt: Date, at now: Date = Date()) -> Int {
@@ -886,10 +907,11 @@ internal struct PairingVerificationBodyView: View {
                         .foregroundStyle(ZDRColor.inkPrimary)
                         .accessibilityHidden(true)
 
-                        Text(pending.displayName)
+                        Text(PairingSheetView.confirmationTitle(for: pending.displayName))
                             .font(ZDRTypography.sheetTitle)
                             .foregroundStyle(ZDRColor.inkPrimary)
                             .multilineTextAlignment(.center)
+                            .accessibilityIdentifier("pairing.confirmationTitle")
 
                         StatusPillBadge(
                             systemImage: "lock.shield.fill",
@@ -901,7 +923,7 @@ internal struct PairingVerificationBodyView: View {
                     VStack(spacing: ZDRSpacing.xs) {
                         VerificationCodeDisplay(
                             code: pending.verificationCode,
-                            caption: "Confirm on both devices that this code matches."
+                            caption: "Check that the code on \(pending.displayName) matches this one."
                         )
                         .accessibilityIdentifier("pairing.verificationCode")
 
@@ -946,7 +968,7 @@ internal struct PairingVerificationBodyView: View {
                     .accessibilityIdentifier("pairing.scanNewCodeButton")
                 } else {
                     Button(action: handleConfirmPairing) {
-                        Text("Confirm and pair")
+                        Text(PairingSheetView.confirmationButtonTitle(for: pending.displayName))
                             .font(ZDRTypography.control)
                             .frame(maxWidth: .infinity, minHeight: 50)
                     }

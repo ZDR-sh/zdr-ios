@@ -1,14 +1,15 @@
 # zdr-ios
 
-Native SwiftUI iOS 26+ agent chat, remote harness companion, hosted agent client, and operator console for **zdr.sh**.
+Native SwiftUI iOS 26+ private AI chat, remote harness companion, Cloud Sandboxes client, and operator console for **ZDR.sh**. **Private by default. Local first. Calm by design.**
 
 ## Overview
 
-- **Zero-data-retention cloud chat:** Streaming chat against ZDR Cloud (`https://api.zdr.sh`) with fail-closed retention headers, RFC 8628 device login, encrypted on-device history by default, and a one-tap cryptographic burn. RAM-only and 24-hour auto-burn policies are options.
-- **Secure remote harness control:** Discover and pair `zdr-cli` / `zdr-desktop` harnesses over Bonjour, LAN/Tailscale WebSocket, or blind relay, using the `zdr-remote/v1` post-quantum E2EE protocol (XWing ML-KEM-768 + ML-DSA-65, ChaCha20-Poly1305 framing, replay protection, rekey).
-- **Hosted agent:** First-class streaming conversation, connection state, turn cancellation, privacy-redacted local notifications, and host/Approve/Deny approvals with Face ID hold-to-confirm for high-risk actions. Notification actions tapped while locked or launching cold are retained and replayed once after unlock. The "Alerts on this device" toggle uses the app notification preference, and Time Sensitive Notifications can break through Focus for urgent approvals.
-- **Cloud Sandboxes:** Create and inspect Cloud Sandboxes and active running sessions; MicroVM features are generally available.
+- **Private by default, zero data retention:** Streaming chat against ZDR Cloud (`https://api.zdr.sh`) with fail-closed retention headers, RFC 8628 device login, encrypted on-device history by default, and a one-tap cryptographic burn. RAM-only and 24-hour auto-burn policies are options. Prompts and replies are never retained or used for training.
+- **One obvious sign-in:** **Sign in with ZDR.sh** opens the browser device login. Passkey is the first-class option on `zdr.sh`; password, Google and GitHub fallbacks are handled there. The device key stays in this device's Keychain. API keys live behind the explicitly secondary **Advanced: use an API key** path.
+- **Secure remote harness control:** Discover and pair `zdr-cli` / `zdr-desktop` computers over Bonjour, LAN/Tailscale WebSocket, or blind relay using the existing `zdr-remote/v1` protocol. Scanning or pasting the signed invitation leads to one clear **Pair <computer name>** confirmation with the verification code visible, then **Paired with <computer name>**. Paired computers can be revoked from Settings.
+- **Cloud Sandboxes:** Create and inspect Cloud Sandboxes and active running sessions.
 - **Account Hub, Live Activities, Voice & Attachments:** Account usage and balances, Live Activities / Dynamic Island progress for active work, on-device multilingual dictation, markdown/code/diff rendering, generated images, and device actions.
+- **Retired hosted Agent surface (Build 28):** the hosted Agent is no longer reachable from any tab, drawer entry, settings row, onboarding option, notification or approval path. The underlying protocol models remain in `ZDRKit` for source compatibility and are not instantiated by the app.
 - **Operator console (admin):** Interactive owner/admin sign-in with password, authenticator, recovery code or passkey plus step-up verification; live pulse and rails, provider balances, Monero treasury, recent sales, event feed, customer directory with the full operator lifecycle (limits, entitlements, subscription, close/erase, invitations, create), outbound event-webhook management, and owner-only pricing controls. Real-time WebSocket plus `BGAppRefreshTask` local notifications cover admin events; sale and deposit events (`deposit_detected`, `deposit_credited`, `plan_activated`, `plan_renewed`) are also delivered by APNs as Time Sensitive pushes when the app is suspended or closed. See [`docs/ADMIN-API.md`](docs/ADMIN-API.md).
 
 ## Requirements & Xcode Setup
@@ -40,7 +41,7 @@ zdr-ios/
 ├── ZDRApp.xcodeproj/                  # Synchronized-folder project + shared ZDRApp scheme
 ├── ZDRApp/
 │   ├── App/                           # ZDRApp lifecycle, RootAgentView, privacy overlay, router
-│   │   └── Features/                  # AdminConsoleView, AdminCustomerDetailView, Settings, HostedAgent,
+│   │   └── Features/                  # AdminConsoleView, AdminCustomerDetailView, Settings,
 │   │                                  # AccountHub, CloudSandboxes, Pairing, Drawer, image lightbox
 │   ├── Resources/                     # Info.plist, PrivacyInfo.xcprivacy, Assets.xcassets
 │   └── Tests/                         # ZDRAppTests (unit/UI/compliance) + ZDRAppUITests
@@ -48,7 +49,7 @@ zdr-ios/
 ├── Packages/ZDRKit/                   # Local Swift package
 │   └── Sources/
 │       ├── ZDRCrypto/                 # XWing, ML-DSA-65, ChaChaPoly framing, pairing, encrypted vault
-│       ├── ZDRProtocol/               # Cloud/PQC/loopback transports, coordinator, hosted agent,
+│       ├── ZDRProtocol/               # Cloud/PQC/loopback transports, coordinator,
 │       │                              # AdminModels/Store/Transport, notifications, catalog
 │       └── ZDRDesignSystem/           # Tokens, Liquid Glass chrome, markdown, hold-to-confirm, diff well
 ├── scripts/
@@ -65,6 +66,7 @@ zdr-ios/
     ├── AUDIT-2026-12-17-build25.md     # Build 25 BG refresh crash fix & model selection redesign
     ├── AUDIT-2026-12-19-build26.md     # Build 26 hosted zdrAgent integration & E2E verification
     ├── AUDIT-2026-12-23-telemetry-triage.md # Production zdr-ios telemetry triage & fixes
+    ├── release-notes/0.1.0-28.md       # Build 28 Harness Refresh notes / TestFlight What to Test
     ├── APP-REVIEW-NOTES.md             # App Review walkthrough, demo access and privacy summary
     ├── DESIGN.md, SECURITY.md, AGENT-API.md, RFC-zdr-remote-v1.md
 ```
@@ -79,8 +81,10 @@ zdr remote serve --bind-lan
 # then open the zdr://pair/v1?... link or scan its QR in the app
 ```
 
-In `zdr-desktop`, open **Settings -> Remote devices**, enable **Allow paired devices**,
-click **Pair iPhone**, and confirm the 6-digit verification code matches.
+In `zdr-desktop`, open **Settings -> Remote** and choose **Pair a device**. On iOS,
+scan the QR or paste the signed link, check that the verification code matches the one on
+the computer, tap **Pair <computer name>**, and wait for **Paired with <computer name>**.
+On the computer the verified request is approved automatically; no second prompt is required.
 
 ## Testing & Verification
 
@@ -123,7 +127,13 @@ scripts/release.sh
 # Full release to TestFlight: archive, export, validate, upload, set What to Test,
 # attach external group, submit Beta App Review, and wait for IN_BETA_TESTING
 scripts/release.sh --upload --publish --wait
+
+# Verify the public TestFlight join link and whether a build is in the external group
+scripts/asc.py public-link --version 28
 ```
+
+The current external **ZDR Beta** public link is
+<https://testflight.apple.com/join/mUumbqft> (publicLinkId `mUumbqft`).
 
 [`docs/RELEASE.md`](docs/RELEASE.md) documents identities, certificates and
 profile names, per-target manual signing (do **not** override
@@ -143,10 +153,11 @@ identity, profiles, and App Store Connect key are local.
 - [Build 24 admin alert permission reconciliation and crash attribution](docs/AUDIT-2026-12-17-build24.md)
 - [Build 25 background refresh crash fix, test push and model selection redesign](docs/AUDIT-2026-12-17-build25.md)
 - [Build 26 hosted zdrAgent integration, memory scoping and E2E verification](docs/AUDIT-2026-12-19-build26.md)
-- [Hosted zdrAgent iOS contract](docs/HOSTED-ZDRAGENT-CONTRACT.md)
+- [Build 28 release notes: Harness Refresh](docs/release-notes/0.1.0-28.md)
+- [Hosted zdrAgent iOS contract (protocol reference; surface retired)](docs/HOSTED-ZDRAGENT-CONTRACT.md)
 - [Production telemetry watch and proactive fix loop](docs/MONITORING.md)
 - [App Review notes and demo access](docs/APP-REVIEW-NOTES.md)
 - [Design specification](docs/DESIGN.md)
 - [Security & zero-retention architecture](docs/SECURITY.md)
-- [Hosted agent API contract](docs/AGENT-API.md)
+- [Hosted agent API contract (protocol reference; surface retired)](docs/AGENT-API.md)
 - [`zdr-remote/v1` protocol RFC](docs/RFC-zdr-remote-v1.md)

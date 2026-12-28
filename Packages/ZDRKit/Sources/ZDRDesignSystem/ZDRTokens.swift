@@ -80,16 +80,16 @@ public enum ZDRColor: Sendable {
         dark: 0x08080B, darkHC: 0x000000
     )
 
-    // Surgical brand accent (wordmark period, focus ring, Plan-mode 1px cue ONLY)
+    // Emerald brand accent (canonical ZDR.sh wordmark `.sh`, focus ring, Plan-mode 1px cue)
     public static let brandAccent = adaptive(
         "zdrBrandAccent",
-        light: 0x7C3AED, lightHC: 0x6D28D9,
-        dark: 0xA855F7, darkHC: 0xC084FC
+        light: 0x059669, lightHC: 0x047857,
+        dark: 0x10B981, darkHC: 0x34D399
     )
     public static let brandAccentText = adaptive(
         "zdrBrandAccentText",
-        light: 0x7C3AED, lightHC: 0x5B21B6,
-        dark: 0xC9A0FF, darkHC: 0xDCBFFF
+        light: 0x059669, lightHC: 0x047857,
+        dark: 0x10B981, darkHC: 0x34D399
     )
 
     // Semantic statuses (always paired with SF Symbol + text, never color alone)
@@ -138,8 +138,8 @@ public enum ZDRColor: Sendable {
     // Calm monochrome-first syntax highlighting tokens (zero neon rainbow slop)
     public static let codeKeyword = adaptive(
         "zdrCodeKeyword",
-        light: 0x6D28D9, lightHC: 0x5B21B6,
-        dark: 0xC9A0FF, darkHC: 0xDCBFFF
+        light: 0x047857, lightHC: 0x065F46,
+        dark: 0x34D399, darkHC: 0x6EE7B7
     )
     public static let codeString = adaptive(
         "zdrCodeString",

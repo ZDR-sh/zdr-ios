@@ -2569,10 +2569,11 @@ struct HostedAgentNotifierTests {
         #expect(HostedAgentNotificationAction.approvalID(from: [:]) == nil)
 
         let categories = LocalHostedAgentNotifier.makeCategories()
-        #expect(categories.count == 7)
+        #expect(categories.count == 5)
         #expect(categories.contains(where: { $0.identifier == ZDRNotificationCategory.admin }))
-        #expect(categories.contains(where: { $0.identifier == LocalHostedAgentNotifier.approvalCategory && $0.actions.count == 3 }))
-        #expect(categories.contains(where: { $0.identifier == LocalHostedAgentNotifier.runCategory && $0.actions.count == 1 }))
+        // The hosted Agent approval and run categories were retired from the registry.
+        #expect(!categories.contains(where: { $0.identifier == LocalHostedAgentNotifier.approvalCategory }))
+        #expect(!categories.contains(where: { $0.identifier == LocalHostedAgentNotifier.runCategory }))
         #expect(categories.contains(where: { $0.identifier == ZDRNotificationCategory.reply }))
         #expect(categories.contains(where: { $0.identifier == ZDRNotificationCategory.image }))
         #expect(categories.contains(where: { $0.identifier == ZDRNotificationCategory.approval }))

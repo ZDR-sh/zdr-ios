@@ -382,7 +382,7 @@ struct Build20AppAuditAndCoverageTests {
         _ = hostedNotifier
         LocalHostedAgentNotifier.registerCategories(center: .current())
 
-        // HostedAgentNotificationRouter locked vs unlocked handling.
+        // Retired hosted Agent notification actions are inert; general routes still deliver.
         let router = HostedAgentNotificationRouter()
         let nc = NotificationCenter()
         let routeCount = OSAllocatedUnfairLock(initialState: 0)
@@ -402,33 +402,29 @@ struct Build20AppAuditAndCoverageTests {
         router.handleNotificationResponse(
             actionIdentifier: HostedAgentNotificationAction.allow,
             userInfo: [
-                HostedAgentNotificationAction.approvalIDKey: "ap-locked",
+                HostedAgentNotificationAction.approvalIDKey: "ap-retired",
                 HostedAgentNotificationAction.kindKey: HostedAgentNotification.Kind.approvalRequested.rawValue,
             ],
             notificationCenter: nc
         )
-        #expect(decisionCount.withLock { $0 } == 0)
-        #expect(routeCount.withLock { $0 } == 1)
-
         router.isAppLockedProvider = { false }
         router.handleNotificationResponse(
             actionIdentifier: HostedAgentNotificationAction.allow,
-            userInfo: [
-                HostedAgentNotificationAction.approvalIDKey: "ap-unlocked",
-                HostedAgentNotificationAction.kindKey: HostedAgentNotification.Kind.approvalRequested.rawValue,
-            ],
+            userInfo: [HostedAgentNotificationAction.approvalIDKey: "ap-retired"],
             notificationCenter: nc
         )
-        #expect(decisionCount.withLock { $0 } == 1)
+        #expect(decisionCount.withLock { $0 } == 0)
+        #expect(routeCount.withLock { $0 } == 0)
 
         router.handleNotificationResponse(
             actionIdentifier: UNNotificationDefaultActionIdentifier,
-            userInfo: [:],
+            userInfo: [
+                ZDRNotificationCategory.routeKey: "session",
+                ZDRNotificationCategory.sessionIDKey: "session-b20"
+            ],
             notificationCenter: nc
         )
-        // Locked allow holds the route (1); unlocked allow routes plus posts the
-        // decision (2); the default tap routes again (3).
-        #expect(routeCount.withLock { $0 } == 3)
+        #expect(routeCount.withLock { $0 } == 1)
     }
 
     @Test("ZDRDeviceAttachmentExtractor sparse size limits, locked/truncated/OCR PDFs, DOCX, RTF, HTML & images")
@@ -775,7 +771,6 @@ struct Build20AppAuditAndCoverageTests {
         let drawerCoord = makeCoordinator(scene: .sessionDrawer)
         var didOpenAccount = false
         var didOpenSignIn = false
-        var didOpenAgent = false
         var selectedRemoteID: String?
         let sidebar = SessionSidebarView(
             coordinator: drawerCoord,
@@ -786,7 +781,6 @@ struct Build20AppAuditAndCoverageTests {
             onOpenSettings: {},
             onOpenSignIn: { didOpenSignIn = true },
             onOpenAccount: { didOpenAccount = true },
-            onOpenAgent: { didOpenAgent = true },
             onCloseDragChanged: { _ in },
             onCloseDragEnded: { _, _ in }
         )
@@ -794,8 +788,6 @@ struct Build20AppAuditAndCoverageTests {
         await renderInWindow(sidebar, size: CGSize(width: 348, height: 1800), colorScheme: .light, dynamicTypeSize: .accessibility3)
         sidebar.performClearSearch()
         sidebar.performRequestBurnAll()
-        sidebar.performOpenAgent()
-        #expect(didOpenAgent)
         if let s = drawerCoord.sessions.first {
             sidebar.performTogglePinSession(s)
             sidebar.performBeginRenameSession(s)
@@ -1806,7 +1798,6 @@ struct Build21App99CoverageTests {
             onOpenSettings: {},
             onOpenSignIn: {},
             onOpenAccount: nil,
-            onOpenAgent: {},
             onCloseDragChanged: { _ in },
             onCloseDragEnded: { _, _ in }
         )
@@ -2364,7 +2355,6 @@ struct Build21App99CoverageTests {
                 onOpenSettings: {},
                 onOpenSignIn: {},
                 onOpenAccount: {},
-                onOpenAgent: {},
                 onCloseDragChanged: { _ in },
                 onCloseDragEnded: { _, _ in }
             )

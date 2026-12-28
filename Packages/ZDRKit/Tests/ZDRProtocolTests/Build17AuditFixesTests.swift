@@ -1200,12 +1200,13 @@ struct Build17AuditFixesTests {
         )
         #expect(options.count == 2)
 
-        // 5. ZDRNotificationCategoryRegistry registers all 7 canonical categories
+        // 5. ZDRNotificationCategoryRegistry registers the 5 general categories.
+        // The hosted Agent approval and run categories were retired.
         let allCategories = ZDRNotificationCategoryRegistry.allCategories()
-        #expect(allCategories.count == 7)
+        #expect(allCategories.count == 5)
         #expect(allCategories.contains(where: { $0.identifier == ZDRNotificationCategory.admin }))
-        #expect(allCategories.contains(where: { $0.identifier == LocalHostedAgentNotifier.approvalCategory && $0.actions.count == 3 }))
-        #expect(allCategories.contains(where: { $0.identifier == LocalHostedAgentNotifier.runCategory && $0.actions.count == 1 }))
+        #expect(!allCategories.contains(where: { $0.identifier == LocalHostedAgentNotifier.approvalCategory }))
+        #expect(!allCategories.contains(where: { $0.identifier == LocalHostedAgentNotifier.runCategory }))
         #expect(allCategories.contains(where: { $0.identifier == ZDRNotificationCategory.reply }))
         #expect(allCategories.contains(where: { $0.identifier == ZDRNotificationCategory.image }))
         #expect(allCategories.contains(where: { $0.identifier == ZDRNotificationCategory.approval }))

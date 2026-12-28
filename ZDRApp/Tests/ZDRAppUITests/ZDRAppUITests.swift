@@ -866,7 +866,7 @@ final class ZDRAppUITests: XCTestCase {
         app.launch()
 
         // Step 0: Welcome (clean single bottom "Skip for now", zero redundant top-right Skip)
-        XCTAssertTrue(app.staticTexts["Fast AI. Zero retention."].existsOrWait(timeout: 8))
+        XCTAssertTrue(app.staticTexts["Private AI inference. Zero data retention."].existsOrWait(timeout: 8))
         XCTAssertTrue(app.staticTexts["Zero data retention"].exists)
         XCTAssertTrue(app.staticTexts["Encrypted on this device"].exists)
         XCTAssertTrue(app.staticTexts["Control your computer"].exists)
@@ -1048,7 +1048,7 @@ final class ZDRAppUITests: XCTestCase {
         saveOptionalCapture(named: "settings-setup-guide-\(appearanceArg)")
         setupGuide.tap()
 
-        XCTAssertTrue(app.staticTexts["Fast AI. Zero retention."].existsOrWait(timeout: 6))
+        XCTAssertTrue(app.staticTexts["Private AI inference. Zero data retention."].existsOrWait(timeout: 6))
         let skipForNow = app.buttons["onboarding.skipForNowButton"]
         XCTAssertTrue(skipForNow.existsOrWait(timeout: 5))
         skipForNow.tap()
@@ -1460,111 +1460,36 @@ final class ZDRAppUITests: XCTestCase {
     }
 
     @MainActor
-    func testBuild14HostedAgentSheetAndControls() throws {
+    func testBuild28HostedAgentSurfaceIsNotReachable() throws {
         let app = XCUIApplication()
+
+        // A stale QA scene or notification route must not present the retired
+        // hosted Agent sheet. The app falls back to the calm canvas.
         app.launchArguments = ["--qa-scene", "hosted-agent"]
         app.launch()
+        XCTAssertTrue(app.buttons["topBar.sessionsButton"].existsOrWait(timeout: 10))
+        XCTAssertFalse(app.navigationBars["Agent"].exists)
+        XCTAssertFalse(app.navigationBars["Hosted agent"].exists)
+        XCTAssertFalse(app.staticTexts["agent.statusLabel"].exists)
+        XCTAssertFalse(app.buttons["agent.createButton"].exists)
+        XCTAssertFalse(app.buttons["agent.sendButton"].exists)
 
-        XCTAssertTrue(app.navigationBars["Agent"].existsOrWait(timeout: 8))
-        XCTAssertTrue(app.staticTexts["Atlas"].existsOrWait(timeout: 5))
+        // The session drawer has no "Your agent" entry.
+        app.buttons["topBar.sessionsButton"].tap()
+        XCTAssertTrue(app.otherElements["sessions.sidebar"].existsOrWait(timeout: 5))
+        XCTAssertFalse(app.buttons["sessions.agentButton"].exists)
 
-        let statusLabel = app.staticTexts["agent.statusLabel"]
-        XCTAssertTrue(statusLabel.existsOrWait(timeout: 5))
-        XCTAssertTrue(statusLabel.label.localizedCaseInsensitiveContains("Waiting for your approval"))
-
-        // Verify pending approval card & controls are immediately visible above the fold
-        XCTAssertTrue(app.staticTexts["Fetch release notes from zdr.sh"].existsOrWait(timeout: 5))
-        let denyButton = app.buttons["agent.denyButton"]
-        XCTAssertTrue(denyButton.existsOrWait(timeout: 5))
-        XCTAssertTrue(
-            app.otherElements["agent.holdToAllowButton"].exists
-                || app.buttons["agent.holdToAllowButton"].exists
-        )
-
-        // Deny pending approval so the approval section resolves cleanly
-        if denyButton.isHittable {
-            denyButton.tap()
-        }
-
-        // Scroll to verify conversation message, Control section, and Runs navigation row
-        let list = app.collectionViews.firstMatch
-        for _ in 0..<4 where !app.buttons["Pause agent"].exists {
-            if list.exists { list.swipeUp() } else { app.swipeUp() }
-        }
-        let pauseButton = app.buttons["Pause agent"]
-        if pauseButton.existsOrWait(timeout: 3), pauseButton.isHittable {
-            pauseButton.tap()
-            let resumeButton = app.buttons["Resume agent"]
-            if resumeButton.existsOrWait(timeout: 4) {
-                resumeButton.tap()
+        // Settings has no Hosted agent row.
+        if app.buttons["sessions.settingsButton"].existsOrWait(timeout: 4) {
+            app.buttons["sessions.settingsButton"].tap()
+            XCTAssertTrue(app.navigationBars["Settings"].existsOrWait(timeout: 5))
+            XCTAssertFalse(app.buttons["settings.hostedAgentRow"].exists)
+            let list = app.collectionViews.firstMatch
+            for _ in 0..<3 where list.exists {
+                list.swipeUp()
             }
+            XCTAssertFalse(app.buttons["settings.hostedAgentRow"].exists)
         }
-        let rebuildButton = app.buttons["agent.rebuildButton"].exists
-            ? app.buttons["agent.rebuildButton"]
-            : app.buttons["Rebuild agent"]
-        if rebuildButton.existsOrWait(timeout: 3), rebuildButton.isHittable {
-            rebuildButton.tap()
-            // Build 16 gates Rebuild behind a confirmation dialog
-            let rebuildQuery = app.buttons.matching(NSPredicate(format: "label == 'Rebuild agent'"))
-            if rebuildQuery.count >= 2 {
-                let confirmRebuild = rebuildQuery.element(boundBy: rebuildQuery.count - 1)
-                if confirmRebuild.existsOrWait(timeout: 3) {
-                    confirmRebuild.tap()
-                }
-            } else if app.buttons["Cancel"].firstMatch.existsOrWait(timeout: 2) {
-                app.buttons["Cancel"].firstMatch.tap()
-            } else {
-                app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.15)).tap()
-            }
-        }
-        let refreshButton = app.buttons["Refresh"]
-        if refreshButton.existsOrWait(timeout: 3), refreshButton.isHittable {
-            refreshButton.tap()
-        }
-        let deleteButton = app.buttons["Delete agent"]
-        if deleteButton.existsOrWait(timeout: 3), deleteButton.isHittable {
-            deleteButton.tap()
-            let keepButton = app.buttons["Keep it"].firstMatch
-            if keepButton.existsOrWait(timeout: 0.4) {
-                keepButton.tap()
-            } else {
-                // iOS 26/27 confirmationDialog popover dismisses on outside tap
-                app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.15)).tap()
-            }
-        }
-
-        for _ in 0..<4 where !app.buttons["agent.runsRow"].exists {
-            if list.exists { list.swipeUp() } else { app.swipeUp() }
-        }
-
-        let runsRow = app.buttons["agent.runsRow"]
-        XCTAssertTrue(runsRow.existsOrWait(timeout: 5))
-        runsRow.tap()
-        XCTAssertTrue(app.navigationBars["Runs"].existsOrWait(timeout: 5))
-        XCTAssertTrue(app.staticTexts["Finished"].existsOrWait(timeout: 5))
-        app.navigationBars.buttons.element(boundBy: 0).tap()
-        XCTAssertTrue(app.navigationBars["Agent"].existsOrWait(timeout: 5))
-
-        // Composer field morphs cleanly from idle mic to append-mic + send on input
-        let composerField = app.textViews["agent.composerField"].exists
-            ? app.textViews["agent.composerField"]
-            : app.textFields["agent.composerField"]
-        XCTAssertTrue(composerField.existsOrWait(timeout: 5))
-        XCTAssertTrue(app.buttons["agent.micButton"].existsOrWait(timeout: 3))
-        composerField.tap()
-        composerField.typeText("Status update")
-        XCTAssertTrue(app.buttons["agent.appendMicButton"].existsOrWait(timeout: 3))
-        let sendButton = app.buttons["agent.sendButton"]
-        XCTAssertTrue(sendButton.existsOrWait(timeout: 4))
-        if sendButton.isEnabled {
-            sendButton.tap()
-        }
-
-        // Dismiss sheet cleanly
-        let closeButton = app.buttons["Close"].firstMatch
-        XCTAssertTrue(closeButton.existsOrWait(timeout: 5))
-        closeButton.tap()
-        XCTAssertTrue(app.navigationBars["Agent"].waitForNonExistence(timeout: 5))
     }
 
     @MainActor
@@ -1604,9 +1529,9 @@ final class ZDRAppUITests: XCTestCase {
         XCTAssertFalse(app.staticTexts["Open the full dashboard"].exists)
         XCTAssertFalse(app.staticTexts["MicroVM boxes"].exists)
 
-        // Scroll to Beta client (Cloud sandboxes count) and Hosted agent navigation
+        // Scroll to Cloud sandboxes. The retired hosted Agent row must be gone.
         let list = app.collectionViews.firstMatch
-        for _ in 0..<3 where !app.buttons["account.hostedAgentRow"].exists {
+        for _ in 0..<3 where !app.buttons["account.cloudSandboxesRow"].exists {
             if list.exists { list.swipeUp() } else { app.swipeUp() }
         }
         let sandboxesPredicate = NSPredicate(format: "label CONTAINS 'Cloud sandboxes' AND label CONTAINS '2'")
@@ -1617,13 +1542,9 @@ final class ZDRAppUITests: XCTestCase {
                 || app.staticTexts["Cloud sandboxes"].exists
         )
         XCTAssertFalse(app.staticTexts["MicroVM boxes"].exists)
-
-        let hostedAgentRow = app.buttons["account.hostedAgentRow"]
-        XCTAssertTrue(hostedAgentRow.existsOrWait(timeout: 5))
-        hostedAgentRow.tap()
-        XCTAssertTrue(app.navigationBars["Hosted agent"].existsOrWait(timeout: 5))
-        app.navigationBars.buttons.element(boundBy: 0).tap()
-        XCTAssertTrue(app.navigationBars["Account"].existsOrWait(timeout: 5))
+        XCTAssertFalse(app.buttons["account.hostedAgentRow"].exists)
+        XCTAssertFalse(app.staticTexts["Hosted agent"].exists)
+        XCTAssertFalse(app.navigationBars["Hosted agent"].exists)
 
         // Open Sign out dialog and cancel cleanly
         for _ in 0..<3 where !app.buttons["account.signOutButton"].exists {

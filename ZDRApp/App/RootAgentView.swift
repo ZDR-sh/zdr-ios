@@ -170,12 +170,6 @@ struct RootAgentView: View {
         }
     }
 
-    internal func handleSidebarOpenAgent() {
-        isComposerFocused = false
-        canvasState.sidebarDrag.reset()
-        coordinator.activeSheet = .hostedAgent
-    }
-
     internal func handleSidebarCloseDragChanged(translationX: CGFloat, sidebarWidth: CGFloat) {
         canvasState.sidebarDrag.updateCloseDrag(
             isSidebarOpen: isSidebarOpen,
@@ -307,7 +301,6 @@ struct RootAgentView: View {
                     onOpenSettings: handleSidebarOpenSettings,
                     onOpenSignIn: handleSidebarOpenSignIn,
                     onOpenAccount: handleSidebarOpenAccount,
-                    onOpenAgent: handleSidebarOpenAgent,
                     onCloseDragChanged: { translationX in
                         handleSidebarCloseDragChanged(translationX: translationX, sidebarWidth: sidebarWidth)
                     },
@@ -473,14 +466,9 @@ struct RootAgentView: View {
         case .createCloudSandbox:
             CreateCloudSandboxSheetView(coordinator: coordinator)
         case .hostedAgent:
-            HostedAgentSheetView(
-                store: coordinator.hostedAgentStore(),
-                onRequestSignIn: {
-                    canvasState.queueDeviceLoginAfterSheetDismiss(on: coordinator)
-                },
-                disableKeyboardLearning: coordinator.disableKeyboardLearning,
-                isSignedInWithAccountKey: coordinator.isCloudSignedIn
-            )
+            // The hosted Agent surface was retired. Stale state or an old
+            // notification route cannot present anything.
+            EmptyView()
         case .accountHub:
             AccountHubSheetView(
                 coordinator: coordinator,
@@ -4584,7 +4572,7 @@ struct IsolatedEmptyCanvasView: View {
         case .zdrCloud:
             return coordinator.isCloudSignedIn
                 ? "Zero data retention active"
-                : "Sign in for zero-retention chat"
+                : "Sign in with your passkey to chat"
         case .cloudSandbox(_, let name):
             let status = coordinator.activeCloudSandbox?.displayStatus ?? "Running"
             return "\(name) · \(status)"
@@ -4701,13 +4689,19 @@ struct IsolatedEmptyCanvasView: View {
                         if isSignedOutOnCloud {
                             VStack(spacing: ZDRSpacing.xs) {
                                 Button(action: handleOpenSignIn) {
-                                    Text("Sign in to ZDR.sh")
+                                    Text("Sign in with ZDR.sh")
                                         .font(ZDRTypography.control)
                                         .padding(.horizontal, ZDRSpacing.lg)
                                         .frame(minHeight: ZDRSpacing.minTouchTarget)
                                 }
                                 .zdrPrimaryGlassButton()
                                 .accessibilityIdentifier("canvas.signInButton")
+
+                                Text("Passkey first. Password, Google or GitHub also work.")
+                                    .font(ZDRTypography.metadata)
+                                    .foregroundStyle(ZDRColor.inkSecondary)
+                                    .multilineTextAlignment(.center)
+                                    .accessibilityIdentifier("canvas.signInHint")
 
                                 Button(action: handlePairLocalComputer) {
                                     HStack(spacing: 6) {
@@ -5205,7 +5199,7 @@ final class RootCanvasUIState {
     static func modalSheet(from activeSheet: ActiveCoordinatorSheet?) -> ActiveCoordinatorSheet? {
         guard let sheet = activeSheet else { return nil }
         switch sheet {
-        case .sessionDrawer:
+        case .sessionDrawer, .hostedAgent:
             return nil
         case .harnessSwitcher,
              .approval,
@@ -5213,7 +5207,6 @@ final class RootCanvasUIState {
              .settings,
              .cloudSandboxDetail,
              .createCloudSandbox,
-             .hostedAgent,
              .accountHub,
              .admin:
             return sheet

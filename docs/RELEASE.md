@@ -1,8 +1,14 @@
 # Signing, Archive & TestFlight Deployment
 
 This is the reproducible release runbook for **ZDR.sh iOS** (`sh.zdr.ios`).
-Everything below was exercised against App Store Connect on 2026-12-17 for
-build `0.1.0 (26)`.
+The flow below was exercised against App Store Connect for builds `0.1.0 (22)`
+through `0.1.0 (28)`. The current refresh release is `0.1.0 (28)`.
+
+| Build | Date | App Store Connect result | Notes |
+|---|---|---|---|
+| `0.1.0 (26)` | 2026-12-19 | VALID, Beta Review APPROVED, internal and external IN_BETA_TESTING | Last uploaded build before the Harness Refresh |
+| `0.1.0 (27)` | not uploaded | n/a | Version bump only; superseded by 28 |
+| `0.1.0 (28)` | 2026-12-28 | see section 8 release record | Harness Refresh: emerald brand, retired hosted Agent surface, passkey-first sign-in copy, named pairing confirmation and success |
 
 ## 1. Signing identity
 
@@ -132,7 +138,7 @@ With no flags the script only archives, exports and verifies a signed IPA
 6. upload with `xcrun altool --upload-app`;
 7. wait for `processingState=VALID`;
 8. set the en-US TestFlight "What to Test" notes from
-   `docs/release-notes/0.1.0-26.md`, attach the external `ZDR Beta` group, and
+   `docs/release-notes/0.1.0-28.md`, attach the external `ZDR Beta` group, and
    submit Beta App Review;
 9. wait until `internalBuildState` and `externalBuildState` are both
    `IN_BETA_TESTING`.
@@ -146,7 +152,7 @@ below.
 Archive — note there is deliberately **no** global profile specifier:
 
 ```sh
-WORK="$PWD/build/release/0.1.0-26"
+WORK="$PWD/build/release/0.1.0-28"
 mkdir -p "$WORK/export"
 xcodebuild archive \
   -project ZDRApp.xcodeproj -scheme ZDRApp -configuration Release \
@@ -183,10 +189,11 @@ xcrun altool --upload-app --type ios --file "$WORK/export/ZDRApp.ipa" \
 
 ```sh
 scripts/asc.py builds --limit 10
-scripts/asc.py status --version 26                 # exits 0 only when VALID + external IN_BETA_TESTING
-scripts/asc.py wait --version 26 --mode processing --timeout 900
-scripts/asc.py publish --version 26 --whats-new-file docs/release-notes/0.1.0-26.md
-scripts/asc.py wait --version 26 --mode testflight --timeout 2400
+scripts/asc.py status --version 28                 # exits 0 only when VALID + external IN_BETA_TESTING
+scripts/asc.py wait --version 28 --mode processing --timeout 900
+scripts/asc.py publish --version 28 --whats-new-file docs/release-notes/0.1.0-28.md
+scripts/asc.py wait --version 28 --mode testflight --timeout 2400
+scripts/asc.py public-link --version 28            # print + verify the external group's public join link
 ```
 
 `publish` is idempotent: it PATCHes (or creates) the en-US
@@ -195,10 +202,17 @@ group, checks for an existing `betaAppReviewSubmission`, and submits only if
 none exists. The internal `ZDR Internal Beta` group sees valid builds
 automatically.
 
+`public-link` reads the external `ZDR Beta` beta group and prints its
+`publicLink`, `publicLinkId`, and whether the link is enabled. With `--version
+<build>` it also checks whether that build is attached to the group (and thus
+available through the public link). It exits non-zero if the external link is
+disabled, missing, or does not include the requested build.
+
 | TestFlight object | ID |
 |---|---|
 | Internal group `ZDR Internal Beta` | `00c7090b-7784-45cd-a1c2-48817a2f616a` |
 | External group `ZDR Beta` | `f1870b49-6fbd-4f00-bd58-488ee6dbe7a6` |
+| External public join link | <https://testflight.apple.com/join/mUumbqft> (publicLinkId `mUumbqft`) |
 | App Store Connect URL | <https://appstoreconnect.apple.com/app/6843836238/testflight> |
 
 Expected terminal state for a released build:
@@ -230,10 +244,10 @@ security cms -D -i "$EXT/embedded.mobileprovision" | plutil -extract Name raw -
 unzip -l "$WORK/export/ZDRApp.ipa" | grep -E 'PrivacyInfo.xcprivacy|embedded.mobileprovision|ZDRLiveActivityExtension.appex'
 ```
 
-Expected for `0.1.0 (26)`:
+Expected for `0.1.0 (28)`:
 
 - app `CFBundleIdentifier=sh.zdr.ios`, `CFBundleShortVersionString=0.1.0`,
-  `CFBundleVersion=26`, `ITSAppUsesNonExemptEncryption=false`;
+  `CFBundleVersion=28`, `ITSAppUsesNonExemptEncryption=false`;
 - extension `sh.zdr.ios.live-activity`, same version/build, embedded under
   `PlugIns/ZDRLiveActivityExtension.appex`;
 - app profile `ZDR iOS App Store`, extension profile
@@ -243,12 +257,13 @@ Expected for `0.1.0 (26)`:
 - `altool --validate-app` prints `VERIFY SUCCEEDED with no errors`.
 
 The app carries the Push Notifications entitlement in both configurations.
-Hosted-agent and non-money admin alerts remain local
-(`UNUserNotificationCenter`) from the live WebSocket/background poll; admin
-sale/deposit events (`deposit_detected`, `deposit_credited`, `plan_activated`,
-`plan_renewed`) are also sent by the gateway over APNs with sound and Time
-Sensitive interruption, so they arrive when the app is suspended or closed.
-App Store `ITSAppUsesNonExemptEncryption` is `false`.
+Non-money admin alerts remain local (`UNUserNotificationCenter`) from the
+live WebSocket/background poll; admin sale/deposit events
+(`deposit_detected`, `deposit_credited`, `plan_activated`, `plan_renewed`) are
+also sent by the gateway over APNs with sound and Time Sensitive interruption,
+so they arrive when the app is suspended or closed. The hosted Agent approval
+and run notification categories were removed in Build 28. App Store
+`ITSAppUsesNonExemptEncryption` is `false`.
 
 ## 6. GitHub and release record
 
@@ -258,7 +273,7 @@ no self-hosted runners in this repository). After verification:
 ```sh
 git status --short
 git add README.md docs scripts ZDRApp Packages/ZDRKit
-git commit -m "Build 0.1.0 (26): hosted zdrAgent runtime, agent settings and live E2E verification"
+git commit -m "Build 0.1.0 (28): Harness Refresh, emerald brand, retired hosted Agent surface, passkey-first sign-in and named pairing"
 git push origin main
 git rev-parse HEAD origin/main
 ```
@@ -270,9 +285,10 @@ Xcode's UserData profiles directory, `~/.appstoreconnect/private_keys/`, and
 
 ## 7. Rollback / recovery
 
-- If processing fails, read `asc.py builds --version 26 --json` and upload a new
-  build number; never reuse a processed build number.
-- If testers need the previous release, Build `0.1.0 (22)` remains available in
+- If processing fails, read `asc.py builds --version 28 --json` and upload a new
+  build number; never reuse a processed build number. Build 27 was never
+  uploaded and must not be reused.
+- If testers need the previous release, Build `0.1.0 (26)` remains available in
   both groups until it expires. New builds do not remove older approved builds.
 - If Beta App Review rejects the build, fix the item, bump the build number and
   repeat; TestFlight review rejections are metadata/build-review facts, not App
@@ -280,3 +296,14 @@ Xcode's UserData profiles directory, `~/.appstoreconnect/private_keys/`, and
 - If a run is interrupted after archive or upload, resume with
   `asc.py wait ...` / `asc.py publish ...`; the helper is idempotent. Avoid
   re-uploading the same build number.
+
+## 8. Release record: Build 28 Harness Refresh
+
+- Version: `0.1.0 (28)`, bundle IDs `sh.zdr.ios` and `sh.zdr.ios.live-activity`.
+- Source: `main` after the Harness Refresh commit (emerald brand, retired hosted
+  Agent surface, passkey-first sign-in copy, named pairing confirmation and
+  success states, focused Build 28 tests).
+- App Store Connect verification is recorded here after `scripts/asc.py status
+  --version 28` and `scripts/asc.py public-link --version 28` confirm it.
+- TestFlight external join link: <https://testflight.apple.com/join/mUumbqft>
+  (group `ZDR Beta`, publicLinkId `mUumbqft`).

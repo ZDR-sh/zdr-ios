@@ -6,8 +6,7 @@ import SwiftUI
 /// Obsidian brand palette shared by the Lock Screen, StandBy, and Dynamic Island surfaces.
 public enum ZDRLiveActivityPalette {
     public static let obsidianBackground = Color(red: 0.043, green: 0.043, blue: 0.055)
-    public static let violetAccent = Color(red: 0.56, green: 0.42, blue: 0.96)
-    public static let emeraldAccent = Color(red: 0.22, green: 0.80, blue: 0.54)
+    public static let emeraldAccent = Color(red: 16.0 / 255.0, green: 185.0 / 255.0, blue: 129.0 / 255.0)
     public static let amberAccent = Color(red: 0.96, green: 0.68, blue: 0.22)
 
     public static func accentColor(for phase: ZDRLiveActivityPhase) -> Color {
@@ -16,8 +15,6 @@ public enum ZDRLiveActivityPalette {
             return emeraldAccent
         case .amber:
             return amberAccent
-        case .violet:
-            return violetAccent
         }
     }
 
@@ -27,8 +24,6 @@ public enum ZDRLiveActivityPalette {
             return emeraldAccent
         case .amber:
             return amberAccent
-        case .violet:
-            return violetAccent.opacity(0.92)
         }
     }
 }
@@ -271,7 +266,7 @@ public struct ZDRLiveActivityWordmark: View {
     }
 
     public var body: some View {
-        Text("ZDR\(Text(".").foregroundStyle(ZDRLiveActivityPalette.violetAccent))sh")
+        Text("ZDR\(Text(".sh").foregroundStyle(ZDRLiveActivityPalette.emeraldAccent))")
             .font(font)
             .foregroundStyle(.white)
             .lineLimit(1)

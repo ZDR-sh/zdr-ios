@@ -112,11 +112,14 @@ public enum ZDRWordmarkSize: Sendable {
     case compact
 }
 
-/// Official `ZDR.sh` typographic wordmark aligned with the official zdr.sh favicon.
-/// Uses surgical violet strictly on the period; zero decorative glyphs or shaders.
+/// Official `ZDR.sh` typographic wordmark aligned with the canonical zdr.sh brand:
+/// `ZDR` in primary ink and `.sh` in emerald (#059669 light / #10B981 dark).
+/// Zero decorative glyphs or shaders.
 public struct ZDRWordmark: View {
     private let size: ZDRWordmarkSize
     private let forceDarkPalette: Bool
+
+    @Environment(\.colorScheme) private var colorScheme
 
     public init(size: ZDRWordmarkSize = .regular, forceDarkPalette: Bool = false) {
         self.size = size
@@ -140,20 +143,21 @@ public struct ZDRWordmark: View {
     }
 
     public var body: some View {
-        let primary = forceDarkPalette
-            ? Color(red: 237.0 / 255.0, green: 234.0 / 255.0, blue: 228.0 / 255.0)
-            : ZDRColor.inkPrimary
-        let period = forceDarkPalette
-            ? Color(red: 168.0 / 255.0, green: 85.0 / 255.0, blue: 247.0 / 255.0)
-            : ZDRColor.brandAccent
+        // Canonical zdr.sh wordmark: `ZDR` #0A0A0B / #FAFAFA and `.sh`
+        // #059669 light / #10B981 dark (exact brand hex, not a surface token).
+        let isDark = forceDarkPalette || colorScheme == .dark
+        let primary = isDark
+            ? Color(red: 250.0 / 255.0, green: 250.0 / 255.0, blue: 250.0 / 255.0)
+            : Color(red: 10.0 / 255.0, green: 10.0 / 255.0, blue: 11.0 / 255.0)
+        let emerald = isDark
+            ? Color(red: 16.0 / 255.0, green: 185.0 / 255.0, blue: 129.0 / 255.0)
+            : Color(red: 5.0 / 255.0, green: 150.0 / 255.0, blue: 105.0 / 255.0)
 
         HStack(spacing: 0) {
             Text("ZDR")
                 .foregroundStyle(primary)
-            Text(".")
-                .foregroundStyle(period)
-            Text("sh")
-                .foregroundStyle(primary)
+            Text(".sh")
+                .foregroundStyle(emerald)
         }
         .font(font)
         .tracking(tracking)

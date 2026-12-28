@@ -34,7 +34,7 @@ final class ZDRAppLiveUITests: XCTestCase {
     }
 
     @MainActor
-    func testLiveAccountAndAgentFlow() throws {
+    func testLiveAccountAndCloudFlow() throws {
         guard let key else {
             throw XCTSkip("ZDR_TEST_API_KEY is not set: start the platform and pass a key")
         }
@@ -87,47 +87,11 @@ final class ZDRAppLiveUITests: XCTestCase {
         }
         shoot("account-signed-in")
 
-        // The hosted agent. The row sits under the fold on a phone; scroll it in.
-        let list = app.collectionViews.firstMatch
-        for _ in 0..<4 where !app.buttons["account.hostedAgentRow"].exists {
-            if list.exists { list.swipeUp() } else { app.swipeUp() }
-        }
-        XCTAssertTrue(app.buttons["account.hostedAgentRow"].waitForExistence(timeout: 5), app.debugDescription)
-        app.buttons["account.hostedAgentRow"].tap()
-        XCTAssertTrue(app.navigationBars["Hosted agent"].waitForExistence(timeout: 10))
-        shoot("agent-empty")
+        // The hosted Agent surface was retired: the row must not exist, and
+        // the app must stay on the Account screen.
+        XCTAssertFalse(app.buttons["account.hostedAgentRow"].exists)
+        XCTAssertFalse(app.staticTexts["Hosted agent"].exists)
 
-        // Create the agent from its configuration: the name is required, the
-        // purpose optional, and the button is the only control.
-        if app.textFields["agent.nameField"].waitForExistence(timeout: 3) {
-            app.textFields["agent.nameField"].tap()
-            app.textFields["agent.nameField"].typeText("Atlas")
-            if let purpose = app.textFields["agent.purposeField"].exists
-                ? app.textFields["agent.purposeField"]
-                : nil {
-                purpose.tap()
-                purpose.typeText("Keep the iOS repo green")
-            }
-            app.buttons["agent.createButton"].tap()
-            // Provisioning takes about a minute; the status label is the first
-            // state the surface renders.
-            XCTAssertTrue(
-                app.staticTexts["agent.statusLabel"].waitForExistence(timeout: 180),
-                "the agent surface never showed a lifecycle state"
-            )
-        }
-        shoot("agent")
-        // Let the lifecycle settle, then photograph it.
-        let status = app.staticTexts["agent.statusLabel"].firstMatch
-        if status.waitForExistence(timeout: 1) {
-            let ready = NSPredicate(format: "label CONTAINS[c] 'Ready' OR label CONTAINS[c] 'Running'")
-            expectation(for: ready, evaluatedWith: status)
-            waitForExpectations(timeout: 120)
-        }
-        shoot("agent-ready")
-
-        app.navigationBars.buttons.firstMatch.tap()
-        XCTAssertTrue(app.navigationBars["Account"].waitForExistence(timeout: 5))
         app.navigationBars.buttons.firstMatch.tap()
         XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5))
         app.navigationBars.buttons.firstMatch.tap()
