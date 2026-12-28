@@ -43,6 +43,8 @@ internal final class TinyASRAudioResampler {
         sourceFormat = nil
     }
 
+    /// Returns a caller-owned PCM array; the caller must zeroize it with
+    /// `TinyASRAudioSampleHygiene.zeroize` before releasing it.
     func convert(_ buffer: AVAudioPCMBuffer) throws -> [Float] {
         guard let targetFormat else {
             throw TinyASRAudioResamplerError.unsupportedTargetFormat
@@ -76,6 +78,7 @@ internal final class TinyASRAudioResampler {
         guard let output = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else {
             throw TinyASRAudioResamplerError.conversionFailed("output buffer allocation failed")
         }
+        defer { TinyASRAudioSampleHygiene.zeroize(output) }
         var supplied = false
         var conversionError: NSError?
         let inputBlock: AVAudioConverterInputBlock = { _, status in
@@ -95,11 +98,13 @@ internal final class TinyASRAudioResampler {
     }
 
     /// Drain any frames still held in the converter's filter history.
+    /// The returned PCM array is caller-owned and must be zeroized before release.
     func flush() throws -> [Float] {
         guard let converter, let targetFormat else { return [] }
         guard let output = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: 16_384) else {
             throw TinyASRAudioResamplerError.conversionFailed("output buffer allocation failed")
         }
+        defer { TinyASRAudioSampleHygiene.zeroize(output) }
         var conversionError: NSError?
         let status = converter.convert(to: output, error: &conversionError) { _, inputStatus in
             inputStatus.pointee = .endOfStream

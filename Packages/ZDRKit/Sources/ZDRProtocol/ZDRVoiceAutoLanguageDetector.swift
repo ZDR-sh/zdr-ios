@@ -205,30 +205,7 @@ public final class ZDRVoiceUtteranceAudioBuffer: @unchecked Sendable {
     }
 
     internal static func zeroize(_ buffer: AVAudioPCMBuffer) {
-        let frames = Int(max(buffer.frameLength, buffer.frameCapacity))
-        let channels = Int(buffer.format.channelCount)
-        guard frames > 0, channels > 0 else { return }
-        let isInterleaved = buffer.format.isInterleaved
-        let bufferCount = isInterleaved ? 1 : channels
-        let samplesPerBuffer = isInterleaved ? (frames * channels) : frames
-
-        if let data = buffer.floatChannelData {
-            let byteCount = samplesPerBuffer * MemoryLayout<Float>.stride
-            for index in 0..<bufferCount {
-                memset(data[index], 0, byteCount)
-            }
-        } else if let data = buffer.int16ChannelData {
-            let byteCount = samplesPerBuffer * MemoryLayout<Int16>.stride
-            for index in 0..<bufferCount {
-                memset(data[index], 0, byteCount)
-            }
-        } else if let data = buffer.int32ChannelData {
-            let byteCount = samplesPerBuffer * MemoryLayout<Int32>.stride
-            for index in 0..<bufferCount {
-                memset(data[index], 0, byteCount)
-            }
-        }
-        buffer.frameLength = 0
+        TinyASRAudioSampleHygiene.zeroize(buffer)
     }
 }
 

@@ -505,7 +505,7 @@ internal final class TinyASRVoiceDictationBackend: VoiceDictationBackend, @unche
     private var automaticLanguage = true
     private var initialSamples: [Float] = []
     private var pendingSamples: [Float] = []
-    private var lastDetectionSampleCount = 0
+    private var detectionSchedule = TinyASRDetectionSchedule()
     private var lastLevelEmitTime: TimeInterval = 0
     private var lastEmittedPartial = ""
 
@@ -528,6 +528,10 @@ internal final class TinyASRVoiceDictationBackend: VoiceDictationBackend, @unche
     }
 
     deinit {
+        // Last line of defense: any inference state still retained when the
+        // backend is released must not leave microphone PCM in freed heap memory.
+        TinyASRAudioSampleHygiene.zeroize(&initialSamples)
+        TinyASRAudioSampleHygiene.zeroize(&pendingSamples)
         if let interruptionObserver {
             notificationCenter.removeObserver(interruptionObserver)
         }
@@ -781,7 +785,8 @@ internal final class TinyASRVoiceDictationBackend: VoiceDictationBackend, @unche
               let callbacks = currentCallbacks(generation: generation) else {
             return
         }
-        let samples: [Float]
+        var samples: [Float] = []
+        defer { TinyASRAudioSampleHygiene.zeroize(&samples) }
         do {
             samples = try resampler.convert(buffer)
         } catch {
@@ -807,14 +812,13 @@ internal final class TinyASRVoiceDictationBackend: VoiceDictationBackend, @unche
         if recognizer == nil {
             guard automaticLanguage else { return }
             initialSamples.append(contentsOf: samples)
-            if initialSamples.count > 30 * 16_000 {
-                let drop = initialSamples.count - 20 * 16_000
-                zeroize(&initialSamples, range: 0..<drop)
+            let drop = detectionSchedule.trimIfNeeded(sampleCount: initialSamples.count)
+            if drop > 0 {
+                TinyASRAudioSampleHygiene.zeroize(&initialSamples, range: 0..<drop)
                 initialSamples.removeFirst(drop)
             }
-            if initialSamples.count >= 2 * 16_000,
-               initialSamples.count - lastDetectionSampleCount >= 12_000 || lastDetectionSampleCount == 0 {
-                lastDetectionSampleCount = initialSamples.count
+            if detectionSchedule.shouldAttemptDetection(sampleCount: initialSamples.count) {
+                detectionSchedule.recordAttempt(sampleCount: initialSamples.count)
                 attemptAutomaticStart(callbacks: callbacks, generation: generation)
             }
             return
@@ -837,9 +841,10 @@ internal final class TinyASRVoiceDictationBackend: VoiceDictationBackend, @unche
             self.recognizer = recognizer
             self.automaticLanguage = false
             callbacks.onDetectedLocale(TinyASRVoiceLanguageCatalog.locale(forTinyASRCode: language))
-            let initial = initialSamples
+            var initial = initialSamples
             initialSamples.removeAll(keepingCapacity: false)
-            lastDetectionSampleCount = 0
+            defer { TinyASRAudioSampleHygiene.zeroize(&initial) }
+            detectionSchedule.reset()
             if let text = try pushSamples(initial, to: recognizer) {
                 emitPartial(text, callbacks: callbacks)
             }
@@ -851,11 +856,12 @@ internal final class TinyASRVoiceDictationBackend: VoiceDictationBackend, @unche
     private func flushPending(callbacks: VoiceDictationCallbacks, generation: UInt64) {
         guard let recognizer else { return }
         var chunk = pendingSamples
-        pendingSamples.removeAll(keepingCapacity: true)
+        pendingSamples.removeAll(keepingCapacity: false)
+        defer { TinyASRAudioSampleHygiene.zeroize(&chunk) }
         if chunk.count > 3_200 {
             let remainder = chunk.count % 3_200
             if remainder > 0 {
-                pendingSamples = Array(chunk.suffix(remainder))
+                pendingSamples.append(contentsOf: chunk[(chunk.count - remainder)...])
                 chunk.removeLast(remainder)
             }
         }
@@ -873,7 +879,9 @@ internal final class TinyASRVoiceDictationBackend: VoiceDictationBackend, @unche
         var offset = 0
         while offset < samples.count {
             let end = min(offset + 3_200, samples.count)
-            if let text = try recognizer.push(Array(samples[offset..<end])) {
+            var chunk = Array(samples[offset..<end])
+            defer { TinyASRAudioSampleHygiene.zeroize(&chunk) }
+            if let text = try recognizer.push(chunk) {
                 latest = text
             }
             offset = end
@@ -889,7 +897,8 @@ internal final class TinyASRVoiceDictationBackend: VoiceDictationBackend, @unche
         do {
             // Drain the resampler's carried filter tail before the recognizer's
             // final full-context pass. The microphone has already stopped.
-            let tail = try resampler.flush()
+            var tail = try resampler.flush()
+            defer { TinyASRAudioSampleHygiene.zeroize(&tail) }
             if !tail.isEmpty {
                 if recognizer != nil {
                     pendingSamples.append(contentsOf: tail)
@@ -914,10 +923,12 @@ internal final class TinyASRVoiceDictationBackend: VoiceDictationBackend, @unche
             }
             if let recognizer {
                 if !pendingSamples.isEmpty {
-                    if let text = try pushSamples(pendingSamples, to: recognizer) {
+                    var pending = pendingSamples
+                    pendingSamples.removeAll(keepingCapacity: false)
+                    defer { TinyASRAudioSampleHygiene.zeroize(&pending) }
+                    if let text = try pushSamples(pending, to: recognizer) {
                         emitPartial(text, callbacks: callbacks)
                     }
-                    pendingSamples.removeAll(keepingCapacity: false)
                 }
                 if let text = try recognizer.finish() {
                     emitPartial(text, callbacks: callbacks)
@@ -976,6 +987,7 @@ internal final class TinyASRVoiceDictationBackend: VoiceDictationBackend, @unche
     ) {
         guard isCurrentGeneration(generation) else { return }
         callbacks.onError(error)
+        resetInferenceState()
         lock.withLock {
             if captureGeneration == generation {
                 isActive = false
@@ -998,25 +1010,18 @@ internal final class TinyASRVoiceDictationBackend: VoiceDictationBackend, @unche
         recognizer = nil
         detector = nil
         if !initialSamples.isEmpty {
-            zeroize(&initialSamples, range: 0..<initialSamples.count)
+            TinyASRAudioSampleHygiene.zeroize(&initialSamples)
             initialSamples.removeAll(keepingCapacity: false)
         }
         if !pendingSamples.isEmpty {
-            zeroize(&pendingSamples, range: 0..<pendingSamples.count)
+            TinyASRAudioSampleHygiene.zeroize(&pendingSamples)
             pendingSamples.removeAll(keepingCapacity: false)
         }
-        lastDetectionSampleCount = 0
+        detectionSchedule.reset()
         lastLevelEmitTime = 0
         lastEmittedPartial = ""
         automaticLanguage = true
         resampler.reset()
-    }
-
-    private func zeroize(_ samples: inout [Float], range: Range<Int>) {
-        guard !samples.isEmpty else { return }
-        for index in range where samples.indices.contains(index) {
-            samples[index] = 0
-        }
     }
 
     // MARK: Generation / callbacks / queue helpers

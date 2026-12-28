@@ -190,6 +190,58 @@ struct TinyASRVoiceDictationTests {
         #expect(try resampler.convert(try buffer(firstFormat, frames: 1_024)).count == 341)
     }
 
+    @Test("Bulk PCM zeroization clears full and partial float ranges")
+    func audioBulkZeroization() {
+        var samples: [Float] = (0..<64).map { Float($0 + 1) }
+        TinyASRAudioSampleHygiene.zeroize(&samples, range: 8..<24)
+        #expect(samples[0..<8].allSatisfy { $0.bitPattern != 0 })
+        #expect(samples[8..<24].allSatisfy { $0.bitPattern == 0 })
+        #expect(samples[24..<64].allSatisfy { $0.bitPattern != 0 })
+
+        TinyASRAudioSampleHygiene.zeroize(&samples, range: -8..<80)
+        #expect(samples.allSatisfy { $0.bitPattern == 0 })
+
+        samples = (0..<32).map { Float($0 + 1) }
+        TinyASRAudioSampleHygiene.zeroize(&samples)
+        #expect(samples.allSatisfy { $0.bitPattern == 0 })
+        TinyASRAudioSampleHygiene.zeroize(&samples)
+    }
+
+    @Test("Automatic detection remains scheduled after the 30-second audio trim")
+    func automaticDetectionContinuesAfterTrim() {
+        var schedule = TinyASRDetectionSchedule()
+        #expect(!schedule.shouldAttemptDetection(sampleCount: 31_999))
+        #expect(schedule.shouldAttemptDetection(sampleCount: 32_000))
+        schedule.recordAttempt(sampleCount: 32_000)
+        #expect(!schedule.shouldAttemptDetection(sampleCount: 43_999))
+        #expect(schedule.shouldAttemptDetection(sampleCount: 44_000))
+
+        schedule.reset()
+        var retainedSampleCount = 0
+        var totalSamplesFed = 0
+        var droppedSamples = 0
+        var attemptsAfterTrim = 0
+        let chunkSize = 341 // 48 kHz / 1024-frame buffer resampled to 16 kHz.
+        while totalSamplesFed < 60 * 16_000 {
+            totalSamplesFed += chunkSize
+            retainedSampleCount += chunkSize
+            let drop = schedule.trimIfNeeded(sampleCount: retainedSampleCount)
+            if drop > 0 {
+                retainedSampleCount -= drop
+                droppedSamples += drop
+            }
+            if schedule.shouldAttemptDetection(sampleCount: retainedSampleCount) {
+                schedule.recordAttempt(sampleCount: retainedSampleCount)
+                if droppedSamples > 0 {
+                    attemptsAfterTrim += 1
+                }
+            }
+        }
+        #expect(droppedSamples > 0)
+        #expect(retainedSampleCount <= TinyASRDetectionSchedule.maximumRetainedSamples)
+        #expect(attemptsAfterTrim > 0, "Detection stopped being scheduled once the ring hit its cap")
+    }
+
     @Test("TinyASR backend needs no Apple Speech authorization")
     func noSpeechPermission() async throws {
         let store = try testStore()
