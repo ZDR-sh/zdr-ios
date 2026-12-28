@@ -611,24 +611,37 @@ public struct CanvasBannerError: Sendable, Equatable, Identifiable {
         case general
     }
 
+    /// The recovery the banner can offer without guessing about the failed operation.
+    /// `.none` keeps the banner informational, `.retryLastTurn` replays the last
+    /// conversation turn, and `.retryConnection` asks the active target to reconnect.
+    public enum RecoveryAction: Sendable, Equatable {
+        case none
+        case retryLastTurn
+        case retryConnection
+        case reconnectAndRetryLastTurn
+    }
+
     public let id: UUID
     public let kind: Kind
     public let message: String
     public let retryable: Bool
     public let actionURL: URL?
+    public let recovery: RecoveryAction
 
     public init(
         id: UUID = UUID(),
         kind: Kind,
         message: String,
         retryable: Bool = true,
-        actionURL: URL? = nil
+        actionURL: URL? = nil,
+        recovery: RecoveryAction = .none
     ) {
         self.id = id
         self.kind = kind
         self.message = message
         self.retryable = retryable
         self.actionURL = actionURL
+        self.recovery = recovery
     }
 }
 
@@ -1127,6 +1140,11 @@ public final class HarnessCoordinator {
     public var cloudSandboxSnapshots: [CloudSandboxSnapshot] = []
     public var cloudSandboxGallerySnapshots: [CloudSandboxSnapshot] = []
     public var isLoadingCloudSandboxes: Bool = false
+    /// Friendly failure for the most recent cloud sandbox list refresh. The last
+    /// successfully loaded list stays intact when a later refresh fails.
+    public var cloudSandboxListError: String?
+    /// True after at least one successful sandbox availability/list refresh.
+    public private(set) var hasLoadedCloudSandboxes: Bool = false
     public var isSubmittingCloudSandboxAction: Bool = false
     public var cloudSandboxOperationError: String? {
         didSet {
@@ -2076,9 +2094,42 @@ public final class HarnessCoordinator {
             bannerError = nil
             await refreshCloudSandboxes()
         case .pairedHarness(let id):
+            // Stop any pending automatic reconnect loop before dialing again, so a
+            // manual retry never leaves a second transport racing the first.
+            await disconnectCurrentHarness()
             await connectPairedHarness(id: id)
         case .loopback(let port, let token):
             await selectTarget(.loopback(port: port, token: token))
+        }
+    }
+
+    /// Explicit recovery for a turn that failed because the active computer was
+    /// offline: reconnect once, then resend the failed turn. Nothing is replayed
+    /// automatically; this runs only after the user taps "Try again".
+    public func retryConnectionAndLastTurn() async {
+        let pendingTurn = messages.last(where: { $0.role == .user || $0.role == .assistant })
+        await retryConnection()
+        guard !isGenerating else { return }
+        switch activeTarget {
+        case .zdrCloud, .cloudSandbox:
+            await retryLastTurn()
+        case .pairedHarness, .loopback:
+            guard isHarnessConnected else { return }
+            guard let pendingTurn else { return }
+            if pendingTurn.role == .user,
+               messages.last(where: { $0.role == .user })?.text != pendingTurn.text {
+                // Reconnect hydration replaced the transcript and dropped a prompt
+                // that never reached the computer. Replay that prompt once rather
+                // than regenerating an older reply.
+                await sendPrompt(
+                    pendingTurn.text,
+                    attachments: pendingTurn.attachments,
+                    attachmentContents: pendingTurn.attachmentTexts,
+                    photos: pendingTurn.attachedPhotos
+                )
+            } else {
+                await retryLastTurn()
+            }
         }
     }
 
@@ -2364,11 +2415,15 @@ public final class HarnessCoordinator {
             }
             return true
         case .pairedHarness, .loopback:
-            guard activeHarnessTransport != nil else {
+            // While the computer is reconnecting or offline, keep the draft,
+            // attachments, and photos in the composer instead of clearing them
+            // for a send that cannot be delivered.
+            guard activeHarnessTransport != nil, !isHarnessOffline else {
                 bannerError = CanvasBannerError(
                     kind: .offline,
                     message: "\(targetDisplayName) is offline",
-                    retryable: true
+                    retryable: true,
+                    recovery: .retryConnection
                 )
                 return false
             }
@@ -2447,6 +2502,11 @@ public final class HarnessCoordinator {
         guard canDispatchDraft(forPrompt: prompt, isImageMode: false) else { return }
         editingUserMessageID = nil
         preEditComposerDraft = ""
+        let submittedDraft = composerDraft
+        let submittedAttachments = pendingAttachments
+        let submittedAttachmentContents = pendingAttachmentContents
+        let submittedPhotos = pendingPhotos
+        let userMessageCountBefore = messages.reduce(0) { $0 + ($1.role == .user ? 1 : 0) }
         let effectivePrompt = synthesizePrompt(
             trimmedPrompt: prompt,
             attachments: attachments,
@@ -2462,6 +2522,19 @@ public final class HarnessCoordinator {
             attachmentContents: attachmentContents,
             photos: photos
         )
+        // If nothing reached the transcript (for example the paired computer
+        // dropped before a session could be created), restore the untouched
+        // draft and attachments instead of silently discarding the user's text.
+        let userMessageCountAfter = messages.reduce(0) { $0 + ($1.role == .user ? 1 : 0) }
+        if userMessageCountAfter == userMessageCountBefore,
+           composerDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           pendingAttachments.isEmpty,
+           pendingPhotos.isEmpty {
+            composerDraft = submittedDraft
+            pendingAttachments = submittedAttachments
+            pendingAttachmentContents = submittedAttachmentContents
+            pendingPhotos = submittedPhotos
+        }
     }
 
     // MARK: - 100% On-Device Private Voice Dictation
@@ -3707,10 +3780,13 @@ public final class HarnessCoordinator {
             cloudSandboxImages = []
             cloudSandboxSnapshots = []
             cloudSandboxGallerySnapshots = []
+            cloudSandboxListError = nil
+            hasLoadedCloudSandboxes = false
             return
         }
         let authGen = cloudAuthGeneration
         isLoadingCloudSandboxes = true
+        cloudSandboxListError = nil
         defer { isLoadingCloudSandboxes = false }
         do {
             let beta = try await cloudTransport.fetchBetaStatus()
@@ -3729,13 +3805,49 @@ public final class HarnessCoordinator {
             } else {
                 cloudSandboxes = []
             }
+            cloudSandboxListError = nil
+            hasLoadedCloudSandboxes = true
         } catch {
             guard cloudAuthGeneration == authGen else { return }
             // Preserve non-fatal behavior when beta routes are unavailable.
             if case ZDRTransportError.unauthorized = error {
                 handleTransportError(error)
             }
+            // Keep the last successful list on screen and surface a retryable
+            // message instead of misreporting it as "no sandboxes".
+            cloudSandboxListError = Self.cloudSandboxListErrorMessage(for: error)
         }
+    }
+
+    /// Maps sandbox-list failures to calm, retry-oriented copy without leaking
+    /// raw status codes or server bodies into the UI.
+    public nonisolated static func cloudSandboxListErrorMessage(for error: Error) -> String {
+        if let transportError = error as? ZDRTransportError {
+            switch transportError {
+            case .unauthorized:
+                return "Sign in again to refresh cloud sandboxes."
+            case .serverError(let statusCode) where statusCode == 502 || statusCode == 503 || statusCode == 504:
+                return "Cloud sandboxes are temporarily unavailable. Try again in a moment."
+            case .timeout, .networkFailure, .notConnected:
+                return "Couldn't refresh cloud sandboxes. Check your connection and try again."
+            case .rateLimited(let seconds):
+                return seconds > 0
+                    ? "Too many requests. Try again in \(seconds) seconds."
+                    : "Too many requests. Please wait a moment and try again."
+            case .commandRejected(let code, let message):
+                let normalizedCode = code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if normalizedCode.hasPrefix("http_5") {
+                    return "Cloud sandboxes are temporarily unavailable. Try again in a moment."
+                }
+                let cleaned = SecretScanner.redact(message).redacted
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleaned.isEmpty { return cleaned }
+            default:
+                break
+            }
+        }
+        let scrubbed = SecretScanner.redact(error.localizedDescription).redacted
+        return scrubbed.isEmpty ? "Couldn't refresh cloud sandboxes. Try again." : scrubbed
     }
 
     @discardableResult
@@ -4484,7 +4596,7 @@ public final class HarnessCoordinator {
                 self.streamStartedAt = nil
                 self.streamingReportedOutputTokens = nil
                 self.saveCurrentSessionSnapshot()
-                self.handleTransportError(error)
+                self.handleTransportError(error, failedTurn: true)
             }
         }
     }
@@ -4886,7 +4998,7 @@ public final class HarnessCoordinator {
                 self.streamStartedAt = nil
                 self.streamingReportedOutputTokens = nil
                 self.saveCurrentSessionSnapshot()
-                self.handleTransportError(error)
+                self.handleTransportError(error, failedTurn: true)
             }
         }
     }
@@ -5504,7 +5616,7 @@ public final class HarnessCoordinator {
                     return
                 }
                 self.finishStreamingMessage(assistantMsg.id, notifyOnCompletion: false)
-                self.handleTransportError(error)
+                self.handleTransportError(error, failedTurn: true)
             }
         }
     }
@@ -8101,8 +8213,20 @@ public final class HarnessCoordinator {
 
     // MARK: - Error Mapping
 
-    internal func handleTransportError(_ error: Error) {
+    /// Surfaces a transport failure as a calm banner.
+    ///
+    /// - Parameter failedTurn: True only when the error ended a turn the user had
+    ///   just submitted. That lets the banner offer a real "Try again" action for
+    ///   cloud replies without turning background refresh failures into retries of
+    ///   an unrelated earlier message.
+    internal func handleTransportError(_ error: Error, failedTurn: Bool = false) {
         recordTransportTelemetry(error)
+        let canRetryTurn = failedTurn
+            && !isGenerating
+            && messages.contains(where: { $0.role == .user || $0.role == .assistant })
+        let turnRecovery: CanvasBannerError.RecoveryAction = canRetryTurn ? .retryLastTurn : .none
+        let connectionRecovery: CanvasBannerError.RecoveryAction =
+            activeTarget.isHarness && !failedTurn ? .retryConnection : turnRecovery
         if let transportError = error as? ZDRTransportError {
             switch transportError {
             case .unauthorized:
@@ -8112,10 +8236,13 @@ public final class HarnessCoordinator {
                     retryable: false
                 )
             case .zdrRetentionUnverified, .zdrRouteUnavailable:
+                // Fail-closed policy errors are never auto-retried. "Try again" is
+                // an explicit user action that replays the failed turn.
                 bannerError = CanvasBannerError(
                     kind: .zdrBlocked,
                     message: transportError.localizedDescription,
-                    retryable: true
+                    retryable: true,
+                    recovery: turnRecovery
                 )
             case .insufficientBalance:
                 bannerError = CanvasBannerError(
@@ -8128,26 +8255,71 @@ public final class HarnessCoordinator {
                 bannerError = CanvasBannerError(
                     kind: .rateLimited,
                     message: transportError.localizedDescription,
-                    retryable: true
+                    retryable: true,
+                    recovery: turnRecovery
                 )
             case .notConnected, .timeout, .networkFailure:
+                if activeTarget.isHarness {
+                    bannerError = CanvasBannerError(
+                        kind: .offline,
+                        message: "\(targetDisplayName) is offline",
+                        retryable: true,
+                        recovery: failedTurn ? .reconnectAndRetryLastTurn : connectionRecovery
+                    )
+                    return
+                }
+                let message: String
+                switch transportError {
+                case .timeout:
+                    message = "The reply timed out. Your message is still here. Try again."
+                case .networkFailure, .notConnected:
+                    message = "Couldn't reach ZDR.sh. Check your internet connection, then try again."
+                default:
+                    message = transportError.localizedDescription
+                }
                 bannerError = CanvasBannerError(
                     kind: .offline,
-                    message: activeTarget.isHarness
-                        ? "\(targetDisplayName) is offline"
-                        : transportError.localizedDescription,
-                    retryable: true
+                    message: message,
+                    retryable: true,
+                    recovery: turnRecovery
+                )
+            case .serverError(let statusCode):
+                let message: String
+                if statusCode == 502 || statusCode == 503 || statusCode == 504 {
+                    message = "ZDR.sh is temporarily unavailable. Your message is still here. Try again in a moment."
+                } else if (500..<600).contains(statusCode) {
+                    message = "ZDR.sh couldn't finish that reply. Your message is still here. Try again."
+                } else {
+                    message = "ZDR.sh couldn't accept that request. Check your message and try again."
+                }
+                bannerError = CanvasBannerError(
+                    kind: .general,
+                    message: message,
+                    retryable: statusCode >= 500,
+                    recovery: statusCode >= 500 ? turnRecovery : .none
+                )
+            case .contextWindowExceeded:
+                bannerError = CanvasBannerError(
+                    kind: .general,
+                    message: transportError.localizedDescription,
+                    retryable: false
                 )
             default:
                 bannerError = CanvasBannerError(
                     kind: .general,
                     message: transportError.localizedDescription,
-                    retryable: true
+                    retryable: true,
+                    recovery: connectionRecovery
                 )
             }
         } else {
             let scrubbed = SecretScanner.redact(error.localizedDescription).redacted
-            bannerError = CanvasBannerError(kind: .general, message: scrubbed, retryable: true)
+            bannerError = CanvasBannerError(
+                kind: .general,
+                message: scrubbed,
+                retryable: true,
+                recovery: turnRecovery
+            )
         }
     }
 
@@ -9209,7 +9381,8 @@ public final class HarnessCoordinator {
             bannerError = CanvasBannerError(
                 kind: .zdrBlocked,
                 message: ZDRTransportError.zdrRouteUnavailable.localizedDescription,
-                retryable: true
+                retryable: true,
+                recovery: .retryLastTurn
             )
 
         case .canvasOffline:
