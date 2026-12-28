@@ -113,81 +113,6 @@ private final class MockZDRLiveActivityDriver: ZDRLiveActivityDriver, @unchecked
     }
 }
 
-private final class B18StreamingHostedAgentTransport: HostedAgentTransport, @unchecked Sendable {
-    private let lock = NSLock()
-    private var continuation: AsyncThrowingStream<HostedAgentTurnEvent, Error>.Continuation?
-
-    func finishStream() {
-        let cont = lock.withLock { () -> AsyncThrowingStream<HostedAgentTurnEvent, Error>.Continuation? in
-            let current = continuation
-            continuation = nil
-            return current
-        }
-        cont?.finish()
-    }
-
-    func fetchHome() async throws -> HostedAgentHome {
-        throw CocoaError(.featureUnsupported)
-    }
-
-    func createAgent(name: String, purpose: String) async throws -> HostedAgentHome {
-        throw CocoaError(.featureUnsupported)
-    }
-
-    func bindConversation(agentID: String) async throws -> HostedAgentConversation {
-        HostedAgentConversation(conversationID: "conv-b18-live")
-    }
-
-    func fetchRuns(agentID: String) async throws -> HostedAgentRunList {
-        HostedAgentRunList(runs: [], nextBefore: nil)
-    }
-
-    func fetchTransitions(agentID: String) async throws -> [HostedAgentTransition] {
-        []
-    }
-
-    func fetchMessages(conversationID: String, after sequence: Int?) async throws -> HostedAgentMessagePage {
-        HostedAgentMessagePage(messages: [], hasMore: false)
-    }
-
-    func decideApproval(
-        agentID: String,
-        approvalID: String,
-        decision: HostedAgentApprovalDecision
-    ) async throws -> HostedAgentApproval {
-        throw CocoaError(.featureUnsupported)
-    }
-
-    func setPaused(agentID: String, paused: Bool) async throws -> HostedAgentState {
-        paused ? .paused : .ready
-    }
-
-    func rebuild(agentID: String, note: String) async throws -> HostedAgentHome {
-        throw CocoaError(.featureUnsupported)
-    }
-
-    func deleteAgent(agentID: String) async throws {}
-
-    func turn(
-        agentID: String,
-        conversationID: String,
-        model: String,
-        turnID: String,
-        text: String
-    ) async -> HostedAgentTurnStream {
-        var capturedContinuation: AsyncThrowingStream<HostedAgentTurnEvent, Error>.Continuation?
-        let stream = AsyncThrowingStream<HostedAgentTurnEvent, Error> { cont in
-            capturedContinuation = cont
-        }
-        lock.withLock {
-            continuation = capturedContinuation
-        }
-        return HostedAgentTurnStream(events: stream) { [weak self] in
-            self?.finishStream()
-        }
-    }
-}
-
 private func makeIsolatedUserDefaults(prefix: String = "sh.zdr.tests.b18.liveactivity") -> (UserDefaults, String) {
     let suite = "\(prefix).\(UUID().uuidString.lowercased())"
     let defaults = UserDefaults(suiteName: suite)!
@@ -262,7 +187,6 @@ struct Build18LiveActivityTests {
 
         // Case-insensitive scheme/host/segment and optional trailing slash
         #expect(ZDRLiveActivityRoute.parse(url: URL(string: "ZDR://ACTIVITY/SESSION")!) == .session)
-        #expect(ZDRLiveActivityRoute.parse(url: URL(string: "zdr://Activity/Hosted-Agent")!) == .hostedAgent)
         #expect(ZDRLiveActivityRoute.parse(url: URL(string: "zdr://activity/approval/")!) == .approval)
 
         // Rejected URLs: wrong scheme, host, route, extra path, traversal, percent encoding, query, fragment, auth, port, oversized
@@ -421,13 +345,13 @@ struct Build18LiveActivityTests {
         #expect(decodedValidAttr == validAttr)
     }
 
-    @Test("ZDRLiveActivitySnapshotBuilder enforces zero-permanence invariant, priority order, and dual task counts")
+    @Test("ZDRLiveActivitySnapshotBuilder enforces zero-permanence invariant, priority order, and single task count")
     func snapshotBuilderPrioritiesAndZeroPermanence() {
         let t0 = Date(timeIntervalSince1970: 1_750_001_000)
 
         // 0. Idle -> MUST return nil (zero-permanence invariant!)
         #expect(ZDRLiveActivitySnapshotBuilder.buildContentState(from: ZDRLiveActivityInput(), startedAt: t0) == nil)
-        // Stale tool/text flags when not generating and no approval/image/hosted work -> MUST still return nil!
+        // Stale tool/text flags when not generating and no approval/image work -> MUST still return nil!
         #expect(
             ZDRLiveActivitySnapshotBuilder.buildContentState(
                 from: ZDRLiveActivityInput(
@@ -440,7 +364,7 @@ struct Build18LiveActivityTests {
             ) == nil
         )
 
-        // 1. Primary approval beats hosted approval, image gen, tools, streaming, thinking, hosted work
+        // 1. Approval beats image gen, tools, streaming and thinking
         let p1 = ZDRLiveActivitySnapshotBuilder.buildContentState(
             from: ZDRLiveActivityInput(
                 isGenerating: true,
@@ -449,10 +373,7 @@ struct Build18LiveActivityTests {
                 hasLiveStreamingText: true,
                 activeStatusVerb: "Running rm -rf /",
                 activeTargetCategory: .pairedComputer,
-                hasPendingApproval: true,
-                isHostedAgentStreaming: true,
-                isHostedAgentProvisioning: true,
-                hasHostedAgentPendingApproval: true
+                hasPendingApproval: true
             ),
             startedAt: t0
         )
@@ -460,37 +381,16 @@ struct Build18LiveActivityTests {
         #expect(p1?.targetLabel == "Paired computer")
         #expect(p1?.statusVerb == "Approval needed")
         #expect(p1?.route == .approval)
-        #expect(p1?.activeTaskCount == 2)
+        #expect(p1?.activeTaskCount == 1)
 
-        // 2. Hosted approval beats image gen, tools, streaming, thinking, hosted working
-        let p2 = ZDRLiveActivitySnapshotBuilder.buildContentState(
-            from: ZDRLiveActivityInput(
-                isGenerating: true,
-                hasGeneratingImage: true,
-                hasActiveToolCalls: true,
-                hasLiveStreamingText: true,
-                activeTargetCategory: .cloudSandbox,
-                hasPendingApproval: false,
-                isHostedAgentStreaming: true,
-                hasHostedAgentPendingApproval: true
-            ),
-            startedAt: t0
-        )
-        #expect(p2?.phase == .waitingApproval)
-        #expect(p2?.targetLabel == "Hosted agent")
-        #expect(p2?.statusVerb == "Approval needed")
-        #expect(p2?.route == .hostedAgent)
-        #expect(p2?.activeTaskCount == 2)
-
-        // 3. Generating image beats tools, streaming, thinking, hosted working
+        // 2. Generating image beats tools, streaming and thinking
         let p3 = ZDRLiveActivitySnapshotBuilder.buildContentState(
             from: ZDRLiveActivityInput(
                 isGenerating: true,
                 hasGeneratingImage: true,
                 hasActiveToolCalls: true,
                 hasLiveStreamingText: true,
-                activeTargetCategory: .pairedComputer,
-                isHostedAgentProvisioning: true
+                activeTargetCategory: .pairedComputer
             ),
             startedAt: t0
         )
@@ -498,9 +398,9 @@ struct Build18LiveActivityTests {
         #expect(p3?.targetLabel == "ZDR Cloud")
         #expect(p3?.statusVerb == "Creating picture")
         #expect(p3?.route == .session)
-        #expect(p3?.activeTaskCount == 2)
+        #expect(p3?.activeTaskCount == 1)
 
-        // 4. Running tools beats streaming, thinking, hosted working; ignores stale "Thinking" verb & redacts paths
+        // 3. Running tools beats streaming and thinking; ignores stale "Thinking" verb & redacts paths
         let p4SafeVerb = ZDRLiveActivitySnapshotBuilder.buildContentState(
             from: ZDRLiveActivityInput(
                 isGenerating: true,
@@ -529,14 +429,13 @@ struct Build18LiveActivityTests {
         #expect(p4StaleThinking?.phase == .runningTools)
         #expect(p4StaleThinking?.statusVerb == "Running tools")
 
-        // 5. Live streaming text beats thinking & hosted working
+        // 4. Live streaming text beats thinking
         let p5 = ZDRLiveActivitySnapshotBuilder.buildContentState(
             from: ZDRLiveActivityInput(
                 isGenerating: true,
                 hasLiveStreamingText: true,
                 activeStatusVerb: "Thinking",
-                activeTargetCategory: .zdrCloud,
-                isHostedAgentStreaming: true
+                activeTargetCategory: .zdrCloud
             ),
             startedAt: t0
         )
@@ -544,9 +443,9 @@ struct Build18LiveActivityTests {
         #expect(p5?.targetLabel == "ZDR Cloud")
         #expect(p5?.statusVerb == "Writing reply")
         #expect(p5?.route == .session)
-        #expect(p5?.activeTaskCount == 2)
+        #expect(p5?.activeTaskCount == 1)
 
-        // 6. Generating (thinking) with sandbox startup verb
+        // 5. Generating (thinking) with sandbox startup verb
         let p6 = ZDRLiveActivitySnapshotBuilder.buildContentState(
             from: ZDRLiveActivityInput(
                 isGenerating: true,
@@ -560,28 +459,6 @@ struct Build18LiveActivityTests {
         #expect(p6?.statusVerb == "Starting sandbox")
         #expect(p6?.route == .session)
         #expect(p6?.activeTaskCount == 1)
-
-        // 7a. Hosted agent provisioning
-        let p7Provisioning = ZDRLiveActivitySnapshotBuilder.buildContentState(
-            from: ZDRLiveActivityInput(isHostedAgentProvisioning: true),
-            startedAt: t0
-        )
-        #expect(p7Provisioning?.phase == .agentWorking)
-        #expect(p7Provisioning?.targetLabel == "Hosted agent")
-        #expect(p7Provisioning?.statusVerb == "Starting agent")
-        #expect(p7Provisioning?.route == .hostedAgent)
-        #expect(p7Provisioning?.activeTaskCount == 1)
-
-        // 7b. Hosted agent streaming
-        let p7Streaming = ZDRLiveActivitySnapshotBuilder.buildContentState(
-            from: ZDRLiveActivityInput(isHostedAgentStreaming: true),
-            startedAt: t0
-        )
-        #expect(p7Streaming?.phase == .agentWorking)
-        #expect(p7Streaming?.targetLabel == "Hosted agent")
-        #expect(p7Streaming?.statusVerb == "Agent working")
-        #expect(p7Streaming?.route == .hostedAgent)
-        #expect(p7Streaming?.activeTaskCount == 1)
     }
 
     @Test("ZDRLiveActivityController full background lifecycle, deduplication, and terminal completion dismissal")
@@ -703,10 +580,10 @@ struct Build18LiveActivityTests {
 
         let state = ZDRAgentActivityAttributes.ContentState(
             phase: .agentWorking,
-            targetLabel: "Hosted agent",
+            targetLabel: "ZDR Cloud",
             statusVerb: "Agent working",
             startedAt: t0,
-            route: .hostedAgent
+            route: .session
         )
 
         // Kick off directly via handleBackgroundUpdate when activeActivityID == nil
@@ -849,7 +726,7 @@ struct Build18LiveActivityTests {
         #expect(coord3.liveActivitiesEnabled == true)
     }
 
-    @Test("HarnessCoordinator.currentLiveActivityContentState maps live states without spawning HostedAgentStore")
+    @Test("HarnessCoordinator.currentLiveActivityContentState maps live states")
     @MainActor
     func coordinatorCurrentLiveActivityContentState() async {
         let (defaults, suite) = makeIsolatedUserDefaults()
@@ -862,10 +739,8 @@ struct Build18LiveActivityTests {
             nowProvider: { t0 }
         )
 
-        // 1. Idle -> nil AND hostedAgentStoreStorage remains nil (never lazily spawned!)
-        #expect(coord.hostedAgentStoreStorage == nil)
+        // 1. Idle -> nil (zero-permanence invariant)
         #expect(coord.currentLiveActivityContentState() == nil)
-        #expect(coord.hostedAgentStoreStorage == nil)
 
         // 2. Cloud thinking
         coord.activeTarget = .zdrCloud
@@ -954,81 +829,5 @@ struct Build18LiveActivityTests {
         #expect(coord.currentLiveActivityContentState() == nil)
         coord.pendingApproval = nil
 
-        // Still never lazily spawned HostedAgentStore
-        #expect(coord.hostedAgentStoreStorage == nil)
-
-        // 7. Hosted agent states (provisioning, pending approval, streaming + dual activeTaskCount == 2)
-        let fakeHostedTransport = B18StreamingHostedAgentTransport()
-        let hostedStore = HostedAgentStore(
-            transport: fakeHostedTransport,
-            notifier: NoOpHostedAgentNotifier()
-        )
-        coord.hostedAgentStoreStorage = hostedStore
-
-        // 7a. Hosted agent provisioning
-        hostedStore.applyQAPreviewState(
-            agent: HostedAgent(id: "ag-1", name: "Private Ops Bot", state: .starting, conversationID: "conv-b18-live"),
-            approvals: []
-        )
-        let hostedStarting = coord.currentLiveActivityContentState()
-        #expect(hostedStarting?.phase == .agentWorking)
-        #expect(hostedStarting?.targetLabel == "Hosted agent")
-        #expect(hostedStarting?.statusVerb == "Starting agent")
-        #expect(hostedStarting?.route == .hostedAgent)
-        #expect(hostedStarting?.activeTaskCount == 1)
-
-        // 7b. Hosted agent pending approval
-        hostedStore.applyQAPreviewState(
-            agent: HostedAgent(id: "ag-1", name: "Private Ops Bot", state: .ready, conversationID: "conv-b18-live"),
-            approvals: [
-                HostedAgentApproval(
-                    id: "ap-1",
-                    tool: "shell",
-                    summary: "Run private deploy script",
-                    command: "deploy --secret=123",
-                    state: .pending
-                )
-            ]
-        )
-        let hostedApproval = coord.currentLiveActivityContentState()
-        #expect(hostedApproval?.phase == .waitingApproval)
-        #expect(hostedApproval?.targetLabel == "Hosted agent")
-        #expect(hostedApproval?.statusVerb == "Approval needed")
-        #expect(hostedApproval?.route == .hostedAgent)
-
-        // 7c. Hosted agent streaming (and simultaneous main cloud turn -> activeTaskCount == 2)
-        hostedStore.applyQAPreviewState(
-            agent: HostedAgent(id: "ag-1", name: "Private Ops Bot", state: .ready, conversationID: "conv-b18-live"),
-            approvals: []
-        )
-        hostedStore.draft = "Check server health"
-        let sendTask = Task {
-            await hostedStore.send()
-        }
-
-        // Wait briefly for HostedAgentStore.performTurn to enter isStreaming = true
-        for _ in 0..<50 where !hostedStore.isStreaming {
-            await Task.yield()
-        }
-        #expect(hostedStore.isStreaming == true)
-
-        let hostedStreamingOnly = coord.currentLiveActivityContentState()
-        #expect(hostedStreamingOnly?.phase == .agentWorking)
-        #expect(hostedStreamingOnly?.targetLabel == "Hosted agent")
-        #expect(hostedStreamingOnly?.statusVerb == "Agent working")
-        #expect(hostedStreamingOnly?.route == .hostedAgent)
-        #expect(hostedStreamingOnly?.activeTaskCount == 1)
-
-        coord.activeTarget = .zdrCloud
-        coord.isGenerating = true
-        coord.activeStatusVerb = "Thinking"
-        let dualActive = coord.currentLiveActivityContentState()
-        #expect(dualActive?.phase == .thinking)
-        #expect(dualActive?.targetLabel == "ZDR Cloud")
-        #expect(dualActive?.activeTaskCount == 2)
-
-        fakeHostedTransport.finishStream()
-        await hostedStore.stopTurn()
-        await sendTask.value
     }
 }

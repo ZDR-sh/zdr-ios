@@ -232,78 +232,6 @@ private final class B20URLProtocol: URLProtocol, @unchecked Sendable {
     override func stopLoading() {}
 }
 
-private actor B20MockHostedTransport: HostedAgentTransport {
-    private let sampleAgent = HostedAgent(
-        id: "ag-b20",
-        name: "Atlas",
-        purpose: "Testing",
-        state: .ready,
-        billingSuspended: false,
-        kind: "hermes",
-        health: .healthy,
-        lastCheckedAt: nil
-    )
-
-    private let sampleProduct = HostedAgentProduct(
-        feeEUR: "0.00",
-        period: "monthly",
-        model: "deepseek-v4"
-    )
-
-    func fetchHome() async throws -> HostedAgentHome {
-        HostedAgentHome(agent: sampleAgent, product: sampleProduct, kinds: [], defaultKind: "hermes")
-    }
-    func createAgent(name: String, purpose: String) async throws -> HostedAgentHome {
-        HostedAgentHome(agent: sampleAgent, product: sampleProduct, kinds: [], defaultKind: "hermes")
-    }
-    func bindConversation(agentID: String) async throws -> HostedAgentConversation {
-        HostedAgentConversation(conversationID: "conv-b20")
-    }
-    func fetchRuns(agentID: String) async throws -> HostedAgentRunList {
-        HostedAgentRunList(runs: [])
-    }
-    func fetchTransitions(agentID: String) async throws -> [HostedAgentTransition] { [] }
-    func fetchMessages(conversationID: String, after sequence: Int?) async throws -> HostedAgentMessagePage {
-        HostedAgentMessagePage(messages: [], hasMore: false)
-    }
-    func decideApproval(
-        agentID: String,
-        approvalID: String,
-        decision: HostedAgentApprovalDecision
-    ) async throws -> HostedAgentApproval {
-        HostedAgentApproval(
-            id: approvalID,
-            runID: "r1",
-            tool: "bash",
-            summary: "Run",
-            command: "ls",
-            state: .approved
-        )
-    }
-    func setPaused(agentID: String, paused: Bool) async throws -> HostedAgentState { paused ? .paused : .ready }
-    func rebuild(agentID: String, note: String) async throws -> HostedAgentHome {
-        HostedAgentHome(agent: sampleAgent, product: sampleProduct, kinds: [], defaultKind: "hermes")
-    }
-    func deleteAgent(agentID: String) async throws {}
-    func turn(
-        agentID: String,
-        conversationID: String,
-        model: String,
-        turnID: String,
-        text: String
-    ) async -> HostedAgentTurnStream {
-        HostedAgentTurnStream(
-            events: AsyncThrowingStream { cont in
-                Task {
-                    try? await Task.sleep(for: .milliseconds(150))
-                    cont.finish()
-                }
-            },
-            cancellation: {}
-        )
-    }
-}
-
 private func makeB20PCMBuffer(sampleRate: Double = 16_000, frames: AVAudioFrameCount = 512) -> AVAudioPCMBuffer {
     let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1)!
     let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames)!
@@ -569,24 +497,10 @@ struct Build20ProtocolAuditAndCoverageTests {
         #expect(AppleSpeechLanguageCandidateProber.liveTaskStarter(Locale(identifier: "xx-XX"), req) { _, _, _, _ in } == nil)
     }
 
-    @Test("LocalHostedAgentNotifier safe non-app fallback + DeviceLogin polling + Streaming flush + Cloud error paths")
+    @Test("DeviceLogin polling + Streaming flush + Cloud error paths")
     @MainActor
-    func notifierFallbackAndCoordinatorDeepPaths() async throws {
-        // 1. LocalHostedAgentNotifier() outside .app bundle safely falls back without crashing.
-        let safeNotifier = LocalHostedAgentNotifier()
-        let auth = await safeNotifier.requestAuthorization()
-        #expect(!auth)
-        await safeNotifier.deliver(
-            HostedAgentNotification(
-                id: "b20-n1",
-                kind: .runCompleted,
-                title: "Agent finished",
-                body: "Done",
-                agentID: "ag-1"
-            )
-        )
-
-        // 2. HarnessCoordinator device login transient retry + pollDeviceLoginNow + expiry + hosted live activity signals.
+    func deviceLoginAndCoordinatorDeepPaths() async throws {
+        // 1. HarnessCoordinator device login transient retry + pollDeviceLoginNow + expiry.
         let mockID = "b20-devlogin-\(UUID().uuidString)"
         let pollAttempts = OSAllocatedUnfairLock(initialState: 0)
         let expiresInBox = OSAllocatedUnfairLock(initialState: 120)
@@ -690,21 +604,6 @@ struct Build20ProtocolAuditAndCoverageTests {
             try? await Task.sleep(for: .milliseconds(25))
         }
         #expect(failKCcoord.cloudAuthState == .signedOut)
-
-        // 3. HostedAgentStore isSending / isWorkingOnAgent propagate to currentLiveActivityContentState.
-        let hostedStore = HostedAgentStore(transport: B20MockHostedTransport())
-        coord.hostedAgentStoreStorage = hostedStore
-        await hostedStore.refreshAll()
-        hostedStore.draft = "Check live activity"
-        let sendTask = Task { await hostedStore.send() }
-        let snapDeadline = Date().addingTimeInterval(3.0)
-        var hostedSnapshot = coord.currentLiveActivityContentState()
-        while hostedSnapshot == nil && Date() < snapDeadline {
-            try? await Task.sleep(for: .milliseconds(10))
-            hostedSnapshot = coord.currentLiveActivityContentState()
-        }
-        #expect(hostedSnapshot != nil)
-        sendTask.cancel()
 
         // 4. Flush streaming buffers with no active streaming message creates message safely.
         coord.flushStreamingBuffersNow()
@@ -1263,142 +1162,10 @@ struct Build20ProtocolAuditAndCoverageTests {
         await evTask.value
     }
 
-    @Test("HostedAgentStore resync exhaustion, HostedAgentHTTPTransport retries, Bonjour cancel, Loopback & WireTypes validation")
+    @Test("Bonjour cancel, Loopback & WireTypes validation")
     @MainActor
-    func hostedAgentBonjourLoopbackAndWireValidationEdges() async throws {
-        // 1. HostedAgentStore resyncAfterDroppedStream when all 3 retries fail -> offline.
-        actor B20DropTransport: HostedAgentTransport {
-            var agent: HostedAgent?
-            var failBind = false
-            var failMessages = false
-            func setAgent(_ a: HostedAgent?) { agent = a }
-            func setFailBind(_ v: Bool) { failBind = v }
-            func setFailMessages(_ v: Bool) { failMessages = v }
-            func fetchHome() async throws -> HostedAgentHome {
-                HostedAgentHome(
-                    agent: agent,
-                    product: HostedAgentProduct(feeEUR: "0.00", period: "month", model: "gpt-5"),
-                    kinds: [],
-                    defaultKind: "hermes"
-                )
-            }
-            func createAgent(name: String, purpose: String) async throws -> HostedAgentHome { try await fetchHome() }
-            func bindConversation(agentID: String) async throws -> HostedAgentConversation {
-                if failBind { throw HostedAgentError(kind: .offline) }
-                return HostedAgentConversation(conversationID: "conv-drop")
-            }
-            func fetchRuns(agentID: String) async throws -> HostedAgentRunList { HostedAgentRunList(runs: []) }
-            func fetchTransitions(agentID: String) async throws -> [HostedAgentTransition] { [] }
-            func fetchMessages(conversationID: String, after sequence: Int?) async throws -> HostedAgentMessagePage {
-                if failMessages { throw HostedAgentError(kind: .offline) }
-                return HostedAgentMessagePage(messages: [], hasMore: false)
-            }
-            func decideApproval(agentID: String, approvalID: String, decision: HostedAgentApprovalDecision) async throws -> HostedAgentApproval {
-                HostedAgentApproval(id: approvalID, runID: "r1", tool: "bash", summary: "s", command: "ls", state: .approved)
-            }
-            func setPaused(agentID: String, paused: Bool) async throws -> HostedAgentState { paused ? .paused : .ready }
-            func rebuild(agentID: String, note: String) async throws -> HostedAgentHome { try await fetchHome() }
-            func deleteAgent(agentID: String) async throws {}
-            func turn(agentID: String, conversationID: String, model: String, turnID: String, text: String) async -> HostedAgentTurnStream {
-                let (stream, cont) = AsyncThrowingStream<HostedAgentTurnEvent, Error>.makeStream()
-                cont.finish(throwing: HostedAgentError(kind: .streamClosed))
-                return HostedAgentTurnStream(events: stream) { cont.finish() }
-            }
-        }
-        let dropTransport = B20DropTransport()
-        await dropTransport.setAgent(
-            HostedAgent(
-                id: "ag-drop",
-                name: "Drop",
-                purpose: "Test",
-                state: .ready,
-                billingSuspended: false,
-                kind: "hermes",
-                health: .healthy,
-                lastCheckedAt: nil
-            )
-        )
-        let dropStore = HostedAgentStore(transport: dropTransport, sleep: { _ in })
-        await dropStore.refreshAll()
-        await dropTransport.setFailMessages(true)
-        dropStore.draft = "trigger drop"
-        await dropStore.send()
-        #expect(dropStore.connection == .offline)
+    func bonjourLoopbackAndWireValidationEdges() async throws {
 
-        // 2. HostedAgentHTTPTransport.turn 401 session retry, 403 CSRF retry, 400 account_required retry!
-        let httpID = "b20-hosted-http-\(UUID().uuidString)"
-        let turnAttempt = OSAllocatedUnfairLock(initialState: 0)
-        B20URLProtocol.register(id: httpID) { request in
-            let url = request.url!
-            let path = url.path
-            if path.contains("/api/auth/session") {
-                let resp = HTTPURLResponse(
-                    url: url,
-                    statusCode: 200,
-                    httpVersion: nil,
-                    headerFields: [
-                        "Content-Type": "application/json",
-                        "Set-Cookie": "__Host-rd_session=sess-b20; Path=/, __Host-rd_csrf=csrf-b20; Path=/",
-                    ]
-                )!
-                return (resp, [Data("{\"ok\":true}".utf8)])
-            }
-            if path.contains("/api/accounts") {
-                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
-                return (resp, [Data("[{\"id\":\"acc-b20\"}]".utf8)])
-            }
-            if path.contains("/api/chat/turns") {
-                let n = turnAttempt.withLock { c -> Int in c += 1; return c }
-                if n == 1 {
-                    let resp = HTTPURLResponse(url: url, statusCode: 401, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
-                    return (resp, [Data("{\"error\":{\"code\":\"unauthorized\",\"message\":\"expired\"}}".utf8)])
-                }
-                if n == 2 {
-                    let resp = HTTPURLResponse(
-                        url: url,
-                        statusCode: 403,
-                        httpVersion: nil,
-                        headerFields: [
-                            "Content-Type": "application/json",
-                            "Set-Cookie": "__Host-rd_csrf=csrf-b20-fresh; Path=/",
-                        ]
-                    )!
-                    return (resp, [Data("{\"error\":{\"code\":\"csrf\",\"message\":\"mismatch\"}}".utf8)])
-                }
-                if n == 3 {
-                    let resp = HTTPURLResponse(url: url, statusCode: 400, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
-                    return (resp, [Data("{\"error\":{\"code\":\"account_required\",\"message\":\"missing\"}}".utf8)])
-                }
-                let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Recovered\"}}]}\n\ndata: [DONE]\n\n"
-                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "text/event-stream"])!
-                return (resp, [Data(sse.utf8)])
-            }
-            let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
-            return (resp, [Data("{}".utf8)])
-        }
-        defer { B20URLProtocol.unregister(id: httpID) }
-
-        let httpSession = B20URLProtocol.makeSession(handlerID: httpID)
-        let httpTransport = try HostedAgentHTTPTransport(
-            apiOrigin: URL(string: "https://zdr.sh")!,
-            accountID: "",
-            apiKey: "zdr_live_b20",
-            session: httpSession
-        )
-        let stream = await httpTransport.turn(
-            agentID: "ag-1",
-            conversationID: "conv-1",
-            model: "gpt-5",
-            turnID: "turn-1",
-            text: "Hello"
-        )
-        var gotText = ""
-        for try await ev in stream.events {
-            if case .text(let s) = ev { gotText += s }
-        }
-        #expect(gotText == "Recovered")
-
-        // 3. BonjourHarnessDiscovery replacePeers cancelling in-flight resolution + stop cancelling in-flight tasks.
         let bonjour = BonjourHarnessDiscovery(
             endpointResolver: { _ in
                 try? await Task.sleep(for: .seconds(5))

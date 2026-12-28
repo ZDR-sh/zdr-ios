@@ -4066,7 +4066,7 @@ struct ZDRAppViewCoverageTests {
         #expect(rowUI.pendingExternalURL != nil)
     }
 
-    // MARK: - Build 14: AccountHubView, HostedAgentSheetView, HostedAgentRunsView & NotificationRouter Coverage
+    // MARK: - Build 14: AccountHubView & NotificationRouter Coverage
 
     @Test @MainActor func accountHubViewAndSheetAllStatesCoverage() async throws {
         #expect(AccountHubView.AuthModal.deviceLogin.id == "deviceLogin")
@@ -4074,7 +4074,6 @@ struct ZDRAppViewCoverageTests {
 
         // Verify RootCanvasUIState modal sheet routing for Build 14 sheets
         #expect(RootCanvasUIState.modalSheet(from: .accountHub) == .accountHub)
-        #expect(RootCanvasUIState.modalSheet(from: .hostedAgent) == nil)
         #expect(RootCanvasUIState.modalSheet(from: .sessionDrawer) == nil)
         #expect(RootCanvasUIState.modalSheet(from: nil) == nil)
 
@@ -4162,12 +4161,8 @@ struct ZDRAppViewCoverageTests {
         #endif
     }
 
-    @Test @MainActor func hostedAgentNotificationRouterAndLockGuardCoverage() {
+    @Test @MainActor func notificationRouterLockGuardAndGeneralRoutesCoverage() {
         #expect(ZDRNotificationRouter.foregroundPresentationOptions == [.banner, .list, .sound])
-        #expect(ZDRNotificationRouter.isRetiredHostedAction(HostedAgentNotificationAction.allow))
-        #expect(ZDRNotificationRouter.isRetiredHostedAction(HostedAgentNotificationAction.deny))
-        #expect(ZDRNotificationRouter.isRetiredHostedAction(HostedAgentNotificationAction.open))
-        #expect(!ZDRNotificationRouter.isRetiredHostedAction(UNNotificationDefaultActionIdentifier))
 
         #if canImport(UIKit)
         let delegate = ZDRAppNotificationDelegate()
@@ -4177,8 +4172,8 @@ struct ZDRAppViewCoverageTests {
 
         let categories = ZDRNotificationRouter.allNotificationCategories()
         #expect(categories.count == 5)
-        #expect(!categories.contains(where: { $0.identifier == LocalHostedAgentNotifier.approvalCategory }))
-        #expect(!categories.contains(where: { $0.identifier == LocalHostedAgentNotifier.runCategory }))
+        #expect(!categories.contains(where: { $0.identifier == "sh.zdr.approval.hosted" }))
+        #expect(!categories.contains(where: { $0.identifier == "sh.zdr.run.hosted" }))
 
         let router = ZDRNotificationRouter()
         let center = NotificationCenter()
@@ -4186,18 +4181,12 @@ struct ZDRAppViewCoverageTests {
         final class NotificationRecorder: @unchecked Sendable {
             private let lock = NSLock()
             private var _routes: [ZDRNotificationRoute] = []
-            private var _retiredEvents = 0
 
             func recordRoute(_ route: ZDRNotificationRoute) {
                 lock.withLock { _routes.append(route) }
             }
 
-            func recordRetired() {
-                lock.withLock { _retiredEvents += 1 }
-            }
-
             var routes: [ZDRNotificationRoute] { lock.withLock { _routes } }
-            var retiredEvents: Int { lock.withLock { _retiredEvents } }
         }
 
         let recorder = NotificationRecorder()
@@ -4210,42 +4199,11 @@ struct ZDRAppViewCoverageTests {
                 recorder.recordRoute(route)
             }
         }
-        let decisionObserver = center.addObserver(
-            forName: HostedAgentNotificationAction.decisionNotification,
-            object: nil,
-            queue: nil
-        ) { _ in recorder.recordRetired() }
-        let openObserver = center.addObserver(
-            forName: HostedAgentNotificationAction.openAgentNotification,
-            object: nil,
-            queue: nil
-        ) { _ in recorder.recordRetired() }
         defer {
             center.removeObserver(routeObserver)
-            center.removeObserver(decisionObserver)
-            center.removeObserver(openObserver)
         }
 
-        // 1. Retired hosted Agent actions never enqueue decisions, never post
-        // hosted notifications, and never open the hosted surface.
-        for locked in [true, false] {
-            router.isAppLockedProvider = { locked }
-            for action in [
-                HostedAgentNotificationAction.allow,
-                HostedAgentNotificationAction.deny,
-                HostedAgentNotificationAction.open
-            ] {
-                router.handleNotificationResponse(
-                    actionIdentifier: action,
-                    userInfo: [HostedAgentNotificationAction.approvalIDKey: "ap-retired-1"],
-                    notificationCenter: center
-                )
-            }
-        }
-        #expect(recorder.retiredEvents == 0)
-        #expect(recorder.routes.isEmpty)
-
-        // 2. Stale hosted route is ignored; a session route still arrives.
+        // 1. Removed hosted route values are ignored; a session route still arrives.
         router.handleNotificationResponse(
             actionIdentifier: UNNotificationDefaultActionIdentifier,
             userInfo: [ZDRNotificationCategory.routeKey: "hosted_agent"],
@@ -4263,7 +4221,7 @@ struct ZDRAppViewCoverageTests {
         )
         #expect(recorder.routes == [.session(id: "session-router")])
 
-        // 3. Direct route handler receives general routes only.
+        // 2. Direct route handler receives general routes only.
         let handled = OSAllocatedUnfairLock<[ZDRNotificationRoute]>(initialState: [])
         router.routeHandler = { route in handled.withLock { $0.append(route) } }
         router.handleNotificationResponse(
@@ -4395,16 +4353,6 @@ struct ZDRAppViewCoverageTests {
         controller1.handleNotificationRoute(.session(id: "non-existent-session"))
         #expect(coord1.activeSheet == nil)
 
-        // 2. Locked deferral -> unlock drains the held route, but the retired
-        // hosted Agent route presents nothing.
-        controller1.handleScenePhaseChange(.background)
-        #expect(controller1.isAppLocked)
-        controller1.handleNotificationRoute(.hostedAgent)
-        #expect(controller1.pendingNotificationRoute == .hostedAgent)
-        await controller1.unlockApp(scenePhase: .active)
-        #expect(coord1.activeSheet == nil)
-        #expect(controller1.pendingNotificationRoute == nil)
-
         // 3. Locked deferral -> unlock drains .approval (active non-expired local approval)
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         let activeChallenge = ApprovalChallenge(
@@ -4432,8 +4380,7 @@ struct ZDRAppViewCoverageTests {
         #expect(coord1.isApprovalMinimized == false)
         #expect(coord1.activeSheet == .approval)
 
-        // 4. Unlocked .approval with an expired local approval no longer falls
-        // back to the retired hosted Agent, even if a hosted approval is pending
+        // 2. Unlocked .approval with an expired local approval presents nothing
         let expiredChallenge = ApprovalChallenge(
             challengeID: "ap-route-expired",
             sessionID: targetSession.id,
@@ -4453,30 +4400,18 @@ struct ZDRAppViewCoverageTests {
         coord1.pendingApproval = expiredChallenge
         coord1.isApprovalMinimized = true
         coord1.activeSheet = nil
-        coord1.hostedAgentStore().applyQAPreviewState(
-            agent: HostedAgent(id: "ag-route", name: "Atlas", state: .ready, kind: "agent", health: .healthy),
-            approvals: [
-                HostedAgentApproval(id: "hap-1", tool: "shell", effect: "execute", summary: "Run check", state: .pending)
-            ],
-            connection: .ready
-        )
         controller1.handleNotificationRoute(.approval)
         #expect(coord1.activeSheet == nil)
         #expect(coord1.isApprovalMinimized == false)
 
-        // 5. Unlocked .approval when local approval is expired & hosted approvals empty -> clears minimized flag
-        coord1.hostedAgentStore().applyQAPreviewState(
-            agent: HostedAgent(id: "ag-route", name: "Atlas", state: .ready, kind: "agent", health: .healthy),
-            approvals: [],
-            connection: .ready
-        )
+        // 3. Unlocked .approval when local approval is expired clears minimized flag
         coord1.activeSheet = nil
         coord1.isApprovalMinimized = true
         controller1.handleNotificationRoute(.approval)
         #expect(coord1.isApprovalMinimized == false)
         #expect(coord1.activeSheet == nil)
 
-        // 6. Locked deferral -> unlock drains .appUpdate
+        // 4. Locked deferral -> unlock drains .appUpdate
         controller1.handleScenePhaseChange(.background)
         controller1.handleNotificationRoute(.appUpdate)
         #expect(controller1.pendingNotificationRoute == .appUpdate)
@@ -4484,7 +4419,7 @@ struct ZDRAppViewCoverageTests {
         #expect(coord1.activeSheet == .settings)
         #expect(controller1.pendingNotificationRoute == nil)
 
-        // 7. Background turn completion task path (natural completion + early foreground cancel)
+        // 5. Background turn completion task path (natural completion + early foreground cancel)
         let bgCoord = makeCoordinator()
         bgCoord.lockWithFaceID = false
         let bgController = ZDRAppSessionController(
@@ -4517,8 +4452,8 @@ struct ZDRAppViewCoverageTests {
         #expect(ids.contains(ZDRNotificationCategory.approval))
         #expect(ids.contains(ZDRNotificationCategory.update))
         #expect(ids.contains(ZDRNotificationCategory.admin))
-        #expect(!ids.contains(LocalHostedAgentNotifier.approvalCategory))
-        #expect(!ids.contains(LocalHostedAgentNotifier.runCategory))
+        #expect(!ids.contains("sh.zdr.approval.hosted"))
+        #expect(!ids.contains("sh.zdr.run.hosted"))
         #expect(categories.count == 5)
         #expect(categories.first { $0.identifier == ZDRNotificationCategory.admin }?.actions.isEmpty == true)
 
@@ -4528,15 +4463,9 @@ struct ZDRAppViewCoverageTests {
         final class RouteRecorder: @unchecked Sendable {
             private let lock = NSLock()
             private var _routes: [ZDRNotificationRoute] = []
-            private var _openCount = 0
-            private var _decisionCount = 0
 
             func recordRoute(_ route: ZDRNotificationRoute) { lock.withLock { _routes.append(route) } }
-            func recordOpen() { lock.withLock { _openCount += 1 } }
-            func recordDecision() { lock.withLock { _decisionCount += 1 } }
             var routes: [ZDRNotificationRoute] { lock.withLock { _routes } }
-            var openCount: Int { lock.withLock { _openCount } }
-            var decisionCount: Int { lock.withLock { _decisionCount } }
         }
 
         let recorder = RouteRecorder()
@@ -4545,42 +4474,19 @@ struct ZDRAppViewCoverageTests {
                 recorder.recordRoute(route)
             }
         }
-        let openObs = center.addObserver(forName: HostedAgentNotificationAction.openAgentNotification, object: nil, queue: nil) { _ in
-            recorder.recordOpen()
-        }
-        let decisionObs = center.addObserver(forName: HostedAgentNotificationAction.decisionNotification, object: nil, queue: nil) { _ in
-            recorder.recordDecision()
-        }
         defer {
             center.removeObserver(routeObs)
-            center.removeObserver(openObs)
-            center.removeObserver(decisionObs)
         }
 
-        // Retired hosted Agent actions are inert at every lock state and never
-        // post openAgentNotification or decisionNotification.
+        // Removed hosted Agent route values are ignored at every lock state.
         for locked in [true, false] {
             router.isAppLockedProvider = { locked }
-            for action in [
-                HostedAgentNotificationAction.allow,
-                HostedAgentNotificationAction.deny,
-                HostedAgentNotificationAction.open
-            ] {
-                router.handleNotificationResponse(
-                    actionIdentifier: action,
-                    userInfo: [HostedAgentNotificationAction.approvalIDKey: "ap-retired"],
-                    notificationCenter: center
-                )
-            }
-            // A stale hosted route is ignored too.
             router.handleNotificationResponse(
                 actionIdentifier: UNNotificationDefaultActionIdentifier,
                 userInfo: [ZDRNotificationCategory.routeKey: "hosted_agent"],
                 notificationCenter: center
             )
         }
-        #expect(recorder.openCount == 0)
-        #expect(recorder.decisionCount == 0)
         #expect(recorder.routes.isEmpty)
 
         // General notifications still deliver session, approval, app update and admin routes.
@@ -4599,11 +4505,9 @@ struct ZDRAppViewCoverageTests {
                 notificationCenter: center
             )
         }
-        #expect(recorder.openCount == 0)
-        #expect(recorder.decisionCount == 0)
         #expect(recorder.routes == [.session(id: "sess-42"), .approval, .appUpdate, .admin])
 
-        // Direct route handler receives general routes, never the retired one.
+        // Direct route handler receives general routes, never unknown ones.
         let handled = OSAllocatedUnfairLock<[ZDRNotificationRoute]>(initialState: [])
         router.routeHandler = { route in handled.withLock { $0.append(route) } }
         router.handleNotificationResponse(

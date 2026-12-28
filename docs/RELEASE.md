@@ -2,7 +2,7 @@
 
 This is the reproducible release runbook for **ZDR.sh iOS** (`sh.zdr.ios`).
 The flow below was exercised against App Store Connect for builds `0.1.0 (22)`
-through `0.1.0 (29)`. The current refresh release is `0.1.0 (29)`.
+through `0.1.0 (30)`. The current refresh release is `0.1.0 (30)`.
 
 | Build | Date | App Store Connect result | Notes |
 |---|---|---|---|
@@ -10,6 +10,7 @@ through `0.1.0 (29)`. The current refresh release is `0.1.0 (29)`.
 | `0.1.0 (27)` | not uploaded | n/a | Version bump only; superseded by 28 |
 | `0.1.0 (28)` | 2026-12-28 | VALID, Beta Review APPROVED, internal and external IN_BETA_TESTING | Harness Refresh: emerald brand, retired hosted Agent surface, passkey-first sign-in copy, named pairing confirmation and success, account-session admin alert push |
 | `0.1.0 (29)` | 2026-12-28 | VALID, Beta Review APPROVED, internal and external IN_BETA_TESTING | Legacy native admin console and admin transport/store/passkey stack removed (web admin link); hosted Agent app views removed; legacy telemetry/crash/MetricKit removed; optional default-off error-only OTLP reporting |
+| `0.1.0 (30)` | 2026-12-28 | VALID, Beta Review APPROVED, internal and external IN_BETA_TESTING | Final hosted Agent cleanup: protocol models, transport, store, notifier, approval inbox and coordinator QA/Live Activity glue removed; Live Activities, pairing and general notifications unchanged |
 
 ## 1. Signing identity
 
@@ -139,7 +140,7 @@ With no flags the script only archives, exports and verifies a signed IPA
 6. upload with `xcrun altool --upload-app`;
 7. wait for `processingState=VALID`;
 8. set the en-US TestFlight "What to Test" notes from
-   `docs/release-notes/0.1.0-29.md`, attach the external `ZDR Beta` group, and
+   `docs/release-notes/0.1.0-30.md`, attach the external `ZDR Beta` group, and
    submit Beta App Review;
 9. wait until `internalBuildState` and `externalBuildState` are both
    `IN_BETA_TESTING`.
@@ -153,7 +154,7 @@ below.
 Archive — note there is deliberately **no** global profile specifier:
 
 ```sh
-WORK="$PWD/build/release/0.1.0-29"
+WORK="$PWD/build/release/0.1.0-30"
 mkdir -p "$WORK/export"
 xcodebuild archive \
   -project ZDRApp.xcodeproj -scheme ZDRApp -configuration Release \
@@ -190,11 +191,11 @@ xcrun altool --upload-app --type ios --file "$WORK/export/ZDRApp.ipa" \
 
 ```sh
 scripts/asc.py builds --limit 10
-scripts/asc.py status --version 29                 # exits 0 only when VALID + external IN_BETA_TESTING
-scripts/asc.py wait --version 29 --mode processing --timeout 900
-scripts/asc.py publish --version 29 --whats-new-file docs/release-notes/0.1.0-29.md
-scripts/asc.py wait --version 29 --mode testflight --timeout 2400
-scripts/asc.py public-link --version 29            # print + verify the external group's public join link
+scripts/asc.py status --version 30                 # exits 0 only when VALID + external IN_BETA_TESTING
+scripts/asc.py wait --version 30 --mode processing --timeout 900
+scripts/asc.py publish --version 30 --whats-new-file docs/release-notes/0.1.0-30.md
+scripts/asc.py wait --version 30 --mode testflight --timeout 2400
+scripts/asc.py public-link --version 30            # print + verify the external group's public join link
 ```
 
 `publish` is idempotent: it PATCHes (or creates) the en-US
@@ -245,10 +246,10 @@ security cms -D -i "$EXT/embedded.mobileprovision" | plutil -extract Name raw -
 unzip -l "$WORK/export/ZDRApp.ipa" | grep -E 'PrivacyInfo.xcprivacy|embedded.mobileprovision|ZDRLiveActivityExtension.appex'
 ```
 
-Expected for `0.1.0 (29)`:
+Expected for `0.1.0 (30)`:
 
 - app `CFBundleIdentifier=sh.zdr.ios`, `CFBundleShortVersionString=0.1.0`,
-  `CFBundleVersion=29`, `ITSAppUsesNonExemptEncryption=false`;
+  `CFBundleVersion=30`, `ITSAppUsesNonExemptEncryption=false`;
 - extension `sh.zdr.ios.live-activity`, same version/build, embedded under
   `PlugIns/ZDRLiveActivityExtension.appex`;
 - app profile `ZDR iOS App Store`, extension profile
@@ -263,7 +264,8 @@ over APNs with sound and Time Sensitive interruption, so they arrive when the
 app is suspended or closed. They register through the account-session endpoint
 `POST /v1/admin/push/devices` using the account API key, independent of the
 legacy native admin console (removed in Build 29). The hosted Agent approval
-and run notification categories were removed in Build 28. App Store
+and run notification categories and the rest of the hosted Agent stack were
+removed (Builds 28-30). App Store
 `ITSAppUsesNonExemptEncryption` is `false`.
 
 ## 6. GitHub and release record
@@ -274,7 +276,7 @@ no self-hosted runners in this repository). After verification:
 ```sh
 git status --short
 git add README.md docs scripts ZDRApp Packages/ZDRKit
-git commit -m "Build 0.1.0 (29): remove legacy admin console and hosted Agent views; optional default-off OTLP error reporting"
+git commit -m "Build 0.1.0 (30): remove the residual hosted Agent protocol stack and coordinator glue"
 git push origin main
 git rev-parse HEAD origin/main
 ```
@@ -286,9 +288,9 @@ Xcode's UserData profiles directory, `~/.appstoreconnect/private_keys/`, and
 
 ## 7. Rollback / recovery
 
-- If processing fails, read `asc.py builds --version 29 --json` and upload a new
+- If processing fails, read `asc.py builds --version 30 --json` and upload a new
   build number; never reuse a processed build number.
-- If testers need the previous release, Build `0.1.0 (28)` remains available in
+- If testers need the previous release, Build `0.1.0 (29)` remains available in
   both groups until it expires. New builds do not remove older approved builds.
 - If Beta App Review rejects the build, fix the item, bump the build number and
   repeat; TestFlight review rejections are metadata/build-review facts, not App

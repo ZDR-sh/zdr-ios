@@ -1372,9 +1372,9 @@ struct Build17AppAuditFixesTests {
         let coord = makeCoordinator(scene: .canvasEmpty)
         let canvasState = RootCanvasUIState()
 
-        // 1. A modal sheet queues DeviceLogin until dismiss. The retired
-        // .hostedAgent route is no longer modal and presents nothing.
-        #expect(RootCanvasUIState.modalSheet(from: .hostedAgent) == nil)
+        // 1. A modal sheet queues DeviceLogin until dismiss; the session
+        // drawer is not a modal sheet.
+        #expect(RootCanvasUIState.modalSheet(from: .sessionDrawer) == nil)
         coord.activeSheet = .settings
         canvasState.queueDeviceLoginAfterSheetDismiss(on: coord)
         #expect(coord.activeSheet == nil)

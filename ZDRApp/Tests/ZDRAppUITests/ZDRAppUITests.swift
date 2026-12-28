@@ -1463,9 +1463,9 @@ final class ZDRAppUITests: XCTestCase {
     func testBuild28HostedAgentSurfaceIsNotReachable() throws {
         let app = XCUIApplication()
 
-        // A stale QA scene or notification route must not present the retired
-        // hosted Agent sheet. The app falls back to the calm canvas.
-        app.launchArguments = ["--qa-scene", "hosted-agent"]
+        // The hosted Agent surface is gone: its QA scene no longer exists and
+        // launching the calm canvas never presents a hosted sheet.
+        app.launchArguments = ["--qa-scene", "canvas-empty"]
         app.launch()
         XCTAssertTrue(app.buttons["topBar.sessionsButton"].existsOrWait(timeout: 10))
         XCTAssertFalse(app.navigationBars["Agent"].exists)

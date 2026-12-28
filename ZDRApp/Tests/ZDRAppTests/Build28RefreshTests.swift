@@ -51,8 +51,8 @@ struct Build28RefreshTests {
         #expect(categories.count == 5)
         #expect(categories.contains(where: { $0.identifier == ZDRNotificationCategory.admin }))
         #expect(categories.contains(where: { $0.identifier == ZDRNotificationCategory.approval }))
-        #expect(!categories.contains(where: { $0.identifier == LocalHostedAgentNotifier.approvalCategory }))
-        #expect(!categories.contains(where: { $0.identifier == LocalHostedAgentNotifier.runCategory }))
+        #expect(!categories.contains(where: { $0.identifier == "sh.zdr.approval.hosted" }))
+        #expect(!categories.contains(where: { $0.identifier == "sh.zdr.run.hosted" }))
 
         let appEntry = try String(contentsOf: appRoot.appendingPathComponent("ZDRApp.swift"), encoding: .utf8)
         #expect(appEntry.contains("ZDRNotificationRouter.shared.isAppLockedProvider"))

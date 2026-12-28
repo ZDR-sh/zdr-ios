@@ -397,84 +397,6 @@ private final class B16StubImageGenerator: ZDRImageGenerating, @unchecked Sendab
     }
 }
 
-private actor B16MockHostedAgentTransport: HostedAgentTransport {
-    var home: HostedAgentHome
-    var transitions: [HostedAgentTransition]
-    var failNextFetchHome: Bool = false
-    var fetchHomeCalls: Int = 0
-    var decideApprovalCalls: Int = 0
-    var decideApprovalDelayNs: UInt64 = 0
-
-    init(home: HostedAgentHome, transitions: [HostedAgentTransition] = []) {
-        self.home = home
-        self.transitions = transitions
-    }
-
-    func setHome(_ home: HostedAgentHome) { self.home = home }
-    func setFailNextFetchHome(_ fail: Bool) { self.failNextFetchHome = fail }
-    func setDecideDelay(_ ns: UInt64) { self.decideApprovalDelayNs = ns }
-
-    func fetchHome() async throws -> HostedAgentHome {
-        fetchHomeCalls += 1
-        if failNextFetchHome {
-            failNextFetchHome = false
-            throw HostedAgentError(kind: .offline)
-        }
-        return home
-    }
-
-    func createAgent(name: String, purpose: String) async throws -> HostedAgentHome { home }
-
-    func bindConversation(agentID: String) async throws -> HostedAgentConversation {
-        HostedAgentConversation(conversationID: "conv-b16")
-    }
-
-    func fetchRuns(agentID: String) async throws -> HostedAgentRunList {
-        HostedAgentRunList(runs: [], nextBefore: nil)
-    }
-
-    func fetchTransitions(agentID: String) async throws -> [HostedAgentTransition] {
-        transitions
-    }
-
-    func fetchMessages(conversationID: String, after sequence: Int?) async throws -> HostedAgentMessagePage {
-        HostedAgentMessagePage(messages: [], hasMore: false)
-    }
-
-    func decideApproval(
-        agentID: String,
-        approvalID: String,
-        decision: HostedAgentApprovalDecision
-    ) async throws -> HostedAgentApproval {
-        decideApprovalCalls += 1
-        if decideApprovalDelayNs > 0 {
-            try? await Task.sleep(nanoseconds: decideApprovalDelayNs)
-        }
-        return HostedAgentApproval(id: approvalID, state: decision == .deny ? .denied : .approved)
-    }
-
-    func setPaused(agentID: String, paused: Bool) async throws -> HostedAgentState {
-        paused ? .paused : .ready
-    }
-
-    func rebuild(agentID: String, note: String) async throws -> HostedAgentHome { home }
-    func deleteAgent(agentID: String) async throws { home.agent = nil }
-
-    func turn(
-        agentID: String,
-        conversationID: String,
-        model: String,
-        turnID: String,
-        text: String
-    ) async -> HostedAgentTurnStream {
-        let (stream, cont) = AsyncThrowingStream<HostedAgentTurnEvent, Error>.makeStream()
-        cont.yield(.text("Hosted reply to \(text)"))
-        cont.yield(.done)
-        cont.finish()
-        return HostedAgentTurnStream(events: stream) { cont.finish() }
-    }
-}
-
 // MARK: - Build 16 Test Suite
 
 @Suite("Build 16: Multilingual Pause-Safe Voice, Local Notifications, App Release Policy & P0/P1 Fixes")
@@ -1056,7 +978,6 @@ struct Build16VoiceNotificationsReleaseAndFixesTests {
         // Route parsing
         #expect(ZDRNotificationRoute.from(userInfo: [ZDRNotificationCategory.routeKey: "session", ZDRNotificationCategory.sessionIDKey: "s-1"]) == .session(id: "s-1"))
         #expect(ZDRNotificationRoute.from(userInfo: [ZDRNotificationCategory.routeKey: "session", ZDRNotificationCategory.sessionIDKey: "  "]) == nil)
-        #expect(ZDRNotificationRoute.from(userInfo: [ZDRNotificationCategory.routeKey: "hosted_agent"]) == .hostedAgent)
         #expect(ZDRNotificationRoute.from(userInfo: [ZDRNotificationCategory.routeKey: "approval"]) == .approval)
         #expect(ZDRNotificationRoute.from(userInfo: [ZDRNotificationCategory.routeKey: "app_update"]) == .appUpdate)
         #expect(ZDRNotificationRoute.from(userInfo: [ZDRNotificationCategory.routeKey: "unknown"]) == nil)
@@ -1090,26 +1011,20 @@ struct Build16VoiceNotificationsReleaseAndFixesTests {
 
         // Other event kinds & copy hygiene
         let imageEvent = ZDRAppNotificationEvent.imageCompleted(sessionID: "sess-1", dedupKey: "img-1")
-        let approvalEvent = ZDRAppNotificationEvent.approvalRequired(targetName: "macbook", summary: "Run rm -rf /tmp/x", approvalID: "a-1", isHostedAgent: false)
-        let hostedApprovalEvent = ZDRAppNotificationEvent.approvalRequired(targetName: "Hermes", summary: "Deploy", approvalID: "a-2", isHostedAgent: true)
-        let hostedDoneEvent = ZDRAppNotificationEvent.hostedAgentCompleted(agentName: "Hermes", dedupKey: "h-1")
+        let approvalEvent = ZDRAppNotificationEvent.approvalRequired(targetName: "macbook", summary: "Run rm -rf /tmp/x", approvalID: "a-1")
         let updateNormal = ZDRAppNotificationEvent.appUpdateAvailable(version: "1.4.0", isUrgent: false, graceHoursRemaining: 36)
         let updateUrgentHours = ZDRAppNotificationEvent.appUpdateAvailable(version: "1.4.0", isUrgent: true, graceHoursRemaining: 6)
         let updateUrgentNow = ZDRAppNotificationEvent.appUpdateAvailable(version: "1.4.0", isUrgent: true, graceHoursRemaining: 0)
 
         #expect(imageEvent.route == .session(id: "sess-1"))
         #expect(approvalEvent.route == .approval)
-        #expect(hostedApprovalEvent.route == .hostedAgent)
-        #expect(hostedDoneEvent.route == .hostedAgent)
         #expect(updateNormal.route == .appUpdate)
         #expect(imageEvent.categoryIdentifier == ZDRNotificationCategory.image)
         #expect(approvalEvent.categoryIdentifier == ZDRNotificationCategory.approval)
-        #expect(hostedApprovalEvent.categoryIdentifier == LocalHostedAgentNotifier.approvalCategory)
-        #expect(hostedDoneEvent.categoryIdentifier == LocalHostedAgentNotifier.runCategory)
         #expect(updateNormal.categoryIdentifier == ZDRNotificationCategory.update)
 
         let allPayloads = [
-            imageEvent, approvalEvent, hostedApprovalEvent, hostedDoneEvent,
+            imageEvent, approvalEvent,
             updateNormal, updateUrgentHours, updateUrgentNow
         ].map { $0.render(preferences: ZDRNotificationPreferences(isEnabled: true, showBriefPreviews: false)) }
         for payload in allPayloads {
@@ -1143,9 +1058,9 @@ struct Build16VoiceNotificationsReleaseAndFixesTests {
         #expect(snap.registerCalls == 1)
         #expect(snap.categories.contains(ZDRNotificationCategory.reply))
         #expect(snap.categories.contains(ZDRNotificationCategory.approval))
-        // Hosted Agent approval/run categories were retired from the registry.
-        #expect(!snap.categories.contains(LocalHostedAgentNotifier.approvalCategory))
-        #expect(!snap.categories.contains(LocalHostedAgentNotifier.runCategory))
+        // Hosted Agent approval/run categories are not registered.
+        #expect(!snap.categories.contains("sh.zdr.approval.hosted"))
+        #expect(!snap.categories.contains("sh.zdr.run.hosted"))
         #expect(snap.requests[0].content.interruptionLevel == .active)
         #expect(snap.requests[1].content.interruptionLevel == .timeSensitive)
 
@@ -1172,7 +1087,7 @@ struct Build16VoiceNotificationsReleaseAndFixesTests {
         #expect(await recDeliverer.deliveredEvents.isEmpty)
     }
 
-    @Test("HarnessCoordinator gates local notifications by opt-in, foreground suppression, deduplication, hosted-agent sync, and Burn wipe")
+    @Test("HarnessCoordinator gates local notifications by opt-in, foreground suppression, deduplication, and Burn wipe")
     @MainActor
     func coordinatorNotificationsIntegration() async throws {
         let suite = "sh.zdr.b16.notif.\(UUID().uuidString)"
@@ -1244,27 +1159,6 @@ struct Build16VoiceNotificationsReleaseAndFixesTests {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
         #expect(await deliverer.deliveredEvents.count == 2)
-
-        // Hosted agent callbacks sync notificationsEnabled & deliver approvals when on another surface
-        let hostedStore = coord.hostedAgentStore()
-        #expect(hostedStore.notificationsEnabled == true)
-        coord.setSceneActive(true)
-        coord.activeSheet = nil // user is NOT on hostedAgent sheet
-        hostedStore.onApprovalRequested?("Hermes", HostedAgentApproval(id: "ha-1", summary: "Deploy"))
-        let haDeadline = Date().addingTimeInterval(2.0)
-        while await deliverer.deliveredEvents.count < 3 && Date() < haDeadline {
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
-        #expect(await deliverer.deliveredEvents.count == 3)
-
-        // Hosted agent completion delivers when backgrounded
-        coord.setSceneActive(false)
-        hostedStore.onTurnCompleted?("Hermes", "turn-b16")
-        let haDoneDeadline = Date().addingTimeInterval(2.0)
-        while await deliverer.deliveredEvents.count < 4 && Date() < haDoneDeadline {
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
-        #expect(await deliverer.deliveredEvents.count == 4)
 
         // Zero-residue Burn wipes all delivered and pending notifications!
         await coord.burnAllSessions()
@@ -1538,7 +1432,7 @@ struct Build16VoiceNotificationsReleaseAndFixesTests {
 
     // MARK: - Part 4: High-Impact P0/P1 Protocol Bug Fixes
 
-    @Test("P0/P1 fixes: sendDraft guards without data loss, file-only sends, image mode reset, cross-session state isolation, edit draft stashing, pairing scan reset, sandbox plan feedback, rule honesty, and HostedAgentStore fixes")
+    @Test("P0/P1 fixes: sendDraft guards without data loss, file-only sends, image mode reset, cross-session state isolation, edit draft stashing, pairing scan reset, sandbox plan feedback, and rule honesty")
     @MainActor
     func p0AndP1ProtocolFixes() async throws {
         let suite = "sh.zdr.b16.fixes.\(UUID().uuidString)"
@@ -1754,55 +1648,5 @@ struct Build16VoiceNotificationsReleaseAndFixesTests {
         #expect(lowRiskChallenge.allowsRuleGrant == true)
         #expect(lowRiskChallenge.allowsSessionRuleGrant(isCloudSandbox: false) == true)
         #expect(lowRiskChallenge.allowsSessionRuleGrant(isCloudSandbox: true) == false)
-
-        // 7. [P1] HostedAgentStore: refreshIfIdle, transitions cleared on delete & nil agent, biometric ordering
-        let product = HostedAgentProduct(feeEUR: "29", period: "month", model: "hermes")
-        let agent = HostedAgent(id: "ag-b16", name: "Hermes", state: .ready, health: .healthy)
-        let home = HostedAgentHome(agent: agent, product: product, kinds: [], defaultKind: "hermes")
-        let sampleTransitions = [HostedAgentTransition(at: "2026-12-12T00:00:00Z", state: "ready", reason: "ok", health: "healthy")]
-        let hostedTransport = B16MockHostedAgentTransport(home: home, transitions: sampleTransitions)
-        await hostedTransport.setFailNextFetchHome(true)
-
-        let authorizerObserved = B16LockedBox<(authorizing: Bool, resolving: Bool)?>(nil)
-        var storeRef: HostedAgentStore?
-        let hostedStore = HostedAgentStore(
-            transport: hostedTransport,
-            notifier: RecordingHostedAgentNotifier(),
-            approvalAuthorizer: { approval in
-                let auth = storeRef?.isAuthorizingApprovalIDs.contains(approval.id) ?? false
-                let res = storeRef?.resolvingApprovalIDs.contains(approval.id) ?? false
-                authorizerObserved.set((auth, res))
-                return true
-            }
-        )
-        storeRef = hostedStore
-
-        // First start fails with offline error -> refreshIfIdle recovers automatically!
-        await hostedStore.refreshIfIdle()
-        #expect(hostedStore.connection == .offline)
-        await hostedStore.refreshIfIdle()
-        #expect(hostedStore.connection == .ready)
-        #expect(hostedStore.transitions.count == 1)
-
-        // Biometric confirmation runs BEFORE inserting into resolvingApprovalIDs!
-        let approval = HostedAgentApproval(id: "ha-b16", effect: "high", summary: "Restart worker")
-        await hostedStore.resolve(approval, decision: .allow)
-        #expect(authorizerObserved.get()?.authorizing == true)
-        #expect(authorizerObserved.get()?.resolving == false)
-        #expect(hostedStore.isAuthorizingApprovalIDs.isEmpty)
-        #expect(hostedStore.resolvingApprovalIDs.isEmpty)
-        #expect(await hostedTransport.decideApprovalCalls == 1)
-
-        // deleteAgent clears transitions
-        await hostedStore.deleteAgent()
-        #expect(hostedStore.agent == nil)
-        #expect(hostedStore.transitions.isEmpty)
-
-        // refreshAll when home.agent == nil clears stale transitions too
-        hostedStore.applyQAPreviewState(agent: agent, transitions: sampleTransitions)
-        #expect(hostedStore.transitions.count == 1)
-        await hostedTransport.setHome(HostedAgentHome(agent: nil, product: product, kinds: [], defaultKind: "hermes"))
-        await hostedStore.refreshAll()
-        #expect(hostedStore.transitions.isEmpty)
     }
 }

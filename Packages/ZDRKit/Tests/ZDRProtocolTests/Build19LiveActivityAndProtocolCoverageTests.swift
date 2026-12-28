@@ -237,125 +237,6 @@ private final class B19FakeCancelableTask: SpeechTaskCancelable, @unchecked Send
     }
 }
 
-private let b19DefaultProduct = HostedAgentProduct(
-    feeEUR: "0.00",
-    period: "month",
-    model: "zdr-auto"
-)
-
-private final class B19MockHostedTransport: HostedAgentTransport, @unchecked Sendable {
-    private let lock = NSLock()
-    private var homeResponses: [Result<HostedAgentHome, Error>] = []
-    private var messagesResponses: [Result<HostedAgentMessagePage, Error>] = []
-    private var createAgentResponse: Result<HostedAgentHome, Error>?
-    private var turnEvents: [HostedAgentTurnEvent] = []
-    private var turnError: Error?
-
-    func enqueueHomes(_ list: [Result<HostedAgentHome, Error>]) {
-        lock.withLock { homeResponses = list }
-    }
-
-    func enqueueMessages(_ list: [Result<HostedAgentMessagePage, Error>]) {
-        lock.withLock { messagesResponses = list }
-    }
-
-    func setCreateAgentResult(_ result: Result<HostedAgentHome, Error>) {
-        lock.withLock { createAgentResponse = result }
-    }
-
-    func setTurnStream(events: [HostedAgentTurnEvent], error: Error? = nil) {
-        lock.withLock {
-            turnEvents = events
-            turnError = error
-        }
-    }
-
-    func fetchHome() async throws -> HostedAgentHome {
-        let next = lock.withLock { () -> Result<HostedAgentHome, Error>? in
-            homeResponses.isEmpty ? nil : homeResponses.removeFirst()
-        }
-        guard let next else {
-            return HostedAgentHome(agent: nil, product: b19DefaultProduct, kinds: [], defaultKind: "hermes")
-        }
-        return try next.get()
-    }
-
-    func createAgent(name: String, purpose: String) async throws -> HostedAgentHome {
-        if let res = lock.withLock({ createAgentResponse }) {
-            return try res.get()
-        }
-        throw HostedAgentError(kind: .offline, detail: "not configured")
-    }
-
-    func bindConversation(agentID: String) async throws -> HostedAgentConversation {
-        HostedAgentConversation(conversationID: "conv-1")
-    }
-
-    func fetchRuns(agentID: String) async throws -> HostedAgentRunList {
-        HostedAgentRunList(runs: [])
-    }
-
-    func fetchTransitions(agentID: String) async throws -> [HostedAgentTransition] { [] }
-
-    func fetchMessages(conversationID: String, after sequence: Int?) async throws -> HostedAgentMessagePage {
-        let next = lock.withLock { () -> Result<HostedAgentMessagePage, Error>? in
-            messagesResponses.isEmpty ? nil : messagesResponses.removeFirst()
-        }
-        if let next { return try next.get() }
-        return HostedAgentMessagePage(messages: [], hasMore: false)
-    }
-
-    func decideApproval(
-        agentID: String,
-        approvalID: String,
-        decision: HostedAgentApprovalDecision
-    ) async throws -> HostedAgentApproval {
-        HostedAgentApproval(
-            id: approvalID,
-            runID: "run-1",
-            callID: "call-1",
-            tool: "run_command",
-            effect: "local",
-            summary: "echo ok",
-            command: "echo ok",
-            target: "",
-            state: decision == .allow ? .approved : .denied,
-            expiresAt: nil
-        )
-    }
-
-    func setPaused(agentID: String, paused: Bool) async throws -> HostedAgentState {
-        paused ? .paused : .ready
-    }
-
-    func rebuild(agentID: String, note: String) async throws -> HostedAgentHome {
-        try await fetchHome()
-    }
-
-    func deleteAgent(agentID: String) async throws {}
-
-    func turn(
-        agentID: String,
-        conversationID: String,
-        model: String,
-        turnID: String,
-        text: String
-    ) async -> HostedAgentTurnStream {
-        let (events, err) = lock.withLock { (turnEvents, turnError) }
-        let stream = AsyncThrowingStream<HostedAgentTurnEvent, Error> { continuation in
-            for ev in events {
-                continuation.yield(ev)
-            }
-            if let err {
-                continuation.finish(throwing: err)
-            } else {
-                continuation.finish()
-            }
-        }
-        return HostedAgentTurnStream(events: stream, cancellation: {})
-    }
-}
-
 // MARK: - Helpers
 
 private func b19HTTPResponse(
@@ -447,11 +328,11 @@ struct Build19LiveActivityAndProtocolCoverageTests {
             )
             let multiState = ZDRAgentActivityAttributes.ContentState(
                 phase: phase,
-                targetLabel: "Hosted Agent",
+                targetLabel: "Cloud Sandbox",
                 statusVerb: phase.defaultStatusVerb,
                 startedAt: now,
                 completedAt: nil,
-                route: .hostedAgent,
+                route: .session,
                 activeTaskCount: 3
             )
 
@@ -616,14 +497,6 @@ struct Build19LiveActivityAndProtocolCoverageTests {
         coordinator.bannerError = nil
         #expect(!coordinator.hasLiveActivityFailure)
 
-        let failingHostedTransport = B19MockHostedTransport()
-        failingHostedTransport.setCreateAgentResult(.failure(HostedAgentError(kind: .offline, detail: "Host unreachable")))
-        let hostedStore = HostedAgentStore(transport: failingHostedTransport, notifier: NoOpHostedAgentNotifier())
-        coordinator.hostedAgentStoreStorage = hostedStore
-        await hostedStore.createAgent(name: "Test", purpose: "Check")
-        #expect(coordinator.hasLiveActivityFailure)
-        hostedStore.resetForBurn()
-        #expect(!coordinator.hasLiveActivityFailure)
     }
 
     // MARK: 2. ZDRCloudTransport Edge Cases, Retries, Multi-Chunk File Reads, SSE & Mid-Stream Errors
@@ -1045,184 +918,6 @@ struct Build19LiveActivityAndProtocolCoverageTests {
         #expect(coordinator.cloudAuthState == .signedOut)
     }
 
-    // MARK: 4. HostedAgentStore, HostedAgentTransport, HostedAgentModels & Notifications
-
-    @Test("HostedAgentStore lifecycle polling, dropped stream resync, createAgent, HostedAgentTurnFrameDecoder & HTTP bootstrap")
-    @MainActor
-    func hostedAgentStoreAndTransportDeepPaths() async throws {
-        let mockTransport = B19MockHostedTransport()
-        let store = HostedAgentStore(
-            transport: mockTransport,
-            notifier: NoOpHostedAgentNotifier(),
-            sleep: { _ in },
-            approvalDecisionInbox: HostedAgentApprovalDecisionInbox(defaults: nil)
-        )
-
-        let provAgent = HostedAgent(id: "ag-1", name: "Builder", purpose: "code", state: .starting, kind: "dev")
-        let readyAgent = HostedAgent(id: "ag-2", name: "Builder 2", purpose: "code", state: .ready, kind: "dev")
-        let homeProv = HostedAgentHome(agent: provAgent, product: b19DefaultProduct, kinds: [], defaultKind: "dev")
-        let homeReady = HostedAgentHome(agent: readyAgent, product: b19DefaultProduct, kinds: [], defaultKind: "dev")
-        let homeEmpty = HostedAgentHome(agent: nil, product: b19DefaultProduct, kinds: [], defaultKind: "dev")
-
-        // 1. Initial load enters starting -> lifecycle polling transitions to different ready agent ID -> resets & refreshes
-        mockTransport.enqueueHomes([
-            .success(homeProv),
-            .failure(HostedAgentError(kind: .offline, detail: "transient")),
-            .success(homeReady),
-            .success(homeReady)
-        ])
-        await store.start()
-        for _ in 0..<25 where store.agent?.id != "ag-2" {
-            try? await Task.sleep(nanoseconds: 10_000_000)
-        }
-        #expect(store.agent?.id == "ag-2")
-
-        // 2. Dropped turn stream triggers resyncAfterDroppedStream (1st attempt retryable error, 2nd succeeds!)
-        mockTransport.setTurnStream(
-            events: [.text("partial reply")],
-            error: HostedAgentError(kind: .streamClosed, detail: "stream dropped")
-        )
-        mockTransport.enqueueMessages([
-            .failure(HostedAgentError(kind: .offline, detail: "still reconnecting")),
-            .success(HostedAgentMessagePage(
-                messages: [HostedAgentMessage(id: "srv-1", sequence: 1, role: .assistant, text: "authoritative reply", state: .completed)],
-                hasMore: false
-            ))
-        ])
-        store.draft = "hello agent"
-        await store.send()
-        #expect(store.connection == .ready)
-        #expect(store.messages.contains(where: { $0.text == "authoritative reply" }))
-
-        // 3. Dropped stream where all 3 resync attempts fail -> falls back to .offline
-        mockTransport.setTurnStream(
-            events: [.text("partial 2")],
-            error: HostedAgentError(kind: .streamClosed, detail: "dropped again")
-        )
-        mockTransport.enqueueMessages([
-            .failure(HostedAgentError(kind: .offline, detail: "e1")),
-            .failure(HostedAgentError(kind: .offline, detail: "e2")),
-            .failure(HostedAgentError(kind: .offline, detail: "e3"))
-        ])
-        store.draft = "hello again"
-        await store.send()
-        #expect(store.connection == .offline)
-
-        // 4. Agent disappears during lifecycle poll -> clears transitions & stops polling
-        mockTransport.enqueueHomes([.success(homeProv), .success(homeEmpty)])
-        await store.refreshAll()
-        for _ in 0..<25 where store.agent != nil {
-            try? await Task.sleep(nanoseconds: 10_000_000)
-        }
-        #expect(store.agent == nil)
-
-        // 5. Account suspended error during lifecycle poll -> stops polling & records error
-        mockTransport.enqueueHomes([
-            .success(homeProv),
-            .failure(HostedAgentError(kind: .forbidden, code: "account_suspended", detail: "suspended"))
-        ])
-        await store.refreshAll()
-        for _ in 0..<25 where store.lastError == nil {
-            try? await Task.sleep(nanoseconds: 10_000_000)
-        }
-        #expect(store.lastError != nil || store.connection != .connecting)
-
-        // 6. createAgent success and error + refreshIfIdle
-        mockTransport.setCreateAgentResult(.success(homeReady))
-        await store.createAgent(name: "New", purpose: "Build")
-        #expect(store.agent?.id == "ag-2")
-
-        mockTransport.setCreateAgentResult(.failure(HostedAgentError(kind: .offline, detail: "down")))
-        await store.createAgent(name: "Fail", purpose: "Test")
-        #expect(store.lastError != nil)
-        await store.refreshIfIdle()
-
-        // 7. HostedAgentTurnFrameDecoder fallback/default fields across all event variants
-        let framePayloads = [
-            "{\"error\":{}}",
-            "{\"type\":\"settled\"}",
-            "{\"type\":\"notice\"}",
-            "{\"type\":\"agent_event\",\"event\":{}}",
-            "{\"type\":\"agent_event\",\"event_type\":\"approval_required\",\"event\":{\"approval_id\":\"ap-1\"}}",
-            "{\"type\":\"agent_event\",\"event_type\":\"approval_required\",\"event\":{}}",
-            "{\"type\":\"agent_event\"}",
-            "{\"usage\":{}}",
-            "{\"type\":\"future_type\"}",
-            "[]",
-            "{\"choices\":[{\"delta\":{\"reasoning_content\":\"hmm\"}}]}"
-        ]
-        for json in framePayloads {
-            _ = HostedAgentTurnFrameDecoder.event(for: HostedAgentSSEFrame(event: "", data: json))
-        }
-
-        // 8. NoOpHostedAgentNotifier
-        let noop = NoOpHostedAgentNotifier()
-        #expect(await noop.requestAuthorization() == false)
-        await noop.deliver(
-            HostedAgentNotification(
-                id: "n1",
-                kind: .runCompleted,
-                title: "Done",
-                body: "Ready",
-                agentID: "ag-1"
-            )
-        )
-
-        // 9. HostedAgentHTTPTransport.bootstrapSession CSRF 403 retry -> 200, 404, 405, URLError & resetSessionForBurn
-        let httpID = "b19-ha-http-\(UUID().uuidString)"
-        let csrfStep = OSAllocatedUnfairLock(initialState: 0)
-        B19URLProtocol.register(id: httpID) { req in
-            let url = req.url!
-            if url.path.hasSuffix("/api/auth/session") {
-                let n = csrfStep.withLock { c -> Int in c += 1; return c }
-                if n == 1 {
-                    return .single(b19HTTPResponse(url: url, status: 403, headers: ["Set-Cookie": "__Host-rd_csrf=tok123; Path=/"]), Data())
-                }
-                if n == 2 {
-                    return .single(b19HTTPResponse(url: url, status: 200, headers: ["Set-Cookie": "__Host-rd_session=sess1; Path=/"]), Data("{}".utf8))
-                }
-                if n == 3 {
-                    return .single(b19HTTPResponse(url: url, status: 403, headers: ["Set-Cookie": "__Host-rd_csrf=tok456; Path=/"]), Data())
-                }
-                if n == 4 {
-                    return .single(b19HTTPResponse(url: url, status: 404), Data())
-                }
-                if n == 5 {
-                    return .single(b19HTTPResponse(url: url, status: 405), Data())
-                }
-                throw URLError(.notConnectedToInternet)
-            }
-            return .single(b19HTTPResponse(url: url, status: 200, headers: ["Content-Type": "application/json"]), Data("{\"accounts\":[{\"id\":\"acct-1\"}]}".utf8))
-        }
-        defer { B19URLProtocol.unregister(id: httpID) }
-
-        let httpSession = B19URLProtocol.makeSession(handlerID: httpID)
-        let httpTransport = try HostedAgentHTTPTransport(
-            apiOrigin: URL(string: "http://127.0.0.1:18884")!,
-            accountID: "",
-            apiKey: "zdr_test_key_1234567890abcdef",
-            session: httpSession,
-            allowLoopbackForTesting: true
-        )
-        try await httpTransport.bootstrapSession(force: true) // 403 -> retry 200
-        try await httpTransport.bootstrapSession(force: false) // already established fast path
-        try await httpTransport.bootstrapSession(force: true) // 403 -> retry 404
-        try await httpTransport.bootstrapSession(force: true) // 405
-        await #expect(throws: HostedAgentError.self) {
-            try await httpTransport.bootstrapSession(force: true) // URLError -> offline
-        }
-        await httpTransport.resetSessionForBurn()
-
-        // 10. ZDRNotificationAuthorizationState all cases
-        #if canImport(UserNotifications)
-        #expect(ZDRNotificationAuthorizationState.from(.authorized) == .authorized)
-        #expect(ZDRNotificationAuthorizationState.from(.denied) == .denied)
-        #expect(ZDRNotificationAuthorizationState.from(.notDetermined) == .notDetermined)
-        #expect(ZDRNotificationAuthorizationState.from(.provisional) == .provisional)
-        #expect(ZDRNotificationAuthorizationState.from(.ephemeral) == .provisional)
-        #endif
-    }
-
     // MARK: 5. WireTypes, DeviceActions, Voice Helpers, Bonjour, Image, Transport & Release Policy
 
     @Test("WireTypes, ZDRDeviceActionParser, CancelableSpeechTaskBox, Bonjour, Image, Transport & ReleasePolicy edge cases")
@@ -1301,12 +996,6 @@ struct Build19LiveActivityAndProtocolCoverageTests {
         _ = try dec.decode(TranscriptItem.self, from: Data("{\"kind\":\"notice\"}".utf8))
         _ = try dec.decode(TranscriptItem.self, from: Data("{\"kind\":\"error\"}".utf8))
         _ = try dec.decode(TranscriptItem.self, from: Data("{\"kind\":\"future_kind\"}".utf8))
-
-        // HostedAgentModels minimal JSON defaults
-        _ = try dec.decode(HostedAgentApproval.self, from: Data("{\"id\":\"a1\"}".utf8))
-        _ = try dec.decode(HostedAgentApproval.self, from: Data("{\"approval_id\":\"a2\"}".utf8))
-        _ = try dec.decode(HostedAgentMessage.self, from: Data("{\"id\":\"m1\"}".utf8))
-        _ = try dec.decode(HostedAgentMessage.self, from: Data("{}".utf8))
 
         // ZDRDeviceActionParser fence & proposal edge cases
         let complexMarkdown = """

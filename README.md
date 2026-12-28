@@ -9,7 +9,7 @@ Native SwiftUI iOS 26+ private AI chat, remote harness companion, and Cloud Sand
 - **Secure remote harness control:** Discover and pair `zdr-cli` / `zdr-desktop` computers over Bonjour, LAN/Tailscale WebSocket, or blind relay using the existing `zdr-remote/v1` protocol. Scanning or pasting the signed invitation leads to one clear **Pair <computer name>** confirmation with the verification code visible, then **Paired with <computer name>**. Paired computers can be revoked from Settings.
 - **Cloud Sandboxes:** Create and inspect Cloud Sandboxes and active running sessions.
 - **Account Hub, Live Activities, Voice & Attachments:** Account usage and balances, Live Activities / Dynamic Island progress for active work, on-device multilingual dictation, markdown/code/diff rendering, generated images, and device actions.
-- **Retired surfaces (Builds 28-29):** the hosted Agent surface and the legacy native admin console are gone. Retired hosted Agent views/files and the native `AdminStore`/`AdminTransport`/passkey/MFA console stack were removed in Build 29; the underlying hosted-agent protocol models remain in `ZDRKit` for source compatibility and are not reachable from the app.
+- **Retired surfaces (Builds 28-30):** the hosted Agent surface and the legacy native admin console are gone. Retired hosted Agent views/files were removed in Build 28-29 and the remaining protocol stack (`HostedAgentModels`/`Notifier`/`Store`/`Transport`, approval inbox, QA scene and Live Activity fields) was removed in Build 30. The native `AdminStore`/`AdminTransport`/passkey/MFA console stack was removed in Build 29. Nothing hosted-Agent-related remains in the app or `ZDRKit`.
 - **Admin access:** owner/admin accounts open the web admin console at <https://zdr.sh/admin> from **Settings → Open admin console** in SFSafariViewController. Admin sale, deposit and plan alerts register through the signed-in account session (`POST /v1/admin/push/devices`) with account API key Bearer auth, independent of the removed legacy console. Passkey sign-in, normal account auth, notification handling and account-session push registration remain.
 - **Optional error reports:** error reporting is off by default and always user-controlled. When enabled in Settings, the app sends error-only OTLP/HTTP JSON logs to `https://otel.zdr.sh/v1/logs` (resource attrs service/os/host/environment, scope `zdr.error-reporting`, severity ERROR, only `error.type` and `error.category`). No prompts, replies, user/device/account IDs, context maps, metrics, crash sentries or MetricKit paths are collected, and beta/account policy can never force it on. See `ZDRErrorReporting.swift`.
 
@@ -67,6 +67,7 @@ zdr-ios/
     ├── AUDIT-2026-12-19-build26.md     # Build 26 hosted zdrAgent integration & E2E verification
     ├── release-notes/0.1.0-28.md       # Build 28 Harness Refresh notes
     ├── release-notes/0.1.0-29.md       # Build 29 cleanup, web admin and optional error reports
+    ├── release-notes/0.1.0-30.md       # Build 30 final hosted Agent protocol cleanup
     ├── APP-REVIEW-NOTES.md             # App Review walkthrough, demo access and privacy summary
     ├── DESIGN.md, SECURITY.md, RFC-zdr-remote-v1.md
 ```
@@ -129,7 +130,7 @@ scripts/release.sh
 scripts/release.sh --upload --publish --wait
 
 # Verify the public TestFlight join link and whether a build is in the external group
-scripts/asc.py public-link --version 29
+scripts/asc.py public-link --version 30
 ```
 
 The current external **ZDR Beta** public link is
@@ -154,6 +155,7 @@ identity, profiles, and App Store Connect key are local.
 - [Build 26 hosted zdrAgent integration, memory scoping and E2E verification](docs/AUDIT-2026-12-19-build26.md)
 - [Build 28 release notes: Harness Refresh](docs/release-notes/0.1.0-28.md)
 - [Build 29 release notes: cleanup, web admin and optional error reports](docs/release-notes/0.1.0-29.md)
+- [Build 30 release notes: final hosted Agent protocol cleanup](docs/release-notes/0.1.0-30.md)
 - [App Review notes and demo access](docs/APP-REVIEW-NOTES.md)
 - [Design specification](docs/DESIGN.md)
 - [Security & zero-retention architecture](docs/SECURITY.md)

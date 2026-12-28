@@ -159,113 +159,6 @@ private final class B17MockBiometricGate: BiometricAuthenticating, @unchecked Se
     }
 }
 
-private actor B17MockHostedAgentTransport: HostedAgentTransport {
-    var home: HostedAgentHome
-    var pagesByAfter: [Int: HostedAgentMessagePage] = [:]
-    var fetchMessagesCalls = 0
-    var fetchMessagesErrors: [Error] = []
-    var fetchHomeResponses: [Result<HostedAgentHome, Error>] = []
-    var bindDelayNs: UInt64 = 0
-    var createDelayNs: UInt64 = 0
-    var pauseDelayNs: UInt64 = 0
-    var rebuildDelayNs: UInt64 = 0
-    var deleteDelayNs: UInt64 = 0
-    var decideDelayNs: UInt64 = 0
-    var turnEvents: [HostedAgentTurnEvent] = [.text("Hello"), .done]
-    var failStreamClosed = false
-
-    init(home: HostedAgentHome) {
-        self.home = home
-    }
-
-    func setFetchHomeResponses(_ list: [Result<HostedAgentHome, Error>]) { fetchHomeResponses = list }
-    func setPages(_ map: [Int: HostedAgentMessagePage]) { pagesByAfter = map }
-    func setFetchMessagesErrors(_ list: [Error]) { fetchMessagesErrors = list }
-    func setDelays(bind: UInt64 = 0, create: UInt64 = 0, pause: UInt64 = 0, rebuild: UInt64 = 0, delete: UInt64 = 0, decide: UInt64 = 0) {
-        bindDelayNs = bind
-        createDelayNs = create
-        pauseDelayNs = pause
-        rebuildDelayNs = rebuild
-        deleteDelayNs = delete
-        decideDelayNs = decide
-    }
-    func setFailStreamClosed(_ fail: Bool) { failStreamClosed = fail }
-    func setHome(_ newHome: HostedAgentHome) { home = newHome }
-    func currentFetchMessagesCalls() -> Int { fetchMessagesCalls }
-
-    func fetchHome() async throws -> HostedAgentHome {
-        if !fetchHomeResponses.isEmpty {
-            return try fetchHomeResponses.removeFirst().get()
-        }
-        return home
-    }
-
-    func createAgent(name: String, purpose: String) async throws -> HostedAgentHome {
-        if createDelayNs > 0 { try await Task.sleep(nanoseconds: createDelayNs) }
-        return home
-    }
-
-    func bindConversation(agentID: String) async throws -> HostedAgentConversation {
-        if bindDelayNs > 0 { try await Task.sleep(nanoseconds: bindDelayNs) }
-        return HostedAgentConversation(conversationID: home.agent?.conversationID ?? "conv-\(agentID)")
-    }
-
-    func fetchRuns(agentID: String) async throws -> HostedAgentRunList {
-        HostedAgentRunList(runs: [], nextBefore: nil)
-    }
-
-    func fetchTransitions(agentID: String) async throws -> [HostedAgentTransition] { [] }
-
-    func fetchMessages(conversationID: String, after sequence: Int?) async throws -> HostedAgentMessagePage {
-        fetchMessagesCalls += 1
-        if !fetchMessagesErrors.isEmpty {
-            throw fetchMessagesErrors.removeFirst()
-        }
-        let key = sequence ?? 0
-        return pagesByAfter[key] ?? HostedAgentMessagePage(messages: [], hasMore: false)
-    }
-
-    func decideApproval(agentID: String, approvalID: String, decision: HostedAgentApprovalDecision) async throws -> HostedAgentApproval {
-        if decideDelayNs > 0 { try await Task.sleep(nanoseconds: decideDelayNs) }
-        return HostedAgentApproval(id: approvalID, state: decision == .deny ? .denied : .approved)
-    }
-
-    func setPaused(agentID: String, paused: Bool) async throws -> HostedAgentState {
-        if pauseDelayNs > 0 { try await Task.sleep(nanoseconds: pauseDelayNs) }
-        return paused ? .paused : .ready
-    }
-
-    func rebuild(agentID: String, note: String) async throws -> HostedAgentHome {
-        if rebuildDelayNs > 0 { try await Task.sleep(nanoseconds: rebuildDelayNs) }
-        return home
-    }
-
-    func deleteAgent(agentID: String) async throws {
-        if deleteDelayNs > 0 { try await Task.sleep(nanoseconds: deleteDelayNs) }
-    }
-
-    func turn(agentID: String, conversationID: String, model: String, turnID: String, text: String) async -> HostedAgentTurnStream {
-        let (stream, cont) = AsyncThrowingStream<HostedAgentTurnEvent, Error>.makeStream()
-        let shouldFail = failStreamClosed
-        let events = turnEvents
-        let task = Task {
-            if shouldFail {
-                cont.yield(.text("Partial"))
-                cont.finish(throwing: HostedAgentError(kind: .streamClosed, detail: "eof"))
-            } else {
-                for ev in events {
-                    cont.yield(ev)
-                }
-                cont.finish()
-            }
-        }
-        return HostedAgentTurnStream(events: stream) {
-            task.cancel()
-            cont.finish()
-        }
-    }
-}
-
 private final class B17MockVoiceBackend: VoiceDictationBackend, @unchecked Sendable {
     private struct State {
         var tearDownCalls = 0
@@ -730,7 +623,7 @@ struct Build17AuditFixesTests {
 
     // MARK: - 4. Coordinator P0/P1 Races, Approvals, Auth, Updates & Hosted Agent Wiring
 
-    @Test("Coordinator handles duplicate keys, approval re-entrancy, workbench activeTurn reset, 401/signOut races, clock-backward updates, and hosted agent biometrics")
+    @Test("Coordinator handles duplicate keys, approval re-entrancy, workbench activeTurn reset, 401/signOut races, and clock-backward updates")
     @MainActor
     func coordinatorRacesAndSecurityFixes() async throws {
         let suite = "sh.zdr.b17.coord.\(UUID().uuidString)"
@@ -851,31 +744,6 @@ struct Build17AuditFixesTests {
         clockBox.withLock { $0 = Date(timeIntervalSince1970: 1_800_000_000 - 7200) }
         await coord.checkForAppUpdates(force: false)
         #expect(releaseFetchCalls.withLock { $0 } == 2)
-
-        // 6. HostedAgentStore biometrics: .low/.medium bypass Face ID, .high requires when enabled, .critical always requires
-        let bioGateHosted = B17MockBiometricGate(shouldApprove: true, delayNs: 0)
-        let hostedCoord = HarnessCoordinator(
-            keychain: InMemoryKeychainStorage(),
-            userDefaults: defaults,
-            biometricGate: bioGateHosted,
-            allowLoopbackForTesting: true
-        )
-        hostedCoord.requireBiometricsForHighRisk = true
-        hostedCoord.applyQAScene(.hostedAgent)
-        let qaStore = hostedCoord.hostedAgentStore()
-        let lowApproval = HostedAgentApproval(id: "ap-low", effect: "read", summary: "Read note", state: .pending)
-        let medApproval = HostedAgentApproval(id: "ap-med", effect: "write", summary: "Edit note", state: .pending)
-        let highApproval = HostedAgentApproval(id: "ap-high", effect: "execute", summary: "Push code", state: .pending)
-
-        await qaStore.resolve(lowApproval, decision: .allow)
-        #expect(bioGateHosted.callCount == 0)
-        await qaStore.resolve(medApproval, decision: .allow)
-        #expect(bioGateHosted.callCount == 0)
-        await qaStore.resolve(highApproval, decision: .allow)
-        #expect(bioGateHosted.callCount == 1)
-        hostedCoord.requireBiometricsForHighRisk = false
-        await qaStore.resolve(highApproval, decision: .allow)
-        #expect(bioGateHosted.callCount == 1)
     }
 
     // MARK: - 5. Cloud Transport SSE Error / Truncation, Exec Poll Timeout, Chunked Timeout & Release Fetcher Deinit
@@ -971,162 +839,6 @@ struct Build17AuditFixesTests {
         #expect(weakFetcher == nil)
     }
 
-    // MARK: - 6. HostedAgentStore & HostedAgentHTTPTransport Fixes
-
-    @Test("HostedAgentStore enforces burnGeneration, statusSummary precedence, pagination, 3-attempt bounded resync, lifecycle 401 stop, and single notification auth")
-    @MainActor
-    func hostedAgentStoreAndTransportFixes() async throws {
-        let product = HostedAgentProduct(feeEUR: "20.00", period: "month", model: "hermes")
-        let agent = HostedAgent(id: "ag-1", name: "Atlas", state: .ready, conversationID: "c1", health: .healthy)
-        let home = HostedAgentHome(agent: agent, product: product, kinds: [], defaultKind: "hermes")
-        let transport = B17MockHostedAgentTransport(home: home)
-
-        // 1. Paginated loadHistory loads multiple pages while hasMore == true (bounded to max 5 pages)
-        await transport.setPages([
-            0: HostedAgentMessagePage(
-                messages: [HostedAgentMessage(id: "m1", sequence: 1, role: .user, text: "Page 1")],
-                hasMore: true
-            ),
-            1: HostedAgentMessagePage(
-                messages: [HostedAgentMessage(id: "m2", sequence: 2, role: .assistant, text: "Page 2")],
-                hasMore: false
-            )
-        ])
-        let sleepRecorder = OSAllocatedUnfairLock<[TimeInterval]>(initialState: [])
-        let notifier = RecordingHostedAgentNotifier(granted: true)
-        let store = HostedAgentStore(
-            transport: transport,
-            notifier: notifier,
-            sleep: { sec in sleepRecorder.withLock { $0.append(sec) } }
-        )
-        await store.start()
-        #expect(store.messages.map(\.id) == ["m1", "m2"])
-
-        // 2. requestNotificationAuthorization does NOT double-fire via didSet
-        await store.requestNotificationAuthorization()
-        #expect(await notifier.authorizationRequests == 1)
-
-        // 3. statusSummary precedence: connection errors & health == .notAnswering beat "Ready"
-        var unhealthyHome = home
-        unhealthyHome.agent?.health = .notAnswering
-        await transport.setHome(unhealthyHome)
-        await store.refreshAll()
-        #expect(store.statusSummary == "Needs attention")
-
-        // 4. Changing agent.id in refreshAll clears stale conversationID & messages
-        let agent2 = HostedAgent(id: "ag-2", name: "Nova", state: .ready, conversationID: "c2", health: .healthy)
-        await transport.setHome(HostedAgentHome(agent: agent2, product: product, kinds: [], defaultKind: "hermes"))
-        await transport.setPages([
-            0: HostedAgentMessagePage(
-                messages: [HostedAgentMessage(id: "m-new", sequence: 1, role: .assistant, text: "Fresh")],
-                hasMore: false
-            )
-        ])
-        await store.refreshAll()
-        #expect(store.conversationID == "c2")
-        #expect(store.messages.map(\.id) == ["m-new"])
-
-        // 5. resyncAfterDroppedStream uses maxAttempts: 1 -> bounded to 3 fetchMessages attempts (not 15!)
-        let beforeResyncCalls = await transport.currentFetchMessagesCalls()
-        await transport.setFailStreamClosed(true)
-        await transport.setFetchMessagesErrors(Array(repeating: HostedAgentError(kind: .offline), count: 10))
-        store.draft = "Drop me"
-        await store.send()
-        let resyncAttempts = (await transport.currentFetchMessagesCalls()) - beforeResyncCalls
-        #expect(resyncAttempts == 3)
-        #expect(store.connection == .offline)
-        #expect(store.statusSummary == "Offline")
-
-        // 6. stopTurn() while still inside bindConversation (turnStream == nil) cancels cleanly
-        await transport.setFailStreamClosed(false)
-        await transport.setDelays(bind: 300_000_000)
-        store.resetForBurn()
-        let freshStore = HostedAgentStore(
-            transport: transport,
-            notifier: RecordingHostedAgentNotifier(),
-            sleep: { _ in }
-        )
-        await transport.setFetchMessagesErrors([])
-        freshStore.applyQAPreviewState(agent: HostedAgent(id: "ag-3", name: "Fast", state: .ready, health: .healthy))
-        // conversationID is nil so send() will suspend inside bindConversation before turnStream is created
-        freshStore.draft = "Stop during bind"
-        let sendTask = Task { await freshStore.send() }
-        while !freshStore.isStreaming {
-            try? await Task.sleep(nanoseconds: 5_000_000)
-        }
-        await freshStore.stopTurn()
-        await sendTask.value
-        #expect(freshStore.messages.last?.state == .stopped)
-
-        // 7. burnGeneration guard drops in-flight setPaused/createAgent/rebuild/deleteAgent/resolve after burn!
-        await transport.setDelays(bind: 0, create: 80_000_000, pause: 80_000_000)
-        let burnStore = HostedAgentStore(transport: transport, notifier: RecordingHostedAgentNotifier(), sleep: { _ in })
-        burnStore.applyQAPreviewState(agent: agent)
-        let pauseTask = Task { await burnStore.setPaused(true) }
-        try? await Task.sleep(nanoseconds: 15_000_000)
-        burnStore.resetForBurn()
-        await pauseTask.value
-        #expect(burnStore.agent == nil)
-        #expect(burnStore.connection == .signedOut)
-
-        // 8. HostedAgentHTTPTransport 401 re-bootstrap on non-home route + fresh in-memory CSRF precedence
-        let haHost = "b17-ha-\(UUID().uuidString.lowercased()).zdr.test"
-        defer { B17MockURLProtocol.unregister(host: haHost) }
-        let haState = OSAllocatedUnfairLock<(bootstrapCalls: Int, runsCalls: Int, seenCSRF: String?)>(initialState: (0, 0, nil))
-
-        B17MockURLProtocol.register(host: haHost) { req in
-            let url = req.url!
-            if url.path == "/api/auth/session" {
-                haState.withLock { $0.bootstrapCalls += 1 }
-                let resp = HTTPURLResponse(
-                    url: url,
-                    statusCode: 200,
-                    httpVersion: "HTTP/1.1",
-                    headerFields: [
-                        "Set-Cookie": "__Host-rd_session=fresh-sess; Path=/; HttpOnly; Secure, __Host-rd_csrf=fresh-csrf-token; Path=/; Secure"
-                    ]
-                )!
-                return (resp, Data("{}".utf8))
-            }
-            if url.path == "/api/agents/ag-1/runs" {
-                let count = haState.withLock { s -> Int in
-                    s.runsCalls += 1
-                    return s.runsCalls
-                }
-                if count == 1 {
-                    let resp = HTTPURLResponse(url: url, statusCode: 401, httpVersion: "HTTP/1.1", headerFields: nil)!
-                    return (resp, Data("{\"error\":{\"code\":\"unauthorized\",\"message\":\"expired\"}}".utf8))
-                }
-                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
-                return (resp, Data("{\"runs\":[]}".utf8))
-            }
-            if url.path == "/api/agents/ag-1/pause" {
-                haState.withLock { $0.seenCSRF = req.value(forHTTPHeaderField: HostedAgentHTTPTransport.csrfHeaderName) }
-                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
-                return (resp, Data("{\"state\":\"paused\"}".utf8))
-            }
-            let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
-            return (resp, Data("[]".utf8))
-        }
-
-        let haSession = ZDRURLSessionFactory.makeEphemeralTLS13Session(protocolClasses: [B17MockURLProtocol.self])
-        defer { haSession.invalidateAndCancel() }
-        let haTransport = try HostedAgentHTTPTransport(
-            apiOrigin: URL(string: "https://\(haHost)")!,
-            accountID: "acc-1",
-            apiKey: "zdr_b17_ha_key_0123456789ab",
-            session: haSession
-        )
-        let runs = try await haTransport.fetchRuns(agentID: "ag-1")
-        #expect(runs.runs.isEmpty)
-        let pausedState = try await haTransport.setPaused(agentID: "ag-1", paused: true)
-        #expect(pausedState == .paused)
-        let haSnap = haState.withLock { $0 }
-        #expect(haSnap.bootstrapCalls == 1)
-        #expect(haSnap.runsCalls == 2)
-        #expect(haSnap.seenCSRF == "fresh-csrf-token")
-    }
-
     // MARK: - 7. Voice Dictation Fixes (Normalization, Route Change, Token-Gated Teardown, Async Options)
 
     @Test("OnDeviceVoiceDictation avoids numeric normalization splits, handles route disconnect, token-gates teardown, and loads options async")
@@ -1200,75 +912,24 @@ struct Build17AuditFixesTests {
         )
         #expect(options.count == 2)
 
-        // 5. ZDRNotificationCategoryRegistry registers the 5 general categories.
-        // The hosted Agent approval and run categories were retired.
+        // 5. ZDRNotificationCategoryRegistry registers only the 5 general categories.
         let allCategories = ZDRNotificationCategoryRegistry.allCategories()
         #expect(allCategories.count == 5)
         #expect(allCategories.contains(where: { $0.identifier == ZDRNotificationCategory.admin }))
-        #expect(!allCategories.contains(where: { $0.identifier == LocalHostedAgentNotifier.approvalCategory }))
-        #expect(!allCategories.contains(where: { $0.identifier == LocalHostedAgentNotifier.runCategory }))
+        #expect(!allCategories.contains(where: { $0.identifier == "sh.zdr.approval.hosted" }))
+        #expect(!allCategories.contains(where: { $0.identifier == "sh.zdr.run.hosted" }))
         #expect(allCategories.contains(where: { $0.identifier == ZDRNotificationCategory.reply }))
         #expect(allCategories.contains(where: { $0.identifier == ZDRNotificationCategory.image }))
         #expect(allCategories.contains(where: { $0.identifier == ZDRNotificationCategory.approval }))
         #expect(allCategories.contains(where: { $0.identifier == ZDRNotificationCategory.update }))
     }
 
-    // MARK: - 8. HostedAgent Lifecycle Polling, Sandbox SSE Cancellation, Workbench Reset & Multi-Byte Tail Bound
+    // MARK: - 8. Sandbox SSE Cancellation, Workbench Reset & Multi-Byte Tail Bound
 
-    @Test("HostedAgentStore lifecycle poll stops on 401 and refreshes on ready; sandbox SSE subscriptions cancel on sign-out/burn; fetchModels rethrows CancellationError")
+    @Test("sandbox SSE subscriptions cancel on sign-out/burn; fetchModels rethrows CancellationError; workbench snapshot resets stuck generation")
     @MainActor
-    func lifecyclePollSandboxSubscriptionAndCancellationFixes() async throws {
-        // 1. HostedAgentStore pollLifecycleOnce: .starting -> .ready triggers refreshAll; 401 stops polling & signs out
-        let product = HostedAgentProduct(feeEUR: "20.00", period: "month", model: "hermes")
-        let startingAgent = HostedAgent(id: "ag-boot", name: "Boot", state: .starting, conversationID: "c-boot", health: .healthy)
-        let readyAgent = HostedAgent(id: "ag-boot", name: "Boot", state: .ready, conversationID: "c-boot", health: .healthy)
-        let startingHome = HostedAgentHome(agent: startingAgent, product: product, kinds: [], defaultKind: "hermes")
-        let readyHome = HostedAgentHome(agent: readyAgent, product: product, kinds: [], defaultKind: "hermes")
-
-        let pollTransport = B17MockHostedAgentTransport(home: startingHome)
-        await pollTransport.setFetchHomeResponses([
-            .success(startingHome),
-            .success(readyHome),
-            .success(readyHome),
-        ])
-        await pollTransport.setPages([
-            0: HostedAgentMessagePage(
-                messages: [HostedAgentMessage(id: "m-ready", sequence: 1, role: .assistant, text: "Ready now")],
-                hasMore: false
-            )
-        ])
-        let pollStore = HostedAgentStore(
-            transport: pollTransport,
-            notifier: RecordingHostedAgentNotifier(),
-            sleep: { _ in try await Task.sleep(nanoseconds: 5_000_000) }
-        )
-        await pollStore.start()
-        let readyDeadline = Date().addingTimeInterval(3.0)
-        while pollStore.agent?.state != .ready && Date() < readyDeadline {
-            try? await Task.sleep(nanoseconds: 10_000_000)
-        }
-        #expect(pollStore.agent?.state == .ready)
-        #expect(pollStore.messages.contains(where: { $0.id == "m-ready" }))
-
-        // Provisioning poll hitting 401 transitions to .signedOut & stops polling
-        let authTransport = B17MockHostedAgentTransport(home: startingHome)
-        await authTransport.setFetchHomeResponses([
-            .success(startingHome),
-            .failure(HostedAgentError(kind: .notSignedIn, status: 401)),
-        ])
-        let authStore = HostedAgentStore(
-            transport: authTransport,
-            notifier: RecordingHostedAgentNotifier(),
-            sleep: { _ in try await Task.sleep(nanoseconds: 5_000_000) }
-        )
-        await authStore.start()
-        let signOutDeadline = Date().addingTimeInterval(3.0)
-        while authStore.connection != .signedOut && Date() < signOutDeadline {
-            try? await Task.sleep(nanoseconds: 10_000_000)
-        }
-        #expect(authStore.connection == .signedOut)
-
-        // 2. ZDRCloudTransport.fetchModels rethrows CancellationError instead of swallowing into builtinModels
+    func sandboxSubscriptionAndCancellationFixes() async throws {
+        // 1. ZDRCloudTransport.fetchModels rethrows CancellationError instead of swallowing into builtinModels
         let cancelHost = "b17-cancel-\(UUID().uuidString.lowercased()).zdr.test"
         defer { B17MockURLProtocol.unregister(host: cancelHost) }
         B17MockURLProtocol.registerDelayed(host: cancelHost) { req in

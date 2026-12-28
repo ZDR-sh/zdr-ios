@@ -321,42 +321,22 @@ struct Build20AppAuditAndCoverageTests {
         _ = await explicitDeliverer.authorizationStatus()
         await explicitDeliverer.removeAllDeliveredAndPending()
 
-        let hostedNotifier = LocalHostedAgentNotifier(center: .current())
-        _ = hostedNotifier
-        LocalHostedAgentNotifier.registerCategories(center: .current())
-
-        // Retired hosted Agent notification actions are inert; general routes still deliver.
+        // Retired hosted Agent route values no longer parse; general routes still deliver.
         let router = ZDRNotificationRouter()
         let nc = NotificationCenter()
         let routeCount = OSAllocatedUnfairLock(initialState: 0)
-        let decisionCount = OSAllocatedUnfairLock(initialState: 0)
         let obs1 = nc.addObserver(forName: ZDRNotificationRouter.routeNotification, object: nil, queue: nil) { _ in
             routeCount.withLock { $0 += 1 }
         }
-        let obs2 = nc.addObserver(forName: HostedAgentNotificationAction.decisionNotification, object: nil, queue: nil) { _ in
-            decisionCount.withLock { $0 += 1 }
-        }
         defer {
             nc.removeObserver(obs1)
-            nc.removeObserver(obs2)
         }
 
-        router.isAppLockedProvider = { true }
         router.handleNotificationResponse(
-            actionIdentifier: HostedAgentNotificationAction.allow,
-            userInfo: [
-                HostedAgentNotificationAction.approvalIDKey: "ap-retired",
-                HostedAgentNotificationAction.kindKey: HostedAgentNotification.Kind.approvalRequested.rawValue,
-            ],
+            actionIdentifier: UNNotificationDefaultActionIdentifier,
+            userInfo: [ZDRNotificationCategory.routeKey: "hosted_agent"],
             notificationCenter: nc
         )
-        router.isAppLockedProvider = { false }
-        router.handleNotificationResponse(
-            actionIdentifier: HostedAgentNotificationAction.allow,
-            userInfo: [HostedAgentNotificationAction.approvalIDKey: "ap-retired"],
-            notificationCenter: nc
-        )
-        #expect(decisionCount.withLock { $0 } == 0)
         #expect(routeCount.withLock { $0 } == 0)
 
         router.handleNotificationResponse(
@@ -810,7 +790,6 @@ struct Build20AppAuditAndCoverageTests {
             .settings,
             .cloudSandboxDetail(boxID: boxID),
             .createCloudSandbox,
-            .hostedAgent,
             .accountHub,
         ]
         for sheet in sheetCases {
@@ -1672,7 +1651,7 @@ struct Build21App99CoverageTests {
         try? await Task.sleep(for: .milliseconds(30))
     }
 
-    @Test("Build 21: AppLifecycle, HostedAgent, Drawer, Approval, AccountHub, Pairing, Changes, Lightbox, and PrivacyOverlay edges")
+    @Test("Build 21: AppLifecycle, Drawer, Approval, AccountHub, Pairing, Changes, Lightbox, and PrivacyOverlay edges")
     @MainActor
     func appLifecycleAndRemainingViewsDeepEdges() async throws {
         // 1. ZDRAppSessionController background monitor loop -> .completed & .failed + ZDRApp init with env var
@@ -2332,10 +2311,6 @@ struct Build21App99CoverageTests {
                             name: ZDRNotificationRouter.routeNotification,
                             object: nil,
                             userInfo: [ZDRNotificationRouter.routeKey: ZDRNotificationRoute.approval]
-                        )
-                        NotificationCenter.default.post(
-                            name: HostedAgentNotificationAction.openAgentNotification,
-                            object: nil
                         )
                     }
             }

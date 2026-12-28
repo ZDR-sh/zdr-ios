@@ -5,7 +5,7 @@
 > **Product Family Alignment:** `zdr.sh` (`visual-system.md` DASH edition), `zdr-desktop/DESIGN.md`, `zdr-cli/DESIGN.md`  
 > **Philosophy:** **Private by default. Local first. Calm by design.** Private AI inference. Zero data retention.  
 > **Surface Mode:** Hybrid **Operate** (remote harness control, high-trust approvals, device pairing) + **Read** (editorial assistant prose, code diffs, collapsible tool traces)  
-> **Scope Doctrine (Build 29):** *ZDR Cloud chat, secure remote control of paired computers, encrypted local history, Cloud Sandboxes, Account Hub, Live Activities and notifications, all in a calm single-canvas shell with focused sheets.* The hosted Agent surface was retired in Build 28 and its dead views removed in Build 29. The legacy native admin console was removed in Build 29; owner/admin accounts open the web console at `https://zdr.sh/admin` from Settings in SFSafariViewController. Error reports are optional, default off, error-only, and never forced. The current surface inventory is in Section 4 and evaluated by the same craft rules.
+> **Scope Doctrine (Build 30):** *ZDR Cloud chat, secure remote control of paired computers, encrypted local history, Cloud Sandboxes, Account Hub, Live Activities and notifications, all in a calm single-canvas shell with focused sheets.* The hosted Agent surface was retired in Build 28, its dead views removed in Build 29, and the last protocol models, transport, store, notifier and coordinator glue removed in Build 30. The legacy native admin console was removed in Build 29; owner/admin accounts open the web console at `https://zdr.sh/admin` from Settings in SFSafariViewController. Error reports are optional, default off, error-only, and never forced. The current surface inventory is in Section 4 and evaluated by the same craft rules.
 
 ---
 
@@ -243,9 +243,9 @@ extension View {
 
 ---
 
-## 4. Screen & Component Inventory (Single Canvas + Focused Sheets; Build 28)
+## 4. Screen & Component Inventory (Single Canvas + Focused Sheets; Build 30)
 
-ZDR.sh iOS has **no tab bar**. It is a single-focus conversation canvas supported by focused native sheets. The current `ActiveCoordinatorSheet` routes are `harnessSwitcher`, `pairing`, `sessionDrawer`, `settings`, `approval`, `cloudSandboxDetail`, `createCloudSandbox`, and `accountHub`. The retired `hostedAgent` route presents nothing; the native admin sheet was removed and admin access opens the web console. Every screen follows a formal Design Contract and strictly obeys our Copy & Non-Disclosure Bans (zero crypto jargon, zero em dashes, zero emojis, zero trailing arrows, sentence case).
+ZDR.sh iOS has **no tab bar**. It is a single-focus conversation canvas supported by focused native sheets. The current `ActiveCoordinatorSheet` routes are `harnessSwitcher`, `pairing`, `sessionDrawer`, `settings`, `approval`, `cloudSandboxDetail`, `createCloudSandbox`, and `accountHub`. The `hostedAgent` route and QA scene were removed in Build 30; the native admin sheet was removed and admin access opens the web console. Every screen follows a formal Design Contract and strictly obeys our Copy & Non-Disclosure Bans (zero crypto jargon, zero em dashes, zero emojis, zero trailing arrows, sentence case).
 
 ### 4.1 Screen 1: Main Conversation Canvas
 
@@ -552,4 +552,4 @@ Score each dimension `0-5`:
 - [ ] Any clipping or overlap under Dynamic Island, home indicator, keyboard, compact `iPhone 17e` width, or `AX2` Dynamic Type.
 - [ ] Any pending Approval Sheet dismissible via accidental background swipe/tap, or High/Critical approval missing server-aligned Hold-to-Confirm (`900 ms` / `1400 ms`).
 - [ ] Management chrome or operational metrics on the reading canvas that duplicate or crowd a dedicated sheet (Account Hub, Cloud Sandboxes).
-- [ ] Any user-reachable hosted Agent row, tab, onboarding card, settings entry, approval, or notification. The retired surface must stay unreachable.
+- [ ] Any user-reachable hosted Agent row, tab, onboarding card, settings entry, approval, or notification, or any hosted Agent type/source file in the app or package. The retired surface and protocol stack must stay gone.

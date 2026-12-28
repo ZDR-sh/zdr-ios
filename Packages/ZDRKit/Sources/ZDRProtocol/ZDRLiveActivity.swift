@@ -92,7 +92,6 @@ public enum ZDRLiveActivityPhase: String, Codable, Hashable, Sendable, CaseItera
 /// Strict deep-link routes opened when tapping a ZDR.sh Live Activity.
 public enum ZDRLiveActivityRoute: String, Codable, Hashable, Sendable, CaseIterable {
     case session
-    case hostedAgent = "hosted-agent"
     case approval
 
     public static let maxDeepLinkUTF8Bytes = 128
@@ -375,7 +374,7 @@ extension ZDRAgentActivityAttributes: ActivityAttributes {}
 
 // MARK: - Pure Snapshot Builder
 
-/// Pure, privacy-safe signal bundle derived from live coordinator and hosted-agent state.
+/// Pure, privacy-safe signal bundle derived from live coordinator state.
 public struct ZDRLiveActivityInput: Sendable, Equatable {
     public var isGenerating: Bool
     public var hasGeneratingImage: Bool
@@ -384,9 +383,6 @@ public struct ZDRLiveActivityInput: Sendable, Equatable {
     public var activeStatusVerb: String?
     public var activeTargetCategory: ZDRLiveActivityTargetCategory
     public var hasPendingApproval: Bool
-    public var isHostedAgentStreaming: Bool
-    public var isHostedAgentProvisioning: Bool
-    public var hasHostedAgentPendingApproval: Bool
 
     public init(
         isGenerating: Bool = false,
@@ -395,10 +391,7 @@ public struct ZDRLiveActivityInput: Sendable, Equatable {
         hasLiveStreamingText: Bool = false,
         activeStatusVerb: String? = nil,
         activeTargetCategory: ZDRLiveActivityTargetCategory = .zdrCloud,
-        hasPendingApproval: Bool = false,
-        isHostedAgentStreaming: Bool = false,
-        isHostedAgentProvisioning: Bool = false,
-        hasHostedAgentPendingApproval: Bool = false
+        hasPendingApproval: Bool = false
     ) {
         self.isGenerating = isGenerating
         self.hasGeneratingImage = hasGeneratingImage
@@ -407,9 +400,6 @@ public struct ZDRLiveActivityInput: Sendable, Equatable {
         self.activeStatusVerb = activeStatusVerb
         self.activeTargetCategory = activeTargetCategory
         self.hasPendingApproval = hasPendingApproval
-        self.isHostedAgentStreaming = isHostedAgentStreaming
-        self.isHostedAgentProvisioning = isHostedAgentProvisioning
-        self.hasHostedAgentPendingApproval = hasHostedAgentPendingApproval
     }
 }
 
@@ -417,21 +407,18 @@ public enum ZDRLiveActivitySnapshotBuilder: Sendable {
     /// Converts current work signals into a privacy-safe Live Activity `ContentState`.
     ///
     /// Zero-permanence invariant: returns `nil` whenever no active work or pending
-    /// approval exists on either the primary surface or the hosted agent.
+    /// approval exists on the primary surface.
     public static func buildContentState(
         from input: ZDRLiveActivityInput,
         startedAt: Date
     ) -> ZDRAgentActivityAttributes.ContentState? {
         let mainIsActive = input.hasPendingApproval || input.hasGeneratingImage || input.isGenerating
-        let hostedIsActive = input.hasHostedAgentPendingApproval
-            || input.isHostedAgentStreaming
-            || input.isHostedAgentProvisioning
 
-        guard mainIsActive || hostedIsActive else {
+        guard mainIsActive else {
             return nil
         }
 
-        let activeTaskCount = (mainIsActive ? 1 : 0) + (hostedIsActive ? 1 : 0)
+        let activeTaskCount = 1
 
         if input.hasPendingApproval {
             return ZDRAgentActivityAttributes.ContentState(
@@ -441,18 +428,6 @@ public enum ZDRLiveActivitySnapshotBuilder: Sendable {
                 startedAt: startedAt,
                 completedAt: nil,
                 route: .approval,
-                activeTaskCount: activeTaskCount
-            )
-        }
-
-        if input.hasHostedAgentPendingApproval {
-            return ZDRAgentActivityAttributes.ContentState(
-                phase: .waitingApproval,
-                targetLabel: "Hosted agent",
-                statusVerb: ZDRLiveActivityPhase.waitingApproval.defaultStatusVerb,
-                startedAt: startedAt,
-                completedAt: nil,
-                route: .hostedAgent,
                 activeTaskCount: activeTaskCount
             )
         }
@@ -515,17 +490,7 @@ public enum ZDRLiveActivitySnapshotBuilder: Sendable {
             )
         }
 
-        return ZDRAgentActivityAttributes.ContentState(
-            phase: .agentWorking,
-            targetLabel: "Hosted agent",
-            statusVerb: input.isHostedAgentProvisioning
-                ? "Starting agent"
-                : ZDRLiveActivityPhase.agentWorking.defaultStatusVerb,
-            startedAt: startedAt,
-            completedAt: nil,
-            route: .hostedAgent,
-            activeTaskCount: activeTaskCount
-        )
+        return nil
     }
 }
 

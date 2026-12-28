@@ -94,15 +94,14 @@ public enum ZDRNotificationCategory: Sendable {
     public static let eventIDKey = "event_id"
 
     internal static let routeSession = "session"
-    internal static let routeHostedAgent = "hosted_agent"
     internal static let routeApproval = "approval"
     internal static let routeAppUpdate = "app_update"
     internal static let routeAdmin = "admin"
 }
 
-/// Single canonical registry of the local notification categories used by
-/// ZDR.sh. The hosted Agent and its approval/run categories were retired; their
-/// protocol types remain only so existing stored models keep decoding.
+/// Single canonical registry of the five local notification categories used by
+/// ZDR.sh: reply, image, approval, update and admin. The retired hosted Agent
+/// approval/run categories and actions are no longer registered or decoded.
 public enum ZDRNotificationCategoryRegistry: Sendable {
     public static func allCategories() -> Set<UNNotificationCategory> {
         let reply = UNNotificationCategory(
@@ -141,7 +140,6 @@ public enum ZDRNotificationCategoryRegistry: Sendable {
 
 public enum ZDRNotificationRoute: Sendable, Equatable {
     case session(id: String)
-    case hostedAgent
     case approval
     case appUpdate
     case admin
@@ -157,8 +155,6 @@ public enum ZDRNotificationRoute: Sendable, Equatable {
                 return nil
             }
             return .session(id: sessionID)
-        case ZDRNotificationCategory.routeHostedAgent:
-            return .hostedAgent
         case ZDRNotificationCategory.routeApproval:
             return .approval
         case ZDRNotificationCategory.routeAppUpdate:
@@ -176,8 +172,7 @@ public enum ZDRNotificationRoute: Sendable, Equatable {
 public enum ZDRAppNotificationEvent: Sendable, Equatable {
     case replyCompleted(sessionID: String, targetName: String, dedupKey: String, preview: String?)
     case imageCompleted(sessionID: String, dedupKey: String)
-    case approvalRequired(targetName: String, summary: String, approvalID: String, isHostedAgent: Bool)
-    case hostedAgentCompleted(agentName: String, dedupKey: String)
+    case approvalRequired(targetName: String, summary: String, approvalID: String)
     case appUpdateAvailable(version: String, isUrgent: Bool, graceHoursRemaining: Int?)
 
     public struct RenderedPayload: Sendable, Equatable {
@@ -196,10 +191,8 @@ public enum ZDRAppNotificationEvent: Sendable, Equatable {
             return "sh.zdr.reply.\(dedupKey)"
         case .imageCompleted(_, let dedupKey):
             return "sh.zdr.image.\(dedupKey)"
-        case .approvalRequired(_, _, let approvalID, let isHostedAgent):
-            return isHostedAgent ? "sh.zdr.hosted-approval.\(approvalID)" : "sh.zdr.approval.\(approvalID)"
-        case .hostedAgentCompleted(_, let dedupKey):
-            return "sh.zdr.hosted.\(dedupKey)"
+        case .approvalRequired(_, _, let approvalID):
+            return "sh.zdr.approval.\(approvalID)"
         case .appUpdateAvailable(let version, let isUrgent, _):
             return isUrgent ? "sh.zdr.update.urgent.\(version)" : "sh.zdr.update.\(version)"
         }
@@ -209,14 +202,10 @@ public enum ZDRAppNotificationEvent: Sendable, Equatable {
         switch self {
         case .replyCompleted:
             return ZDRNotificationCategory.reply
-        case .hostedAgentCompleted:
-            return LocalHostedAgentNotifier.runCategory
         case .imageCompleted:
             return ZDRNotificationCategory.image
-        case .approvalRequired(_, _, _, let isHostedAgent):
-            return isHostedAgent
-                ? LocalHostedAgentNotifier.approvalCategory
-                : ZDRNotificationCategory.approval
+        case .approvalRequired:
+            return ZDRNotificationCategory.approval
         case .appUpdateAvailable:
             return ZDRNotificationCategory.update
         }
@@ -228,10 +217,8 @@ public enum ZDRAppNotificationEvent: Sendable, Equatable {
             return .session(id: sessionID)
         case .imageCompleted(let sessionID, _):
             return .session(id: sessionID)
-        case .approvalRequired(_, _, _, let isHostedAgent):
-            return isHostedAgent ? .hostedAgent : .approval
-        case .hostedAgentCompleted:
-            return .hostedAgent
+        case .approvalRequired:
+            return .approval
         case .appUpdateAvailable:
             return .appUpdate
         }
@@ -240,7 +227,7 @@ public enum ZDRAppNotificationEvent: Sendable, Equatable {
     public func isPermitted(by preferences: ZDRNotificationPreferences) -> Bool {
         guard preferences.isEnabled else { return false }
         switch self {
-        case .replyCompleted, .imageCompleted, .hostedAgentCompleted:
+        case .replyCompleted, .imageCompleted:
             return preferences.notifyOnReplyCompletion
         case .approvalRequired:
             return preferences.notifyOnApprovals
@@ -303,8 +290,8 @@ public enum ZDRAppNotificationEvent: Sendable, Equatable {
                 isTimeSensitive: false
             )
 
-        case .approvalRequired(let targetName, let summary, let approvalID, let isHostedAgent):
-            let safeTarget = Self.sanitizedLabel(targetName, fallback: isHostedAgent ? "Your agent" : "ZDR.sh")
+        case .approvalRequired(let targetName, let summary, let approvalID):
+            let safeTarget = Self.sanitizedLabel(targetName, fallback: "ZDR.sh")
             let fallbackBody = "\(safeTarget) is waiting for your approval."
             let body: String
             if preferences.showBriefPreviews, let snippet = Self.sanitizedPreview(summary) {
@@ -316,31 +303,13 @@ public enum ZDRAppNotificationEvent: Sendable, Equatable {
                 identifier: dedupIdentifier,
                 title: "Approval needed",
                 body: body,
-                categoryIdentifier: isHostedAgent
-                    ? LocalHostedAgentNotifier.approvalCategory
-                    : ZDRNotificationCategory.approval,
-                threadIdentifier: isHostedAgent ? "sh.zdr.thread.hosted-agent" : "sh.zdr.thread.approval",
+                categoryIdentifier: ZDRNotificationCategory.approval,
+                threadIdentifier: "sh.zdr.thread.approval",
                 userInfo: [
-                    ZDRNotificationCategory.routeKey: isHostedAgent
-                        ? ZDRNotificationCategory.routeHostedAgent
-                        : ZDRNotificationCategory.routeApproval,
+                    ZDRNotificationCategory.routeKey: ZDRNotificationCategory.routeApproval,
                     ZDRNotificationCategory.approvalIDKey: approvalID
                 ],
                 isTimeSensitive: true
-            )
-
-        case .hostedAgentCompleted(let agentName, _):
-            let safeAgent = Self.sanitizedLabel(agentName, fallback: "Your hosted agent")
-            return RenderedPayload(
-                identifier: dedupIdentifier,
-                title: "Agent finished",
-                body: "\(safeAgent) finished its task. Open ZDR.sh to review.",
-                categoryIdentifier: LocalHostedAgentNotifier.runCategory,
-                threadIdentifier: "sh.zdr.thread.hosted-agent",
-                userInfo: [
-                    ZDRNotificationCategory.routeKey: ZDRNotificationCategory.routeHostedAgent
-                ],
-                isTimeSensitive: false
             )
 
         case .appUpdateAvailable(let version, let isUrgent, let graceHoursRemaining):

@@ -465,10 +465,6 @@ struct RootAgentView: View {
             CloudSandboxDetailSheetView(coordinator: coordinator, boxID: boxID)
         case .createCloudSandbox:
             CreateCloudSandboxSheetView(coordinator: coordinator)
-        case .hostedAgent:
-            // The hosted Agent surface was retired. Stale state or an old
-            // notification route cannot present anything.
-            EmptyView()
         case .accountHub:
             AccountHubSheetView(
                 coordinator: coordinator,
@@ -5187,7 +5183,7 @@ final class RootCanvasUIState {
     static func modalSheet(from activeSheet: ActiveCoordinatorSheet?) -> ActiveCoordinatorSheet? {
         guard let sheet = activeSheet else { return nil }
         switch sheet {
-        case .sessionDrawer, .hostedAgent:
+        case .sessionDrawer:
             return nil
         case .harnessSwitcher,
              .approval,

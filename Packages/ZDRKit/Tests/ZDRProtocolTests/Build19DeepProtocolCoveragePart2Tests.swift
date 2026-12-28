@@ -586,10 +586,10 @@ struct Build19DeepProtocolCoveragePart2Tests {
         }
     }
 
-    // MARK: 4. VoiceActiveCaptureHandle Defaults, AppleSpeechActiveCaptureHandle, Image Rasterizer Cancellation & HostedAgentHTTPTransport
+    // MARK: 4. VoiceActiveCaptureHandle Defaults, AppleSpeechActiveCaptureHandle & Image Rasterizer Cancellation
 
-    @Test("Voice handle defaults, SVG rasterizer cancellation, AttachedPhotoItem scaling, and HostedAgentHTTPTransport error paths")
-    func voiceDefaultsImageCancelAndHostedHTTPEdges() async throws {
+    @Test("Voice handle defaults, SVG rasterizer cancellation, and AttachedPhotoItem scaling")
+    func voiceDefaultsAndImageCancelEdges() async throws {
         // VoiceActiveCaptureHandle default extension methods
         let minHandle = B19P2MinimalCaptureHandle()
         minHandle.pauseRecognitionForProbe()
@@ -631,41 +631,6 @@ struct Build19DeepProtocolCoveragePart2Tests {
         let bounded = AttachedPhotoItem.boundedJPEGData(from: pngData, maxBytes: 256)
         #expect(bounded != nil || pngData.count > 256)
         #endif
-
-        // HostedAgentHTTPTransport: readAccountIDs & turn error status & 401 retry
-        let httpID = "b19p2-ha-\(UUID().uuidString)"
-        let turnAttempt = OSAllocatedUnfairLock(initialState: 0)
-        B19P2URLProtocol.register(id: httpID) { req in
-            let url = req.url!
-            if url.path.hasSuffix("/api/auth/session") {
-                return .single(p2HTTP(url, 200, ["Set-Cookie": "__Host-rd_session=s2; Path=/, __Host-rd_csrf=c2; Path=/"]), Data("{}".utf8))
-            }
-            if url.path.hasSuffix("/api/accounts") {
-                return .single(p2HTTP(url, 200, ["Content-Type": "application/json"]), Data("{\"accounts\":[{\"id\":\"acct-1\"},{\"id\":\"acct-2\"}]}".utf8))
-            }
-            if url.path.hasSuffix("/api/chat/turns") {
-                let n = turnAttempt.withLock { c -> Int in c += 1; return c }
-                if n == 1 {
-                    return .single(p2HTTP(url, 401), Data("{\"error\":\"expired\"}".utf8))
-                }
-                return .single(p2HTTP(url, 500), Data("{\"error\":\"server_error\"}".utf8))
-            }
-            return .single(p2HTTP(url, 404), Data("{}".utf8))
-        }
-        defer { B19P2URLProtocol.unregister(id: httpID) }
-
-        let httpSession = B19P2URLProtocol.makeSession(handlerID: httpID)
-        let haTransport = try HostedAgentHTTPTransport(
-            apiOrigin: URL(string: "http://127.0.0.1:18887")!,
-            accountID: "",
-            apiKey: "zdr_test_key_1234567890abcdef",
-            session: httpSession,
-            allowLoopbackForTesting: true
-        )
-        let turnStream = await haTransport.turn(agentID: "ag-1", conversationID: "conv-1", model: "zdr-auto", turnID: "t1", text: "hi")
-        await #expect(throws: Error.self) {
-            for try await _ in turnStream.events {}
-        }
     }
 
     // MARK: 5. ZDRCloudTransport Unauthorized Guards, Loopback Errors & Coordinator Helper Paths

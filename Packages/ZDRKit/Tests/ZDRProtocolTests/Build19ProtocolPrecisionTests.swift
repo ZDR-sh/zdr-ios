@@ -481,7 +481,7 @@ struct Build19ProtocolPrecisionTests {
         #expect(!hangCoord.isGenerating)
     }
 
-    @Test("ZDRCloudTransport SSE parsers, binary file read, screenshot content-length, chat retry & RemotePQC / HostedAgent / LiveActivityViews edge cases")
+    @Test("ZDRCloudTransport SSE parsers, binary file read, screenshot content-length, chat retry & RemotePQC / LiveActivityViews edge cases")
     func transportAndViewPrecisionBranches() async throws {
         // 1. ZDRSSEParser oversized ingest+flush + SSEErrorDTO non-string/int code
         var sse = ZDRSSEParser(maxLineBytes: 4096)
@@ -595,43 +595,6 @@ struct Build19ProtocolPrecisionTests {
         await #expect(throws: ZDRTransportError.self) {
             try await connFailTransport.connect()
         }
-
-        // 6. HostedAgentHTTPTransport readAccountIDs URLError & non-URLError + bootstrapSession retry URLError
-        let haID = "b19p-ha-\(UUID().uuidString)"
-        let haStep = OSAllocatedUnfairLock(initialState: 0)
-        B19PURLProtocol.register(id: haID) { req in
-            let url = req.url!
-            let n = haStep.withLock { c -> Int in c += 1; return c }
-            if url.path.hasSuffix("/api/accounts") {
-                if n == 1 { throw URLError(.timedOut) }
-                throw B19PNonURLError()
-            }
-            if url.path.hasSuffix("/api/auth/session") {
-                if n == 3 {
-                    return .single(HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: ["Set-Cookie": "__Host-rd_csrf=c1; Path=/"])!, Data())
-                }
-                if n == 4 { throw URLError(.networkConnectionLost) }
-                if n == 5 {
-                    return .single(HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: ["Set-Cookie": "__Host-rd_csrf=c2; Path=/"])!, Data())
-                }
-                throw B19PNonURLError()
-            }
-            return .single(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data("{}".utf8))
-        }
-        defer { B19PURLProtocol.unregister(id: haID) }
-
-        let haSession = B19PURLProtocol.makeSession(handlerID: haID)
-        let haTransport = try HostedAgentHTTPTransport(
-            apiOrigin: URL(string: "http://127.0.0.1:18894")!,
-            accountID: "",
-            apiKey: "zdr_test_key_1234567890abcdef",
-            session: haSession,
-            allowLoopbackForTesting: true
-        )
-        await #expect(throws: HostedAgentError.self) { _ = try await haTransport.fetchAccountIDs() }
-        await #expect(throws: HostedAgentError.self) { _ = try await haTransport.fetchAccountIDs() }
-        await #expect(throws: HostedAgentError.self) { try await haTransport.bootstrapSession(force: true) }
-        await #expect(throws: HostedAgentError.self) { try await haTransport.bootstrapSession(force: true) }
 
         // 7. ZDRLiveActivityLockScreenBanner with .completed & .failed
         await MainActor.run {

@@ -39,7 +39,6 @@ public enum ActiveCoordinatorSheet: Identifiable, Sendable, Equatable, Hashable 
     case approval
     case cloudSandboxDetail(boxID: String)
     case createCloudSandbox
-    case hostedAgent
     case accountHub
 
     public var id: String {
@@ -51,7 +50,6 @@ public enum ActiveCoordinatorSheet: Identifiable, Sendable, Equatable, Hashable 
         case .approval: "approval"
         case .cloudSandboxDetail(let boxID): "cloudSandboxDetail:\(boxID)"
         case .createCloudSandbox: "createCloudSandbox"
-        case .hostedAgent: "hostedAgent"
         case .accountHub: "accountHub"
         }
     }
@@ -654,7 +652,6 @@ public enum ZDRQAScene: String, Sendable, CaseIterable {
     case canvasErrorZdr = "canvas-error-zdr"
     case canvasOffline = "canvas-offline"
     case canvasImageGen = "canvas-image-gen"
-    case hostedAgent = "hosted-agent"
     case accountHub = "account-hub"
     case appUpdateRequired = "app-update-required"
 
@@ -1318,7 +1315,6 @@ public final class HarnessCoordinator {
         didSet {
             guard !suppressPreferencePersistence else { return }
             savePreferences()
-            syncHostedAgentNotificationPreference()
         }
     }
     public var notificationAuthorizationState: ZDRNotificationAuthorizationState = .notDetermined
@@ -1634,8 +1630,7 @@ public final class HarnessCoordinator {
         pendingApproval.map { ApprovalSanitizer.sanitizeForDisplay($0.cwd) }
     }
 
-    /// Builds a privacy-safe Live Activity snapshot from live coordinator and
-    /// hosted-agent state without spawning a new `HostedAgentStore` if unused.
+    /// Builds a privacy-safe Live Activity snapshot from live coordinator state.
     /// Returns `nil` whenever ZDR.sh has no active work or pending approval.
     public func currentLiveActivityContentState(
         startedAt: Date? = nil
@@ -1654,8 +1649,6 @@ public final class HarnessCoordinator {
         let hasGeneratingImage = messages.last?.generatedImages.contains(where: \.isGenerating) == true
         let hasActiveToolCalls = messages.last?.toolCalls.contains(where: \.isRunning) == true
         let hasLiveStreamingText = streamingDraft.hasText
-        _ = hostedAgentStoreVersion
-        let hostedStore = hostedAgentStoreStorage
         let input = ZDRLiveActivityInput(
             isGenerating: isGenerating,
             hasGeneratingImage: hasGeneratingImage,
@@ -1663,13 +1656,7 @@ public final class HarnessCoordinator {
             hasLiveStreamingText: hasLiveStreamingText,
             activeStatusVerb: activeStatusVerb,
             activeTargetCategory: targetCategory,
-            hasPendingApproval: hasActiveApproval,
-            isHostedAgentStreaming: hostedStore?.isSending == true
-                || hostedStore?.isStreaming == true
-                || hostedStore?.activeRun != nil,
-            isHostedAgentProvisioning: hostedStore?.agent?.state.isProvisioning == true
-                || hostedStore?.isWorkingOnAgent == true,
-            hasHostedAgentPendingApproval: hostedStore.map { !$0.pendingApprovals.isEmpty } ?? false
+            hasPendingApproval: hasActiveApproval
         )
         return ZDRLiveActivitySnapshotBuilder.buildContentState(
             from: input,
@@ -1677,18 +1664,11 @@ public final class HarnessCoordinator {
         )
     }
 
-    /// Returns `true` when either the primary conversation or hosted agent ended in an error state
-    /// so background Live Activity completion displays `"Needs attention"` instead of `"Ready"`.
+    /// Returns `true` when the conversation ended in an error state so
+    /// background Live Activity completion displays `"Needs attention"` instead
+    /// of `"Ready"`.
     public var hasLiveActivityFailure: Bool {
-        _ = hostedAgentStoreVersion
-        if bannerError != nil {
-            return true
-        }
-        if let hostedError = hostedAgentStoreStorage?.lastError,
-           !hostedError.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return true
-        }
-        return false
+        bannerError != nil
     }
 
     // MARK: - Private Dependencies & Tasks
@@ -1735,14 +1715,6 @@ public final class HarnessCoordinator {
     @ObservationIgnored private var sandboxWorkspaceFilesCache: [String: [WorkspaceFileEntry]] = [:]
     @ObservationIgnored private var activeSandboxEventSubscriptions: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var lastSyncedVaultMode: ZDRStorageMode?
-    public private(set) var hostedAgentStoreVersion: UInt64 = 0
-    @ObservationIgnored internal var hostedAgentStoreStorage: HostedAgentStore? {
-        didSet {
-            hostedAgentStoreVersion &+= 1
-        }
-    }
-    @ObservationIgnored private var hostedAgentStoreKey: String?
-    @ObservationIgnored private let hostedAgentApprovalDecisionInbox: HostedAgentApprovalDecisionInbox
     @ObservationIgnored private var cachedVoiceLanguages: [ZDRVoiceLanguageOption]?
     @ObservationIgnored private var deliveredNotificationDedupKeys: Set<String> = []
 
@@ -1807,7 +1779,6 @@ public final class HarnessCoordinator {
         voiceDictationEngine: any ZDRVoiceDictationEngine = OnDeviceVoiceDictationEngine(),
         streamCoalesceNanoseconds: UInt64 = HarnessCoordinator.streamCoalesceIntervalNanoseconds,
         notificationDeliverer: any ZDRNotificationDelivering = SystemZDRNotificationDeliverer(),
-        hostedAgentApprovalDecisionInbox: HostedAgentApprovalDecisionInbox? = nil,
         appReleaseFetcher: any ZDRAppReleaseFetching = ZDRHTTPAppReleaseFetcher(),
         currentAppVersionProvider: @escaping @Sendable () -> ZDRAppVersion = { ZDRAppVersion.currentBundleVersion },
         nowProvider: @escaping @Sendable () -> Date = { Date() },
@@ -1829,7 +1800,6 @@ public final class HarnessCoordinator {
         }
         self.voiceDictationEngine = voiceDictationEngine
         self.notificationDeliverer = notificationDeliverer
-        self.hostedAgentApprovalDecisionInbox = hostedAgentApprovalDecisionInbox ?? .shared
         self.appReleaseFetcher = appReleaseFetcher
         self.currentAppVersionProvider = currentAppVersionProvider
         self.nowProvider = nowProvider
@@ -6256,8 +6226,7 @@ public final class HarnessCoordinator {
                 .approvalRequired(
                     targetName: targetDisplayName,
                     summary: challenge.consequenceHeadline,
-                    approvalID: challenge.challengeID,
-                    isHostedAgent: false
+                    approvalID: challenge.challengeID
                 ),
                 requireBackground: true
             )
@@ -6798,7 +6767,7 @@ public final class HarnessCoordinator {
         cloudAuthState = .signedOut
         cloudAuthError = nil
         accountBalanceEur = nil
-        clearHostedAgentStateAndCookies()
+        clearAccountStateAndCookies()
         cloudBetaStatus = nil
         cloudBetaEnabled = false
         cloudSandboxes = []
@@ -6817,39 +6786,6 @@ public final class HarnessCoordinator {
         } else if activeSheet == .createCloudSandbox {
             activeSheet = nil
         }
-    }
-
-    /// The account's hosted agent surface, created lazily against the web app
-    /// origin (`https://zdr.sh`) where `/api/*` account routes are served.
-    ///
-    /// Uses the cached in-memory key snapshot (`resolvedRedactionAPIKey()`) so
-    /// SwiftUI view reads perform zero Keychain Mach IPC, recreates the store
-    /// whenever the account key changes, and gates hosted agent approvals behind
-    /// `biometricGate` when Face ID approvals are enabled.
-    public func hostedAgentStore() -> HostedAgentStore {
-        let key = resolvedRedactionAPIKey() ?? ""
-        if let hostedAgentStoreStorage, hostedAgentStoreKey == key {
-            hostedAgentStoreStorage.isSignedInWithAccountKey = isCloudSignedIn
-            return hostedAgentStoreStorage
-        }
-        hostedAgentStoreStorage?.resetForBurn()
-        let transport = try! HostedAgentHTTPTransport(
-            apiOrigin: cloudTransport.accountOrigin,
-            accountID: "",
-            apiKey: key,
-            allowLoopbackForTesting: cloudTransport.allowsLoopbackForTesting
-        )
-        let store = HostedAgentStore(
-            transport: transport,
-            notifier: NoOpHostedAgentNotifier(),
-            approvalAuthorizer: makeHostedAgentApprovalAuthorizer(),
-            approvalDecisionInbox: hostedAgentApprovalDecisionInbox
-        )
-        store.isSignedInWithAccountKey = isCloudSignedIn
-        wireHostedAgentNotifications(on: store)
-        hostedAgentStoreStorage = store
-        hostedAgentStoreKey = key
-        return store
     }
 
     /// True when a signed-in cloud account has notifications enabled and has
@@ -6920,67 +6856,10 @@ public final class HarnessCoordinator {
 
     @ObservationIgnored private var lastRegisteredAccountAdminPushToken: String?
 
-    private func wireHostedAgentNotifications(on store: HostedAgentStore) {
-        store.syncNotificationsEnabled(
-            notificationPreferences.isEnabled && notificationPreferences.notifyOnApprovals,
-            authorized: notificationAuthorizationState.canDeliverLocally
-        )
-        // The coordinator's notification preferences are the single source of
-        // truth for hosted-agent alerts. The sheet's toggle writes through this
-        // hook instead of asking the store's (NoOp) notifier for authorization,
-        // which previously flipped the switch straight back off in production.
-        store.onNotificationsEnabledChanged = { [weak self] enabled in
-            guard let self else { return }
-            await self.setHostedAgentAlertsEnabled(enabled)
-        }
-        store.onTurnCompleted = { [weak self] agentName, turnID in
-            self?.notifyIfEligible(
-                .hostedAgentCompleted(agentName: agentName, dedupKey: "hosted-\(turnID)"),
-                requireBackground: true
-            )
-        }
-        store.onApprovalRequested = { [weak self] agentName, approval in
-            guard let self else { return }
-            let isOnHostedAgentSurface = self.isSceneActive && self.activeSheet == .hostedAgent
-            guard !isOnHostedAgentSurface else { return }
-            self.notifyIfEligible(
-                .approvalRequired(
-                    targetName: agentName,
-                    summary: approval.summary,
-                    approvalID: approval.id,
-                    isHostedAgent: true
-                ),
-                requireBackground: false
-            )
-        }
-        store.onTelemetryError = { [weak self] category, errorCode, summary in
-            self?.recordError(
-                category: category,
-                errorType: errorCode,
-                summary: summary
-            )
-        }
-    }
-
-    private func syncHostedAgentNotificationPreference() {
-        hostedAgentStoreStorage?.syncNotificationsEnabled(
-            notificationPreferences.isEnabled && notificationPreferences.notifyOnApprovals,
-            authorized: notificationAuthorizationState.canDeliverLocally
-        )
-    }
-
-    /// Clears notification decisions retained for replay (Burn / sign-out) so a
-    /// previous account's Allow/Deny can never resolve an approval later.
-    public func clearHostedAgentPendingApprovalDecisions() {
-        hostedAgentStoreStorage?.clearPendingApprovalDecisions()
-        HostedAgentApprovalDecisionInbox.shared.removeAll()
-    }
-
     // MARK: - Privacy-First Local Notifications
 
     public func refreshNotificationAuthorizationStatus() async {
         notificationAuthorizationState = await notificationDeliverer.authorizationStatus()
-        syncHostedAgentNotificationPreference()
     }
 
     public func setNotificationsEnabled(_ enabled: Bool) async {
@@ -6992,26 +6871,6 @@ public final class HarnessCoordinator {
             notificationPreferences.isEnabled = false
             notificationAuthorizationState = await notificationDeliverer.authorizationStatus()
         }
-        syncHostedAgentNotificationPreference()
-    }
-
-    /// The hosted-agent "Alerts on this device" switch is the approval/reply
-    /// notification preference, not the global master. Turning it on enables
-    /// the master (and requests system permission if needed) plus approvals;
-    /// turning it off must not silence admin sale/deposit or update alerts.
-    public func setHostedAgentAlertsEnabled(_ enabled: Bool) async {
-        if enabled {
-            if !notificationPreferences.isEnabled {
-                await setNotificationsEnabled(true)
-            }
-            guard notificationAuthorizationState.canDeliverLocally else { return }
-            if !notificationPreferences.notifyOnApprovals {
-                notificationPreferences.notifyOnApprovals = true
-            }
-        } else if notificationPreferences.notifyOnApprovals {
-            notificationPreferences.notifyOnApprovals = false
-        }
-        syncHostedAgentNotificationPreference()
     }
 
     internal func notifyIfEligible(
@@ -7169,27 +7028,7 @@ public final class HarnessCoordinator {
         )
     }
 
-    private func makeHostedAgentApprovalAuthorizer() -> @MainActor @Sendable (HostedAgentApproval) async -> Bool {
-        { [weak self] approval in
-            guard let self else { return false }
-            let needsBiometrics = approval.risk == .critical
-                || (approval.risk == .high && self.requireBiometricsForHighRisk)
-            guard needsBiometrics else { return true }
-            let reason = approval.summary.isEmpty
-                ? "Confirm sensitive hosted agent action."
-                : "Confirm hosted agent action: \(approval.summary)"
-            do {
-                return try await self.biometricGate.confirmHighRiskApproval(reason: reason)
-            } catch {
-                return false
-            }
-        }
-    }
-
-    private func clearHostedAgentStateAndCookies() {
-        hostedAgentStoreStorage?.resetForBurn()
-        hostedAgentStoreStorage = nil
-        hostedAgentStoreKey = nil
+    private func clearAccountStateAndCookies() {
         accountProfile = nil
         usageSummary = nil
         Self.purgeZDRCookies(in: .shared)
@@ -7374,9 +7213,6 @@ public final class HarnessCoordinator {
         hasLoadedRedactionAPIKeySnapshot = true
         await cloudTransport.updateAPIKey(apiKey)
         cloudAuthError = nil
-        hostedAgentStoreStorage?.resetForBurn()
-        hostedAgentStoreStorage = nil
-        hostedAgentStoreKey = nil
 
         await refreshCloudMetadataConcurrently(fallbackEmail: fallbackName, fallbackName: fallbackName)
     }
@@ -7848,7 +7684,7 @@ public final class HarnessCoordinator {
         redactionAPIKeySnapshot = nil
         hasLoadedRedactionAPIKeySnapshot = false
         errorReporter.resetForBurn()
-        clearHostedAgentStateAndCookies()
+        clearAccountStateAndCookies()
         deliveredNotificationDedupKeys.removeAll()
         let delivererToClear = notificationDeliverer
         Task {
@@ -8631,9 +8467,6 @@ public final class HarnessCoordinator {
             redactionAPIKeySnapshot = nil
             hasLoadedRedactionAPIKeySnapshot = true
         }
-        hostedAgentStoreStorage?.resetForBurn()
-        hostedAgentStoreStorage = nil
-        hostedAgentStoreKey = nil
         accountProfile = nil
         usageSummary = nil
         cloudAuthState = .signedIn(email: "alessandro@zdr.sh", accountName: "alessandro", balanceEur: 24.50)
@@ -9471,171 +9304,6 @@ public final class HarnessCoordinator {
             activeStatusVerb = "Creating image"
             thinkingElapsedSeconds = 3
 
-        case .hostedAgent:
-            activeTarget = .zdrCloud
-            connectionState = .disconnected
-            messages = []
-            cloudAuthState = .signedIn(email: "alessandro@zdr.sh", accountName: "Alessandro", balanceEur: 24.50)
-            accountBalanceEur = 24.50
-            let previewAgent = HostedAgent(
-                id: "qa-ag-1",
-                name: "Atlas",
-                purpose: "Monitor iOS releases and check pull requests",
-                state: .ready,
-                billingSuspended: false,
-                kind: "hermes",
-                conversationID: "qa-conv-1",
-                createdAt: "2026-12-01T09:00:00Z",
-                health: .healthy,
-                lastCheckedAt: "2026-12-09T09:00:00Z"
-            )
-            let previewProduct = HostedAgentProduct(
-                feeEUR: "0.00",
-                period: "month",
-                model: "glm-5.3"
-            )
-            let previewApproval = HostedAgentApproval(
-                id: "qa-ap-1",
-                runID: "qa-run-2",
-                callID: "qa-call-1",
-                tool: "shell",
-                effect: "network",
-                summary: "Fetch release notes from zdr.sh",
-                command: "curl -fsSL https://zdr.sh/releases.json",
-                target: "zdr.sh",
-                state: .pending,
-                expiresAt: "2026-12-09T09:30:00Z"
-            )
-            let previewMessages = [
-                HostedAgentMessage(
-                    id: "qa-msg-1",
-                    sequence: 1,
-                    turnID: "qa-turn-1",
-                    role: .user,
-                    text: "Check the latest iOS release notes and pull requests.",
-                    createdAt: "2026-12-09T08:58:00Z",
-                    state: .completed
-                ),
-                HostedAgentMessage(
-                    id: "qa-msg-2",
-                    sequence: 2,
-                    turnID: "qa-turn-1",
-                    role: .assistant,
-                    text: "Checked the open pull requests and verified the release branch:\n\n```swift\nlet releaseStatus = \"ready\"\n```\n\nWaiting for your approval before fetching the release feed.",
-                    createdAt: "2026-12-09T08:59:12Z",
-                    state: .completed
-                )
-            ]
-            let previewRuns = [
-                HostedAgentRun(
-                    id: "qa-run-2",
-                    turnID: "qa-turn-2",
-                    startedAt: "2026-12-09T08:59:30Z",
-                    finishedAt: "2026-12-09T09:00:05Z",
-                    state: .stopped,
-                    inputTokens: 1_240,
-                    outputTokens: 320,
-                    toolCalls: 2,
-                    toolCapabilities: ["shell"]
-                ),
-                HostedAgentRun(
-                    id: "qa-run-1",
-                    turnID: "qa-turn-1",
-                    startedAt: "2026-12-09T08:58:00Z",
-                    finishedAt: "2026-12-09T08:59:12Z",
-                    state: .ok,
-                    inputTokens: 2_180,
-                    outputTokens: 640,
-                    toolCalls: 3,
-                    toolCapabilities: ["git", "shell"]
-                )
-            ]
-            let previewTransitions = [
-                HostedAgentTransition(
-                    at: "2026-12-09T09:00:00Z",
-                    state: "ready",
-                    reason: "healthy",
-                    health: "healthy"
-                )
-            ]
-            let previewHome = HostedAgentHome(
-                agent: previewAgent,
-                product: previewProduct,
-                kinds: [
-                    HostedAgentKind(
-                        id: "hermes",
-                        name: "Hosted agent",
-                        summary: "Managed cloud agent",
-                        available: true,
-                        capabilities: [
-                            "agentkit.tools.v1",
-                            "shell",
-                            "file",
-                            "agentkit.approvals.v1",
-                        ]
-                    )
-                ],
-                defaultKind: "hermes"
-            )
-            let previewSettings = HostedAgentSettings(
-                model: HostedAgentSettingsModel(
-                    value: "glm-5.3",
-                    defaultValue: "glm-5.3",
-                    inEffect: "glm-5.3",
-                    options: [
-                        HostedAgentModelOption(id: "glm-5.3", name: "GLM 5.3"),
-                        HostedAgentModelOption(id: "kimi-k2", name: "Kimi K2"),
-                    ],
-                    appliesAt: "immediate"
-                ),
-                runtime: HostedAgentSettingsRuntime(
-                    kind: "hermes",
-                    name: "Hermes",
-                    changeable: false,
-                    reason: "The runtime is fixed for this agent."
-                ),
-                externalEffects: HostedAgentExternalEffects(
-                    value: "ask",
-                    defaultValue: "ask",
-                    options: ["ask", "allow", "deny"],
-                    appliesAt: "next_turn"
-                ),
-                instructions: "Keep answers short and check the release feed before replying.",
-                reasoningEffort: "medium",
-                boxSize: "micro",
-                keepAwake: true,
-                vaultID: nil,
-                applies: "next_rebuild"
-            )
-            let previewTransport = QAPreviewHostedAgentTransport(
-                home: previewHome,
-                messages: previewMessages,
-                runs: previewRuns,
-                transitions: previewTransitions,
-                settings: previewSettings
-            )
-            let previewStore = HostedAgentStore(
-                transport: previewTransport,
-                notifier: RecordingHostedAgentNotifier(),
-                approvalAuthorizer: makeHostedAgentApprovalAuthorizer()
-            )
-            previewStore.applyQAPreviewState(
-                agent: previewAgent,
-                product: previewProduct,
-                kinds: previewHome.kinds,
-                defaultKind: previewHome.defaultKind,
-                settings: previewSettings,
-                conversationID: "qa-conv-1",
-                messages: previewMessages,
-                runs: previewRuns,
-                approvals: [previewApproval],
-                transitions: previewTransitions,
-                connection: .ready
-            )
-            hostedAgentStoreStorage = previewStore
-            hostedAgentStoreKey = resolvedRedactionAPIKey() ?? ""
-            activeSheet = .hostedAgent
-
         case .accountHub:
             activeTarget = .zdrCloud
             connectionState = .disconnected
@@ -9665,7 +9333,7 @@ public final class HarnessCoordinator {
                 betaOnly: false,
                 microvm: true,
                 boxes: true,
-                features: ["sandboxes", "hosted-agent"]
+                features: ["sandboxes"]
             )
             cloudSandboxes = Array(qaCloudSandboxes.prefix(2))
             activeSheet = .accountHub
@@ -9698,86 +9366,3 @@ public final class HarnessCoordinator {
     }
     #endif
 }
-
-#if DEBUG
-private actor QAPreviewHostedAgentTransport: HostedAgentTransport {
-    private var home: HostedAgentHome
-    private let messages: [HostedAgentMessage]
-    private let runs: [HostedAgentRun]
-    private let transitions: [HostedAgentTransition]
-    private var settings: HostedAgentSettings
-
-    init(
-        home: HostedAgentHome,
-        messages: [HostedAgentMessage],
-        runs: [HostedAgentRun],
-        transitions: [HostedAgentTransition],
-        settings: HostedAgentSettings = HostedAgentSettings()
-    ) {
-        self.home = home
-        self.messages = messages
-        self.runs = runs
-        self.transitions = transitions
-        self.settings = settings
-    }
-
-    func fetchHome() async throws -> HostedAgentHome { home }
-    func createAgent(name: String, purpose: String) async throws -> HostedAgentHome { home }
-    func bindConversation(agentID: String) async throws -> HostedAgentConversation {
-        HostedAgentConversation(conversationID: home.agent?.conversationID ?? "qa-conv-1")
-    }
-    func fetchRuns(agentID: String) async throws -> HostedAgentRunList {
-        HostedAgentRunList(runs: runs, nextBefore: nil)
-    }
-    func fetchTransitions(agentID: String) async throws -> [HostedAgentTransition] { transitions }
-    func fetchMessages(conversationID: String, after sequence: Int?) async throws -> HostedAgentMessagePage {
-        let filtered = sequence.map { seq in messages.filter { $0.sequence > seq } } ?? messages
-        return HostedAgentMessagePage(messages: filtered, hasMore: false)
-    }
-    func decideApproval(
-        agentID: String,
-        approvalID: String,
-        decision: HostedAgentApprovalDecision
-    ) async throws -> HostedAgentApproval {
-        HostedAgentApproval(id: approvalID, state: decision == .deny ? .denied : .approved)
-    }
-    func setPaused(agentID: String, paused: Bool) async throws -> HostedAgentState {
-        let state: HostedAgentState = paused ? .paused : .ready
-        home.agent?.state = state
-        return state
-    }
-    func rebuild(agentID: String, note: String) async throws -> HostedAgentHome { home }
-    func deleteAgent(agentID: String) async throws { home.agent = nil }
-    func fetchAgentSettings(agentID: String) async throws -> HostedAgentSettings { settings }
-    func updateAgentSettings(agentID: String, patch: HostedAgentSettingsPatch) async throws -> HostedAgentSettings {
-        if let model = patch.model {
-            settings.model.value = model
-            settings.model.inEffect = model
-        }
-        if let externalEffects = patch.externalEffects { settings.externalEffects.value = externalEffects }
-        if let instructions = patch.instructions { settings.instructions = instructions }
-        if let reasoningEffort = patch.reasoningEffort { settings.reasoningEffort = reasoningEffort }
-        if let boxSize = patch.boxSize { settings.boxSize = boxSize }
-        if let keepAwake = patch.keepAwake { settings.keepAwake = keepAwake }
-        if patch.clearVaultID {
-            settings.vaultID = nil
-        } else if let vaultID = patch.vaultID {
-            settings.vaultID = vaultID
-        }
-        return settings
-    }
-    func turn(
-        agentID: String,
-        conversationID: String,
-        model: String,
-        turnID: String,
-        text: String
-    ) async -> HostedAgentTurnStream {
-        let (stream, continuation) = AsyncThrowingStream<HostedAgentTurnEvent, Error>.makeStream()
-        continuation.yield(.text("Preview response for: \(text)"))
-        continuation.yield(.done)
-        continuation.finish()
-        return HostedAgentTurnStream(events: stream) { continuation.finish() }
-    }
-}
-#endif

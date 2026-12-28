@@ -35,93 +35,6 @@ private final class B20W1FailingKeychain: KeychainStorage, @unchecked Sendable {
     }
 }
 
-private final class B20W1URLProtocol: URLProtocol, @unchecked Sendable {
-    typealias Handler = @Sendable (URLRequest) -> (HTTPURLResponse, Data)
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static var handlers: [String: Handler] = [:]
-
-    static func register(id: String, handler: @escaping Handler) {
-        lock.withLock { handlers[id] = handler }
-    }
-    static func unregister(id: String) {
-        lock.withLock { _ = handlers.removeValue(forKey: id) }
-    }
-    static func makeSession(handlerID: String) -> URLSession {
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.protocolClasses = [B20W1URLProtocol.self]
-        cfg.httpAdditionalHeaders = ["X-B20W1-ID": handlerID]
-        return URLSession(configuration: cfg)
-    }
-
-    override class func canInit(with request: URLRequest) -> Bool { true }
-    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-    override func startLoading() {
-        let id = request.value(forHTTPHeaderField: "X-B20W1-ID") ?? ""
-        guard let handler = Self.lock.withLock({ Self.handlers[id] }) else {
-            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
-            return
-        }
-        let (resp, data) = handler(request)
-        client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: data)
-        client?.urlProtocolDidFinishLoading(self)
-    }
-    override func stopLoading() {}
-}
-
-private actor B20W1MockHostedTransport: HostedAgentTransport {
-    let home: HostedAgentHome
-    var turnEvents: [HostedAgentTurnEvent]
-    var messagePages: [HostedAgentMessagePage]
-
-    init(
-        home: HostedAgentHome,
-        turnEvents: [HostedAgentTurnEvent] = [],
-        messagePages: [HostedAgentMessagePage] = []
-    ) {
-        self.home = home
-        self.turnEvents = turnEvents
-        self.messagePages = messagePages
-    }
-
-    func setTurnEvents(_ events: [HostedAgentTurnEvent]) { turnEvents = events }
-    func setMessagePages(_ pages: [HostedAgentMessagePage]) { messagePages = pages }
-
-    func bootstrapSession(force: Bool) async throws {}
-    func resetSessionForBurn() async {}
-    func fetchHome() async throws -> HostedAgentHome { home }
-    func createAgent(name: String, purpose: String) async throws -> HostedAgentHome { home }
-    func setPaused(agentID: String, paused: Bool) async throws -> HostedAgentState { paused ? .paused : .ready }
-    func rebuild(agentID: String, note: String) async throws -> HostedAgentHome { home }
-    func deleteAgent(agentID: String) async throws {}
-    func bindConversation(agentID: String) async throws -> HostedAgentConversation {
-        HostedAgentConversation(conversationID: "conv-b20w1")
-    }
-    func fetchMessages(conversationID: String, after sequence: Int?) async throws -> HostedAgentMessagePage {
-        if !messagePages.isEmpty {
-            return messagePages.removeFirst()
-        }
-        return HostedAgentMessagePage(messages: [], hasMore: false)
-    }
-    func fetchRuns(agentID: String) async throws -> HostedAgentRunList { HostedAgentRunList(runs: []) }
-    func fetchTransitions(agentID: String) async throws -> [HostedAgentTransition] { [] }
-    func decideApproval(agentID: String, approvalID: String, decision: HostedAgentApprovalDecision) async throws -> HostedAgentApproval {
-        HostedAgentApproval(id: approvalID, state: .approved)
-    }
-    func turn(agentID: String, conversationID: String, model: String, turnID: String, text: String) async -> HostedAgentTurnStream {
-        let events = turnEvents
-        let stream = AsyncThrowingStream<HostedAgentTurnEvent, Error> { cont in
-            Task {
-                for event in events {
-                    cont.yield(event)
-                }
-                cont.finish()
-            }
-        }
-        return HostedAgentTurnStream(events: stream, cancellation: {})
-    }
-}
-
 private final class B20W1VoiceAudioSession: VoiceAudioSessionControlling, @unchecked Sendable {
     func activateForDictation() throws {}
     func deactivateAfterDictation() {}
@@ -199,7 +112,7 @@ private func makeB20W1PCMBuffer(durationSeconds: TimeInterval = 0.2, amplitude: 
 
 // MARK: - Build 20 Wave 1 Tests
 
-@Suite("Build 20 Wave 1 Telemetry, Voice, Parser, HostedAgent & Media Vault")
+@Suite("Build 20 Wave 1 Telemetry, Voice, Parser & Media Vault")
 struct Build20Wave1PerfAndTelemetryTests {
 
     @Test("Siri and Dictation disabled UX")
@@ -225,10 +138,6 @@ struct Build20Wave1PerfAndTelemetryTests {
         let planJSON = Data(#"{"code":"pro","allowance":{"used":123,"limit":999,"reset_at":"2027-01-01"}}"#.utf8)
         let plan = try dec.decode(ZdrUsagePlan.self, from: planJSON)
         #expect(plan.code == "pro")
-
-        let productJSON = Data(#"{"fee_eur":"19.00","allowance_tokens":2000000,"period":"month","model":"glm-5.3"}"#.utf8)
-        let product = try dec.decode(HostedAgentProduct.self, from: productJSON)
-        #expect(product == HostedAgentProduct(feeEUR: "19.00", period: "month", model: "glm-5.3"))
     }
 
     @Test("ZDRDeviceActionParser fast-paths, CRLF normalization, streaming partial fences, and skip-join path")
@@ -350,89 +259,6 @@ struct Build20Wave1PerfAndTelemetryTests {
         #expect(buf.utf8.count == 10)
         HarnessCoordinator.appendTailBounded(String(repeating: "b", count: 25), to: &buf, limitBytes: 10)
         #expect(buf.utf8.count <= 10)
-    }
-
-    @Test("HostedAgentStore 60 Hz coalescing, O(N) merge, and HostedAgentHTTPTransport cookie scan edge cases")
-    @MainActor
-    func hostedAgentCoalescingMergeAndCookieScan() async throws {
-        let agent = HostedAgent(id: "ag-b20w1", name: "Atlas", state: .ready, conversationID: "conv-b20w1", health: .healthy)
-        let product = HostedAgentProduct(feeEUR: "0.00", period: "month", model: "glm-5.3")
-        let home = HostedAgentHome(agent: agent, product: product, kinds: [], defaultKind: "hermes")
-        let transport = B20W1MockHostedTransport(
-            home: home,
-            turnEvents: [
-                .reasoning("step 1 "),
-                .reasoning("step 2"),
-                .text("Hello "),
-                .text("world"),
-                .tool(HostedAgentToolEvent(kind: .toolCall, rawType: "tool_call", tool: "bash", message: "ls")),
-                .text("!"),
-                .done
-            ]
-        )
-        let store = HostedAgentStore(
-            transport: transport,
-            notifier: RecordingHostedAgentNotifier(),
-            streamCoalesceNanoseconds: 50_000_000 // 50ms window so rapid deltas coalesce & flush on .tool/.done
-        )
-        await store.refreshAll()
-        store.draft = "Hi"
-        await store.send()
-        #expect(store.messages.last?.text == "Hello world!")
-        #expect(store.lastToolEvent?.tool == "bash")
-
-        // Verify O(N) merge replaces local user & assistant rows cleanly and skips superseded rows
-        let turnID = try #require(store.messages.first(where: { $0.role == .user })?.turnID)
-        await transport.setMessagePages([
-            HostedAgentMessagePage(
-                messages: [
-                    HostedAgentMessage(id: "srv-sup", sequence: 1, turnID: turnID, role: .assistant, text: "old", state: .superseded),
-                    HostedAgentMessage(id: "srv-u1", sequence: 2, turnID: turnID, role: .user, text: "Hi", state: .completed),
-                    HostedAgentMessage(id: "srv-a1", sequence: 3, turnID: turnID, role: .assistant, text: "Hello world!", state: .completed)
-                ],
-                hasMore: false
-            )
-        ])
-        await store.refreshAll()
-        #expect(store.messages.map { $0.id } == ["srv-u1", "srv-a1"])
-
-        // HostedAgentHTTPTransport Set-Cookie scanner: prefix collision, empty value, comma/semicolon delimiters
-        let mockID = "b20w1-cookie-\(UUID().uuidString)"
-        let seenCookies = OSAllocatedUnfairLock<[String]>(initialState: [])
-        B20W1URLProtocol.register(id: mockID) { req in
-            let url = req.url!
-            if let cookie = req.value(forHTTPHeaderField: "Cookie") {
-                seenCookies.withLock { $0.append(cookie) }
-            }
-            if url.path.hasSuffix("/api/auth/session") {
-                let setCookie = "fake__Host-rd_session=wrong; __Host-rd_session=; __Host-rd_session=real_sess_99; Path=/,__Host-rd_csrf=real_csrf_77; Path=/"
-                let resp = HTTPURLResponse(
-                    url: url,
-                    statusCode: 200,
-                    httpVersion: "HTTP/1.1",
-                    headerFields: ["Set-Cookie": setCookie, "Content-Type": "application/json"]
-                )!
-                return (resp, Data("{}".utf8))
-            }
-            let resp = HTTPURLResponse(
-                url: url,
-                statusCode: 200,
-                httpVersion: "HTTP/1.1",
-                headerFields: ["Content-Type": "application/json"]
-            )!
-            return (resp, Data(#"{"agent":null,"product":{"fee_eur":"0.00","period":"month","model":"glm-5.3"}}"#.utf8))
-        }
-        defer { B20W1URLProtocol.unregister(id: mockID) }
-        let httpTransport = try HostedAgentHTTPTransport(
-            apiOrigin: URL(string: "https://api.zdr.sh")!,
-            accountID: "acct-b20w1",
-            apiKey: "zdr_test_key_01234567890123456789",
-            session: B20W1URLProtocol.makeSession(handlerID: mockID)
-        )
-        try await httpTransport.bootstrapSession(force: true)
-        _ = try await httpTransport.fetchHome()
-        let cookies = seenCookies.withLock { $0 }
-        #expect(cookies.contains(where: { $0.contains("__Host-rd_session=real_sess_99") && $0.contains("__Host-rd_csrf=real_csrf_77") }))
     }
 
     @Test("Externalized media blobs write once per image, hydrate cleanly, support legacy inline sessions, delete with session, and cache AttachedPhotoItem.dataURL")

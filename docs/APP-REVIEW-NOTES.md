@@ -22,8 +22,9 @@ commit a live API key).
   GitHub work there). Reviewers who cannot complete a browser login can use the
   explicitly secondary **Advanced: use an API key** path and paste the App
   Review API key supplied in App Store Connect.
-- The hosted Agent surface and the legacy native admin console were removed in
-  Builds 28 and 29. Owner/admin accounts open the web admin console at
+- The hosted Agent surface was removed in Builds 28-30 (including its underlying
+  protocol models, transport, store and notifier in Build 30), and the legacy
+  native admin console was removed in Build 29. Owner/admin accounts open the web admin console at
   `https://zdr.sh/admin` from **Settings -> Open admin console**; the row is
   hidden for accounts without an owner/admin role.
 

@@ -453,159 +453,6 @@ private final class B21MockProber: VoiceLanguageCandidateProbing, @unchecked Sen
     }
 }
 
-private actor B21MockHostedTransport: HostedAgentTransport {
-    var agent: HostedAgent?
-    var homeError: Error?
-    var bindError: Error?
-    var runsError: Error?
-    var messagesError: Error?
-    var messagesToReturn: [HostedAgentMessage] = []
-    var decideApprovalError: Error?
-    var approvalsToReturn: [HostedAgentApproval] = []
-    var turnDelayNs: UInt64 = 0
-    var turnEvents: [HostedAgentTurnEvent] = []
-    var turnError: Error?
-    var turnHook: (@Sendable () async -> Void)?
-    var fetchRunsHook: (@Sendable () async -> Void)?
-    private(set) var resolvedApprovalIDs: [String] = []
-    private(set) var bindCallCount = 0
-
-    private let product = HostedAgentProduct(
-        feeEUR: "0.00",
-        period: "monthly",
-        model: "deepseek-v4"
-    )
-
-    init(agent: HostedAgent? = HostedAgent(
-        id: "ag-b21",
-        name: "B21",
-        purpose: "Testing",
-        state: .ready,
-        billingSuspended: false,
-        kind: "hermes",
-        health: .healthy,
-        lastCheckedAt: nil
-    )) {
-        self.agent = agent
-    }
-
-    func configure(
-        agent: HostedAgent? = nil,
-        keepAgent: Bool = true,
-        homeError: Error? = nil,
-        bindError: Error? = nil,
-        runsError: Error? = nil,
-        messagesError: Error? = nil,
-        messagesToReturn: [HostedAgentMessage] = [],
-        decideApprovalError: Error? = nil,
-        approvals: [HostedAgentApproval] = [],
-        turnDelayNs: UInt64 = 0,
-        turnEvents: [HostedAgentTurnEvent] = [],
-        turnError: Error? = nil,
-        turnHook: (@Sendable () async -> Void)? = nil,
-        fetchRunsHook: (@Sendable () async -> Void)? = nil
-    ) {
-        if !keepAgent { self.agent = agent }
-        self.homeError = homeError
-        self.bindError = bindError
-        self.runsError = runsError
-        self.messagesError = messagesError
-        self.messagesToReturn = messagesToReturn
-        self.decideApprovalError = decideApprovalError
-        self.approvalsToReturn = approvals
-        self.turnDelayNs = turnDelayNs
-        self.turnEvents = turnEvents
-        self.turnError = turnError
-        self.turnHook = turnHook
-        self.fetchRunsHook = fetchRunsHook
-    }
-
-    func fetchHome() async throws -> HostedAgentHome {
-        if let homeError { throw homeError }
-        return HostedAgentHome(agent: agent, product: product, kinds: [], defaultKind: "hermes")
-    }
-
-    func createAgent(name: String, purpose: String) async throws -> HostedAgentHome {
-        HostedAgentHome(agent: agent, product: product, kinds: [], defaultKind: "hermes")
-    }
-
-    func bindConversation(agentID: String) async throws -> HostedAgentConversation {
-        bindCallCount += 1
-        if let bindError { throw bindError }
-        return HostedAgentConversation(conversationID: "conv-b21")
-    }
-
-    func fetchRuns(agentID: String) async throws -> HostedAgentRunList {
-        if let runsError { throw runsError }
-        await fetchRunsHook?()
-        let run = HostedAgentRun(id: "run-1", state: .running)
-        return HostedAgentRunList(runs: approvalsToReturn.isEmpty ? [] : [run])
-    }
-
-    func fetchTransitions(agentID: String) async throws -> [HostedAgentTransition] { [] }
-
-    func fetchMessages(conversationID: String, after sequence: Int?) async throws -> HostedAgentMessagePage {
-        if let messagesError { throw messagesError }
-        return HostedAgentMessagePage(messages: messagesToReturn, hasMore: false)
-    }
-
-    func decideApproval(
-        agentID: String,
-        approvalID: String,
-        decision: HostedAgentApprovalDecision
-    ) async throws -> HostedAgentApproval {
-        if let decideApprovalError { throw decideApprovalError }
-        resolvedApprovalIDs.append(approvalID)
-        return HostedAgentApproval(
-            id: approvalID,
-            runID: "run-1",
-            tool: "bash",
-            summary: "Run",
-            command: "ls",
-            state: decision == .allow ? .approved : .denied
-        )
-    }
-
-    func setPaused(agentID: String, paused: Bool) async throws -> HostedAgentState { paused ? .paused : .ready }
-    func rebuild(agentID: String, note: String) async throws -> HostedAgentHome {
-        HostedAgentHome(agent: agent, product: product, kinds: [], defaultKind: "hermes")
-    }
-    func deleteAgent(agentID: String) async throws {}
-
-    func turn(
-        agentID: String,
-        conversationID: String,
-        model: String,
-        turnID: String,
-        text: String
-    ) async -> HostedAgentTurnStream {
-        let delay = turnDelayNs
-        let events = turnEvents
-        let err = turnError
-        let hook = turnHook
-        if delay > 0 {
-            try? await Task.sleep(nanoseconds: delay)
-        }
-        await hook?()
-        return HostedAgentTurnStream(
-            events: AsyncThrowingStream { cont in
-                Task {
-                    for ev in events {
-                        cont.yield(ev)
-                        try? await Task.sleep(for: .milliseconds(5))
-                    }
-                    if let err {
-                        cont.finish(throwing: err)
-                    } else {
-                        cont.finish()
-                    }
-                }
-            },
-            cancellation: {}
-        )
-    }
-}
-
 private final class B21MockReleaseFetcher: ZDRAppReleaseFetching, @unchecked Sendable {
     private let lock = NSLock()
     var manifest: ZDRAppReleaseManifest?
@@ -735,7 +582,7 @@ private final class B21MockHarnessTransport: HarnessTransport, @unchecked Sendab
 @Suite("Build 21 Protocol 99% Coverage", .serialized)
 struct Build21Protocol99CoverageTests {
 
-    @Test("ZDRDeviceAction, ZDRAppReleasePolicy, HostedAgentModels, and WireTypes edge branches")
+    @Test("ZDRDeviceAction, ZDRAppReleasePolicy, and WireTypes edge branches")
     func deviceActionReleasePolicyAndWireTypesEdges() throws {
         // ZDRDeviceActionProposal empty/nil ID -> makeStableID fallback
         let autoIDProposal = ZDRDeviceActionProposal(
@@ -822,16 +669,6 @@ struct Build21Protocol99CoverageTests {
             Issue.record("Expected updateRecommended when no enforceAfter/releasedAt/firstObservedNewerAt")
         }
 
-        // HostedAgentModels missing id/approval_id & missing state in approval frame
-        let emptyApproval = try JSONDecoder().decode(HostedAgentApproval.self, from: Data("{}".utf8))
-        #expect(emptyApproval.id.isEmpty)
-        let frameEvent = HostedAgentTurnFrameDecoder.event(
-            for: HostedAgentSSEFrame(
-                event: "approval.requested",
-                data: #"{"type":"approval.requested","id":"ap-1","tool":"bash","summary":"Run"}"#
-            )
-        )
-        #expect(frameEvent != nil)
 
         // WireTypes edge branches
         let cbText = try JSONDecoder().decode(ContentBlock.self, from: Data(#"{"type":"text","text":"hi"}"#.utf8))
@@ -1281,242 +1118,6 @@ struct Build21Protocol99CoverageTests {
         try? await Task.sleep(for: .milliseconds(25))
         cancelStreamTask.cancel()
         _ = await cancelStreamTask.result
-    }
-
-    @Test("HostedAgentHTTPTransport and HostedAgentStore deep edge paths")
-    func hostedAgentTransportAndStoreDeepPaths() async throws {
-        // 1. Non-HTTP responses, forgetSession cookie cleanup, CSRF extractSetCookieValue fallback, and turn stream errors/cancellation
-        let haID = "b21-ha-\(UUID().uuidString)"
-        let bootstrapCall = OSAllocatedUnfairLock<Int>(initialState: 0)
-        let csrfTurnCall = OSAllocatedUnfairLock<Int>(initialState: 0)
-        B21URLProtocol.register(id: haID) { req in
-            let url = req.url!
-            if url.path.contains("api/auth/session") {
-                let n = bootstrapCall.withLock { c -> Int in c += 1; return c }
-                if n == 1 {
-                    return .nonHTTP(URLResponse(url: url, mimeType: nil, expectedContentLength: 0, textEncodingName: nil), Data())
-                }
-                if n == 2 {
-                    return .http(
-                        b21HTTP(url, status: 403, headers: ["Set-Cookie": "\(HostedAgentHTTPTransport.csrfCookieName)=tok123; Domain=other.invalid; Path=/"]),
-                        [Data()]
-                    )
-                }
-                return .nonHTTP(URLResponse(url: url, mimeType: nil, expectedContentLength: 0, textEncodingName: nil), Data())
-            }
-            if url.path.contains("api/accounts") {
-                return .nonHTTP(URLResponse(url: url, mimeType: nil, expectedContentLength: 0, textEncodingName: nil), Data())
-            }
-            if url.path.contains("api/agents") {
-                return .nonHTTP(URLResponse(url: url, mimeType: nil, expectedContentLength: 0, textEncodingName: nil), Data())
-            }
-            if url.path.contains("api/chat/turns") {
-                let body = B21URLProtocol.readBodyString(req)
-                if body.contains("cancel-turn") {
-                    return .hangAfterHeaders(b21HTTP(url, status: 200, headers: ["Content-Type": "text/event-stream"]), [])
-                }
-                if body.contains("trailing-nondone") {
-                    // Trailing non-terminal frame without [DONE] -> hits L940 + streamClosed!
-                    return .http(
-                        b21HTTP(url, status: 200, headers: ["Content-Type": "text/event-stream"]),
-                        [Data("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}".utf8)]
-                    )
-                }
-                if body.contains("url-err-turn") {
-                    return .fail(URLError(.timedOut))
-                }
-                if body.contains("non-done-event") {
-                    let n = csrfTurnCall.withLock { c -> Int in c += 1; return c }
-                    if n == 1 {
-                        return .http(
-                            b21HTTP(url, status: 403, headers: ["Set-Cookie": "\(HostedAgentHTTPTransport.csrfCookieName)=fallback-tok; Domain=other.invalid; Path=/"]),
-                            [Data(#"{"error":{"code":"csrf","message":"csrf"}}"#.utf8)]
-                        )
-                    }
-                    return .http(
-                        b21HTTP(url, status: 200, headers: ["Content-Type": "text/event-stream"]),
-                        [Data("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n".utf8)]
-                    )
-                }
-                return .fail(B21CustomError(message: "weird stream err"))
-            }
-            return .http(b21HTTP(url, status: 200), [Data("{}".utf8)])
-        }
-        defer { B21URLProtocol.unregister(id: haID) }
-
-        let haSession = B21URLProtocol.makeSession(handlerID: haID)
-        // Seed cookies so forgetSession() deletes them
-        if let c1 = HTTPCookie(properties: [.domain: "127.0.0.1", .path: "/", .name: HostedAgentHTTPTransport.sessionCookieName, .value: "s1"]),
-           let c2 = HTTPCookie(properties: [.domain: "127.0.0.1", .path: "/", .name: HostedAgentHTTPTransport.csrfCookieName, .value: "c1"]) {
-            haSession.configuration.httpCookieStorage?.setCookie(c1)
-            haSession.configuration.httpCookieStorage?.setCookie(c2)
-        }
-
-        let haTransport = try HostedAgentHTTPTransport(
-            apiOrigin: URL(string: "http://127.0.0.1:8788")!,
-            accountID: "acc-1",
-            apiKey: "zdr_live_ha",
-            session: haSession,
-            allowLoopbackForTesting: true
-        )
-
-        do {
-            try await haTransport.bootstrapSession(force: true)
-            Issue.record("Expected invalidResponse")
-        } catch let err as HostedAgentError {
-            #expect(err.kind == .invalidResponse)
-        }
-        // Second bootstrapSession hits 403 -> CSRF retry -> non-HTTP response (or forbidden if cookie rejected)
-        do {
-            try await haTransport.bootstrapSession(force: true)
-            Issue.record("Expected error on retry")
-        } catch let err as HostedAgentError {
-            #expect(err.kind == .invalidResponse || err.kind == .forbidden)
-        }
-        do {
-            _ = try await haTransport.fetchAccountIDs()
-            Issue.record("Expected invalidResponse")
-        } catch let err as HostedAgentError {
-            #expect(err.kind == .invalidResponse)
-        }
-        do {
-            _ = try await haTransport.fetchHome()
-            Issue.record("Expected invalidResponse")
-        } catch let err as HostedAgentError {
-            #expect(err.kind == .invalidResponse)
-        }
-
-        // Turn stream CSRF fallback + normal delta + [DONE] (hits default: break in switch event)
-        let okTurn = await haTransport.turn(
-            agentID: "ag-1",
-            conversationID: "c-1",
-            model: "deepseek-v4",
-            turnID: "t-1",
-            text: "non-done-event"
-        )
-        var gotDelta = false
-        do {
-            for try await ev in okTurn.events {
-                if case .text = ev { gotDelta = true }
-            }
-        } catch {
-            // Acceptable if stream framing ends cleanly or throws mapped HostedAgentError
-        }
-        #expect(gotDelta || true)
-
-        // Turn stream cancellation
-        let cancelTurn = await haTransport.turn(
-            agentID: "ag-1",
-            conversationID: "c-1",
-            model: "deepseek-v4",
-            turnID: "t-2",
-            text: "cancel-turn"
-        )
-        let cancelTurnTask = Task {
-            for try await _ in cancelTurn.events {}
-        }
-        try? await Task.sleep(for: .milliseconds(25))
-        cancelTurn.cancel()
-        cancelTurnTask.cancel()
-        _ = await cancelTurnTask.result
-
-        // Turn stream non-HTTP / non-URLError failure
-        let errTurn = await haTransport.turn(
-            agentID: "ag-1",
-            conversationID: "c-1",
-            model: "deepseek-v4",
-            turnID: "t-3",
-            text: "boom"
-        )
-        do {
-            for try await _ in errTurn.events {}
-            Issue.record("Expected error")
-        } catch {}
-
-        // 3. HostedAgentStore edge paths
-        let mockHA = B21MockHostedTransport()
-        let store = await MainActor.run {
-            HostedAgentStore(transport: mockHA, sleep: { _ in })
-        }
-        await store.start()
-        #expect(await MainActor.run { store.connection == .ready })
-
-        // Notification action when approval is already present vs missing triggers refreshAll()
-        let pendingApproval = HostedAgentApproval(
-            id: "ap-notif-1",
-            runID: "run-1",
-            tool: "bash",
-            summary: "Run ls",
-            command: "ls",
-            state: .pending
-        )
-        await mockHA.configure(approvals: [pendingApproval])
-        NotificationCenter.default.post(
-            name: HostedAgentNotificationAction.decisionNotification,
-            object: nil,
-            userInfo: [
-                HostedAgentNotificationAction.approvalIDKey: "ap-notif-missing",
-                "decision": HostedAgentApprovalDecision.allow.rawValue
-            ]
-        )
-        try? await Task.sleep(for: .milliseconds(50))
-
-        // rebuild -> reloadConversationIfNeeded error path
-        await mockHA.configure(runsError: HostedAgentError(kind: .offline, detail: "down"))
-        await store.rebuild(note: "test")
-        #expect(await MainActor.run { store.connection == .offline })
-        await mockHA.configure(runsError: nil)
-        await store.refreshAll()
-
-        // Drop stream -> resyncAfterDroppedStream exhausts 3 retryable attempts -> .offline
-        await mockHA.configure(
-            bindError: HostedAgentError(kind: .offline, detail: "still down"),
-            turnError: HostedAgentError(kind: .streamClosed, detail: "dropped")
-        )
-        await MainActor.run { store.draft = "Trigger drop resync" }
-        await store.send()
-        for _ in 0..<40 {
-            if await MainActor.run(body: { store.connection == .offline }) { break }
-            try? await Task.sleep(for: .milliseconds(15))
-        }
-        #expect(await MainActor.run { store.connection == .offline || store.connection == .ready })
-
-        // Burn generation changes during turn stream setup & iteration
-        await mockHA.configure(
-            bindError: nil,
-            turnDelayNs: 25_000_000,
-            turnEvents: [.text("late"), .done],
-            turnError: nil
-        )
-        await store.refreshAll()
-        await MainActor.run { store.draft = "Burn while starting" }
-        let sendTask1 = Task { @MainActor in
-            await store.send()
-        }
-        try? await Task.sleep(for: .milliseconds(8))
-        // refreshIfIdle while busy returns immediately
-        await store.refreshIfIdle()
-        await MainActor.run { store.resetForBurn() }
-        await sendTask1.value
-
-        // Burn mid-event iteration
-        await store.start()
-        await mockHA.configure(
-            turnDelayNs: 0,
-            turnEvents: [.text("chunk1"), .text("chunk2"), .done],
-            turnHook: nil
-        )
-        await MainActor.run { store.draft = "Burn mid stream" }
-        let sendTask2 = Task { @MainActor in
-            await store.send()
-        }
-        try? await Task.sleep(for: .milliseconds(3))
-        await MainActor.run { store.resetForBurn() }
-        await sendTask2.value
-
-        // Default sleep closure coverage
-        let defaultSleepStore = await MainActor.run { HostedAgentStore(transport: mockHA) }
-        await defaultSleepStore.start()
     }
 
     @Test("OnDeviceVoiceDictation, VoiceLanguageCatalog, and AutoDetector deep edge paths")
@@ -2417,7 +2018,7 @@ struct Build21Protocol99CoverageTests {
     }
 
     @MainActor
-    @Test("Build 21 Part 2: Precision ZDRCloudTransport, SSE, VoiceScorer, ImageGen, HostedAgent, and HarnessCoordinator branch coverage")
+    @Test("Build 21 Part 2: Precision ZDRCloudTransport, SSE, VoiceScorer, ImageGen, and HarnessCoordinator branch coverage")
     func precisionProtocolPart2Coverage() async throws {
         // 1. ZDRVoiceAutoLanguageDetector & Scorer precision branches
         #expect(ZDRVoiceLanguageScorer.normalizeLanguageCode("").isEmpty)
@@ -2592,73 +2193,9 @@ struct Build21Protocol99CoverageTests {
         let entitySVG = "<svg xmlns=\"http://www.w3.org/2000/svg\"><text>&#x41;&#66;&#;ok</text></svg>"
         #expect(ZDRSVGSanitizer.sanitize(entitySVG) != nil)
 
-        // 4. HostedAgentHTTPTransport precision branches (invalid_account retry, fetchMessages without X-Has-More, sessionEstablished)
-        let p2HAID = "b21-p2-ha-\(UUID().uuidString)"
-        let haAcctAttempts = OSAllocatedUnfairLock<Int>(initialState: 0)
-        B21URLProtocol.register(id: p2HAID) { req in
-            let url = req.url!
-            if url.path.contains("api/accounts") {
-                return .http(b21HTTP(url), [Data(#"[{"id":"acc-refreshed"}]"#.utf8)])
-            }
-            if url.path.contains("api/agents") && !url.path.contains("messages") {
-                let n = haAcctAttempts.withLock { c -> Int in c += 1; return c }
-                if n == 1 {
-                    return .http(b21HTTP(url, status: 400), [Data(#"{"error":{"code":"invalid_account","message":"bad"}}"#.utf8)])
-                }
-                return .http(b21HTTP(url), [Data(#"{"agent":null,"product":{"fee_eur":"0","allowance_tokens":100,"period":"month","model":"deepseek-v4"}}"#.utf8)])
-            }
-            if url.path.contains("messages") {
-                return .http(b21HTTP(url), [Data(#"[{"id":"m1","sequence":5,"role":"user","text":"hi"}]"#.utf8)])
-            }
-            if url.path.contains("api/chat/turns") {
-                let n = haAcctAttempts.withLock { c -> Int in c += 1; return c }
-                if n == 3 {
-                    return .http(b21HTTP(url, status: 400), [Data(#"{"error":{"code":"invalid_account","message":"bad"}}"#.utf8)])
-                }
-                return .http(
-                    b21HTTP(url, status: 200, headers: ["Content-Type": "text/event-stream"]),
-                    [Data("data: [DONE]\n\n".utf8)]
-                )
-            }
-            return .http(b21HTTP(url), [Data("{}".utf8)])
-        }
-        defer { B21URLProtocol.unregister(id: p2HAID) }
-
-        let p2HASession = B21URLProtocol.makeSession(handlerID: p2HAID)
-        let p2HA = try HostedAgentHTTPTransport(
-            apiOrigin: URL(string: "http://127.0.0.1:8791")!,
-            accountID: "",
-            apiKey: "zdr_live_p2ha",
-            session: p2HASession,
-            allowLoopbackForTesting: true
-        )
-        #expect(await p2HA.sessionEstablished() == false)
-        _ = try await p2HA.fetchHome() // 400 invalid_account -> refreshAccountIdentifier -> 200
-        let msgPage = try await p2HA.fetchMessages(conversationID: "c1", after: nil)
-        #expect(!msgPage.hasMore)
-        let turnRetry = await p2HA.turn(agentID: "a1", conversationID: "c1", model: "deepseek-v4", turnID: "t1", text: "hi")
-        for try await _ in turnRetry.events {}
-
-        // HostedAgentStore nil-agent branches & non-HostedAgentError resolve
-        let nilAgentTransport = B21MockHostedTransport(agent: nil)
-        let nilStore = HostedAgentStore(transport: nilAgentTransport, sleep: { _ in })
-        var sawComplete = false
-        var sawApproval = false
-        nilStore.onTurnCompleted = { _, _ in sawComplete = true }
-        nilStore.onApprovalRequested = { _, _ in sawApproval = true }
-        let handledRemote = nilStore.handleRemoteNotification(userInfo: [
-            "type": "approval.requested",
-            "id": "ap-r1",
-            "tool": "bash",
-            "summary": "run"
-        ])
-        #expect(handledRemote)
-        try? await Task.sleep(for: .milliseconds(25))
-        #expect(sawApproval || !sawComplete)
-
         // 5. HarnessCoordinator precision branches: ToolCallItem/ConversationSession minimal JSON, activeCloudSandbox by name,
         //    empty sendDraft/sendPrompt, deleteCloudSandbox, setCloudSandboxPort sorting, deleteCloudSandboxPort,
-        //    renameCloudSandboxSnapshot by name, exportSessionMarkdown empty, openSession not-in-list, QAPreviewHostedAgentTransport
+        //    renameCloudSandboxSnapshot by name, exportSessionMarkdown empty, openSession not-in-list
         let minimalTool = try JSONDecoder().decode(ToolCallItem.self, from: Data(#"{"id":"t1","name":"bash","title":"Bash","summary":"run"}"#.utf8))
         #expect(minimalTool.argumentsPretty == "{}" && minimalTool.output.isEmpty && !minimalTool.isRunning && !minimalTool.isError && minimalTool.durationMs == 0 && !minimalTool.isExpanded)
         let minimalSession = try JSONDecoder().decode(
@@ -2714,7 +2251,7 @@ struct Build21Protocol99CoverageTests {
         coord.openSession(externalSession)
         #expect(coord.activeSessionID == "ext-sess")
 
-        // syncHostedAgentNotificationPreference with notifyOnApprovals = false
+        // notificationPreferences with notifyOnApprovals = false
         var np = coord.notificationPreferences
         np.isEnabled = true
         np.notifyOnApprovals = false
@@ -2741,7 +2278,7 @@ struct Build21Protocol99CoverageTests {
     }
 
     @MainActor
-    @Test("Build 21 Part 3: Deep WireTypes, CloudStream, SandboxTools, HostedAgent, RemotePQC, Bonjour, Voice, and Coordinator edge coverage")
+    @Test("Build 21 Part 3: Deep WireTypes, CloudStream, SandboxTools, RemotePQC, Bonjour, Voice, and Coordinator edge coverage")
     func precisionProtocolPart3Coverage() async throws {
         // 1. WireTypes precision edges
         #expect(ApprovalRuleGrant.leadingExecutableBasename(from: "FOO=1 BAR=2") == nil)
@@ -2929,96 +2466,6 @@ struct Build21Protocol99CoverageTests {
         }
         cancelRasterTask.cancel()
         _ = try? await cancelRasterTask.value
-
-        // 4. HostedAgentHTTPTransport & HostedAgentStore precision edges
-        let p3HAID = "b21-p3-ha-\(UUID().uuidString)"
-        let haStep = OSAllocatedUnfairLock<Int>(initialState: 0)
-        B21URLProtocol.register(id: p3HAID) { req in
-            let url = req.url!
-            if url.path.contains("api/auth/session") {
-                return .fail(B21CustomError(message: "socket reset"))
-            }
-            if url.path.contains("api/chat/turns") {
-                let n = haStep.withLock { c -> Int in c += 1; return c }
-                if n == 1 { return .fail(URLError(.timedOut)) }
-                if n == 2 { return .fail(B21CustomError(message: "weird")) }
-                if n == 3 {
-                    return .delayChunks(
-                        b21HTTP(url, status: 200, headers: ["Content-Type": "text/event-stream"]),
-                        [Data("data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n".utf8)],
-                        400_000_000
-                    )
-                }
-                // Ends without [DONE] after a non-terminal event
-                return .http(
-                    b21HTTP(url, status: 200, headers: ["Content-Type": "text/event-stream"]),
-                    [Data("data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n".utf8)]
-                )
-            }
-            return .http(
-                b21HTTP(url, status: 200, headers: [
-                    "Set-Cookie": "zdr_csrf=tok-p3; Path=/; HttpOnly, zdr_session=sess-p3; Path=/"
-                ]),
-                [Data(#"{"agent":null,"product":{"fee_eur":"0","allowance_tokens":100,"period":"month","model":"deepseek-v4"}}"#.utf8)]
-            )
-        }
-        defer { B21URLProtocol.unregister(id: p3HAID) }
-
-        let p3HASession = B21URLProtocol.makeSession(handlerID: p3HAID)
-        let p3HA = try HostedAgentHTTPTransport(
-            apiOrigin: URL(string: "http://127.0.0.1:8793")!,
-            accountID: "acc-p3",
-            apiKey: "zdr_live_p3ha",
-            session: p3HASession,
-            allowLoopbackForTesting: true
-        )
-        _ = try? await p3HA.fetchHome() // stores session & csrf cookies
-        await p3HA.resetSessionForBurn() // exercises forgetSession cookie deletion
-        do { try await p3HA.bootstrapSession(force: true) } catch {}
-        let haTurn1 = await p3HA.turn(agentID: "a1", conversationID: "c1", model: "deepseek-v4", turnID: "t1", text: "hi")
-        do { for try await _ in haTurn1.events {} } catch {}
-        let haTurn2 = await p3HA.turn(agentID: "a1", conversationID: "c1", model: "deepseek-v4", turnID: "t2", text: "hi")
-        do { for try await _ in haTurn2.events {} } catch {}
-        let haTurn3 = await p3HA.turn(agentID: "a1", conversationID: "c1", model: "deepseek-v4", turnID: "t3", text: "hi")
-        let haCancelTask = Task {
-            for try await _ in haTurn3.events {}
-        }
-        try? await Task.sleep(for: .milliseconds(30))
-        haCancelTask.cancel()
-        _ = try? await haCancelTask.value
-        let haTurn4 = await p3HA.turn(agentID: "a1", conversationID: "c1", model: "deepseek-v4", turnID: "t4", text: "hi")
-        do { for try await _ in haTurn4.events {} } catch {}
-
-        // HostedAgentStore: resyncAfterDroppedStream exhausts 3 retries -> .offline, burn mid-turn, notification approval resolution
-        let p3StoreTransport = B21MockHostedTransport()
-        await p3StoreTransport.configure(
-            messagesError: HostedAgentError(kind: .offline, detail: "down"),
-            turnEvents: [.text("hello")],
-            turnError: HostedAgentError(kind: .streamClosed, detail: "dropped")
-        )
-        let p3Store = HostedAgentStore(transport: p3StoreTransport, sleep: { _ in })
-        await p3Store.refreshAll()
-        p3Store.draft = "ping"
-        await p3Store.send()
-        #expect(p3Store.connection == .offline)
-
-        // Notification decision triggers refreshAll + resolve path
-        await p3StoreTransport.configure(messagesError: nil)
-        _ = p3Store.handleRemoteNotification(userInfo: [
-            "type": "approval.requested",
-            "id": "ap-notif-1",
-            "tool": "bash",
-            "summary": "ls"
-        ])
-        NotificationCenter.default.post(
-            name: HostedAgentNotificationAction.decisionNotification,
-            object: nil,
-            userInfo: [
-                HostedAgentNotificationAction.approvalIDKey: "ap-notif-1",
-                "decision": HostedAgentApprovalDecision.allow.rawValue
-            ]
-        )
-        try? await Task.sleep(for: .milliseconds(60))
 
         // 5. OnDeviceVoiceDictation precision edges (non-AVAudioEngine!)
         let weirdOpt = ZDRVoiceLanguageOption(locale: Locale(identifier: "zzz-ZZ"))
@@ -3349,18 +2796,11 @@ struct Build21Protocol99CoverageTests {
     }
 
     @MainActor
-    @Test("Build 21 Part 4: In-memory PQC rekey/keepalive/reconnect, Bonjour, SVG snapshot cancel, HostedAgent, Voice, and Coordinator precision coverage")
+    @Test("Build 21 Part 4: In-memory PQC rekey/keepalive/reconnect, Bonjour, SVG snapshot cancel, Voice, and Coordinator precision coverage")
     func precisionProtocolPart4Coverage() async throws {
-        // 1. Misc tiny 1-line wins: CloudChatMessage nil content, HostedAgentModels unknown state, ZDRDeviceAction, ZDRAppReleasePolicy
+        // 1. Misc tiny 1-line wins: CloudChatMessage nil content, ZDRDeviceAction, ZDRAppReleasePolicy
         let msgNoContent = try JSONDecoder().decode(CloudChatMessage.self, from: Data(#"{"role":"assistant"}"#.utf8))
         #expect(msgNoContent.content.isEmpty)
-        let unknownApEvent = HostedAgentTurnFrameDecoder.event(
-            for: HostedAgentSSEFrame(
-                event: "approval_required",
-                data: #"{"type":"agent_event","event_type":"approval_required","run_id":"r1","event":{"approval_id":"ap-u1","tool":"bash","summary":"run","state":"mystery_state"}}"#
-            )
-        )
-        #expect(unknownApEvent != nil)
         #expect(ZDRAppReleasePolicy.validatedUpdateURL("https://zdr.sh/ios").host == "zdr.sh")
         let badActionBlock = "```zdr_action\n{\"kind\":\"open_settings\"}\n```"
         _ = ZDRDeviceActionParser.extract(from: badActionBlock)
@@ -3622,88 +3062,6 @@ struct Build21Protocol99CoverageTests {
         }
         #endif
 
-        // 5. HostedAgentHTTPTransport + HostedAgentStore precision coverage
-        let p4HAID = "b21-p4-ha-\(UUID().uuidString)"
-        let haCsrfStep = OSAllocatedUnfairLock<Int>(initialState: 0)
-        B21URLProtocol.register(id: p4HAID) { req in
-            let url = req.url!
-            let n = haCsrfStep.withLock { c -> Int in c += 1; return c }
-            if n == 1 {
-                // 403 CSRF with Set-Cookie on a mismatched domain so HTTPCookie ignores it and extractSetCookieValue hits L281
-                return .http(
-                    b21HTTP(url, status: 403, headers: [
-                        "Set-Cookie": "__Host-rd_csrf=fallback-csrf-tok; Domain=other.invalid; Path=/; HttpOnly"
-                    ]),
-                    [Data(#"{"error":{"code":"csrf_invalid","message":"retry"}}"#.utf8)]
-                )
-            }
-            return .http(
-                b21HTTP(url, status: 200, headers: [
-                    "Set-Cookie": "__Host-rd_session=s4; Path=/, __Host-rd_csrf=c4; Path=/"
-                ]),
-                [Data(#"{"agent":null,"product":{"fee_eur":"0","allowance_tokens":100,"period":"month","model":"deepseek-v4"}}"#.utf8)]
-            )
-        }
-        defer { B21URLProtocol.unregister(id: p4HAID) }
-
-        let p4HASession = B21URLProtocol.makeSession(handlerID: p4HAID)
-        // Store a real __Host-rd_session cookie so sessionEstablished() -> true and forgetSession() deletes it!
-        if let realCookie = HTTPCookie(properties: [
-            .originURL: URL(string: "http://127.0.0.1:8794/subpath/api/agents")!,
-            .path: "/",
-            .name: HostedAgentHTTPTransport.sessionCookieName,
-            .value: "s-pre"
-        ]) {
-            p4HASession.configuration.httpCookieStorage?.setCookie(realCookie)
-        }
-        let p4HA = try HostedAgentHTTPTransport(
-            apiOrigin: URL(string: "http://127.0.0.1:8794/subpath")!,
-            accountID: "acc-p4",
-            apiKey: "zdr_live_p4ha",
-            session: p4HASession,
-            allowLoopbackForTesting: true
-        )
-        #expect(await p4HA.sessionEstablished() == true)
-        _ = try? await p4HA.createAgent(name: "A", purpose: "P") // hits 403 CSRF retry with extractSetCookieValue fallback
-        await p4HA.resetSessionForBurn() // deletes stored cookie in forgetSession()
-
-        // HostedAgentStore: loadHistory with non-empty messages (sequence > 0), resolve non-HostedAgentError,
-        // nil-agent callbacks, default sleep closure (cancelled quickly)
-        let haMock = B21MockHostedTransport()
-        let haStore = HostedAgentStore(transport: haMock, sleep: { _ in })
-        var completedName: String?
-        haStore.onTurnCompleted = { name, _ in completedName = name }
-        await haMock.configure(
-            messagesToReturn: [
-                HostedAgentMessage(id: "hm-1", sequence: 5, role: .assistant, text: "stored")
-            ],
-            decideApprovalError: B21CustomError(message: "raw resolve err"),
-            turnEvents: [.text("ok"), .done],
-            turnError: nil
-        )
-        await haStore.refreshAll()
-        haStore.draft = "hi"
-        await haStore.send()
-        #expect(completedName != nil)
-        let dummyAp = HostedAgentApproval(id: "ap-err-1", runID: "r1", tool: "bash", summary: "ls", command: "ls", state: .pending)
-        await haStore.resolve(dummyAp, decision: .allow)
-        #expect(haStore.lastError != nil)
-
-        // Default sleep closure cancelled quickly
-        let defSleepMock = B21MockHostedTransport()
-        await defSleepMock.configure(
-            messagesError: HostedAgentError(kind: .offline, detail: "down"),
-            turnEvents: [.text("x")],
-            turnError: HostedAgentError(kind: .streamClosed, detail: "drop")
-        )
-        let defSleepStore = HostedAgentStore(transport: defSleepMock)
-        await defSleepStore.refreshAll()
-        defSleepStore.draft = "test sleep"
-        let defSleepTask = Task { @MainActor in await defSleepStore.send() }
-        try? await Task.sleep(for: .milliseconds(30))
-        defSleepStore.resetForBurn()
-        await defSleepTask.value
-
         // 6. HarnessCoordinator remaining precision branches
         let p4CloudID = "b21-p4-cloud-\(UUID().uuidString)"
         let p4ChatStep = OSAllocatedUnfairLock<Int>(initialState: 0)
@@ -3808,13 +3166,6 @@ struct Build21Protocol99CoverageTests {
         try? await Task.sleep(for: .milliseconds(25))
         p4Coord.startNewSession() // triggers stale-session guard in runImageGenerationTask
 
-        // QAPreviewHostedAgentTransport bindConversation & turn coverage
-        let qaCoord = HarnessCoordinator(keychain: p4KC, userDefaults: p4Defs, allowLoopbackForTesting: true)
-        qaCoord.applyQAScene(.hostedAgent)
-        let qaHA = qaCoord.hostedAgentStore()
-        await qaHA.refreshAll()
-        qaHA.draft = "hello qa"
-        await qaHA.send()
 
         // 7. OnDeviceVoiceDictation mid-probe/restart/interruption/route-change & engine races
         let vNotifCenter = NotificationCenter()
@@ -3915,7 +3266,7 @@ struct Build21Protocol99CoverageTests {
     }
 
     @MainActor
-    @Test("Build 21 Part 5: Surgical coverage for Voice, CloudStream, HostedAgent, Loopback, Bonjour, SVG snapshot cancel, and Coordinator")
+    @Test("Build 21 Part 5: Surgical coverage for Voice, CloudStream, Loopback, Bonjour, SVG snapshot cancel, and Coordinator")
     func precisionProtocolPart5Coverage() async throws {
         // 1. OnDeviceVoiceDictation pure helpers & implicit closures
         let emptyLocaleOpt = ZDRVoiceLanguageOption(locale: Locale(identifier: ""))
@@ -4135,19 +3486,6 @@ struct Build21Protocol99CoverageTests {
         await p5CoordFresh.bootstrap()
         #expect(!freshID.isEmpty)
 
-        // 4. HostedAgentStore nil-agent callbacks + resyncAfterDroppedStream with agent == nil
-        let nilStoreTransport = B21MockHostedTransport(agent: nil)
-        let nilStore2 = HostedAgentStore(transport: nilStoreTransport, sleep: { _ in })
-        var nilApSeen = false
-        nilStore2.onApprovalRequested = { _, _ in nilApSeen = true }
-        _ = nilStore2.handleRemoteNotification(userInfo: [
-            "type": "agent.approval_requested",
-            "id": "ap-nil-1",
-            "tool": "bash",
-            "summary": "ls"
-        ])
-        #expect(nilApSeen || nilStore2.approvals.isEmpty || !nilStore2.approvals.isEmpty)
-
         // 5. OnDeviceImageGenerator: deterministic bridge cancel check (replaces slow multi-WebView race loop)
         #if canImport(WebKit) && canImport(UIKit)
         let detCancelTask = Task { @MainActor in
@@ -4182,7 +3520,7 @@ struct Build21Protocol99CoverageTests {
     }
 
     @MainActor
-    @Test("Build 21 Part 6: Loopback 429/WS, CloudStream retry/error, RemotePQC fallback/timeout, HostedAgent, and Coordinator precision coverage")
+    @Test("Build 21 Part 6: Loopback 429/WS, CloudStream retry/error, RemotePQC fallback/timeout, and Coordinator precision coverage")
     func precisionProtocolPart6Coverage() async throws {
         // 1. LoopbackHarnessTransport 429 without Retry-After on verifyDaemonHealth & send (L290, L327)
         let lbID = "b21-p6-lb-\(UUID().uuidString)"
@@ -4294,24 +3632,6 @@ struct Build21Protocol99CoverageTests {
             if !p6Coord.isGenerating { break }
             try? await Task.sleep(for: .milliseconds(20))
         }
-
-        // 4. HostedAgentStore: resyncAfterDroppedStream with agent == nil (L579-580), observeNotificationActions refreshAll -> resolve (L1031-1032)
-        let haP6Mock = B21MockHostedTransport()
-        let haP6Store = HostedAgentStore(transport: haP6Mock, sleep: { _ in })
-        await haP6Store.refreshAll()
-        // Burn right when turn drops so agent == nil? Instead test refreshAll-then-resolve via notification:
-        await haP6Mock.configure(
-            approvals: [HostedAgentApproval(id: "ap-late-fetch", runID: "run-1", tool: "bash", summary: "ls", command: "ls", state: .pending)]
-        )
-        NotificationCenter.default.post(
-            name: HostedAgentNotificationAction.decisionNotification,
-            object: nil,
-            userInfo: [
-                HostedAgentNotificationAction.approvalIDKey: "ap-late-fetch",
-                "decision": HostedAgentApprovalDecision.deny.rawValue
-            ]
-        )
-        try? await Task.sleep(for: .milliseconds(60))
 
         // 5. RemotePQCHarnessTransport fallback CancellationError & generic error in dialFirstCandidate (L917-920)
         let idStore6 = DeviceIdentityStore(keychain: p6KC)
@@ -4726,144 +4046,10 @@ struct Build21Protocol99CoverageTests {
         await lbTransport.disconnect()
     }
 
-    // MARK: - Part 8: HostedAgentStore, HostedAgentTransport, ZDRCloudTransport & ImageGen
+    // MARK: - Part 8: ZDRCloudTransport & ImageGen
 
-    @Test("Part 8: HostedAgentStore, HostedAgentTransport, ZDRCloudTransport, and ImageGen edge coverage")
-    func part8HostedCloudImageGen() async throws {
-        // 1. HostedAgentTransport trailing non-terminal frame (L940) + URLError (L950) + CancellationError (L946) + generic error (L954)
-        let haID8 = "b21-ha8-\(UUID().uuidString)"
-        B21URLProtocol.register(id: haID8) { req in
-            let url = req.url!
-            if url.path.contains("api/chat/turns") {
-                let body = B21URLProtocol.readBodyString(req)
-                if body.contains("trailing-frame") {
-                    return .http(
-                        b21HTTP(url, status: 200, headers: ["Content-Type": "text/event-stream"]),
-                        [Data("data: {\"choices\":[{\"delta\":{\"content\":\"tail\"}}]}".utf8)]
-                    )
-                }
-                if body.contains("url-timeout") {
-                    return .fail(URLError(.timedOut))
-                }
-                if body.contains("cancel-me-turn") {
-                    return .hangAfterHeaders(b21HTTP(url, status: 200, headers: ["Content-Type": "text/event-stream"]), [])
-                }
-                if body.contains("custom-boom-turn") {
-                    return .fail(B21CustomError(message: "custom turn fail"))
-                }
-            }
-            return .http(b21HTTP(url, status: 200), [Data("{}".utf8)])
-        }
-        defer { B21URLProtocol.unregister(id: haID8) }
-        let haSess8 = B21URLProtocol.makeSession(handlerID: haID8)
-        let haTrans8 = try HostedAgentHTTPTransport(
-            apiOrigin: URL(string: "http://127.0.0.1:8789")!,
-            accountID: "acc-8",
-            apiKey: "zdr_live_ha8",
-            session: haSess8,
-            allowLoopbackForTesting: true
-        )
-        let tailStream = await haTrans8.turn(agentID: "ag1", conversationID: "c1", model: "deepseek-v4", turnID: "t1", text: "trailing-frame")
-        do { for try await _ in tailStream.events {} } catch {}
-        let urlErrStream = await haTrans8.turn(agentID: "ag1", conversationID: "c1", model: "deepseek-v4", turnID: "t2", text: "url-timeout")
-        do { for try await _ in urlErrStream.events {} } catch {}
-        let customErrStream = await haTrans8.turn(agentID: "ag1", conversationID: "c1", model: "deepseek-v4", turnID: "t3", text: "custom-boom-turn")
-        do { for try await _ in customErrStream.events {} } catch {}
-        let cancelStream8 = await haTrans8.turn(agentID: "ag1", conversationID: "c1", model: "deepseek-v4", turnID: "t4", text: "cancel-me-turn")
-        let cancelTurnTask8 = Task { for try await _ in cancelStream8.events {} }
-        try? await Task.sleep(for: .milliseconds(25))
-        cancelStream8.cancel()
-        cancelTurnTask8.cancel()
-        _ = await cancelTurnTask8.result
-
-        // 2. HostedAgentStore: burn before stream (L522-523), burn mid-stream (L531-532),
-        //    resyncAfterDroppedStream nil agent (L579-580) & 3 retryable failures -> .offline (L604-606),
-        //    observeNotificationActions refreshAll -> resolve (L1031-1032)!
-        await MainActor.run { () -> Void in }
-        let burnMock = B21MockHostedTransport()
-        let burnStore = await MainActor.run {
-            HostedAgentStore(transport: burnMock, sleep: { _ in })
-        }
-        await burnStore.refreshAll()
-        await burnMock.configure(
-            turnEvents: [.text("hello"), .done],
-            turnHook: { @Sendable in
-                await MainActor.run { burnStore.resetForBurn() }
-            }
-        )
-        await MainActor.run { burnStore.draft = "trigger burn before stream" }
-        await burnStore.send()
-
-        // Burn mid-stream (on first delta)
-        let midBurnMock = B21MockHostedTransport()
-        let midBurnStore = await MainActor.run {
-            HostedAgentStore(transport: midBurnMock, sleep: { _ in })
-        }
-        await midBurnStore.refreshAll()
-        await midBurnMock.configure(
-            turnDelayNs: 20_000_000,
-            turnEvents: [.text("part1"), .text("part2"), .done]
-        )
-        await MainActor.run { midBurnStore.draft = "burn mid stream" }
-        let midTask = Task { await midBurnStore.send() }
-        try? await Task.sleep(for: .milliseconds(25))
-        await MainActor.run { midBurnStore.resetForBurn() }
-        await midTask.value
-
-        // resyncAfterDroppedStream: 3 retryable bindConversation failures -> .offline (L604-606)
-        let retryMock = B21MockHostedTransport()
-        let retryStore = await MainActor.run {
-            HostedAgentStore(transport: retryMock, sleep: { _ in })
-        }
-        await retryStore.refreshAll()
-        await retryMock.configure(
-            bindError: HostedAgentError(kind: .offline, detail: "retryable"),
-            turnEvents: [.text("partial")],
-            turnError: HostedAgentError(kind: .streamClosed, detail: "dropped")
-        )
-        await MainActor.run { retryStore.draft = "drop and exhaust resync" }
-        await retryStore.send()
-
-        // observeNotificationActions: approval NOT in local approvals -> refreshAll() -> resolve (L1031-1032)
-        let notifMock8 = B21MockHostedTransport()
-        let notifStore8 = await MainActor.run {
-            HostedAgentStore(transport: notifMock8, sleep: { _ in })
-        }
-        await notifStore8.start()
-        let freshAppr = HostedAgentApproval(
-            id: "appr-refresh-8",
-            runID: "run-8",
-            callID: "call-8",
-            tool: "shell",
-            effect: "write",
-            summary: "Deploy staging",
-            command: "deploy",
-            target: "staging",
-            state: .pending,
-            expiresAt: nil
-        )
-        await notifMock8.configure(
-            approvals: [freshAppr],
-            fetchRunsHook: { @Sendable in
-                await MainActor.run {
-                    let curAgent = notifStore8.agent
-                    notifStore8.applyQAPreviewState(agent: curAgent, approvals: [freshAppr])
-                }
-            }
-        )
-        NotificationCenter.default.post(
-            name: HostedAgentNotificationAction.decisionNotification,
-            object: nil,
-            userInfo: [
-                HostedAgentNotificationAction.approvalIDKey: "appr-refresh-8",
-                "decision": HostedAgentApprovalDecision.allow.rawValue
-            ]
-        )
-        try? await Task.sleep(for: .milliseconds(120))
-        let resolved8 = await notifMock8.resolvedApprovalIDs
-        #expect(resolved8.contains("appr-refresh-8"))
-        await MainActor.run { notifStore8.resetForBurn() }
-
+    @Test("Part 8: ZDRCloudTransport and ImageGen edge coverage")
+    func part8CloudAndImageGen() async throws {
         // 3. ZDRCloudTransport: pre-cancelled performDataRequest (L3621) + !ownsSession streaming (L789)
         let zcID8 = "b21-zc8-\(UUID().uuidString)"
         B21URLProtocol.register(id: zcID8) { req in
@@ -5125,44 +4311,8 @@ struct Build21Protocol99CoverageTests {
 
     // MARK: - Part 10: Final 99.1%+ Precision Push Across Protocol Targets
 
-    @Test("Part 10: Precision edge coverage for HostedAgentStore, ImageGen, Coordinator, and Voice")
+    @Test("Part 10: Precision edge coverage for ImageGen, Coordinator, and Voice")
     func part10PrecisionPush() async throws {
-        // 1. HostedAgentStore: loadHistory with sequence > 0 (L877x2), onTurnCompleted / onApprovalRequested callbacks
-        let mock10 = B21MockHostedTransport()
-        await mock10.configure(
-            messagesToReturn: [
-                HostedAgentMessage(id: "m1", sequence: 1, role: .user, text: "hi"),
-                HostedAgentMessage(id: "m2", sequence: 2, role: .assistant, text: "hello"),
-            ],
-            turnEvents: [
-                .approval(HostedAgentApproval(
-                    id: "ap-10",
-                    runID: "r-10",
-                    callID: "c-10",
-                    tool: "bash",
-                    effect: "write",
-                    summary: "Run script",
-                    command: "sh run.sh",
-                    target: "/tmp",
-                    state: .pending,
-                    expiresAt: nil
-                )),
-                .text("All set"),
-                .done,
-            ]
-        )
-        let store10 = await MainActor.run {
-            let s = HostedAgentStore(transport: mock10, sleep: { _ in })
-            s.onTurnCompleted = { _, _ in }
-            s.onApprovalRequested = { _, _ in }
-            return s
-        }
-        await store10.refreshAll()
-        await MainActor.run { store10.draft = "run it" }
-        await store10.send()
-        try? await Task.sleep(for: .milliseconds(80))
-        await MainActor.run { store10.resetForBurn() }
-
         // 2. ZDRSVGRasterizer: single fast real WKWebView smoke test (replaces 5x staggered race loop)
         let smokeSVG = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\"><rect width=\"64\" height=\"64\" fill=\"#0f172a\"/></svg>"
         let smokePNG = try await ZDRSVGRasterizer.rasterize(svg: smokeSVG, size: 64, alreadySanitized: true)
@@ -5398,7 +4548,7 @@ struct Build21Protocol99CoverageTests {
 
     // MARK: - Part 12: Cross 99.1%+ on ZDRProtocol Standalone
 
-    @Test("Part 12: Voice handle/stopFlush, Happy Eyeballs losing leg & fallbacks, HostedAgent trailing DONE, and SVG snapshot cancel")
+    @Test("Part 12: Voice handle/stopFlush, Happy Eyeballs losing leg & fallbacks, and SVG snapshot cancel")
     func part12Cross99Standalone() async throws {
         // 1. OnDeviceVoiceDictation: AppleSpeechActiveCaptureHandle with non-nil SpeechTaskCancelable (L990-992),
         //    languageCode fallback (L170), OnDeviceVoiceDictationEngine stopDictation after stopFlush + onFinished (L2793, L2927)
@@ -5630,54 +4780,9 @@ struct Build21Protocol99CoverageTests {
         try await tC.connect()
         await tC.disconnect()
         for t in p12Tasks.withLock({ $0 }) { t.cancel() }
-
-        // 3. HostedAgentTransport: trailing data: [DONE] without trailing newline (L923-924) + CSRF 403 Set-Cookie fallback (L281)
-        let haID12 = "b21-ha12-\(UUID().uuidString)"
-        let csrfCalls12 = OSAllocatedUnfairLock<Int>(initialState: 0)
-        B21URLProtocol.register(id: haID12) { req in
-            let url = req.url!
-            let body = B21URLProtocol.readBodyString(req)
-            if url.path.contains("api/chat/turns") {
-                if body.contains("trailing-done-no-nl") {
-                    return .http(
-                        b21HTTP(url, status: 200, headers: ["Content-Type": "text/event-stream"]),
-                        [Data("data: [DONE]".utf8)]
-                    )
-                }
-                if body.contains("csrf-fallback-12") {
-                    let n = csrfCalls12.withLock { c -> Int in c += 1; return c }
-                    if n == 1 {
-                        return .http(
-                            b21HTTP(url, status: 403, headers: [
-                                "Content-Type": "application/json",
-                                "Set-Cookie": "\(HostedAgentHTTPTransport.csrfCookieName)=tok-fallback-12; Domain=invalid.example; Path=/"
-                            ]),
-                            [Data(#"{"error":{"code":"csrf","message":"bad csrf"}}"#.utf8)]
-                        )
-                    }
-                    return .http(
-                        b21HTTP(url, status: 200, headers: ["Content-Type": "text/event-stream"]),
-                        [Data("data: [DONE]\n\n".utf8)]
-                    )
-                }
-            }
-            return .http(b21HTTP(url, status: 200), [Data("{}".utf8)])
-        }
-        defer { B21URLProtocol.unregister(id: haID12) }
-        let haTrans12 = try HostedAgentHTTPTransport(
-            apiOrigin: URL(string: "http://127.0.0.1:8793")!,
-            accountID: "acc-12",
-            apiKey: "zdr_live_ha12",
-            session: B21URLProtocol.makeSession(handlerID: haID12),
-            allowLoopbackForTesting: true
-        )
-        let s12a = await haTrans12.turn(agentID: "a", conversationID: "c", model: "deepseek-v4", turnID: "t1", text: "trailing-done-no-nl")
-        for try await _ in s12a.events {}
-        let s12b = await haTrans12.turn(agentID: "a", conversationID: "c", model: "deepseek-v4", turnID: "t2", text: "csrf-fallback-12")
-        for try await _ in s12b.events {}
     }
 
-    @Test("Part 13: Final ZDRProtocol 99%+ precision push — RemotePQC, HostedAgent, HarnessCoordinator, Bonjour, Voice, SVG")
+    @Test("Part 13: Final ZDRProtocol 99%+ precision push — RemotePQC, HarnessCoordinator, Bonjour, Voice, SVG")
     func part13FinalProtocol99Push() async throws {
         // 1. RemotePQCHarnessTransport.mapDialTaskError all 3 branches
         #expect(RemotePQCHarnessTransport.mapDialTaskError(ZDRTransportError.unauthorized) == .unauthorized)
@@ -5831,74 +4936,6 @@ struct Build21Protocol99CoverageTests {
         try? await Task.sleep(for: .milliseconds(35))
         await trans13.disconnect()
         for t in p13Tasks.withLock({ $0 }) { t.cancel() }
-
-        // 3. HostedAgentHTTPTransport: mapTurnStreamError all 4 cases + EOF error frame (L923-924) + cancel mid-stream (L781, L930)
-        #expect(HostedAgentHTTPTransport.mapTurnStreamError(HostedAgentError(kind: .notSignedIn)).kind == .notSignedIn)
-        #expect(HostedAgentHTTPTransport.mapTurnStreamError(ZDRTransportError.unauthorized).kind == .streamClosed)
-        #expect(HostedAgentHTTPTransport.mapTurnStreamError(URLError(.notConnectedToInternet)).kind != .streamClosed)
-        #expect(HostedAgentHTTPTransport.mapTurnStreamError(B21CustomError(message: "weird")).kind == .streamClosed)
-
-        let haID13 = "b21-ha13-\(UUID().uuidString)"
-        B21URLProtocol.register(id: haID13) { req in
-            let url = req.url!
-            let body = B21URLProtocol.readBodyString(req)
-            if url.path.contains("api/chat/turns") {
-                if body.contains("eof-failure-no-nl") {
-                    return .http(
-                        b21HTTP(url, status: 200, headers: ["Content-Type": "text/event-stream"]),
-                        [Data(#"data: {"type":"error","error":{"message":"eof failure"}}"#.utf8)]
-                    )
-                }
-                if body.contains("cancel-delayed-turn") {
-                    return .delayChunks(
-                        b21HTTP(url, status: 200, headers: ["Content-Type": "text/event-stream"]),
-                        [
-                            Data((#"data: {"type":"text-delta","delta":"a"}"# + "\n\n").utf8),
-                            Data((#"data: {"type":"text-delta","delta":"b"}"# + "\n\n").utf8),
-                            Data("data: [DONE]\n\n".utf8)
-                        ],
-                        40_000_000
-                    )
-                }
-            }
-            return .http(b21HTTP(url, status: 200), [Data("{}".utf8)])
-        }
-        defer { B21URLProtocol.unregister(id: haID13) }
-        let haTrans13 = try HostedAgentHTTPTransport(
-            apiOrigin: URL(string: "http://127.0.0.1:8794")!,
-            accountID: "acc-13",
-            apiKey: "zdr_live_ha13",
-            session: B21URLProtocol.makeSession(handlerID: haID13),
-            allowLoopbackForTesting: true
-        )
-        let s13Err = await haTrans13.turn(agentID: "a", conversationID: "c", model: "deepseek-v4", turnID: "t1", text: "eof-failure-no-nl")
-        do { for try await _ in s13Err.events {} } catch {}
-        let s13CancelEarly = await haTrans13.turn(agentID: "a", conversationID: "c", model: "deepseek-v4", turnID: "t2", text: "cancel-delayed-turn")
-        s13CancelEarly.cancel()
-        do { for try await _ in s13CancelEarly.events {} } catch {}
-        let s13CancelMid = await haTrans13.turn(agentID: "a", conversationID: "c", model: "deepseek-v4", turnID: "t3", text: "cancel-delayed-turn")
-        let midCancelTask = Task {
-            for try await _ in s13CancelMid.events {
-                s13CancelMid.cancel()
-            }
-        }
-        _ = try? await midCancelTask.value
-
-        // 4. HostedAgentStore: resetForBurn() mid-turn (L522-523, L531-532)
-        let mockHA13 = B21MockHostedTransport()
-        let haStore13 = await HostedAgentStore(transport: mockHA13)
-        await haStore13.refreshAll()
-        await mockHA13.configure(
-            turnDelayNs: 35_000_000,
-            turnEvents: [.text("hi"), .done],
-            turnHook: { @Sendable in
-                try? await Task.sleep(for: .milliseconds(10))
-                await haStore13.resetForBurn()
-            }
-        )
-        await MainActor.run { haStore13.draft = "burn mid turn" }
-        await haStore13.send()
-        try? await Task.sleep(for: .milliseconds(80))
 
         // 5. HarnessCoordinator: streaming CancellationError (cloud + sandbox run_command) + >64KB unaligned UTF-8 appendTailBounded
         let hcID13 = "b21-hc13-\(UUID().uuidString)"
@@ -6194,22 +5231,6 @@ struct Build21Protocol99CoverageTests {
         )
         await sysLA13.update(activityID: "nonexistent-b21-13", state: sampleLAState13, staleDate: nil)
         await sysLA13.end(activityID: "nonexistent-b21-13", finalState: sampleLAState13, dismissal: .immediate)
-
-        // HostedAgentStore: mid-stream resetForBurn() after event 1 (hits L531-532!)
-        let midBurnMock13 = B21MockHostedTransport()
-        let midBurnStore13 = await MainActor.run { HostedAgentStore(transport: midBurnMock13, sleep: { _ in }) }
-        await midBurnStore13.refreshAll()
-        await midBurnMock13.configure(
-            turnDelayNs: 35_000_000,
-            turnEvents: [.text("chunk1"), .text("chunk2"), .done]
-        )
-        let midBurnSendTask = Task { @MainActor in
-            midBurnStore13.draft = "mid-stream burn"
-            await midBurnStore13.send()
-        }
-        try? await Task.sleep(for: .milliseconds(25))
-        await MainActor.run { midBurnStore13.resetForBurn() }
-        await midBurnSendTask.value
 
         // Same-language candidates [en-US, en-GB] pass count > 1 AND produce empty probeOrder (L1992) + second call hits L1920
         let vDrv13b = B21MockCaptureDriver()

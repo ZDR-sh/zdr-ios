@@ -89,7 +89,6 @@ final class ZDRAppSessionController {
         coordinator.onVaultBurned = { [weak self] in
             ZDRIntentRouter.wipeVolatileCaches()
             self?.endActiveTurnCompletionBackgroundTask()
-            self?.coordinator.clearHostedAgentPendingApprovalDecisions()
             self?.enqueueLiveActivityTransition { controller in
                 await controller.endAllImmediatelyForBurn()
             }
@@ -165,7 +164,6 @@ final class ZDRAppSessionController {
         await bootstrapIfUnlocked()
         await drainPendingIntentIfUnlocked()
         drainPendingNotificationRouteIfUnlocked()
-        await replayPendingApprovalDecisionsIfUnlocked()
     }
 
     func bootstrapIfUnlocked() async {
@@ -239,8 +237,8 @@ final class ZDRAppSessionController {
 
     func handleNotificationRoute(_ route: ZDRNotificationRoute) {
         if isAppLocked || !hasBootstrapped {
-            // Hold every cold-launch route until bootstrap has restored sessions,
-            // hosted approvals and admin authorization. Applying `.session` or
+            // Hold every cold-launch route until bootstrap has restored sessions
+            // and pending approvals. Applying `.session` or
             // `.approval` to an empty pre-bootstrap state used to drop the route.
             pendingNotificationRoute = route
             return
@@ -254,20 +252,12 @@ final class ZDRAppSessionController {
         applyNotificationRoute(route)
     }
 
-    /// The hosted Agent surface and its notification approvals were retired.
-    /// Kept as a no-op so legacy call sites stay harmless.
-    func replayPendingApprovalDecisionsIfUnlocked() async {}
-
     private func applyNotificationRoute(_ route: ZDRNotificationRoute) {
         switch route {
         case .session(let id):
             if let matching = coordinator.sessions.first(where: { $0.id == id }) {
                 coordinator.openSession(matching)
             }
-            coordinator.activeSheet = nil
-        case .hostedAgent:
-            // The retired hosted surface ignores stale notifications and
-            // deep links instead of opening anything.
             coordinator.activeSheet = nil
         case .approval:
             if let pending = coordinator.pendingApproval, !pending.isExpired() {
@@ -291,8 +281,6 @@ final class ZDRAppSessionController {
             switch activityRoute {
             case .session:
                 notificationRoute = .session(id: coordinator.activeSessionID)
-            case .hostedAgent:
-                notificationRoute = .hostedAgent
             case .approval:
                 notificationRoute = .approval
             }
@@ -376,7 +364,6 @@ final class ZDRAppSessionController {
             } else {
                 drainPendingNotificationRouteIfUnlocked()
                 Task {
-                    await self.replayPendingApprovalDecisionsIfUnlocked()
                     await coordinator.retryDeferredVaultWrites()
                     await drainPendingIntentIfUnlocked()
                     await coordinator.pollDeviceLoginNow()
@@ -625,7 +612,6 @@ final class ZDRAppSessionController {
                 }
                 await drainPendingIntentIfUnlocked()
                 drainPendingNotificationRouteIfUnlocked()
-                await replayPendingApprovalDecisionsIfUnlocked()
             } else {
                 requiresManualUnlockRetry = true
                 syncPrivacyOverlay(scenePhase: scenePhase)
@@ -733,9 +719,6 @@ struct ZDRApp: App {
         }
         ZDRNotificationRouter.shared.routeHandler = { [weak controller] route in
             controller?.handleNotificationRoute(route)
-        }
-        HostedAgentApprovalDecisionInbox.shared.isDeliveryAllowedProvider = { [weak controller] in
-            !(controller?.isAppLocked ?? true)
         }
         ZDRAppNotificationDelegate.pushTokenHandler = { [weak controller] token in
             await controller?.registerAdminPushDevice(token: token)

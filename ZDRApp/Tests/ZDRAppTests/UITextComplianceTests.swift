@@ -342,22 +342,6 @@ struct UITextComplianceTests {
                 strings.append(approval.riskTier.displayName)
                 strings.append(approval.sandboxKind.displayName)
             }
-            if scene == .hostedAgent {
-                let agentStore = coordinator.hostedAgentStore()
-                strings.append(agentStore.statusSummary)
-                if let agent = agentStore.agent {
-                    strings.append(agent.name)
-                    strings.append(agent.purpose)
-                    strings.append(agent.state.displayName)
-                    strings.append(agent.health.displayName)
-                }
-                for msg in agentStore.messages {
-                    strings.append(msg.text)
-                }
-                for approval in agentStore.approvals {
-                    strings.append(approval.summary)
-                }
-            }
             if scene == .appUpdateRequired {
                 #expect(coordinator.isAppUpdateRequired)
                 if let manifest = coordinator.appUpdateStatus.manifest {
@@ -515,8 +499,9 @@ struct UITextComplianceTests {
         // lock-screen router guard, admin push entitlement/registration & zero token allowance references
         let pbxprojURL = repoRoot.appendingPathComponent("ZDRApp.xcodeproj/project.pbxproj")
         let pbxproj = try String(contentsOf: pbxprojURL, encoding: .utf8)
-        #expect(pbxproj.contains("CURRENT_PROJECT_VERSION = 29;"))
-        #expect(pbxproj.components(separatedBy: "CURRENT_PROJECT_VERSION = 29;").count - 1 == 4)
+        #expect(pbxproj.contains("CURRENT_PROJECT_VERSION = 30;"))
+        #expect(pbxproj.components(separatedBy: "CURRENT_PROJECT_VERSION = 30;").count - 1 == 4)
+        #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 29;"))
         #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 28;"))
         #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 27;"))
         #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 26;"))

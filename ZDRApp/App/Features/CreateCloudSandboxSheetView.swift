@@ -657,7 +657,7 @@ struct CreateCloudSandboxSheetView: View {
 
     nonisolated static func relativeTimestamp(_ raw: String, now: Date = Date()) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let date = HostedAgentDateParsing.parse(trimmed) else {
+        guard !trimmed.isEmpty, let date = ZDRDateParsing.parse(trimmed) else {
             return nil
         }
         let elapsed = max(0, now.timeIntervalSince(date))

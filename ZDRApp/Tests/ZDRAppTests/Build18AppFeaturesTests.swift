@@ -378,15 +378,11 @@ struct Build18AppFeaturesTests {
         // admin authorization. This test exercises the subsequent route handling.
         await sessionController.bootstrapIfUnlocked()
 
-        // 1. Unlocked routing: the retired hosted-agent activity route is ignored
-        sessionController.handleIncomingURL(try #require(URL(string: "zdr://activity/hosted-agent")))
-        #expect(coord.activeSheet == nil)
-
-        // 2. Unlocked routing: session closes modal sheet and returns to active session
+        // 1. Unlocked routing: session closes modal sheet and returns to active session
         sessionController.handleIncomingURL(try #require(URL(string: "zdr://activity/session")))
         #expect(coord.activeSheet == nil)
 
-        // 3. Unlocked routing: approval opens approval sheet when non-expired pending approval exists
+        // 2. Unlocked routing: approval opens approval sheet when non-expired pending approval exists
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         coord.pendingApproval = ApprovalChallenge(
             challengeID: "appr-b18",
@@ -409,28 +405,14 @@ struct Build18AppFeaturesTests {
         #expect(coord.activeSheet == .approval)
         #expect(coord.isApprovalMinimized == false)
 
-        // 4. Invalid activity URLs are rejected without side effects
+        // 3. Invalid activity URLs are rejected without side effects
         coord.activeSheet = nil
         sessionController.handleIncomingURL(try #require(URL(string: "zdr://activity/unknown")))
         sessionController.handleIncomingURL(try #require(URL(string: "zdr://activity/hosted-agent?extra=1")))
         #expect(coord.activeSheet == nil)
 
-        // 5. Face ID locked deferral -> unlock drains the held route, but the
-        // retired hosted-agent route still presents nothing.
+        // 4. Face ID locked deferral -> unlock drains approval route
         coord.lockWithFaceID = true
-        sessionController.handleScenePhaseChange(.background)
-        #expect(sessionController.isAppLocked == true)
-
-        sessionController.handleIncomingURL(try #require(URL(string: "zdr://activity/hosted-agent")))
-        #expect(coord.activeSheet == nil)
-        #expect(sessionController.pendingNotificationRoute == .hostedAgent)
-
-        await sessionController.unlockApp(scenePhase: .active)
-        #expect(sessionController.isAppLocked == false)
-        #expect(coord.activeSheet == nil)
-        #expect(sessionController.pendingNotificationRoute == nil)
-
-        // 6. Face ID locked deferral -> unlock drains approval route
         sessionController.handleScenePhaseChange(.background)
         coord.activeSheet = nil
         sessionController.handleIncomingURL(try #require(URL(string: "zdr://activity/approval")))
@@ -441,7 +423,7 @@ struct Build18AppFeaturesTests {
         #expect(coord.activeSheet == .approval)
         #expect(sessionController.pendingNotificationRoute == nil)
 
-        // 7. Face ID locked deferral -> unlock drains session route
+        // 5. Face ID locked deferral -> unlock drains session route
         sessionController.handleScenePhaseChange(.background)
         sessionController.handleIncomingURL(try #require(URL(string: "zdr://activity/session")))
         #expect(sessionController.pendingNotificationRoute == .session(id: coord.activeSessionID))

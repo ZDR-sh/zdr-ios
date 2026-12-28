@@ -3,12 +3,8 @@ import UIKit
 import UserNotifications
 import ZDRProtocol
 
-/// Bridges the local system notification centre to in-app ZDR.sh routes.
-///
-/// The name is retained for source compatibility, but the hosted Agent
-/// surface (and its Allow/Deny/Open actions) was retired. Only the general
-/// privacy-first notifications for sessions, remote-harness approvals, app
-/// updates and admin events route into the app.
+/// Bridges the local system notification centre to in-app ZDR.sh routes for
+/// sessions, remote-harness approvals, app updates and admin events.
 final class ZDRNotificationRouter: NSObject, UNUserNotificationCenterDelegate, @unchecked Sendable {
     @MainActor static let shared = ZDRNotificationRouter()
     static let foregroundPresentationOptions: UNNotificationPresentationOptions = [.banner, .list, .sound]
@@ -43,11 +39,6 @@ final class ZDRNotificationRouter: NSObject, UNUserNotificationCenterDelegate, @
         Self.foregroundPresentationOptions
     }
 
-    nonisolated static func isRetiredHostedAction(_ actionIdentifier: String) -> Bool {
-        HostedAgentNotificationAction.decision(for: actionIdentifier) != nil
-            || actionIdentifier == HostedAgentNotificationAction.open
-    }
-
     func userNotificationCenter(
         _ center: UNUserNotificationCenter,
         didReceive response: UNNotificationResponse
@@ -78,8 +69,7 @@ final class ZDRNotificationRouter: NSObject, UNUserNotificationCenterDelegate, @
         route: ZDRNotificationRoute?,
         notificationCenter: NotificationCenter = .default
     ) {
-        guard !Self.isRetiredHostedAction(actionIdentifier) else { return }
-        guard let route, route != .hostedAgent else { return }
+        guard let route else { return }
         deliverRoute(route, notificationCenter: notificationCenter)
     }
 

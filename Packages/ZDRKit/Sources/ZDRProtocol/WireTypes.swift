@@ -3862,8 +3862,6 @@ public struct CloudBetaStatus: Codable, Sendable, Equatable {
         switch normalized {
         case "sandboxes", "boxes", "microvm":
             return "Cloud sandboxes"
-        case "hosted-agent", "hosted_agent", "agent":
-            return "Hosted agent"
         default:
             return normalized
                 .replacingOccurrences(of: "-", with: " ")
