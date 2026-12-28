@@ -129,7 +129,7 @@ scripts/release.sh
 scripts/release.sh --upload --publish --wait
 
 # Verify the public TestFlight join link and whether a build is in the external group
-scripts/asc.py public-link --version 28
+scripts/asc.py public-link --version 29
 ```
 
 The current external **ZDR Beta** public link is

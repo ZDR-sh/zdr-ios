@@ -9,7 +9,7 @@ through `0.1.0 (29)`. The current refresh release is `0.1.0 (29)`.
 | `0.1.0 (26)` | 2026-12-19 | VALID, Beta Review APPROVED, internal and external IN_BETA_TESTING | Last uploaded build before the Harness Refresh |
 | `0.1.0 (27)` | not uploaded | n/a | Version bump only; superseded by 28 |
 | `0.1.0 (28)` | 2026-12-28 | VALID, Beta Review APPROVED, internal and external IN_BETA_TESTING | Harness Refresh: emerald brand, retired hosted Agent surface, passkey-first sign-in copy, named pairing confirmation and success, account-session admin alert push |
-| `0.1.0 (29)` | 2026-12-28 | see section 9 release record | Removal of the legacy native admin console (web admin link), hosted Agent app views and legacy telemetry; optional default-off error-only OTLP reporting |
+| `0.1.0 (29)` | 2026-12-28 | VALID, Beta Review APPROVED, internal and external IN_BETA_TESTING | Legacy native admin console and admin transport/store/passkey stack removed (web admin link); hosted Agent app views removed; legacy telemetry/crash/MetricKit removed; optional default-off error-only OTLP reporting |
 
 ## 1. Signing identity
 
@@ -323,11 +323,26 @@ Xcode's UserData profiles directory, `~/.appstoreconnect/private_keys/`, and
 ## 9. Release record: Build 29 admin/telemetry cleanup
 
 - Version: `0.1.0 (29)`, bundle IDs `sh.zdr.ios` and `sh.zdr.ios.live-activity`.
-- Source: Build 29 commit on `main` (legacy native admin console and admin
-  transport/store/passkey stack removed; hosted Agent app views removed; legacy
-  telemetry, crash sentinel and MetricKit bridge replaced by an optional,
-  default-off, error-only OTLP/HTTP JSON reporter).
-- App Store Connect verification is recorded here after `scripts/asc.py status
-  --version 29` and `scripts/asc.py public-link --version 29` confirm it.
+- Source: `c64e181c23945febe6ac9fd76ee49f553d13ebb2` on `main` (legacy native
+  admin console and admin transport/store/passkey stack removed; hosted Agent
+  app views removed; legacy telemetry, crash sentinel and MetricKit bridge
+  replaced by an optional, default-off, error-only OTLP/HTTP JSON reporter).
+- App Store Connect build ID: `bf06d8b5-2911-4fbb-8c57-706ea77f5c05`.
+  Uploaded 2026-12-27 20:17:19 -08:00; `usesNonExemptEncryption=false`.
+- Verified 2026-12-28 with `scripts/asc.py status --version 29`: `VALID`,
+  Beta App Review `APPROVED`, `internalBuildState=IN_BETA_TESTING`,
+  `externalBuildState=IN_BETA_TESTING`; en-US What to Test set from
+  `docs/release-notes/0.1.0-29.md` (980 bytes, verified via API).
+- Build path executed: `scripts/release.sh --upload --publish --wait --skip-tests`
+  (`EXIT=0`). Before upload, tests were run separately: `ZDRKit-Package`
+  (392 tests: 261 protocol including 6 new OTLP tests, 83 design-system,
+  48 crypto), `ZDRAppTests` (96 tests in 12 suites), and `ZDRAppUITests`
+  (25/26 in the full run; the single onboarding timing failure passed on an
+  immediate isolated rerun). `altool` printed `VERIFY SUCCEEDED with no errors`
+  and `UPLOAD SUCCEEDED with no errors`; the archive reported no Swift
+  warnings or errors. Live endpoint probe: `POST https://otel.zdr.sh/v1/logs`
+  with an empty resourceLogs payload returned HTTP 200.
 - TestFlight external join link: <https://testflight.apple.com/join/mUumbqft>
-  (group `ZDR Beta`, publicLinkId `mUumbqft`).
+  (group `ZDR Beta`, publicLinkId `mUumbqft`), re-verified enabled with Build 29
+  present in both `ZDR Beta` and `ZDR Internal Beta` via
+  `scripts/asc.py public-link --version 29`.
