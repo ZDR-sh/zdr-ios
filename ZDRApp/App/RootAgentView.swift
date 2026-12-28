@@ -8,6 +8,16 @@ import ZDRCrypto
 import ZDRDesignSystem
 import ZDRProtocol
 
+/// Calm, read-only status shown in the composer while a paired computer is
+/// connecting or automatically reconnecting. Kept as a pure value so the states
+/// can be unit-tested without rendering SwiftUI.
+struct RootConnectionStatusNotice: Equatable {
+    let systemImage: String
+    let message: String
+    let actionTitle: String?
+    let showsSwitch: Bool
+}
+
 /// Screen 1: Main Agent Canvas.
 /// Strict 2-layer Liquid Glass separation: floating top bar and bottom composer use
 /// Liquid Glass; the conversation stream, prose, user bubbles, tools, diffs, and starter
@@ -636,6 +646,45 @@ struct RootAgentView: View {
     nonisolated static func cloudSandboxState(for sandbox: CloudSandboxSummary?) -> ZDRCloudSandboxState {
         guard let sandbox else { return .running }
         return ZDRCloudSandboxState(rawState: sandbox.state, errorMessage: sandbox.stopReason)
+    }
+
+    /// Surfaces the transport's automatic reconnect progress instead of leaving
+    /// the composer silent while the socket is down. Rendered only between
+    /// attempts; failures and offline sends keep the existing error banner.
+    nonisolated static func connectionStatusNotice(
+        target: TargetSelection,
+        targetName: String,
+        connectionState: TransportConnectionState
+    ) -> RootConnectionStatusNotice? {
+        guard target.isHarness else { return nil }
+        let trimmedName = targetName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = trimmedName.isEmpty ? "your computer" : trimmedName
+        switch connectionState {
+        case .connecting:
+            return RootConnectionStatusNotice(
+                systemImage: "arrow.triangle.2.circlepath",
+                message: "Connecting to \(name)...",
+                actionTitle: nil,
+                showsSwitch: true
+            )
+        case .handshaking:
+            return RootConnectionStatusNotice(
+                systemImage: "lock.shield",
+                message: "Securing the connection to \(name)...",
+                actionTitle: nil,
+                showsSwitch: true
+            )
+        case .reconnecting(let attempt):
+            let attemptSuffix = attempt > 1 ? " Attempt \(attempt)." : ""
+            return RootConnectionStatusNotice(
+                systemImage: "arrow.triangle.2.circlepath",
+                message: "Reconnecting to \(name)...\(attemptSuffix) Your draft is saved.",
+                actionTitle: "Retry now",
+                showsSwitch: true
+            )
+        case .connected, .disconnected, .failed:
+            return nil
+        }
     }
 
     nonisolated static func planStepDisplayItems(from plan: PlanDocument?) -> [ZDRPlanStepDisplayItem] {
@@ -1679,7 +1728,8 @@ struct IsolatedTopBarView: View {
 /// Reads ONLY composer-specific state (`composerDraft`, `isGenerating`, `isDictating`,
 /// `dictationAudioLevel`, `dictationError`, `isImageCreationMode`, `selectedImageStyle`,
 /// `pendingPhotos`, `pendingAttachments`, `activeTarget`, `executionMode`, `isHarnessOffline`,
-/// `bannerError`, `selectedModelID`, `models`, `disableKeyboardLearning`).
+/// `bannerError`, `connectionState`, `targetDisplayName`, `selectedModelID`, `models`,
+/// `disableKeyboardLearning`).
 /// NEVER reads `coordinator.messages`, `coordinator.thinkingElapsedSeconds`, or scroll state,
 /// guaranteeing ZERO Liquid Glass re-renders or flicker while tokens stream.
 struct IsolatedComposerBarView: View {
@@ -1877,6 +1927,12 @@ struct IsolatedComposerBarView: View {
         sendHapticTick += 1
         canvasState.requestScrollToBottom()
         Task { await coordinator.retryLastTurn() }
+    }
+
+    internal func handleBannerReconnectAndRetryLastTurn() {
+        sendHapticTick += 1
+        canvasState.requestScrollToBottom()
+        Task { await coordinator.retryConnectionAndLastTurn() }
     }
 
     internal func handleDismissBanner() {
@@ -2152,6 +2208,8 @@ struct IsolatedComposerBarView: View {
 
     var body: some View {
         VStack(spacing: ZDRSpacing.xs) {
+            connectionStatusBanner
+
             if let banner = coordinator.bannerError {
                 bannerNoticeView(banner)
                     .padding(.horizontal, ZDRSpacing.screenMargin)
@@ -2378,6 +2436,35 @@ struct IsolatedComposerBarView: View {
     }
 
     @ViewBuilder
+    private var connectionStatusBanner: some View {
+        if coordinator.bannerError?.kind != .offline,
+           let notice = RootAgentView.connectionStatusNotice(
+               target: coordinator.activeTarget,
+               targetName: coordinator.targetDisplayName,
+               connectionState: coordinator.connectionState
+           ) {
+            let retryAction: (() -> Void)? = notice.actionTitle == nil
+                ? nil
+                : { handleBannerRetryConnection() }
+            let switchAction: (() -> Void)? = notice.showsSwitch
+                ? { onOpenTargetSwitcher() }
+                : nil
+            ZDRSectionNotice(
+                systemImage: notice.systemImage,
+                message: notice.message,
+                tone: .neutral,
+                actionTitle: notice.actionTitle,
+                onAction: retryAction,
+                secondaryActionTitle: notice.showsSwitch ? "Switch" : nil,
+                onSecondaryAction: switchAction
+            )
+            .padding(.horizontal, ZDRSpacing.screenMargin)
+            .accessibilityIdentifier("canvas.connectionStatusBanner")
+            .transition(.opacity)
+        }
+    }
+
+    @ViewBuilder
     private func bannerNoticeView(_ banner: CanvasBannerError) -> some View {
         switch banner.kind {
         case .unauthorized:
@@ -2391,26 +2478,61 @@ struct IsolatedComposerBarView: View {
             .accessibilityIdentifier("canvas.unauthorizedBanner")
 
         case .offline:
-            ZDRSectionNotice(
-                systemImage: "wifi.slash",
-                message: banner.message,
-                tone: .warning,
-                actionTitle: "Retry",
-                onAction: handleBannerRetryConnection,
-                secondaryActionTitle: "Switch",
-                onSecondaryAction: onOpenTargetSwitcher
-            )
-            .accessibilityIdentifier("canvas.offlineBanner")
+            if banner.recovery == .retryLastTurn {
+                ZDRSectionNotice(
+                    systemImage: "wifi.exclamationmark",
+                    message: banner.message,
+                    tone: .warning,
+                    actionTitle: "Try again",
+                    onAction: handleBannerRetryLastTurn,
+                    secondaryActionTitle: "Dismiss",
+                    onSecondaryAction: handleDismissBanner
+                )
+                .accessibilityIdentifier("canvas.offlineBanner")
+            } else if banner.recovery == .reconnectAndRetryLastTurn {
+                ZDRSectionNotice(
+                    systemImage: "wifi.exclamationmark",
+                    message: banner.message,
+                    tone: .warning,
+                    actionTitle: "Try again",
+                    onAction: handleBannerReconnectAndRetryLastTurn,
+                    secondaryActionTitle: "Switch",
+                    onSecondaryAction: onOpenTargetSwitcher
+                )
+                .accessibilityIdentifier("canvas.offlineBanner")
+            } else {
+                ZDRSectionNotice(
+                    systemImage: "wifi.slash",
+                    message: banner.message,
+                    tone: .warning,
+                    actionTitle: "Retry",
+                    onAction: handleBannerRetryConnection,
+                    secondaryActionTitle: "Switch",
+                    onSecondaryAction: onOpenTargetSwitcher
+                )
+                .accessibilityIdentifier("canvas.offlineBanner")
+            }
 
         case .zdrBlocked:
-            ZDRSectionNotice(
-                systemImage: "shield.slash",
-                message: banner.message,
-                tone: .danger,
-                actionTitle: "Try again",
-                onAction: handleBannerRetryLastTurn
-            )
-            .accessibilityIdentifier("canvas.zdrErrorBanner")
+            if banner.recovery == .retryLastTurn {
+                ZDRSectionNotice(
+                    systemImage: "shield.slash",
+                    message: banner.message,
+                    tone: .danger,
+                    actionTitle: "Try again",
+                    onAction: handleBannerRetryLastTurn
+                )
+                .accessibilityIdentifier("canvas.zdrErrorBanner")
+            } else {
+                ZDRSectionNotice(
+                    systemImage: "shield.slash",
+                    message: banner.message,
+                    tone: .danger,
+                    actionTitle: "Dismiss",
+                    onAction: handleDismissBanner
+                )
+                .accessibilityIdentifier("canvas.zdrErrorBanner")
+            }
 
         case .insufficientBalance:
             ZDRSectionNotice(
@@ -2429,6 +2551,16 @@ struct IsolatedComposerBarView: View {
                     tone: .warning,
                     actionTitle: "Open Settings",
                     onAction: { handleOpenBannerURL(actionURL) },
+                    secondaryActionTitle: "Dismiss",
+                    onSecondaryAction: handleDismissBanner
+                )
+            } else if banner.recovery == .retryLastTurn {
+                ZDRSectionNotice(
+                    systemImage: "exclamationmark.triangle",
+                    message: banner.message,
+                    tone: banner.kind == .rateLimited ? .warning : .danger,
+                    actionTitle: "Try again",
+                    onAction: handleBannerRetryLastTurn,
                     secondaryActionTitle: "Dismiss",
                     onSecondaryAction: handleDismissBanner
                 )

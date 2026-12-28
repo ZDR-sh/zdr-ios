@@ -160,7 +160,17 @@ final class CloudSandboxDetailViewModel {
 
     func refreshBox() async {
         guard !coordinator.isRunningQAScene, let box else { return }
-        _ = await coordinator.refreshCloudSandbox(identifier: box.id)
+        let previousBannerID = coordinator.bannerError?.id
+        let refreshed = await coordinator.refreshCloudSandbox(identifier: box.id)
+        if refreshed != nil {
+            operationError = nil
+        } else if let newBanner = coordinator.bannerError,
+                  newBanner.id != previousBannerID,
+                  !newBanner.message.isEmpty {
+            // Pull-to-refresh failures used to be visible only on the canvas
+            // behind the sheet. Surface the same message inside the detail view.
+            operationError = newBanner.message
+        }
     }
 
     func subscribeToLifecycleEvents() async {

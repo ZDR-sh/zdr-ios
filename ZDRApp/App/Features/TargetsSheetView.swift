@@ -77,7 +77,11 @@ struct TargetsSheetView: View {
     }
 
     private var showsCloudSandboxesSection: Bool {
-        coordinator.cloudBetaEnabled || !coordinator.cloudSandboxes.isEmpty
+        if coordinator.cloudBetaEnabled || !coordinator.cloudSandboxes.isEmpty { return true }
+        guard coordinator.isCloudSignedIn else { return false }
+        // Keep the section visible while the first list loads or after a failed
+        // load so the loading row and retry notice are reachable.
+        return coordinator.isLoadingCloudSandboxes || coordinator.cloudSandboxListError != nil
     }
 
     var body: some View {
@@ -222,16 +226,47 @@ struct TargetsSheetView: View {
                 .listRowInsets(EdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14))
             }
 
+            if let listError = coordinator.cloudSandboxListError, !listError.isEmpty {
+                ZDRSectionNotice(
+                    systemImage: "exclamationmark.triangle",
+                    message: listError,
+                    tone: .warning,
+                    actionTitle: "Retry",
+                    onAction: performRefreshCloudSandboxes,
+                    secondaryActionTitle: "Dismiss",
+                    onSecondaryAction: dismissCloudSandboxListError
+                )
+                .listRowInsets(EdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14))
+                .accessibilityIdentifier("targets.sandboxListError")
+            }
+
             if coordinator.cloudSandboxes.isEmpty {
-                HStack(alignment: .top, spacing: ZDRSpacing.sm) {
-                    rowIcon("cube")
-                        .padding(.top, 2)
-                    Text("No cloud sandboxes found on this account yet.")
+                if coordinator.isLoadingCloudSandboxes {
+                    HStack(spacing: ZDRSpacing.sm) {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .tint(ZDRColor.inkSecondary)
+                        Text("Checking cloud sandboxes...")
+                            .font(.footnote)
+                            .foregroundStyle(ZDRColor.inkSecondary)
+                    }
+                    .padding(.vertical, 2)
+                    .accessibilityIdentifier("targets.sandboxListLoading")
+                } else if coordinator.cloudSandboxListError == nil {
+                    HStack(alignment: .top, spacing: ZDRSpacing.sm) {
+                        rowIcon("cube")
+                            .padding(.top, 2)
+                        Text(
+                            coordinator.hasLoadedCloudSandboxes
+                                ? "No cloud sandboxes found on this account yet."
+                                : "Cloud sandboxes have not been loaded yet."
+                        )
                         .font(.footnote)
                         .foregroundStyle(ZDRColor.inkSecondary)
                         .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.vertical, 2)
                 }
-                .padding(.vertical, 2)
             } else {
                 ForEach(coordinator.cloudSandboxes) { box in
                     cloudSandboxRow(box)
@@ -254,11 +289,16 @@ struct TargetsSheetView: View {
         }
     }
 
+    @MainActor
+    internal func dismissCloudSandboxListError() {
+        coordinator.cloudSandboxListError = nil
+    }
+
     @ViewBuilder
     private var cloudSandboxesSectionHeader: some View {
         let refreshButton = Button(action: performRefreshCloudSandboxes) {
             HStack(spacing: 4) {
-                if isRefreshingSandboxes {
+                if isRefreshingSandboxes || coordinator.isLoadingCloudSandboxes {
                     ProgressView()
                         .controlSize(.mini)
                         .tint(ZDRColor.inkSecondary)
@@ -278,7 +318,7 @@ struct TargetsSheetView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(isRefreshingSandboxes)
+        .disabled(isRefreshingSandboxes || coordinator.isLoadingCloudSandboxes)
         .accessibilityIdentifier("targets.refreshSandboxesButton")
 
         let newButton = Button(action: handleTapNewSandbox) {
