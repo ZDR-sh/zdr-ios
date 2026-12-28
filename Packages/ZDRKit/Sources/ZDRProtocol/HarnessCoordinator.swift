@@ -2114,7 +2114,22 @@ public final class HarnessCoordinator {
         case .zdrCloud, .cloudSandbox:
             await retryLastTurn()
         case .pairedHarness, .loopback:
-            guard isHarnessConnected else { return }
+            guard isHarnessConnected else {
+                // A failed reconnect attempt replaced the pending-turn banner
+                // with a plain reconnect banner. Keep the explicit "Try again"
+                // recovery so the next tap still attempts both steps.
+                if pendingTurn != nil, let banner = bannerError {
+                    bannerError = CanvasBannerError(
+                        id: banner.id,
+                        kind: banner.kind,
+                        message: banner.message,
+                        retryable: banner.retryable,
+                        actionURL: banner.actionURL,
+                        recovery: .reconnectAndRetryLastTurn
+                    )
+                }
+                return
+            }
             guard let pendingTurn else { return }
             if pendingTurn.role == .user,
                messages.last(where: { $0.role == .user })?.text != pendingTurn.text {
