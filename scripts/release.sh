@@ -43,6 +43,39 @@ while [[ $# -gt 0 ]]; do
   esac
   shift
 done
+
+# tinyASR is GPL-3.0-or-later and is linked in-process on iOS. Uploading a build without
+# making the corresponding app source available conveys GPL code without its source, so
+# TestFlight upload/publish is hard-gated unless release engineering explicitly performs
+# the source release and provides a reachable public source URL for this build.
+tinyasr_gpl_release_gate() {
+  if [[ "$UPLOAD" != "1" ]]; then
+    return 0
+  fi
+  if [[ "${ZDR_IOS_GPL_RELEASE_ACK:-0}" != "1" ]]; then
+    cat >&2 <<'EOF'
+error: --upload/--publish is blocked because this app embeds GPL-3.0-or-later tinyASR.
+The iOS app as a whole is GPL-derived when distributed. First release the corresponding
+source for this exact build under GPL-3.0-compatible terms, then set:
+  ZDR_IOS_GPL_RELEASE_ACK=1
+  ZDR_IOS_GPL_SOURCE_URL=<public https URL of the corresponding app source>
+See THIRD_PARTY_NOTICES.md and docs/RELEASE.md. Local signed archive/IPA builds remain allowed.
+EOF
+    exit 1
+  fi
+  if [[ "${ZDR_IOS_GPL_SOURCE_URL:-}" != https://* ]]; then
+    echo "error: ZDR_IOS_GPL_SOURCE_URL must be a public https URL for the GPL-corresponding app source" >&2
+    exit 1
+  fi
+  if ! curl -fsSL --max-time 30 "${ZDR_IOS_GPL_SOURCE_URL}" -o /dev/null; then
+    echo "error: ZDR_IOS_GPL_SOURCE_URL is not reachable anonymously; refusing TestFlight upload" >&2
+    exit 1
+  fi
+  echo "==> GPL source gate: acknowledged, public source URL is reachable"
+}
+
+tinyasr_gpl_release_gate
+
 MARKETING_VERSION="$(xcodebuild -project ZDRApp.xcodeproj -scheme ZDRApp -showBuildSettings -configuration Release 2>/dev/null | awk '/^ +MARKETING_VERSION = / { print $3; exit }')"
 BUILD_NUMBER="$(xcodebuild -project ZDRApp.xcodeproj -scheme ZDRApp -showBuildSettings -configuration Release 2>/dev/null | awk '/^ +CURRENT_PROJECT_VERSION = / { print $3; exit }')"
 if [[ -z "$MARKETING_VERSION" || -z "$BUILD_NUMBER" ]]; then

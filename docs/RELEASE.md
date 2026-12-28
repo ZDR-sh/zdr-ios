@@ -179,6 +179,25 @@ checksum gate has been run separately. Rebuild the pinned C library with
 `scripts/tinyasr-xcframework.sha256` from the rebuilt device and simulator
 libraries and re-run the tests.
 
+#### GPL-3.0 upload gate (mandatory before TestFlight)
+
+`--upload`, `--publish` and `--wait` are hard-blocked by `scripts/release.sh`
+while the app embeds GPL-3.0-or-later tinyASR, unless release engineering first
+releases the corresponding iOS app source for that build under
+GPL-3.0-compatible terms and sets both:
+
+```sh
+export ZDR_IOS_GPL_RELEASE_ACK=1
+export ZDR_IOS_GPL_SOURCE_URL="https://<public-source-location-for-this-build>"
+```
+
+The script also verifies that the source URL is reachable anonymously. The
+acknowledgement does not itself satisfy GPL-3.0; it is an explicit human gate
+so a private-sounding build cannot be uploaded accidentally. Local signed
+archive/IPA builds without upload remain allowed for validation. See
+[`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) for the legal notice and
+the source-offer text embedded in the app.
+
 Artifacts and logs are written to `build/release/<version>-<build>/` (ignored by
 git). Continue or resume without re-uploading using the individual commands
 below.
