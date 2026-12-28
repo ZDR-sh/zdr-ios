@@ -8,7 +8,7 @@ through `0.1.0 (28)`. The current refresh release is `0.1.0 (28)`.
 |---|---|---|---|
 | `0.1.0 (26)` | 2026-12-19 | VALID, Beta Review APPROVED, internal and external IN_BETA_TESTING | Last uploaded build before the Harness Refresh |
 | `0.1.0 (27)` | not uploaded | n/a | Version bump only; superseded by 28 |
-| `0.1.0 (28)` | 2026-12-28 | see section 8 release record | Harness Refresh: emerald brand, retired hosted Agent surface, passkey-first sign-in copy, named pairing confirmation and success |
+| `0.1.0 (28)` | 2026-12-28 | VALID, Beta Review APPROVED, internal and external IN_BETA_TESTING | Harness Refresh: emerald brand, retired hosted Agent surface, passkey-first sign-in copy, named pairing confirmation and success, account-session admin alert push |
 
 ## 1. Signing identity
 
@@ -300,10 +300,22 @@ Xcode's UserData profiles directory, `~/.appstoreconnect/private_keys/`, and
 ## 8. Release record: Build 28 Harness Refresh
 
 - Version: `0.1.0 (28)`, bundle IDs `sh.zdr.ios` and `sh.zdr.ios.live-activity`.
-- Source: `main` after the Harness Refresh commit (emerald brand, retired hosted
-  Agent surface, passkey-first sign-in copy, named pairing confirmation and
-  success states, focused Build 28 tests).
-- App Store Connect verification is recorded here after `scripts/asc.py status
-  --version 28` and `scripts/asc.py public-link --version 28` confirm it.
+- Source: `8bf56de7f63ef7b5a57a1a6b4681eb6b3074c508` on `main` (emerald brand,
+  retired hosted Agent surface, passkey-first sign-in copy, named pairing
+  confirmation and success states, account-session admin alert push, focused
+  Build 28 tests).
+- App Store Connect build ID: `ebd8537d-b521-463f-b9bb-603176b24c6f`.
+  Uploaded 2026-12-27 18:26:38 -08:00; `usesNonExemptEncryption=false`.
+- Verified 2026-12-28 with `scripts/asc.py status --version 28`: `VALID`,
+  Beta App Review `APPROVED`, `internalBuildState=IN_BETA_TESTING`,
+  `externalBuildState=IN_BETA_TESTING`.
+- Build path executed: `scripts/release.sh --upload --publish --wait --skip-tests`
+  (`EXIT=0`). Before upload, tests were run separately: `ZDRKit-Package`
+  (423 tests: 292 protocol, 83 design-system, 48 crypto), `ZDRAppTests`
+  (115 tests in 16 suites), and `ZDRAppUITests` (26 tests), all passed.
+  `altool` printed `VERIFY SUCCEEDED with no errors`; the en-US What to Test
+  text is set from `docs/release-notes/0.1.0-28.md`.
 - TestFlight external join link: <https://testflight.apple.com/join/mUumbqft>
-  (group `ZDR Beta`, publicLinkId `mUumbqft`).
+  (group `ZDR Beta`, publicLinkId `mUumbqft`), re-verified enabled with Build 28
+  present in both `ZDR Beta` and `ZDR Internal Beta` via
+  `scripts/asc.py public-link --version 28`.
