@@ -348,3 +348,30 @@ Xcode's UserData profiles directory, `~/.appstoreconnect/private_keys/`, and
   (group `ZDR Beta`, publicLinkId `mUumbqft`), re-verified enabled with Build 29
   present in both `ZDR Beta` and `ZDR Internal Beta` via
   `scripts/asc.py public-link --version 29`.
+
+## 10. Release record: Build 30 final hosted Agent cleanup
+
+- Version: `0.1.0 (30)`, bundle IDs `sh.zdr.ios` and `sh.zdr.ios.live-activity`.
+- Source: `9b163ba8d27f178e48f63f21c7c7f3c7c1812efd` on `main` (residual hosted
+  Agent protocol stack removed: `HostedAgentModels`, `Notifier`, `Store`,
+  `Transport`, approval-decision inbox, hosted notification actions/routes,
+  hosted Live Activity fields and route, `ActiveCoordinatorSheet.hostedAgent`,
+  the `hosted-agent` QA scene and its preview transport, plus all hosted
+  protocol and app tests. General Live Activities, pairing, approvals, account
+  and admin notification handling are unchanged).
+- App Store Connect build ID: `040052ea-afd4-495c-9bbf-2a5fb0928ca7`.
+  Uploaded 2026-12-27 21:05:30 -08:00; `usesNonExemptEncryption=false`.
+- Verified 2026-12-28 with `scripts/asc.py status --version 30`: `VALID`,
+  Beta App Review `APPROVED`, `internalBuildState=IN_BETA_TESTING`,
+  `externalBuildState=IN_BETA_TESTING`; en-US What to Test set from
+  `docs/release-notes/0.1.0-30.md` (615 bytes, verified via API).
+- Build path executed: `scripts/release.sh --upload --publish --wait --skip-tests`
+  (`EXIT=0`). Before upload, tests were run separately: `ZDRKit-Package`
+  (347 tests: 216 protocol, 83 design-system, 48 crypto), `ZDRAppTests`
+  (95 tests in 12 suites), and `ZDRAppUITests` (26 tests), all passed.
+  `altool` printed `VERIFY SUCCEEDED with no errors` and `UPLOAD SUCCEEDED with
+  no errors`; the archive reported no Swift warnings or errors.
+- TestFlight external join link: <https://testflight.apple.com/join/mUumbqft>
+  (group `ZDR Beta`, publicLinkId `mUumbqft`), re-verified enabled with Build 30
+  present in both `ZDR Beta` and `ZDR Internal Beta` via
+  `scripts/asc.py public-link --version 30`.
