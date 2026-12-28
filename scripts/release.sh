@@ -55,9 +55,109 @@ WORK="${WORK:-$ROOT/build/release/$MARKETING_VERSION-$BUILD_NUMBER}"
 echo "==> Release ZDR.sh iOS $MARKETING_VERSION ($BUILD_NUMBER)"
 echo "==> Artifacts: $WORK"
 
+stage_tinyasr() {
+  echo "==> Preparing embedded tinyASR runtime"
+  if [[ "${TINYASR_SKIP_PREPARE:-0}" == "1" ]]; then
+    echo "==> TINYASR_SKIP_PREPARE=1; preflight will verify already-staged files."
+  else
+    "$ROOT/scripts/prepare-tinyasr-resources.sh"
+  fi
+}
+
+verify_tinyasr_inputs() {
+  local xcframework="$ROOT/Packages/ZDRKit/Artifacts/TinyASR.xcframework"
+  local resources="$ROOT/TinyASRModels/tinyasr"
+  local pack_count
+  [[ -d "$xcframework" ]] || {
+    echo "Missing $xcframework. Rebuild with scripts/build-tinyasr-xcframework.sh." >&2
+    exit 1
+  }
+  [[ -f "$xcframework/ios-arm64/libtinyasr.a" && -f "$xcframework/ios-arm64_x86_64-simulator/libtinyasr-sim.a" ]] || {
+    echo "tinyASR XCFramework lacks its device or simulator slice." >&2
+    exit 1
+  }
+  (cd "$ROOT" && shasum -a 256 -c "$ROOT/scripts/tinyasr-xcframework.sha256" >/dev/null) || {
+    echo "tinyASR XCFramework SHA-256 verification failed." >&2
+    exit 1
+  }
+  [[ -f "$ROOT/THIRD_PARTY_NOTICES.md" ]] || {
+    echo "Missing THIRD_PARTY_NOTICES.md." >&2
+    exit 1
+  }
+  [[ -f "$ROOT/ZDRApp/Resources/TinyASRNotice.txt" ]] || {
+    echo "Missing ZDRApp/Resources/TinyASRNotice.txt." >&2
+    exit 1
+  }
+  for asset in manifest.json LICENSE.tinyasr.txt LICENSE.silero-vad.txt tinylid.bin silero_vad.onnx tinypar.tpar; do
+    [[ -f "$resources/$asset" ]] || {
+      echo "Missing embedded tinyASR resource $resources/$asset." >&2
+      exit 1
+    }
+  done
+  pack_count="$(find "$resources" -maxdepth 1 -name '*.tzf' | wc -l | tr -d ' ')"
+  [[ "$pack_count" == "38" ]] || {
+    echo "Expected 38 tinyASR language packs, found $pack_count in $resources." >&2
+    exit 1
+  }
+  echo "==> Verifying tinyASR model SHA-256 manifest"
+  (cd "$resources" && shasum -a 256 -c "$ROOT/scripts/tinyasr-models.sha256") || {
+    echo "tinyASR model checksum verification failed." >&2
+    exit 1
+  }
+}
+
+verify_tinyasr_archive() {
+  local model_dir=""
+  local candidate
+  local match_count
+  match_count="$(find "$APP" -type d -name tinyasr 2>/dev/null | wc -l | tr -d ' ')"
+  [[ "$match_count" == "1" ]] || {
+    echo "Expected exactly one embedded tinyASR resource directory in the archive; found $match_count." >&2
+    exit 1
+  }
+  while IFS= read -r candidate; do
+    if [[ -f "$candidate/tinylid.bin" && -f "$candidate/en-es-it-pt.tzf" ]]; then
+      model_dir="$candidate"
+      break
+    fi
+  done < <(find "$APP" -type d -name tinyasr 2>/dev/null)
+  [[ -n "$model_dir" ]] || {
+    echo "Archive is missing the embedded tinyASR resource directory." >&2
+    exit 1
+  }
+  local pack_count
+  pack_count="$(find "$model_dir" -maxdepth 1 -name '*.tzf' | wc -l | tr -d ' ')"
+  [[ "$pack_count" == "38" ]] || {
+    echo "Archive contains $pack_count tinyASR language packs; expected 38." >&2
+    exit 1
+  }
+  for asset in tinylid.bin silero_vad.onnx tinypar.tpar manifest.json LICENSE.tinyasr.txt LICENSE.silero-vad.txt; do
+    [[ -f "$model_dir/$asset" ]] || {
+      echo "Archive tinyASR bundle is missing $asset." >&2
+      exit 1
+    }
+  done
+  (cd "$model_dir" && shasum -a 256 -c "$ROOT/scripts/tinyasr-models.sha256" >/dev/null) || {
+    echo "Archive tinyASR model checksums do not match the pinned manifest." >&2
+    exit 1
+  }
+  local notice_count
+  notice_count="$(find "$APP" -type f -name TinyASRNotice.txt | wc -l | tr -d ' ')"
+  [[ "$notice_count" == "1" ]] || {
+    echo "Archive is missing TinyASRNotice.txt." >&2
+    exit 1
+  }
+  if /usr/libexec/PlistBuddy -c 'Print :NSSpeechRecognitionUsageDescription' "$APP/Info.plist" >/dev/null 2>&1; then
+    echo "Archive still declares NSSpeechRecognitionUsageDescription; production dictation must not request Speech permission." >&2
+    exit 1
+  fi
+  echo "Embedded tinyASR verified in archive: $model_dir ($pack_count packs)"
+}
+
 preflight() {
   echo "==> Preflight"
   xcodebuild -version
+  verify_tinyasr_inputs
   security find-identity -v -p codesigning | grep -F "$SIGNING_IDENTITY" >/dev/null || {
     echo "Missing signing identity: $SIGNING_IDENTITY" >&2
     exit 1
@@ -113,6 +213,7 @@ print(rows[0][1]["udid"] if rows else "")')"
   fi
 }
 
+stage_tinyasr
 preflight
 if [[ "$RUN_TESTS" == "1" ]]; then run_tests; fi
 
@@ -144,6 +245,7 @@ fi
 APP="$WORK/ZDRApp.xcarchive/Products/Applications/ZDRApp.app"
 EXT="$APP/PlugIns/ZDRLiveActivityExtension.appex"
 echo "==> Verifying signed archive"
+verify_tinyasr_archive
 /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' -c 'Print :CFBundleShortVersionString' -c 'Print :CFBundleVersion' -c 'Print :ITSAppUsesNonExemptEncryption' "$APP/Info.plist" | tee "$WORK/info-check.txt"
 codesign --verify --deep --strict --verbose=2 "$APP" 2>&1 | tee "$WORK/codesign-verify.log"
 test -f "$APP/embedded.mobileprovision"

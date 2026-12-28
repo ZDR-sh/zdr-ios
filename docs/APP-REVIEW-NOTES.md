@@ -59,6 +59,10 @@ commit a live API key).
    deletion is a cookie-session, step-up flow on the web account.
 8. Settings -> Privacy policy, Terms of service and Support open the canonical
    zdr.sh pages.
+9. Dictation is built into the composer with no speech settings: the embedded
+   tinyASR engine detects the language automatically and processes audio
+   on-device. The app asks only for Microphone permission, not Apple Speech
+   Recognition. See `THIRD_PARTY_NOTICES.md` for GPL-3.0 notices.
 
 ## Data collection and privacy
 
@@ -73,7 +77,9 @@ capped at 512 characters. There are no user/device/account identifiers, no
 prompts or replies, no context maps, and no crash or performance metrics. No
 ad SDKs, no third-party analytics and no tracking domains. The per-request chat
 path is zero-data-retention; prompts and local history stay encrypted
-on-device by default unless the user chooses a RAM-only mode.
+on-device by default unless the user chooses a RAM-only mode. Dictation audio
+is processed in RAM by the embedded tinyASR engine and discarded; no voice
+audio is uploaded or included in error reports.
 
 ## Update gate
 

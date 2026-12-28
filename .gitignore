@@ -30,3 +30,14 @@ __pycache__/
 *.mobileprovision
 *.env
 .env.*
+
+# tinyASR models are staged by scripts/prepare-tinyasr-resources.sh (GPL-3.0-or-later).
+# Manifest and license texts are tracked; large model payloads are not.
+TinyASRModels/tinyasr/*.tzf
+TinyASRModels/tinyasr/*.onnx
+TinyASRModels/tinyasr/*.bin
+TinyASRModels/tinyasr/*.tpar
+Packages/ZDRKit/Tests/ZDRProtocolTests/Resources/tinyasr/*.tzf
+Packages/ZDRKit/Tests/ZDRProtocolTests/Resources/tinyasr/*.onnx
+Packages/ZDRKit/Tests/ZDRProtocolTests/Resources/tinyasr/*.bin
+Packages/ZDRKit/Tests/ZDRProtocolTests/Resources/tinyasr/*.tpar

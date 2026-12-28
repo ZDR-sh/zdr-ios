@@ -1,0 +1,571 @@
+{
+  "schemaVersion": 1,
+  "engine": "tinyasr",
+  "engineVersion": 10,
+  "upstream": "https://github.com/dkaraush/tinyasr",
+  "upstreamRevision": "39021c5372df3d311c9968583c60331e03ab097b",
+  "license": "GPL-3.0-or-later",
+  "requiredFiles": [
+    "tinylid.bin",
+    "silero_vad.onnx",
+    "tinypar.tpar"
+  ],
+  "packs": [
+    {
+      "id": "am",
+      "file": "am.tzf",
+      "languages": [
+        "am"
+      ]
+    },
+    {
+      "id": "ar",
+      "file": "ar.tzf",
+      "languages": [
+        "ar",
+        "ar-EG",
+        "ar-Levantine",
+        "ar-Gulf",
+        "ar-IQ",
+        "ar-MA",
+        "ar-DZ",
+        "ar-TN",
+        "ar-LY",
+        "ar-SD",
+        "ar-YE",
+        "ar-MR"
+      ]
+    },
+    {
+      "id": "be",
+      "file": "be.tzf",
+      "languages": [
+        "be"
+      ]
+    },
+    {
+      "id": "bg-sr-hr-bs-sl-mk",
+      "file": "bg-sr-hr-bs-sl-mk.tzf",
+      "languages": [
+        "bg",
+        "sr",
+        "sr_latn",
+        "hr",
+        "bs",
+        "sl",
+        "mk"
+      ]
+    },
+    {
+      "id": "bn",
+      "file": "bn.tzf",
+      "languages": [
+        "bn"
+      ]
+    },
+    {
+      "id": "el",
+      "file": "el.tzf",
+      "languages": [
+        "el"
+      ]
+    },
+    {
+      "id": "en-es-it-pt",
+      "file": "en-es-it-pt.tzf",
+      "languages": [
+        "en",
+        "es",
+        "it",
+        "pt"
+      ]
+    },
+    {
+      "id": "en-fa",
+      "file": "en-fa.tzf",
+      "languages": [
+        "en",
+        "fa"
+      ]
+    },
+    {
+      "id": "en-km",
+      "file": "en-km.tzf",
+      "languages": [
+        "en",
+        "km"
+      ]
+    },
+    {
+      "id": "en-ru-uk",
+      "file": "en-ru-uk.tzf",
+      "languages": [
+        "en",
+        "ru",
+        "uk"
+      ]
+    },
+    {
+      "id": "fa",
+      "file": "fa.tzf",
+      "languages": [
+        "fa"
+      ]
+    },
+    {
+      "id": "fr-de",
+      "file": "fr-de.tzf",
+      "languages": [
+        "fr",
+        "de"
+      ]
+    },
+    {
+      "id": "gu-bn-pa-si-or-as",
+      "file": "gu-bn-pa-si-or-as.tzf",
+      "languages": [
+        "gu",
+        "bn",
+        "pa",
+        "si",
+        "or",
+        "as"
+      ]
+    },
+    {
+      "id": "he",
+      "file": "he.tzf",
+      "languages": [
+        "he"
+      ]
+    },
+    {
+      "id": "hi-mr-ur",
+      "file": "hi-mr-ur.tzf",
+      "languages": [
+        "hi",
+        "hi-Deva",
+        "mr",
+        "mr-Deva",
+        "ur"
+      ]
+    },
+    {
+      "id": "hu-fi-et",
+      "file": "hu-fi-et.tzf",
+      "languages": [
+        "hu",
+        "fi",
+        "et"
+      ]
+    },
+    {
+      "id": "id-ms",
+      "file": "id-ms.tzf",
+      "languages": [
+        "id",
+        "ms"
+      ]
+    },
+    {
+      "id": "ja",
+      "file": "ja.tzf",
+      "languages": [
+        "ja",
+        "ja-Hira",
+        "ja-Kana"
+      ]
+    },
+    {
+      "id": "ka-hy",
+      "file": "ka-hy.tzf",
+      "languages": [
+        "ka",
+        "hy"
+      ]
+    },
+    {
+      "id": "kk-ky",
+      "file": "kk-ky.tzf",
+      "languages": [
+        "kk",
+        "ky"
+      ]
+    },
+    {
+      "id": "ko",
+      "file": "ko.tzf",
+      "languages": [
+        "ko"
+      ]
+    },
+    {
+      "id": "ku",
+      "file": "ku.tzf",
+      "languages": [
+        "ku-Kurmanji",
+        "ku-Sorani"
+      ]
+    },
+    {
+      "id": "lt-lv",
+      "file": "lt-lv.tzf",
+      "languages": [
+        "lt",
+        "lv"
+      ]
+    },
+    {
+      "id": "mn",
+      "file": "mn.tzf",
+      "languages": [
+        "mn"
+      ]
+    },
+    {
+      "id": "my",
+      "file": "my.tzf",
+      "languages": [
+        "my"
+      ]
+    },
+    {
+      "id": "nl-sv-no-da-is-af",
+      "file": "nl-sv-no-da-is-af.tzf",
+      "languages": [
+        "nl",
+        "sv",
+        "no-Bokmål",
+        "no-Nynorsk",
+        "da",
+        "is",
+        "af"
+      ]
+    },
+    {
+      "id": "pl-cs-sk",
+      "file": "pl-cs-sk.tzf",
+      "languages": [
+        "pl",
+        "cs",
+        "sk"
+      ]
+    },
+    {
+      "id": "ro-sq",
+      "file": "ro-sq.tzf",
+      "languages": [
+        "ro",
+        "sq"
+      ]
+    },
+    {
+      "id": "ta-te-kn-ml",
+      "file": "ta-te-kn-ml.tzf",
+      "languages": [
+        "ta",
+        "te",
+        "kn",
+        "ml"
+      ]
+    },
+    {
+      "id": "tg",
+      "file": "tg.tzf",
+      "languages": [
+        "tg"
+      ]
+    },
+    {
+      "id": "th-lo",
+      "file": "th-lo.tzf",
+      "languages": [
+        "th",
+        "lo"
+      ]
+    },
+    {
+      "id": "tk",
+      "file": "tk.tzf",
+      "languages": [
+        "tk"
+      ]
+    },
+    {
+      "id": "tr-az",
+      "file": "tr-az.tzf",
+      "languages": [
+        "tr",
+        "az"
+      ]
+    },
+    {
+      "id": "tt-ba",
+      "file": "tt-ba.tzf",
+      "languages": [
+        "tt",
+        "ba"
+      ]
+    },
+    {
+      "id": "uz",
+      "file": "uz.tzf",
+      "languages": [
+        "en",
+        "uz-Latn",
+        "uz-Latin-Russian",
+        "uz-Cyrl"
+      ]
+    },
+    {
+      "id": "vi",
+      "file": "vi.tzf",
+      "languages": [
+        "vi"
+      ]
+    },
+    {
+      "id": "yue",
+      "file": "yue.tzf",
+      "languages": [
+        "yue"
+      ]
+    },
+    {
+      "id": "zh",
+      "file": "zh.tzf",
+      "languages": [
+        "zh-Hans",
+        "zh-Hant"
+      ]
+    }
+  ],
+  "defaultPackForLanguage": {
+    "af": "nl-sv-no-da-is-af",
+    "am": "am",
+    "ar": "ar",
+    "as": "gu-bn-pa-si-or-as",
+    "az": "tr-az",
+    "ba": "tt-ba",
+    "be": "be",
+    "bg": "bg-sr-hr-bs-sl-mk",
+    "bn": "bn",
+    "bs": "bg-sr-hr-bs-sl-mk",
+    "cs": "pl-cs-sk",
+    "da": "nl-sv-no-da-is-af",
+    "de": "fr-de",
+    "el": "el",
+    "en": "en-es-it-pt",
+    "es": "en-es-it-pt",
+    "et": "hu-fi-et",
+    "fa": "fa",
+    "fi": "hu-fi-et",
+    "fr": "fr-de",
+    "gu": "gu-bn-pa-si-or-as",
+    "he": "he",
+    "hi": "hi-mr-ur",
+    "hr": "bg-sr-hr-bs-sl-mk",
+    "hu": "hu-fi-et",
+    "hy": "ka-hy",
+    "id": "id-ms",
+    "is": "nl-sv-no-da-is-af",
+    "it": "en-es-it-pt",
+    "ja": "ja",
+    "ka": "ka-hy",
+    "kk": "kk-ky",
+    "km": "en-km",
+    "kn": "ta-te-kn-ml",
+    "ko": "ko",
+    "ku-Kurmanji": "ku",
+    "ku-Sorani": "ku",
+    "ky": "kk-ky",
+    "lo": "th-lo",
+    "lt": "lt-lv",
+    "lv": "lt-lv",
+    "mk": "bg-sr-hr-bs-sl-mk",
+    "ml": "ta-te-kn-ml",
+    "mn": "mn",
+    "mr": "hi-mr-ur",
+    "ms": "id-ms",
+    "my": "my",
+    "nl": "nl-sv-no-da-is-af",
+    "no": "nl-sv-no-da-is-af",
+    "or": "gu-bn-pa-si-or-as",
+    "pa": "gu-bn-pa-si-or-as",
+    "pl": "pl-cs-sk",
+    "pt": "en-es-it-pt",
+    "ro": "ro-sq",
+    "ru": "en-ru-uk",
+    "si": "gu-bn-pa-si-or-as",
+    "sk": "pl-cs-sk",
+    "sl": "bg-sr-hr-bs-sl-mk",
+    "sq": "ro-sq",
+    "sr": "bg-sr-hr-bs-sl-mk",
+    "sv": "nl-sv-no-da-is-af",
+    "ta": "ta-te-kn-ml",
+    "te": "ta-te-kn-ml",
+    "tg": "tg",
+    "th": "th-lo",
+    "tk": "tk",
+    "tr": "tr-az",
+    "tt": "tt-ba",
+    "uk": "en-ru-uk",
+    "ur": "hi-mr-ur",
+    "uz": "uz",
+    "vi": "vi",
+    "yue": "yue",
+    "zh": "zh"
+  },
+  "automaticLanguages": [
+    "af",
+    "am",
+    "ar",
+    "as",
+    "az",
+    "ba",
+    "be",
+    "bg",
+    "bn",
+    "bs",
+    "cs",
+    "da",
+    "de",
+    "el",
+    "en",
+    "es",
+    "et",
+    "fa",
+    "fi",
+    "fr",
+    "gu",
+    "he",
+    "hi",
+    "hr",
+    "hu",
+    "hy",
+    "id",
+    "is",
+    "it",
+    "ja",
+    "ka",
+    "kk",
+    "km",
+    "kn",
+    "ko",
+    "ku-Kurmanji",
+    "ku-Sorani",
+    "ky",
+    "lo",
+    "lt",
+    "lv",
+    "mk",
+    "ml",
+    "mn",
+    "mr",
+    "ms",
+    "my",
+    "nl",
+    "no",
+    "or",
+    "pa",
+    "pl",
+    "pt",
+    "ro",
+    "ru",
+    "si",
+    "sk",
+    "sl",
+    "sq",
+    "sr",
+    "sv",
+    "ta",
+    "te",
+    "tg",
+    "th",
+    "tk",
+    "tr",
+    "tt",
+    "uk",
+    "ur",
+    "uz",
+    "vi",
+    "yue",
+    "zh"
+  ],
+  "localeIdentifiers": {
+    "af": "af-ZA",
+    "am": "am-ET",
+    "ar": "ar-SA",
+    "as": "as-IN",
+    "az": "az-AZ",
+    "ba": "ba-RU",
+    "be": "be-BY",
+    "bg": "bg-BG",
+    "bn": "bn-IN",
+    "bs": "bs-BA",
+    "cs": "cs-CZ",
+    "da": "da-DK",
+    "de": "de-DE",
+    "el": "el-GR",
+    "en": "en-US",
+    "es": "es-ES",
+    "et": "et-EE",
+    "fa": "fa-IR",
+    "fi": "fi-FI",
+    "fr": "fr-FR",
+    "gu": "gu-IN",
+    "he": "he-IL",
+    "hi": "hi-IN",
+    "hr": "hr-HR",
+    "hu": "hu-HU",
+    "hy": "hy-AM",
+    "id": "id-ID",
+    "is": "is-IS",
+    "it": "it-IT",
+    "ja": "ja-JP",
+    "ka": "ka-GE",
+    "kk": "kk-KZ",
+    "km": "km-KH",
+    "kn": "kn-IN",
+    "ko": "ko-KR",
+    "ku-Kurmanji": "ku-TR",
+    "ku-Sorani": "ckb-IQ",
+    "ky": "ky-KG",
+    "lo": "lo-LA",
+    "lt": "lt-LT",
+    "lv": "lv-LV",
+    "mk": "mk-MK",
+    "ml": "ml-IN",
+    "mn": "mn-MN",
+    "mr": "mr-IN",
+    "ms": "ms-MY",
+    "my": "my-MM",
+    "nl": "nl-NL",
+    "no": "nb-NO",
+    "or": "or-IN",
+    "pa": "pa-IN",
+    "pl": "pl-PL",
+    "pt": "pt-PT",
+    "ro": "ro-RO",
+    "ru": "ru-RU",
+    "si": "si-LK",
+    "sk": "sk-SK",
+    "sl": "sl-SI",
+    "sq": "sq-AL",
+    "sr": "sr-RS",
+    "sv": "sv-SE",
+    "ta": "ta-IN",
+    "te": "te-IN",
+    "tg": "tg-TJ",
+    "th": "th-TH",
+    "tk": "tk-TM",
+    "tr": "tr-TR",
+    "tt": "tt-RU",
+    "uk": "uk-UA",
+    "ur": "ur-PK",
+    "uz": "uz-UZ",
+    "vi": "vi-VN",
+    "yue": "yue-HK",
+    "zh": "zh-CN"
+  }
+}

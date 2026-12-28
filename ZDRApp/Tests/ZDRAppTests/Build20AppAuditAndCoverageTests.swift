@@ -620,22 +620,17 @@ struct Build20AppAuditAndCoverageTests {
         #expect(await ZDRPhotoLibrarySaver.saveImageData(png, requestAuthorization: { .authorized }, performWrite: { _ in throw NSError(domain: "Photo", code: 1) }) == .failed)
     }
 
-    @Test("SettingsSheetView Live Activity notice + voiceLanguageMenu + AX3, TargetsSheetView AX3, ApprovalSheetView AX3, Sidebar, Sandbox & RootAgentView")
+    @Test("SettingsSheetView Live Activity notice + AX3, TargetsSheetView AX3, ApprovalSheetView AX3, Sidebar, Sandbox & RootAgentView")
     @MainActor
     func settingsTargetsApprovalSidebarSandboxAndRootAgentUX() async {
-        // 1. SettingsSheetView: Live Activity disabled notice, AX3 layout, voiceLanguageMenuContent with options, PairedDeviceDetailView.
+        // 1. SettingsSheetView: Live Activity disabled notice, AX3 layout, PairedDeviceDetailView.
         let settingsCoord = makeCoordinator(scene: .settings)
         settingsCoord.liveActivitiesEnabled = true
         settingsCoord.notificationPreferences.isEnabled = true
-        let voiceOpts = [
-            ZDRVoiceLanguageOption(locale: Locale(identifier: "en-US")),
-            ZDRVoiceLanguageOption(locale: Locale(identifier: "it-IT")),
-        ]
         let settingsDisabledLA = SettingsSheetView(
             coordinator: settingsCoord,
             initialSecurityAuthError: "Face ID failed",
             initialDidCheckUpdatesUpToDate: true,
-            initialAvailableVoiceLanguages: voiceOpts,
             canEvaluateDeviceAuthentication: { true },
             areSystemLiveActivitiesEnabledProvider: { false }
         )
@@ -646,12 +641,6 @@ struct Build20AppAuditAndCoverageTests {
             dynamicTypeSize: .accessibility3
         )
         await renderInWindow(settingsDisabledLA, size: CGSize(width: 393, height: 2400), colorScheme: .light)
-
-        // Render voiceLanguageMenuContent in both .automatic and .fixed modes with populated languages!
-        settingsCoord.voiceLanguageSelection = .automatic
-        await renderInWindow(VStack { settingsDisabledLA.voiceLanguageMenuContent() })
-        settingsCoord.voiceLanguageSelection = .fixed("en-US")
-        await renderInWindow(VStack { settingsDisabledLA.voiceLanguageMenuContent() })
 
         // PairedDeviceDetailView with missing & existing harness.
         await renderInWindow(NavigationStack { PairedDeviceDetailView(coordinator: settingsCoord, harnessID: "missing-id") })
@@ -1545,16 +1534,13 @@ struct Build21App99CoverageTests {
         targetsView.performOpenSandboxDetail(runningBox.id)
 
         // 2. SettingsSheetView
-        let voiceOpts = [ZDRVoiceLanguageOption(locale: Locale(identifier: "en-US")), ZDRVoiceLanguageOption(locale: Locale(identifier: "fr-FR"))]
         coord.setVoiceLanguage(.fixed("en-US"))
         coord.historyPolicy = .autoBurn24Hours
         let settingsView = SettingsSheetView(
             coordinator: coord,
-            initialAvailableVoiceLanguages: voiceOpts,
             onRequestSheetTransition: nil
         )
         await renderInWindow(settingsView, size: CGSize(width: 393, height: 2400))
-        await renderInWindow(settingsView.voiceLanguageMenuContent())
         _ = settingsView.historyDowngradeConfirmLabel(for: .ephemeralRAMOnly)
         _ = settingsView.historyDowngradeConfirmLabel(for: .autoBurn24Hours)
         _ = settingsView.historyDowngradeConfirmLabel(for: .encryptedOnDevice)

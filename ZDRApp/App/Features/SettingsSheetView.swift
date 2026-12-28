@@ -39,7 +39,6 @@ struct SettingsSheetView: View {
     @State private var securityAuthError: String?
     @State private var isAuthenticatingToggle = false
     @State private var biometricAuthTask: Task<Void, Never>?
-    @State private var availableVoiceLanguages: [ZDRVoiceLanguageOption] = []
     @State private var systemLiveActivitiesEnabled: Bool
     @State private var burnHapticTick = 0
     @State private var selectionHapticTick = 0
@@ -54,7 +53,6 @@ struct SettingsSheetView: View {
         biometricGate: any BiometricAuthenticating = BiometricApprovalGate(),
         initialSecurityAuthError: String? = nil,
         initialDidCheckUpdatesUpToDate: Bool = false,
-        initialAvailableVoiceLanguages: [ZDRVoiceLanguageOption] = [],
         initialHarnessPendingRevoke: PairedHarnessStatus? = nil,
         initialPendingHistoryPolicyDowngrade: SessionHistoryPolicy? = nil,
         canEvaluateDeviceAuthentication: @escaping @MainActor () -> Bool = {
@@ -72,7 +70,6 @@ struct SettingsSheetView: View {
         self.onRequestSheetTransition = onRequestSheetTransition
         _securityAuthError = State(initialValue: initialSecurityAuthError)
         _didCheckUpdatesUpToDate = State(initialValue: initialDidCheckUpdatesUpToDate)
-        _availableVoiceLanguages = State(initialValue: initialAvailableVoiceLanguages)
         _harnessPendingRevoke = State(initialValue: initialHarnessPendingRevoke)
         _pendingHistoryPolicyDowngrade = State(initialValue: initialPendingHistoryPolicyDowngrade)
         _systemLiveActivitiesEnabled = State(initialValue: areSystemLiveActivitiesEnabledProvider())
@@ -101,7 +98,6 @@ struct SettingsSheetView: View {
                 productNavigationSection
                 pairedDevicesSection
                 privacyAndSecuritySection
-                voiceAndDictationSection
                 notificationsSection
                 appearanceSection
                 aboutSection
@@ -181,11 +177,8 @@ struct SettingsSheetView: View {
         .task {
             async let vaultCheck: Void = coordinator.refreshVaultProtectionStatus()
             async let notificationCheck: Void = coordinator.refreshNotificationAuthorizationStatus()
-            async let voiceLanguages = ZDRVoiceLanguageCatalog.loadAvailableOnDeviceOptionsAsync()
-            let loadedLanguages = await voiceLanguages
             _ = await (vaultCheck, notificationCheck)
             guard !Task.isCancelled else { return }
-            availableVoiceLanguages = loadedLanguages.isEmpty ? coordinator.availableVoiceLanguages : loadedLanguages
         }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .active {
@@ -802,67 +795,6 @@ struct SettingsSheetView: View {
         return baseCopy + " Error reports are off by default and never required."
     }
 
-    // MARK: - Section 3b: Voice and Dictation
-
-    private var selectedVoiceLanguageTitle: String {
-        switch coordinator.voiceLanguageSelection {
-        case .automatic:
-            return "Automatic (All languages)"
-        case .fixed(let id):
-            if let match = availableVoiceLanguages.first(where: {
-                $0.id.caseInsensitiveCompare(id) == .orderedSame
-            }) {
-                return match.displayName
-            }
-            return ZDRVoiceLanguageOption(locale: Locale(identifier: id)).displayName
-        }
-    }
-
-    @ViewBuilder
-    internal func voiceLanguageMenuContent() -> some View {
-        Button {
-            performSelectVoiceLanguage(.automatic)
-        } label: {
-            if coordinator.voiceLanguageSelection == .automatic {
-                Label("Automatic (All languages)", systemImage: "checkmark")
-            } else {
-                Text("Automatic (All languages)")
-            }
-        }
-
-        ForEach(availableVoiceLanguages) { option in
-            Button { performSelectVoiceLanguage(.fixed(option.id)) } label: {
-                if coordinator.voiceLanguageSelection == .fixed(option.id) {
-                    Label(option.displayName, systemImage: "checkmark")
-                } else {
-                    Text(option.displayName)
-                }
-            }
-        }
-    }
-
-    private var voiceAndDictationSection: some View {
-        Section {
-            Menu {
-                voiceLanguageMenuContent()
-            } label: {
-                menuValueRowLabel(
-                    icon: "mic",
-                    title: "Dictation language",
-                    value: selectedVoiceLanguageTitle
-                )
-            }
-            .settingsIconSeparatorInset(iconSeparatorInset)
-            .accessibilityIdentifier("settings.voiceLanguagePicker")
-        } header: {
-            sectionHeader("Voice and dictation")
-        } footer: {
-            sectionFooter("Automatically detects your spoken language across all languages installed on this device. Audio stays on your device.")
-        }
-        .listRowBackground(groupedRowBackground)
-        .listRowSeparatorTint(ZDRColor.hairline)
-    }
-
     // MARK: - Section 3c: Notifications
 
     internal func handleNotificationsEnabledToggle(_ newValue: Bool) {
@@ -1321,11 +1253,6 @@ struct SettingsSheetView: View {
         } else {
             coordinator.beginPairingSheet()
         }
-    }
-
-    internal func performSelectVoiceLanguage(_ selection: ZDRVoiceLanguageSelection) {
-        selectionHapticTick += 1
-        coordinator.setVoiceLanguage(selection)
     }
 
     internal func performOpenSystemAppSettings() { performOpenSystemAppSettings(urlOpener: nil) }

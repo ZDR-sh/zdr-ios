@@ -15,6 +15,7 @@
 		A00000000000000000000059 /* ZDRDesignSystem in Frameworks */ = {isa = PBXBuildFile; productRef = A0000000000000000000005C /* ZDRDesignSystem */; };
 		A0000000000000000000005E /* ZDRProtocol in Frameworks */ = {isa = PBXBuildFile; productRef = A0000000000000000000005D /* ZDRProtocol */; };
 		A0000000000000000000005F /* ZDRLiveActivityExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = A00000000000000000000013 /* ZDRLiveActivityExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		A00000000000000000000102 /* tinyasr in Resources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000101 /* tinyasr */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -60,6 +61,7 @@
 		A00000000000000000000011 /* ZDRAppTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = ZDRAppTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		A00000000000000000000012 /* ZDRAppUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = ZDRAppUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		A00000000000000000000013 /* ZDRLiveActivityExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = ZDRLiveActivityExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		A00000000000000000000101 /* tinyasr */ = {isa = PBXFileReference; lastKnownFileType = folder; name = tinyasr; path = TinyASRModels/tinyasr; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -160,6 +162,7 @@
 				A00000000000000000000024 /* ZDRLiveActivityExtension */,
 				A00000000000000000000021 /* ZDRAppTests */,
 				A00000000000000000000022 /* ZDRAppUITests */,
+				A00000000000000000000101 /* tinyasr */,
 				A00000000000000000000003 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -332,6 +335,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A00000000000000000000102 /* tinyasr in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

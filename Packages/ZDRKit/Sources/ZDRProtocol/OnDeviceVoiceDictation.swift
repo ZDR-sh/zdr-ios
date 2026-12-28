@@ -76,7 +76,7 @@ public enum ZDRVoiceDictationError: Error, LocalizedError, Sendable, Equatable {
         case .microphonePermissionDenied:
             return "Microphone access is off. Allow Microphone access for ZDR in Settings to dictate."
         case .onDeviceRecognitionUnavailable:
-            return "On-device dictation is not available for this language on this device. Audio is never sent off your device."
+            return "On-device dictation is unavailable on this device. Audio is never sent off your device."
         case .audioSessionFailed:
             return "Could not start the microphone right now. Try again in a moment."
         case .recognitionFailed(let reason):
@@ -2695,7 +2695,10 @@ public final class OnDeviceVoiceDictationEngine: ZDRVoiceDictationEngine, @unche
     private var sessionToken: UInt64 = 0
 
     public convenience init() {
-        self.init(backend: AppleSpeechVoiceDictationBackend(autoRestartOnFinal: true))
+        self.init(
+            backend: TinyASRVoiceDictationBackend(),
+            stopFlushTimeoutNanoseconds: 2_000_000_000
+        )
     }
 
     internal init(
@@ -2720,7 +2723,13 @@ public final class OnDeviceVoiceDictationEngine: ZDRVoiceDictationEngine, @unche
     }
 
     public var isOnDeviceRecognitionAvailable: Bool {
-        let effectiveLocale = ZDRVoiceLanguageCatalog.resolveEffectiveLocale(selection: .automatic)
+        let supportedLocales = Set(
+            TinyASRVoiceLanguageCatalog.availableOnDeviceOptions().map(\.locale)
+        )
+        let effectiveLocale = ZDRVoiceLanguageCatalog.resolveEffectiveLocale(
+            selection: .automatic,
+            supportedLocales: supportedLocales.isEmpty ? nil : supportedLocales
+        )
         return backend.isOnDeviceAvailable(locale: effectiveLocale)
     }
 

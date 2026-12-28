@@ -433,9 +433,9 @@ struct Build18AppFeaturesTests {
         #expect(sessionController.pendingNotificationRoute == nil)
     }
 
-    // MARK: - 3. SettingsSheetView Live Activities Toggle & Automatic (All languages)
+    // MARK: - 3. SettingsSheetView Live Activities Toggle & no speech configuration
 
-    @Test @MainActor func settingsSheetLiveActivitiesToggleAndAutomaticAllLanguages() throws {
+    @Test @MainActor func settingsSheetLiveActivitiesToggleAndNoSpeechConfiguration() throws {
         let suite = "zdr.test.build18.settings.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -495,8 +495,9 @@ struct Build18AppFeaturesTests {
             contentsOf: repoRoot.appendingPathComponent("ZDRApp/App/Features/SettingsSheetView.swift"),
             encoding: .utf8
         )
-        #expect(settingsSrc.contains("\"Automatic (All languages)\""))
-        #expect(settingsSrc.contains("Automatically detects your spoken language across all languages installed on this device. Audio stays on your device."))
+        #expect(!settingsSrc.contains("settings.voiceLanguagePicker"))
+        #expect(!settingsSrc.contains("Voice and dictation"))
+        #expect(!settingsSrc.contains("Dictation language"))
         #expect(settingsSrc.contains("\"Live Activities\""))
         #expect(settingsSrc.contains("settings.liveActivitiesToggle"))
         #expect(settingsSrc.contains("$coordinator.liveActivitiesEnabled"))

@@ -12,6 +12,14 @@ through `0.1.0 (30)`. The current refresh release is `0.1.0 (30)`.
 | `0.1.0 (29)` | 2026-12-28 | VALID, Beta Review APPROVED, internal and external IN_BETA_TESTING | Legacy native admin console and admin transport/store/passkey stack removed (web admin link); hosted Agent app views removed; legacy telemetry/crash/MetricKit removed; optional default-off error-only OTLP reporting |
 | `0.1.0 (30)` | 2026-12-28 | VALID, Beta Review APPROVED, internal and external IN_BETA_TESTING | Final hosted Agent cleanup: protocol models, transport, store, notifier, approval inbox and coordinator QA/Live Activity glue removed; Live Activities, pairing and general notifications unchanged |
 
+The next, not-yet-uploaded build adds embedded tinyASR automatic dictation and
+removes speech configuration from Settings. Its draft notes are in
+[`docs/release-notes/0.1.0-31.md`](release-notes/0.1.0-31.md); bump
+`CURRENT_PROJECT_VERSION` to 31 in every target configuration before using
+them. The iOS app is currently private; see
+[`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) for the GPL-3.0
+obligations that apply before public distribution.
+
 ## 1. Signing identity
 
 | Item | Value |
@@ -127,23 +135,49 @@ scripts/release.sh --upload --publish --wait
 With no flags the script only archives, exports and verifies a signed IPA
 (no App Store Connect mutation). The flags above:
 
-1. preflight the Xcode toolchain, signing identity and profiles;
-2. run `ZDRKit-Package` tests plus `ZDRAppTests` and `ZDRAppUITests` on an
+1. stage and checksum the embedded tinyASR runtime (`scripts/prepare-tinyasr-resources.sh`);
+   preflight fails if the XCFramework, all 38 model packs, current SHA-256 manifest,
+   GPL license, notices or app resource bundle are missing;
+2. preflight the Xcode toolchain, signing identity and profiles;
+3. run `ZDRKit-Package` tests plus `ZDRAppTests` and `ZDRAppUITests` on an
    available `iPhone 18 Pro` simulator (`--skip-tests` bypasses this);
-3. archive the Release app (`generic/platform=iOS`, manual signing, **without**
+4. archive the Release app (`generic/platform=iOS`, manual signing, **without**
    a global profile override), check Swift diagnostics, verify the archive's
-   Info.plist and nested code signature, and confirm both embedded profiles;
-4. export the signed `app-store-connect` IPA using
+   Info.plist and nested code signature, confirm both embedded profiles, and
+   verify the tinyASR resource bundle and absence of Speech Recognition permission;
+5. export the signed `app-store-connect` IPA using
    [`scripts/ExportOptions.plist`](scripts/ExportOptions.plist), which maps both
    bundle IDs to their profiles, strips Swift symbols and uploads symbols;
-5. validate the IPA with `xcrun altool --validate-app`;
-6. upload with `xcrun altool --upload-app`;
-7. wait for `processingState=VALID`;
-8. set the en-US TestFlight "What to Test" notes from
-   `docs/release-notes/0.1.0-30.md`, attach the external `ZDR Beta` group, and
+6. validate the IPA with `xcrun altool --validate-app`;
+7. upload with `xcrun altool --upload-app`;
+8. wait for `processingState=VALID`;
+9. set the en-US TestFlight "What to Test" notes from
+   `docs/release-notes/<version>-<build>.md`, attach the external `ZDR Beta` group, and
    submit Beta App Review;
-9. wait until `internalBuildState` and `externalBuildState` are both
+10. wait until `internalBuildState` and `externalBuildState` are both
    `IN_BETA_TESTING`.
+
+### Embedded tinyASR release gate
+
+The 38 uncompressed model packs are about 1.5 GiB and are not committed.
+`scripts/release.sh` stages and SHA-256-verifies them before running tests or
+archiving. It refuses to continue when:
+
+- `Packages/ZDRKit/Artifacts/TinyASR.xcframework` is absent or lacks its
+  device/simulator slices, or its library checksums do not match
+  `scripts/tinyasr-xcframework.sha256`;
+- any entry in `scripts/tinyasr-models.sha256` is missing or mismatched;
+- the GPL tinyASR license, Silero VAD MIT license, repository
+  `THIRD_PARTY_NOTICES.md`, or app `TinyASRNotice.txt` is missing;
+- the signed archive's app bundle does not contain all 38 `.tzf` packs,
+  `tinylid.bin`, `silero_vad.onnx`, `tinypar.tpar`, and the license texts;
+- `NSSpeechRecognitionUsageDescription` is declared.
+
+Set `TINYASR_SKIP_PREPARE=1` only when the runtime is already staged and the
+checksum gate has been run separately. Rebuild the pinned C library with
+`scripts/build-tinyasr-xcframework.sh` when upgrading tinyASR, then update
+`scripts/tinyasr-xcframework.sha256` from the rebuilt device and simulator
+libraries and re-run the tests.
 
 Artifacts and logs are written to `build/release/<version>-<build>/` (ignored by
 git). Continue or resume without re-uploading using the individual commands

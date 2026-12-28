@@ -12,6 +12,10 @@ let package = Package(
         .library(name: "ZDRDesignSystem", targets: ["ZDRDesignSystem"])
     ],
     targets: [
+        .binaryTarget(
+            name: "TinyASR",
+            path: "Artifacts/TinyASR.xcframework"
+        ),
         .target(
             name: "ZDRCrypto",
             dependencies: [],
@@ -21,7 +25,7 @@ let package = Package(
         ),
         .target(
             name: "ZDRProtocol",
-            dependencies: ["ZDRCrypto"],
+            dependencies: ["ZDRCrypto", "TinyASR"],
             swiftSettings: [
                 .swiftLanguageMode(.v6)
             ]
@@ -43,6 +47,10 @@ let package = Package(
         .testTarget(
             name: "ZDRProtocolTests",
             dependencies: ["ZDRProtocol", "ZDRCrypto"],
+            resources: [
+                .copy("Resources/audio"),
+                .copy("Resources/tinyasr")
+            ],
             swiftSettings: [
                 .swiftLanguageMode(.v6)
             ]

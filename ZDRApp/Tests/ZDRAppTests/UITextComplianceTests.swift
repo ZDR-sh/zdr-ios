@@ -618,11 +618,11 @@ struct UITextComplianceTests {
             "NSFaceIDUsageDescription",
             "NSLocalNetworkUsageDescription",
             "NSPhotoLibraryAddUsageDescription",
-            "NSSpeechRecognitionUsageDescription",
             "NSMicrophoneUsageDescription",
             "NSRemindersFullAccessUsageDescription",
             "NSCalendarsWriteOnlyAccessUsageDescription"
         ]
+        #expect(infoDict["NSSpeechRecognitionUsageDescription"] == nil)
         let placeholderTokens = ["todo", "tbd", "placeholder", "lorem", "insert description", "fixme"]
         for key in requiredUsageKeys {
             let value = try #require(infoDict[key] as? String, "Missing required Info.plist key \(key)")
@@ -645,6 +645,18 @@ struct UITextComplianceTests {
         #expect(settingsSrc.contains("\"https://zdr.sh/docs\""))
         #expect(settingsSrc.contains("\"Manage or delete account\""))
         #expect(settingsSrc.contains("https://zdr.sh/app/settings?tab=privacy"))
+
+        // Speech is embedded and automatic; Settings must not expose language/model options.
+        #expect(!settingsSrc.contains("voiceAndDictationSection"))
+        #expect(!settingsSrc.contains("voiceLanguageMenuContent"))
+        #expect(!settingsSrc.contains("Voice and dictation"))
+        #expect(!settingsSrc.contains("Dictation language"))
+        #expect(!settingsSrc.contains("settings.voiceLanguagePicker"))
+        let voiceEngineURL = repoRoot.appendingPathComponent(
+            "Packages/ZDRKit/Sources/ZDRProtocol/OnDeviceVoiceDictation.swift"
+        )
+        let voiceEngineSrc = try String(contentsOf: voiceEngineURL, encoding: .utf8)
+        #expect(voiceEngineSrc.contains("backend: TinyASRVoiceDictationBackend()"))
 
         // 7. Zero Apple ImagePlayground imports anywhere in ZDRApp or ZDRKit (ZDR.sh Cloud API image generation only)
         let imageScanRoots = [

@@ -1,0 +1,18 @@
+ZDR.sh iOS privacy notice — embedded speech engine
+
+This app embeds tinyASR (https://github.com/dkaraush/tinyasr) at revision
+39021c5372df3d311c9968583c60331e03ab097b, together with its language models,
+to provide fully on-device, automatic-language voice dictation.
+
+tinyASR and its model files are licensed under the GNU General Public License,
+version 3 or later (GPL-3.0-or-later). The full license text is bundled with
+the app. The corresponding source is the upstream repository at the pinned
+revision plus the integration source in the app repository. This app is
+currently kept private and is intended to be open-sourced; public distribution
+must satisfy GPL-3.0 source and license obligations.
+
+The bundled voice activity detector is Silero VAD (MIT, Copyright (c)
+2020-present Silero Team); its license text is included with the app.
+
+Dictation audio is processed and discarded on this device. The app does not
+request Apple Speech Recognition permission.

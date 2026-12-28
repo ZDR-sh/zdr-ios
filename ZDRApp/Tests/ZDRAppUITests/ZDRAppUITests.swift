@@ -1656,20 +1656,8 @@ final class ZDRAppUITests: XCTestCase {
             }
         }
 
-        let voicePicker = app.buttons["settings.voiceLanguagePicker"]
-        for _ in 0..<5 where !voicePicker.exists {
-            if settingsList.exists { settingsList.swipeUp() } else { app.swipeUp() }
-        }
-        XCTAssertTrue(voicePicker.existsOrWait(timeout: 5))
-        if voicePicker.isHittable {
-            voicePicker.tap()
-            let autoOption = app.buttons["Automatic (All languages)"].firstMatch
-            if autoOption.existsOrWait(timeout: 3) {
-                autoOption.tap()
-            } else {
-                app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.15)).tap()
-            }
-        }
+        // Speech is embedded and automatic; Settings intentionally has no dictation language option.
+        XCTAssertFalse(app.buttons["settings.voiceLanguagePicker"].exists)
 
         let notificationsToggle = app.switches["settings.notificationsToggle"].firstMatch
         for _ in 0..<4 where !notificationsToggle.exists {

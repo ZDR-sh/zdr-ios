@@ -413,7 +413,6 @@ struct Build19AppCoverageTests {
         )
         renderInLiveWindow(settingsView)
         renderInLiveWindow(VStack {
-            settingsView.voiceLanguageMenuContent()
             settingsView.historyPolicyMenuContent
             settingsView.reasoningEffortMenuContent(supportedEfforts: [.low, .medium, .high], currentEffort: .medium)
             settingsView.authModalSheetView(for: .deviceLogin)
@@ -441,8 +440,6 @@ struct Build19AppCoverageTests {
         settingsView.performOpenDeviceLoginModal()
         settingsView.performOpenAPIKeyModal()
         settingsView.performOpenPairNewDevice()
-        settingsView.performSelectVoiceLanguage(.fixed("en-US"))
-        settingsView.performSelectVoiceLanguage(.automatic)
         var openedSettingsURLs: [URL] = []
         settingsView.performOpenSystemAppSettings(urlOpener: { openedSettingsURLs.append($0) })
         settingsView.performOpenExternalLink("https://zdr.sh/privacy", urlOpener: { openedSettingsURLs.append($0) })

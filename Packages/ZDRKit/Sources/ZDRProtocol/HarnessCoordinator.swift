@@ -1809,9 +1809,11 @@ public final class HarnessCoordinator {
             resolvedPreferredLanguagesProvider().first
         }
         self.usesDefaultSupportedVoiceLocalesProvider = (supportedVoiceLocalesProvider == nil)
-        self.supportedVoiceLocalesProvider = supportedVoiceLocalesProvider ?? { nil }
+        self.supportedVoiceLocalesProvider = supportedVoiceLocalesProvider ?? {
+            Set(TinyASRVoiceLanguageCatalog.availableOnDeviceOptions().map(\.locale))
+        }
         self.voiceLanguageOptionsProvider = voiceLanguageOptionsProvider ?? {
-            ZDRVoiceLanguageCatalog.availableOnDeviceOptions()
+            TinyASRVoiceLanguageCatalog.availableOnDeviceOptions()
         }
         self.streamCoalesceNanoseconds = max(1_000_000, streamCoalesceNanoseconds)
         self.identityStore = DeviceIdentityStore(keychain: keychain)

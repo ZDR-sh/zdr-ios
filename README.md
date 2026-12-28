@@ -8,7 +8,7 @@ Native SwiftUI iOS 26+ private AI chat, remote harness companion, and Cloud Sand
 - **One obvious sign-in:** **Sign in with ZDR.sh** opens the browser device login. Passkey is the first-class option on `zdr.sh`; password, Google and GitHub fallbacks are handled there. The device key stays in this device's Keychain. API keys live behind the explicitly secondary **Advanced: use an API key** path.
 - **Secure remote harness control:** Discover and pair `zdr-cli` / `zdr-desktop` computers over Bonjour, LAN/Tailscale WebSocket, or blind relay using the existing `zdr-remote/v1` protocol. Scanning or pasting the signed invitation leads to one clear **Pair <computer name>** confirmation with the verification code visible, then **Paired with <computer name>**. Paired computers can be revoked from Settings.
 - **Cloud Sandboxes:** Create and inspect Cloud Sandboxes and active running sessions.
-- **Account Hub, Live Activities, Voice & Attachments:** Account usage and balances, Live Activities / Dynamic Island progress for active work, on-device multilingual dictation, markdown/code/diff rendering, generated images, and device actions.
+- **Account Hub, Live Activities, Voice & Attachments:** Account usage and balances, Live Activities / Dynamic Island progress for active work, markdown/code/diff rendering, generated images, and device actions. Dictation is fully embedded: tinyASR carries all 38 language packs (75 languages/script variants across the packs) and detects the spoken language automatically, uses no Apple Speech Recognition permission, and has no speech options in Settings. The tinyASR engine and model packs are GPL-3.0-or-later; see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) before any public distribution.
 - **Retired surfaces (Builds 28-30):** the hosted Agent surface and the legacy native admin console are gone. Retired hosted Agent views/files were removed in Build 28-29 and the remaining protocol stack (`HostedAgentModels`/`Notifier`/`Store`/`Transport`, approval inbox, QA scene and Live Activity fields) was removed in Build 30. The native `AdminStore`/`AdminTransport`/passkey/MFA console stack was removed in Build 29. Nothing hosted-Agent-related remains in the app or `ZDRKit`.
 - **Admin access:** owner/admin accounts open the web admin console at <https://zdr.sh/admin> from **Settings → Open admin console** in SFSafariViewController. Admin sale, deposit and plan alerts register through the signed-in account session (`POST /v1/admin/push/devices`) with account API key Bearer auth, independent of the removed legacy console. Passkey sign-in, normal account auth, notification handling and account-session push registration remain.
 - **Optional error reports:** error reporting is off by default and always user-controlled. When enabled in Settings, the app sends error-only OTLP/HTTP JSON logs to `https://otel.zdr.sh/v1/logs` (resource attrs service/os/host/environment, scope `zdr.error-reporting`, severity ERROR, only `error.type` and `error.category`). No prompts, replies, user/device/account IDs, context maps, metrics, crash sentries or MetricKit paths are collected, and beta/account policy can never force it on. See `ZDRErrorReporting.swift`.
@@ -44,18 +44,27 @@ zdr-ios/
 │   ├── App/                           # ZDRApp lifecycle, RootAgentView, privacy overlay, router
 │   │   └── Features/                  # Settings, AccountHub, CloudSandboxes, Pairing,
 │   │                                  # Drawer, ZDRWebAdminView (web console), image lightbox
-│   ├── Resources/                     # Info.plist, PrivacyInfo.xcprivacy, Assets.xcassets
+│   ├── Resources/                     # Info.plist, PrivacyInfo.xcprivacy, Assets.xcassets,
+│   │                                  # TinyASRNotice.txt
 │   └── Tests/                         # ZDRAppTests (unit/UI/compliance) + ZDRAppUITests
 ├── ZDRLiveActivityExtension/          # Live Activity widget extension + its privacy manifest
+├── TinyASRModels/tinyasr/             # 38 model packs + manifest/licenses, copied once into ZDRApp.app
 ├── Packages/ZDRKit/                   # Local Swift package
+│   ├── Artifacts/TinyASR.xcframework  # GPL-3.0 tinyASR static library, device + simulator
 │   └── Sources/
 │       ├── ZDRCrypto/                 # XWing, ML-DSA-65, ChaChaPoly framing, pairing, encrypted vault
 │       ├── ZDRProtocol/               # Cloud/PQC/loopback transports, coordinator,
-│       │                              # notifications, error-only OTLP reporting, catalog
+│       │                              # notifications, error-only OTLP reporting, catalog,
+│       │                              # embedded tinyASR dictation backend and language catalog
 │       └── ZDRDesignSystem/           # Tokens, Liquid Glass chrome, markdown, hold-to-confirm, diff well
 ├── scripts/
 │   ├── release.sh                     # Archive, sign, export, validate, upload, publish TestFlight
 │   ├── asc.py                         # App Store Connect/TestFlight status, wait, publish helper
+│   ├── prepare-tinyasr-resources.sh   # Fetch/verify/stage all embedded model packs
+│   ├── build-tinyasr-xcframework.sh   # Rebuild pinned tinyASR for iOS + simulator
+│   ├── generate-tinyasr-catalog.py    # Regenerate Swift language/pack catalog from manifest
+│   ├── tinyasr-models.sha256          # SHA-256 manifest for all embedded assets
+│   ├── tinyasr-xcframework.sha256     # SHA-256 manifest for the built static libraries
 │   └── ExportOptions.plist            # Manual signing + both provisioning profile mappings
 └── docs/
     ├── RELEASE.md                     # Signing, archive/export/upload, TestFlight runbook
@@ -68,6 +77,7 @@ zdr-ios/
     ├── release-notes/0.1.0-28.md       # Build 28 Harness Refresh notes
     ├── release-notes/0.1.0-29.md       # Build 29 cleanup, web admin and optional error reports
     ├── release-notes/0.1.0-30.md       # Build 30 final hosted Agent protocol cleanup
+    ├── release-notes/0.1.0-31.md       # Next build: embedded tinyASR dictation (draft; bump build first)
     ├── APP-REVIEW-NOTES.md             # App Review walkthrough, demo access and privacy summary
     ├── DESIGN.md, SECURITY.md, RFC-zdr-remote-v1.md
 ```
@@ -92,6 +102,28 @@ On the computer the verified request is approved automatically; no second prompt
 Run from the repository root. Set `DEVICE` to a booted simulator UDID or
 destination (for example `platform=iOS Simulator,id=<iPhone 18 Pro UDID>`).
 The `ZDRApp` scheme has code coverage enabled.
+
+The embedded speech runtime is staged before building from a fresh checkout
+(all 38 packs, about 1.3 GB compressed / 1.5 GB uncompressed). The model files
+are intentionally not committed:
+
+```sh
+scripts/prepare-tinyasr-resources.sh
+```
+
+`scripts/release.sh` runs this step automatically unless
+`TINYASR_SKIP_PREPARE=1` is set. `scripts/build-tinyasr-xcframework.sh`
+rebuilds the pinned GPL-3.0 static library into
+`Packages/ZDRKit/Artifacts/TinyASR.xcframework` (the built artifact is
+committed so local and CI builds do not need a Rust iOS toolchain). The app is
+private for now; see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for the
+GPL obligations that apply before public distribution.
+
+The staging script also copies a minimal English fixture (`en-es-it-pt.tzf`,
+`tinylid.bin`, `silero_vad.onnx`, `tinypar.tpar`) to the ZDRProtocol test
+target. The app target owns the full 38-pack folder through a folder reference,
+so models are embedded once in `ZDRApp.app/tinyasr` and never duplicated into
+the Live Activity extension or package framework.
 
 ```sh
 # 1. Swift package (ZDRCrypto, ZDRProtocol, ZDRDesignSystem and their tests)
