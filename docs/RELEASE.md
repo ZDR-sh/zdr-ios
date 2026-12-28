@@ -224,10 +224,14 @@ xcodebuild -exportArchive \
 
 xcrun altool --validate-app --type ios --file "$WORK/export/ZDRApp.ipa" \
   --apiKey 2RZTU626SV --apiIssuer 9ff5e1ba-95c4-4b9b-9efb-96ead98d43b9
-
-xcrun altool --upload-app --type ios --file "$WORK/export/ZDRApp.ipa" \
-  --apiKey 2RZTU626SV --apiIssuer 9ff5e1ba-95c4-4b9b-9efb-96ead98d43b9
 ```
+
+> **Do not upload this IPA with a manual `altool --upload-app` command.** Because
+> tinyASR is GPL-3.0-or-later and linked in-process, an upload is only allowed
+> after the GPL upload gate above has been satisfied (source released for this
+> build under GPL-3.0-compatible terms, `ZDR_IOS_GPL_RELEASE_ACK=1`, and a
+> reachable public `ZDR_IOS_GPL_SOURCE_URL`). Use `scripts/release.sh --upload`
+> so the gate runs; the manual section is for archive/export validation only.
 
 > Do not pass `PROVISIONING_PROFILE_SPECIFIER='ZDR iOS App Store'` on the
 > `xcodebuild archive` command line. Xcode applies it to the embedded extension
