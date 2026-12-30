@@ -104,6 +104,37 @@ public enum ZDRBrandedID: Sendable {
         }
     }
 
+    /// Matches the host's remote MicroVM box-id policy: 1..=64 ASCII bytes,
+    /// `[A-Za-z0-9._-]`, no `".."`. Deliberately narrower than a path segment.
+    public static func isValidMicroVmBoxID(_ raw: String) -> Bool {
+        let utf8 = raw.utf8
+        guard !utf8.isEmpty, utf8.count <= 64, !raw.contains("..") else { return false }
+        return utf8.allSatisfy { byte in
+            (byte >= 0x30 && byte <= 0x39)
+                || (byte >= 0x41 && byte <= 0x5A)
+                || (byte >= 0x61 && byte <= 0x7A)
+                || byte == 0x2D
+                || byte == 0x5F
+                || byte == 0x2E
+        }
+    }
+
+    /// Matches the host's idempotency-key syntax: 1..=128 ASCII bytes,
+    /// `[A-Za-z0-9._:-]`, no `".."`.
+    public static func isValidMicroVmIdempotencyKey(_ raw: String) -> Bool {
+        let utf8 = raw.utf8
+        guard !utf8.isEmpty, utf8.count <= 128, !raw.contains("..") else { return false }
+        return utf8.allSatisfy { byte in
+            (byte >= 0x30 && byte <= 0x39)
+                || (byte >= 0x41 && byte <= 0x5A)
+                || (byte >= 0x61 && byte <= 0x7A)
+                || byte == 0x2D
+                || byte == 0x5F
+                || byte == 0x2E
+                || byte == 0x3A
+        }
+    }
+
     public static func makeRequestID() -> String {
         "req-\(UUID().uuidString.lowercased())"
     }
@@ -292,6 +323,11 @@ public enum WireValidationError: Error, LocalizedError, Sendable, Equatable {
     case queryTooLong
     case invalidApprovalCommandPreview
     case invalidRuleGrant(String)
+    case invalidMicroVmBoxID
+    case invalidMicroVmCommand
+    case invalidMicroVmCwd
+    case invalidMicroVmTimeout
+    case invalidMicroVmIdempotencyKey
 
     public var errorDescription: String? {
         switch self {
@@ -321,6 +357,16 @@ public enum WireValidationError: Error, LocalizedError, Sendable, Equatable {
             return "Command preview is invalid."
         case .invalidRuleGrant(let reason):
             return reason
+        case .invalidMicroVmBoxID:
+            return "Choose a valid MicroVM box."
+        case .invalidMicroVmCommand:
+            return "Enter a command, up to 8 KiB."
+        case .invalidMicroVmCwd:
+            return "The working directory is invalid."
+        case .invalidMicroVmTimeout:
+            return "Timeout must be between 1 and 600 seconds."
+        case .invalidMicroVmIdempotencyKey:
+            return "The request key is invalid. Try running the command again."
         }
     }
 }
@@ -637,6 +683,15 @@ public enum ClientCommand: Codable, Sendable, Equatable {
     case listWorkspaceFiles(sessionID: String, query: String?)
     case requestToolApproval(sessionID: String, command: String?)
     case verifyAuditChain
+    case listBoxes(refresh: Bool)
+    case getBoxDetails(boxID: String, logsTail: UInt32?)
+    case microVmExec(
+        boxID: String,
+        command: String,
+        cwd: String?,
+        timeoutSeconds: UInt64?,
+        idempotencyKey: String?
+    )
 
     private enum CodingKeys: String, CodingKey {
         case kind
@@ -663,6 +718,11 @@ public enum ClientCommand: Codable, Sendable, Equatable {
         case slug
         case query
         case command
+        case refresh
+        case boxID = "box_id"
+        case logsTail = "logs_tail"
+        case timeoutSeconds = "timeout_s"
+        case idempotencyKey = "idempotency_key"
     }
 
     public init(from decoder: Decoder) throws {
@@ -773,6 +833,23 @@ public enum ClientCommand: Codable, Sendable, Equatable {
             )
         case "verify-audit-chain":
             self = .verifyAuditChain
+        case "list-boxes":
+            self = .listBoxes(
+                refresh: try container.decodeIfPresent(Bool.self, forKey: .refresh) ?? false
+            )
+        case "get-box-details":
+            self = .getBoxDetails(
+                boxID: try container.decode(String.self, forKey: .boxID),
+                logsTail: try container.decodeIfPresent(UInt32.self, forKey: .logsTail)
+            )
+        case "micro-vm-exec":
+            self = .microVmExec(
+                boxID: try container.decode(String.self, forKey: .boxID),
+                command: try container.decode(String.self, forKey: .command),
+                cwd: try container.decodeIfPresent(String.self, forKey: .cwd),
+                timeoutSeconds: try container.decodeIfPresent(UInt64.self, forKey: .timeoutSeconds),
+                idempotencyKey: try container.decodeIfPresent(String.self, forKey: .idempotencyKey)
+            )
         default:
             throw DecodingError.dataCorruptedError(
                 forKey: .kind,
@@ -884,14 +961,57 @@ public enum ClientCommand: Codable, Sendable, Equatable {
             try container.encode(command, forKey: .command)
         case .verifyAuditChain:
             try container.encode("verify-audit-chain", forKey: .kind)
+        case .listBoxes(let refresh):
+            try container.encode("list-boxes", forKey: .kind)
+            try container.encode(refresh, forKey: .refresh)
+        case .getBoxDetails(let boxID, let logsTail):
+            try container.encode("get-box-details", forKey: .kind)
+            try container.encode(boxID, forKey: .boxID)
+            if let logsTail {
+                try container.encode(logsTail, forKey: .logsTail)
+            }
+        case .microVmExec(let boxID, let command, let cwd, let timeoutSeconds, let idempotencyKey):
+            try container.encode("micro-vm-exec", forKey: .kind)
+            try container.encode(boxID, forKey: .boxID)
+            try container.encode(command, forKey: .command)
+            // Omit nil optional fields so legacy `deny_unknown_fields` peers see
+            // the original minimal box_id/command shape.
+            if let cwd { try container.encode(cwd, forKey: .cwd) }
+            if let timeoutSeconds { try container.encode(timeoutSeconds, forKey: .timeoutSeconds) }
+            if let idempotencyKey { try container.encode(idempotencyKey, forKey: .idempotencyKey) }
         }
     }
 
     /// Validates command bounds matching `zdr-types::ClientEnvelope::validate_bounds()`.
     public func validateBounds() throws {
         switch self {
-        case .ping, .getSnapshot, .verifyAuditChain, .resumeFromSeq:
+        case .ping, .getSnapshot, .verifyAuditChain, .resumeFromSeq, .listBoxes:
             break
+        case .getBoxDetails(let boxID, _):
+            guard ZDRBrandedID.isValidMicroVmBoxID(boxID) else {
+                throw WireValidationError.invalidMicroVmBoxID
+            }
+        case .microVmExec(let boxID, let command, let cwd, let timeoutSeconds, let idempotencyKey):
+            guard ZDRBrandedID.isValidMicroVmBoxID(boxID) else {
+                throw WireValidationError.invalidMicroVmBoxID
+            }
+            if command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || command.utf8.count > 8192
+                || command.utf8.contains(0)
+            {
+                throw WireValidationError.invalidMicroVmCommand
+            }
+            if let cwd, cwd.utf8.count > 1024 || cwd.utf8.contains(0) {
+                throw WireValidationError.invalidMicroVmCwd
+            }
+            if let timeoutSeconds, !(1...600).contains(timeoutSeconds) {
+                throw WireValidationError.invalidMicroVmTimeout
+            }
+            if let idempotencyKey,
+               !ZDRBrandedID.isValidMicroVmIdempotencyKey(idempotencyKey)
+            {
+                throw WireValidationError.invalidMicroVmIdempotencyKey
+            }
         case .getState(let sessionID):
             if let sid = sessionID, !ZDRBrandedID.isValid(sid) {
                 throw WireValidationError.invalidIdentifier("session_id")
@@ -3491,6 +3611,79 @@ public struct BoostCandidateSummary: Codable, Sendable, Equatable {
     }
 }
 
+/// Lenient, bounded projection of the host's MicroVM box JSON. The host returns
+/// raw `serde_json::Value` objects today; accept both `state` and `status` and
+/// omit optional fields the gateway did not send. Unknown extra fields are
+/// ignored so additive gateway changes do not break box listing.
+public struct RemoteMicroVmBox: Codable, Sendable, Equatable, Hashable, Identifiable {
+    public let id: String
+    public let name: String
+    public let state: String
+    public let size: String
+    public let image: String?
+    public let egressMode: String?
+
+    public init(
+        id: String,
+        name: String = "",
+        state: String = "unknown",
+        size: String = "unknown",
+        image: String? = nil,
+        egressMode: String? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.state = state
+        self.size = size
+        self.image = image
+        self.egressMode = egressMode
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case state
+        case status
+        case size
+        case image
+        case egressMode = "egress_mode"
+        case networkMode = "network_mode"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        let rawState = try c.decodeIfPresent(String.self, forKey: .state)
+            ?? c.decodeIfPresent(String.self, forKey: .status)
+            ?? ""
+        state = rawState.isEmpty ? "unknown" : rawState
+        let rawSize = try c.decodeIfPresent(String.self, forKey: .size) ?? ""
+        size = rawSize.isEmpty ? "unknown" : rawSize
+        image = try c.decodeIfPresent(String.self, forKey: .image)
+        let rawEgress = try c.decodeIfPresent(String.self, forKey: .egressMode)
+            ?? c.decodeIfPresent(String.self, forKey: .networkMode)
+        egressMode = (rawEgress?.isEmpty ?? true) ? nil : rawEgress
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        try c.encode(state, forKey: .state)
+        try c.encode(size, forKey: .size)
+        try c.encodeIfPresent(image, forKey: .image)
+        try c.encodeIfPresent(egressMode, forKey: .egressMode)
+    }
+
+    /// Human-friendly label without ever hiding the id when a name is missing.
+    public var displayName: String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        return id.isEmpty ? "MicroVM" : id
+    }
+}
+
 public enum ServerEvent: Codable, Sendable, Equatable {
     case ready(serverVersion: String, pqcSuite: String, zdrEnforced: Bool)
     case sessionCreated(header: SessionHeader)
@@ -3505,6 +3698,15 @@ public enum ServerEvent: Codable, Sendable, Equatable {
     case extraMetadata(values: [String: String])
     case mcpContent(vfsPath: String, server: String, body: String)
     case microVmOutput(boxID: String, exitCode: Int32, stdout: String, stderr: String)
+    case boxesList(boxes: [RemoteMicroVmBox], betaRequired: Bool)
+    case boxDetails(
+        boxInfo: RemoteMicroVmBox,
+        logs: String,
+        stats: JSONValue?,
+        security: JSONValue?,
+        firewall: JSONValue?,
+        shields: JSONValue?
+    )
     case unknown(kind: String)
 
     private enum CodingKeys: String, CodingKey {
@@ -3538,6 +3740,14 @@ public enum ServerEvent: Codable, Sendable, Equatable {
         case exitCode = "exit_code"
         case stdout
         case stderr
+        case boxes
+        case betaRequired = "beta_required"
+        case boxInfo = "box_info"
+        case logs
+        case stats
+        case security
+        case firewall
+        case shields
     }
 
     public init(from decoder: Decoder) throws {
@@ -3606,6 +3816,20 @@ public enum ServerEvent: Codable, Sendable, Equatable {
                 stdout: try c.decode(String.self, forKey: .stdout),
                 stderr: try c.decode(String.self, forKey: .stderr)
             )
+        case "boxes-list":
+            self = .boxesList(
+                boxes: try c.decodeIfPresent([RemoteMicroVmBox].self, forKey: .boxes) ?? [],
+                betaRequired: try c.decodeIfPresent(Bool.self, forKey: .betaRequired) ?? false
+            )
+        case "box-details":
+            self = .boxDetails(
+                boxInfo: try c.decode(RemoteMicroVmBox.self, forKey: .boxInfo),
+                logs: try c.decodeIfPresent(String.self, forKey: .logs) ?? "",
+                stats: try c.decodeIfPresent(JSONValue.self, forKey: .stats),
+                security: try c.decodeIfPresent(JSONValue.self, forKey: .security),
+                firewall: try c.decodeIfPresent(JSONValue.self, forKey: .firewall),
+                shields: try c.decodeIfPresent(JSONValue.self, forKey: .shields)
+            )
         default:
             self = .unknown(kind: kind)
         }
@@ -3671,6 +3895,18 @@ public enum ServerEvent: Codable, Sendable, Equatable {
             try c.encode(exitCode, forKey: .exitCode)
             try c.encode(stdout, forKey: .stdout)
             try c.encode(stderr, forKey: .stderr)
+        case .boxesList(let boxes, let betaRequired):
+            try c.encode("boxes-list", forKey: .kind)
+            try c.encode(boxes, forKey: .boxes)
+            try c.encode(betaRequired, forKey: .betaRequired)
+        case .boxDetails(let boxInfo, let logs, let stats, let security, let firewall, let shields):
+            try c.encode("box-details", forKey: .kind)
+            try c.encode(boxInfo, forKey: .boxInfo)
+            try c.encode(logs, forKey: .logs)
+            try c.encodeIfPresent(stats, forKey: .stats)
+            try c.encodeIfPresent(security, forKey: .security)
+            try c.encodeIfPresent(firewall, forKey: .firewall)
+            try c.encodeIfPresent(shields, forKey: .shields)
         case .unknown(let kind):
             try c.encode(kind, forKey: .kind)
         }

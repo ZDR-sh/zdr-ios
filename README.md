@@ -97,6 +97,13 @@ scan the QR or paste the signed link, check that the verification code matches t
 the computer, tap **Pair <computer name>**, and wait for **Paired with <computer name>**.
 On the computer the verified request is approved automatically; no second prompt is required.
 
+From a paired-computer row's **⋯** menu in **Targets**, choose **Run in MicroVM** to
+run one command in an existing MicroVM box through that computer. It uses the host's
+own account and opt-in remote policy (default off) over the existing end-to-end
+encrypted control channel; no host API key is entered on the iPhone. See
+[Run in MicroVM via a paired computer](docs/REMOTE-MICROVM.md) for usage, host
+opt-in, wire contract, and limitations. The direct Cloud Sandbox console is unchanged.
+
 ## Testing & Verification
 
 Run from the repository root. Set `DEVICE` to a booted simulator UDID or

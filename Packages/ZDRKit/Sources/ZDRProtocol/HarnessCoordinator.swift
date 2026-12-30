@@ -165,6 +165,71 @@ public struct PairedHarnessStatus: Sendable, Equatable, Identifiable {
     }
 }
 
+// MARK: - Delegated MicroVM execution (one-off via a paired computer)
+
+public enum RemoteMicroVmError: Error, LocalizedError, Sendable, Equatable {
+    case notPaired
+    case disabledOnComputer
+    case updateComputer
+    case timedOut
+    case malformedReply
+    case commandFailed(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .notPaired:
+            return "This computer is no longer paired. Pair it again and retry."
+        case .disabledOnComputer:
+            return "MicroVM execution is disabled on this computer. Enable remote MicroVM execution in the computer's remote policy, then try again."
+        case .updateComputer:
+            return "Update the computer to enable remote MicroVM execution."
+        case .timedOut:
+            return "The computer did not return a result in time. The command may still be running. If this keeps happening, update the computer to enable remote MicroVM execution."
+        case .malformedReply:
+            return "The computer returned an unexpected response."
+        case .commandFailed(let message):
+            let cleaned = message.trimmingCharacters(in: .whitespacesAndNewlines)
+            return cleaned.isEmpty ? "The computer could not run the command." : cleaned
+        }
+    }
+}
+
+/// Result of a delegated command. Provenance is always the paired computer,
+/// never this iPhone's direct account path.
+public struct RemoteMicroVmOutput: Sendable, Equatable {
+    public let harnessID: String
+    public let harnessName: String
+    public let boxID: String
+    public let exitCode: Int32
+    public let stdout: String
+    public let stderr: String
+
+    public init(
+        harnessID: String,
+        harnessName: String,
+        boxID: String,
+        exitCode: Int32,
+        stdout: String,
+        stderr: String
+    ) {
+        self.harnessID = harnessID
+        self.harnessName = harnessName
+        self.boxID = boxID
+        self.exitCode = exitCode
+        self.stdout = stdout
+        self.stderr = stderr
+    }
+
+    public var provenanceLabel: String {
+        "Via \(harnessName)"
+    }
+
+    /// Host output is capped with this explicit suffix; mirror it client-side.
+    public var wasTruncated: Bool {
+        stdout.contains("...[truncated]") || stderr.contains("...[truncated]")
+    }
+}
+
 public struct ToolCallItem: Identifiable, Sendable, Equatable, Codable {
     public let id: String
     public let name: String
@@ -3652,6 +3717,183 @@ public final class HarnessCoordinator {
         }
     }
 
+    // MARK: - Delegated MicroVM execution via a paired computer
+
+    /// Lists boxes through a short-lived E2EE connection to the selected paired
+    /// computer. It does not change `activeTarget` or the chat transcript.
+    public func listRemoteMicroVmBoxes(harnessID: String) async throws -> [RemoteMicroVmBox] {
+        do {
+            let reply = try await withTemporaryRemoteHarnessTransport(for: harnessID) { transport in
+                do {
+                    return try await sendRemoteMicroVmRequest(
+                        .listBoxes(refresh: true),
+                        over: transport,
+                        responseTimeout: 20
+                    )
+                } catch {
+                    throw Self.mapRemoteMicroVmError(error, isListing: true)
+                }
+            }
+            guard case .boxesList(let boxes, _) = reply else {
+                throw RemoteMicroVmError.malformedReply
+            }
+            return boxes
+        } catch {
+            throw Self.mapRemoteMicroVmError(error, isListing: false)
+        }
+    }
+
+    /// Runs one user-confirmed command in an existing box via a paired computer.
+    /// Commands are never retried automatically; `idempotencyKey` is supplied by
+    /// the caller (stable for one submission) so an explicit retry can be safe.
+    public func runRemoteMicroVmCommand(
+        harnessID: String,
+        boxID: String,
+        command: String,
+        timeoutSeconds: UInt64 = 60,
+        idempotencyKey: String
+    ) async throws -> RemoteMicroVmOutput {
+        let boundedTimeout = min(max(timeoutSeconds, 1), 600)
+        let responseTimeout = TimeInterval(boundedTimeout) + 20
+        let reply: ServerEvent
+        do {
+            reply = try await withTemporaryRemoteHarnessTransport(for: harnessID) { transport in
+                do {
+                    return try await sendRemoteMicroVmRequest(
+                        .microVmExec(
+                            boxID: boxID,
+                            command: command,
+                            cwd: nil,
+                            timeoutSeconds: timeoutSeconds,
+                            idempotencyKey: idempotencyKey
+                        ),
+                        over: transport,
+                        responseTimeout: responseTimeout
+                    )
+                } catch {
+                    throw Self.mapRemoteMicroVmError(error, isListing: false)
+                }
+            }
+        } catch {
+            throw Self.mapRemoteMicroVmError(error, isListing: false)
+        }
+        guard case .microVmOutput(let responseBoxID, let exitCode, let stdout, let stderr) = reply,
+              responseBoxID == boxID
+        else {
+            throw RemoteMicroVmError.malformedReply
+        }
+        // Defense in depth: the host redacts before sending, then iOS applies its
+        // own scanner before any output is rendered.
+        let cleanStdout = SecretScanner.redact(stdout).redacted
+        let cleanStderr = SecretScanner.redact(stderr).redacted
+        let harnessName = pairedHarnesses.first(where: { $0.id == harnessID })?.displayName
+            ?? "Paired computer"
+        return RemoteMicroVmOutput(
+            harnessID: harnessID,
+            harnessName: harnessName,
+            boxID: responseBoxID,
+            exitCode: exitCode,
+            stdout: cleanStdout,
+            stderr: cleanStderr
+        )
+    }
+
+    /// Opens a dedicated E2EE transport for a one-off request so the active chat
+    /// target, approvals and event stream are untouched. The connection is always
+    /// closed, including on error/timeout.
+    private func withTemporaryRemoteHarnessTransport<T>(
+        for harnessID: String,
+        _ operation: (any HarnessTransport) async throws -> T
+    ) async throws -> T {
+        let record: PairedHarnessRecord
+        do {
+            guard let loaded = try await pairedStore.load(harnessID: harnessID) else {
+                throw RemoteMicroVmError.notPaired
+            }
+            record = loaded
+        } catch let error as RemoteMicroVmError {
+            throw error
+        } catch {
+            throw RemoteMicroVmError.commandFailed(
+                "Could not load this paired computer. Pair it again and retry."
+            )
+        }
+        let transport = RemotePQCHarnessTransport(
+            pairedHarness: record,
+            identityStore: identityStore,
+            bonjourEndpointHint: await resolvedBonjourEndpoint(forHarnessID: harnessID),
+            cloudAPIKey: loadCloudAPIKey(),
+            connectionPreference: connectionPreferencesByHarness[harnessID] ?? .automatic,
+            connector: wsConnector,
+            allowLoopbackForTesting: allowLoopbackForTesting
+        )
+        do {
+            try await transport.connect()
+            let result = try await operation(transport)
+            await transport.disconnect()
+            return result
+        } catch {
+            await transport.disconnect()
+            throw error
+        }
+    }
+
+    private func sendRemoteMicroVmRequest(
+        _ command: ClientCommand,
+        over transport: any HarnessTransport,
+        responseTimeout: TimeInterval
+    ) async throws -> ServerEvent {
+        let timeoutNanoseconds = UInt64(max(responseTimeout, 1) * 1_000_000_000)
+        return try await withThrowingTaskGroup(of: ServerEvent.self) { group in
+            group.addTask {
+                try await transport.send(command, requestID: ZDRBrandedID.makeRequestID())
+            }
+            group.addTask {
+                try await Task.sleep(nanoseconds: timeoutNanoseconds)
+                throw ZDRTransportError.timeout
+            }
+            guard let first = try await group.next() else {
+                throw ZDRTransportError.timeout
+            }
+            group.cancelAll()
+            return first
+        }
+    }
+
+    static func mapRemoteMicroVmError(_ error: Error, isListing: Bool) -> RemoteMicroVmError {
+        if let remoteError = error as? RemoteMicroVmError {
+            return remoteError
+        }
+        guard let transportError = error as? ZDRTransportError else {
+            return .commandFailed(error.localizedDescription)
+        }
+        switch transportError {
+        case .timeout:
+            // Listing should be fast; a timeout usually means an older computer
+            // that does not know the box commands (or never replies to them).
+            return isListing ? .updateComputer : .timedOut
+        case .commandRejected(let code, let message):
+            let lower = message.lowercased()
+            if lower.contains("microvm execution via remote control is disabled")
+                || lower.contains("disabled on this computer")
+            {
+                return .disabledOnComputer
+            }
+            if code == "validation_failed"
+                || lower.contains("unknown variant")
+                || lower.contains("malformed command")
+                || lower.contains("invalid microvm_exec")
+            {
+                return .updateComputer
+            }
+            return .commandFailed(SecretScanner.redact(message).redacted)
+        case .validationFailed(let wireError):
+            return .commandFailed(wireError.localizedDescription)
+        default:
+            return .commandFailed(transportError.localizedDescription)
+        }
+    }
+
     public func invalidateCloudSandboxWorkspaceFilesCache(for sandboxID: String? = nil) {
         if let sandboxID {
             sandboxWorkspaceFilesCache.removeValue(forKey: sandboxID)
@@ -5982,7 +6224,7 @@ public final class HarnessCoordinator {
                 )
             }
 
-        case .updateStatus, .extraMetadata, .mcpContent, .unknown:
+        case .updateStatus, .extraMetadata, .mcpContent, .boxesList, .boxDetails, .unknown:
             break
         }
     }

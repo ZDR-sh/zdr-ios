@@ -23,6 +23,7 @@ struct TargetsSheetView: View {
     @State private var pendingStopSandbox: CloudSandboxSummary?
     @State private var pendingDeleteSandbox: CloudSandboxSummary?
     @State private var sandboxActionFeedback: String?
+    @State private var remoteMicroVmHarness: PairedHarnessStatus?
 
     private let onRequestSheetTransition: ((ActiveCoordinatorSheet) -> Void)?
 
@@ -153,6 +154,13 @@ struct TargetsSheetView: View {
             deleteSandboxDialogActions(for: sandbox)
         } message: { sandbox in
             Text("This permanently deletes \(sandbox.name) and its local disk contents.")
+        }
+        .sheet(item: $remoteMicroVmHarness) { harness in
+            RunInMicroVmSheetView(
+                coordinator: coordinator,
+                harnessID: harness.id,
+                harnessName: harness.displayName
+            )
         }
         .zdrSensoryFeedback(.selection, trigger: selectionTick, enabled: hapticsEnabled)
     }
@@ -547,44 +555,70 @@ struct TargetsSheetView: View {
         let iconColor = harness.isOnline ? ZDRColor.positive : ZDRColor.inkSecondary
         let statusColor = harness.isOnline ? ZDRColor.positive : ZDRColor.inkTertiary
 
-        return Button { performSelectHarness(harness.id) } label: {
-            HStack(alignment: .top, spacing: ZDRSpacing.sm) {
-                rowIcon(iconName, color: iconColor)
-                    .padding(.top, 2)
+        return HStack(alignment: .top, spacing: ZDRSpacing.xxs) {
+            Button { performSelectHarness(harness.id) } label: {
+                HStack(alignment: .top, spacing: ZDRSpacing.sm) {
+                    rowIcon(iconName, color: iconColor)
+                        .padding(.top, 2)
 
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(alignment: .firstTextBaseline, spacing: ZDRSpacing.xs) {
-                        Text(harness.displayName)
-                            .font(.body.weight(isSelected ? .medium : .regular))
-                            .foregroundStyle(ZDRColor.inkPrimary)
-                            .fixedSize(horizontal: false, vertical: true)
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(alignment: .firstTextBaseline, spacing: ZDRSpacing.xs) {
+                            Text(harness.displayName)
+                                .font(.body.weight(isSelected ? .medium : .regular))
+                                .foregroundStyle(ZDRColor.inkPrimary)
+                                .fixedSize(horizontal: false, vertical: true)
 
-                        Spacer(minLength: ZDRSpacing.xs)
+                            Spacer(minLength: ZDRSpacing.xs)
 
-                        if isSelected {
-                            Image(systemName: "checkmark")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(ZDRColor.positive)
-                                .accessibilityLabel(Text("Selected"))
+                            if isSelected {
+                                Image(systemName: "checkmark")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(ZDRColor.positive)
+                                    .accessibilityLabel(Text("Selected"))
+                            }
+                        }
+
+                        harnessStatusLine(harness, statusColor: statusColor)
+
+                        if harness.isOnline, let location = harness.locationLine {
+                            Text(location)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(ZDRColor.inkSecondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
                         }
                     }
-
-                    harnessStatusLine(harness, statusColor: statusColor)
-
-                    if harness.isOnline, let location = harness.locationLine {
-                        Text(location)
-                            .font(.caption.monospaced())
-                            .foregroundStyle(ZDRColor.inkSecondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
             }
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("targets.harness.\(harness.displayName)")
+
+            Menu {
+                Button {
+                    remoteMicroVmHarness = harness
+                } label: {
+                    Label("Run in MicroVM", systemImage: "cube")
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .font(.body)
+                    .foregroundStyle(ZDRColor.inkSecondary)
+                    .frame(width: ZDRSpacing.minTouchTarget, height: ZDRSpacing.minTouchTarget)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel(Text("More actions for \(harness.displayName)"))
+            .accessibilityIdentifier("targets.harness.menu.\(harness.displayName)")
         }
         .listRowInsets(EdgeInsets(top: 8, leading: 14, bottom: 8, trailing: 14))
-        .accessibilityIdentifier("targets.harness.\(harness.displayName)")
+        .contextMenu {
+            Button {
+                remoteMicroVmHarness = harness
+            } label: {
+                Label("Run in MicroVM", systemImage: "cube")
+            }
+        }
     }
 
     @ViewBuilder
