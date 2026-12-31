@@ -180,8 +180,8 @@ verify_tinyasr_archive() {
     echo "Archive is missing TinyASRNotice.txt." >&2
     exit 1
   }
-  if /usr/libexec/PlistBuddy -c 'Print :NSSpeechRecognitionUsageDescription' "$APP/Info.plist" >/dev/null 2>&1; then
-    echo "Archive still declares NSSpeechRecognitionUsageDescription; production dictation must not request Speech permission." >&2
+  if ! /usr/libexec/PlistBuddy -c 'Print :NSSpeechRecognitionUsageDescription' "$APP/Info.plist" >/dev/null 2>&1; then
+    echo "Archive is missing NSSpeechRecognitionUsageDescription; App Store processing requires it because the binary references Speech APIs." >&2
     exit 1
   fi
   echo "Embedded tinyASR verified in archive: $model_dir ($pack_count packs)"

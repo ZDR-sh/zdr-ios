@@ -23,7 +23,7 @@ struct TinyASRAppBundleTests {
         ] {
             #expect(files.contains(required), "Missing \(required) from app tinyASR resources")
         }
-        #expect(Bundle.main.object(forInfoDictionaryKey: "NSSpeechRecognitionUsageDescription") == nil)
+        #expect(Bundle.main.object(forInfoDictionaryKey: "NSSpeechRecognitionUsageDescription") as? String != nil)
         #expect(Bundle.main.url(forResource: "TinyASRNotice", withExtension: "txt") != nil)
         #expect(OnDeviceVoiceDictationEngine().isOnDeviceRecognitionAvailable)
         #expect(TinyASRVoiceLanguageCatalog.availableOnDeviceOptions().count == 74)

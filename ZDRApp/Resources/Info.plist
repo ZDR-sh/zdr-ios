@@ -81,6 +81,8 @@
 	<string>Save generated pictures to your photo library.</string>
 	<key>NSRemindersFullAccessUsageDescription</key>
 	<string>Add reminders and tasks you confirm in chat to Apple Reminders.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>ZDR.sh uses on-device speech recognition for optional voice dictation.</string>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
 	<key>NSSupportsLiveActivitiesFrequentUpdates</key>

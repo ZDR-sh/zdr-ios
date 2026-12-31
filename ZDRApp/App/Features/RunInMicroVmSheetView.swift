@@ -153,7 +153,7 @@ struct RunInMicroVmSheetView: View {
             .accessibilityIdentifier("microvm.provenance")
         } footer: {
             sectionFooter(
-                "Runs on the paired computer with its own ZDR account and host policy. No computer API key is stored or entered on this iPhone. Remote MicroVM execution is off by default until enabled in the computer's remote policy."
+                "Runs on the paired computer with its own ZDR account and host policy. No computer API key is stored or entered on this device. Remote MicroVM execution is off by default until enabled in the computer's remote policy."
             )
         }
     }
@@ -343,7 +343,7 @@ struct RunInMicroVmSheetView: View {
             )
         } footer: {
             sectionFooter(
-                "Runs on \(harnessName), not on this iPhone. The iPhone does not automatically retry commands."
+                "Runs on \(harnessName), not on this device. The device does not automatically retry commands."
             )
         }
     }
@@ -409,7 +409,7 @@ struct RunInMicroVmSheetView: View {
             }
         } footer: {
             sectionFooter(
-                "Output was redacted on the computer and checked again on this iPhone before display. Treat command output as untrusted text."
+                "Output was redacted on the computer and checked again on this device before display. Treat command output as untrusted text."
             )
         }
         .accessibilityIdentifier("microvm.result")
@@ -557,7 +557,7 @@ struct RunInMicroVmSheetView: View {
     private func failureHint(_ failure: RemoteMicroVmError) -> String? {
         switch failure {
         case .disabledOnComputer:
-            return "On the computer, turn on remote MicroVM execution in its remote policy, then try again. No API key is needed on this iPhone."
+            return "On the computer, turn on remote MicroVM execution in its remote policy, then try again. No API key is needed on this device."
         case .updateComputer, .timedOut:
             return "A current computer also needs remote MicroVM execution enabled in its remote policy."
         case .notPaired, .malformedReply, .commandFailed:

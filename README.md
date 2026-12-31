@@ -77,7 +77,7 @@ zdr-ios/
     ├── release-notes/0.1.0-28.md       # Build 28 Harness Refresh notes
     ├── release-notes/0.1.0-29.md       # Build 29 cleanup, web admin and optional error reports
     ├── release-notes/0.1.0-30.md       # Build 30 final hosted Agent protocol cleanup
-    ├── release-notes/0.1.0-31.md       # Build 31: embedded tinyASR dictation and DeepSeek vision
+    ├── release-notes/0.1.0-32.md       # Build 32: embedded tinyASR dictation, DeepSeek vision and Speech purpose string
     ├── APP-REVIEW-NOTES.md             # App Review walkthrough, demo access and privacy summary
     ├── DESIGN.md, SECURITY.md, RFC-zdr-remote-v1.md
 ```

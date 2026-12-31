@@ -499,8 +499,8 @@ struct UITextComplianceTests {
         // lock-screen router guard, admin push entitlement/registration & zero token allowance references
         let pbxprojURL = repoRoot.appendingPathComponent("ZDRApp.xcodeproj/project.pbxproj")
         let pbxproj = try String(contentsOf: pbxprojURL, encoding: .utf8)
-        #expect(pbxproj.contains("CURRENT_PROJECT_VERSION = 31;"))
-        #expect(pbxproj.components(separatedBy: "CURRENT_PROJECT_VERSION = 31;").count - 1 == 4)
+        #expect(pbxproj.contains("CURRENT_PROJECT_VERSION = 32;"))
+        #expect(pbxproj.components(separatedBy: "CURRENT_PROJECT_VERSION = 32;").count - 1 == 4)
         #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 29;"))
         #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 28;"))
         #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 27;"))
@@ -620,9 +620,9 @@ struct UITextComplianceTests {
             "NSPhotoLibraryAddUsageDescription",
             "NSMicrophoneUsageDescription",
             "NSRemindersFullAccessUsageDescription",
-            "NSCalendarsWriteOnlyAccessUsageDescription"
+            "NSCalendarsWriteOnlyAccessUsageDescription",
+            "NSSpeechRecognitionUsageDescription"
         ]
-        #expect(infoDict["NSSpeechRecognitionUsageDescription"] == nil)
         let placeholderTokens = ["todo", "tbd", "placeholder", "lorem", "insert description", "fixme"]
         for key in requiredUsageKeys {
             let value = try #require(infoDict[key] as? String, "Missing required Info.plist key \(key)")

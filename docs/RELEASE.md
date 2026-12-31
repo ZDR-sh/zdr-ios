@@ -2,8 +2,7 @@
 
 This is the reproducible release runbook for **ZDR.sh iOS** (`sh.zdr.ios`).
 The flow below was exercised against App Store Connect for builds `0.1.0 (22)`
-through `0.1.0 (31)`. Build 31 was uploaded on 2026-12-31 and was still in
-Apple processing when this note was updated.
+through `0.1.0 (32)`.
 
 | Build | Date | App Store Connect result | Notes |
 |---|---|---|---|
@@ -12,11 +11,13 @@ Apple processing when this note was updated.
 | `0.1.0 (28)` | 2026-12-28 | VALID, Beta Review APPROVED, internal and external IN_BETA_TESTING | Harness Refresh: emerald brand, retired hosted Agent surface, passkey-first sign-in copy, named pairing confirmation and success, account-session admin alert push |
 | `0.1.0 (29)` | 2026-12-28 | VALID, Beta Review APPROVED, internal and external IN_BETA_TESTING | Legacy native admin console and admin transport/store/passkey stack removed (web admin link); hosted Agent app views removed; legacy telemetry/crash/MetricKit removed; optional default-off error-only OTLP reporting |
 | `0.1.0 (30)` | 2026-12-28 | VALID, Beta Review APPROVED, internal and external IN_BETA_TESTING | Final hosted Agent cleanup: protocol models, transport, store, notifier, approval inbox and coordinator QA/Live Activity glue removed; Live Activities, pairing and general notifications unchanged |
-| `0.1.0 (31)` | 2026-12-31 | UPLOADED — awaiting Apple processing | Embedded tinyASR dictation and DeepSeek vision fallback metadata; source published at `https://github.com/ZDR-sh/zdr-ios/tree/41104f9` under the GPL-3.0 tinyASR source offer |
+| `0.1.0 (31)` | 2026-12-31 | FAILED processing — missing `NSSpeechRecognitionUsageDescription` (90683) | First tinyASR + DeepSeek vision upload; source published under the GPL-3.0 tinyASR source offer |
+| `0.1.0 (32)` | 2026-12-31 | UPLOADED — awaiting Apple processing | Build 31 plus the required Speech purpose string; embedded tinyASR dictation and DeepSeek vision fallback metadata |
 
-Build 31 adds embedded tinyASR automatic dictation, removes speech configuration
-from Settings, and fixes DeepSeek vision fallback metadata. Its notes are in
-[`docs/release-notes/0.1.0-31.md`](release-notes/0.1.0-31.md). The iOS app is
+Build 32 adds embedded tinyASR automatic dictation, removes speech configuration
+from Settings, fixes DeepSeek vision fallback metadata and declares the Speech
+purpose string required by App Store processing. Its notes are in
+[`docs/release-notes/0.1.0-32.md`](release-notes/0.1.0-32.md). The iOS app is
 currently private; see
 [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) for the GPL-3.0
 obligations that apply before public distribution.
