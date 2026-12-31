@@ -3363,7 +3363,7 @@ public enum ZDRModelCatalog: Sendable {
             outputEurPer1m: 0.24,
             routeDescription: "Dedicated self-hosted operator GPUs",
             supportedReasoningEfforts: ["low", "high", "max"],
-            inputModalities: ["text"],
+            inputModalities: ["text", "image"],
             supportsTools: true,
             reasoning: true
         ),
@@ -3405,7 +3405,7 @@ public enum ZDRModelCatalog: Sendable {
             outputEurPer1m: 0.48,
             routeDescription: "DeepSeek V4.1 Flash with refusals removed",
             supportedReasoningEfforts: ["low", "high", "max"],
-            inputModalities: ["text"],
+            inputModalities: ["text", "image"],
             supportsTools: true,
             reasoning: true
         ),

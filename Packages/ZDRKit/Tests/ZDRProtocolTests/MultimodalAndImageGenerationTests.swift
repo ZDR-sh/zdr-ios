@@ -456,6 +456,19 @@ struct MultimodalAndImageGenerationTests {
             }
         }
     }
+
+    @Test("DeepSeek fallback models declare vision input so images are enabled offline")
+    func deepSeekFallbackModelsSupportVisionInput() {
+        for id in [
+            "deepseek-v4.1-flash",
+            "deepseek-dgx",
+            "deepseek-v4.1-flash-abliterated"
+        ] {
+            let model = ZDRModelCatalog.builtinModels.first { $0.id == id }
+            #expect(model != nil, "missing builtin model \(id)")
+            #expect(model?.supportsVisionInput == true, "\(id) fallback must accept images")
+        }
+    }
 }
 
 private final class AtomicCounter: @unchecked Sendable {

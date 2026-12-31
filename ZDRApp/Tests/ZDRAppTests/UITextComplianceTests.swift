@@ -499,8 +499,8 @@ struct UITextComplianceTests {
         // lock-screen router guard, admin push entitlement/registration & zero token allowance references
         let pbxprojURL = repoRoot.appendingPathComponent("ZDRApp.xcodeproj/project.pbxproj")
         let pbxproj = try String(contentsOf: pbxprojURL, encoding: .utf8)
-        #expect(pbxproj.contains("CURRENT_PROJECT_VERSION = 30;"))
-        #expect(pbxproj.components(separatedBy: "CURRENT_PROJECT_VERSION = 30;").count - 1 == 4)
+        #expect(pbxproj.contains("CURRENT_PROJECT_VERSION = 31;"))
+        #expect(pbxproj.components(separatedBy: "CURRENT_PROJECT_VERSION = 31;").count - 1 == 4)
         #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 29;"))
         #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 28;"))
         #expect(!pbxproj.contains("CURRENT_PROJECT_VERSION = 27;"))
