@@ -2,7 +2,8 @@
 
 This is the reproducible release runbook for **ZDR.sh iOS** (`sh.zdr.ios`).
 The flow below was exercised against App Store Connect for builds `0.1.0 (22)`
-through `0.1.0 (30)`. The current refresh release is `0.1.0 (30)`.
+through `0.1.0 (31)`. Build 31 was uploaded on 2026-12-31 and was still in
+Apple processing when this note was updated.
 
 | Build | Date | App Store Connect result | Notes |
 |---|---|---|---|
@@ -11,12 +12,12 @@ through `0.1.0 (30)`. The current refresh release is `0.1.0 (30)`.
 | `0.1.0 (28)` | 2026-12-28 | VALID, Beta Review APPROVED, internal and external IN_BETA_TESTING | Harness Refresh: emerald brand, retired hosted Agent surface, passkey-first sign-in copy, named pairing confirmation and success, account-session admin alert push |
 | `0.1.0 (29)` | 2026-12-28 | VALID, Beta Review APPROVED, internal and external IN_BETA_TESTING | Legacy native admin console and admin transport/store/passkey stack removed (web admin link); hosted Agent app views removed; legacy telemetry/crash/MetricKit removed; optional default-off error-only OTLP reporting |
 | `0.1.0 (30)` | 2026-12-28 | VALID, Beta Review APPROVED, internal and external IN_BETA_TESTING | Final hosted Agent cleanup: protocol models, transport, store, notifier, approval inbox and coordinator QA/Live Activity glue removed; Live Activities, pairing and general notifications unchanged |
+| `0.1.0 (31)` | 2026-12-31 | UPLOADED — awaiting Apple processing | Embedded tinyASR dictation and DeepSeek vision fallback metadata; source published at `https://github.com/ZDR-sh/zdr-ios/tree/41104f9` under the GPL-3.0 tinyASR source offer |
 
-The next, not-yet-uploaded build adds embedded tinyASR automatic dictation and
-removes speech configuration from Settings. Its draft notes are in
-[`docs/release-notes/0.1.0-31.md`](release-notes/0.1.0-31.md); bump
-`CURRENT_PROJECT_VERSION` to 31 in every target configuration before using
-them. The iOS app is currently private; see
+Build 31 adds embedded tinyASR automatic dictation, removes speech configuration
+from Settings, and fixes DeepSeek vision fallback metadata. Its notes are in
+[`docs/release-notes/0.1.0-31.md`](release-notes/0.1.0-31.md). The iOS app is
+currently private; see
 [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) for the GPL-3.0
 obligations that apply before public distribution.
 
