@@ -227,7 +227,7 @@ run_tests() {
   mkdir -p "$WORK/tests"
   local sim_id="${ZDR_SIMULATOR_ID:-}"
   if [[ -z "$sim_id" ]]; then
-    sim_id="$(xcrun simctl list devices available -json | python3 -c 'import json,sys
+    sim_id="$(xcrun simctl list devices available --json | python3 -c 'import json,sys
 d = json.load(sys.stdin)
 rows = [(runtime, dev) for runtime, devs in d["devices"].items() if "iOS" in runtime for dev in devs if dev.get("isAvailable") and "iPhone 18 Pro" in dev.get("name", "")]
 print(rows[0][1]["udid"] if rows else "")')"
