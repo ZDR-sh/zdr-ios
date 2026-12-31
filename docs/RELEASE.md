@@ -12,7 +12,7 @@ through `0.1.0 (32)`.
 | `0.1.0 (29)` | 2026-12-28 | VALID, Beta Review APPROVED, internal and external IN_BETA_TESTING | Legacy native admin console and admin transport/store/passkey stack removed (web admin link); hosted Agent app views removed; legacy telemetry/crash/MetricKit removed; optional default-off error-only OTLP reporting |
 | `0.1.0 (30)` | 2026-12-28 | VALID, Beta Review APPROVED, internal and external IN_BETA_TESTING | Final hosted Agent cleanup: protocol models, transport, store, notifier, approval inbox and coordinator QA/Live Activity glue removed; Live Activities, pairing and general notifications unchanged |
 | `0.1.0 (31)` | 2026-12-31 | FAILED processing — missing `NSSpeechRecognitionUsageDescription` (90683) | First tinyASR + DeepSeek vision upload; source published under the GPL-3.0 tinyASR source offer |
-| `0.1.0 (32)` | 2026-12-31 | UPLOADED — awaiting Apple processing | Build 31 plus the required Speech purpose string; embedded tinyASR dictation and DeepSeek vision fallback metadata |
+| `0.1.0 (32)` | 2026-12-31 | VALID, Beta Review APPROVED, internal and external IN_BETA_TESTING | Build 31 plus the required Speech purpose string; embedded tinyASR dictation and DeepSeek vision fallback metadata; source at `https://github.com/ZDR-sh/zdr-ios/tree/2bc0039` |
 
 Build 32 adds embedded tinyASR automatic dictation, removes speech configuration
 from Settings, fixes DeepSeek vision fallback metadata and declares the Speech
